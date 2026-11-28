@@ -5967,6 +5967,12 @@ fn local_mock_diff_right_side_discovery_uses_its_own_addressing() {
         .map(|k| k.to_string())
         .collect();
     let server = MockS3Server::start(move |request, _| {
+        // The listing does not wait for startup discovery, and a three-key
+        // side could finish before discovery sent its first probe: its
+        // listing pages answer late, so the probe always goes out.
+        if request.path.contains("right-side.invalid") && !is_delimiter_probe(&request) {
+            thread::sleep(Duration::from_millis(300));
+        }
         MockResponse::ok_xml(emulated_list(&keys, &request.query))
     });
     let dir = tempfile::tempdir().unwrap();
@@ -5985,7 +5991,11 @@ fn local_mock_diff_right_side_discovery_uses_its_own_addressing() {
         run_cli_with_env(&args, dir.path(), &[("HTTP_PROXY", proxy.as_str())]);
     let result = ok_result(code, &stdout, &stderr);
     assert_eq!(result["target"]["path_style"], false);
-    assert_eq!(result["diff"]["equal"], 3);
+    // Every key is on both sides. (Whether a pair is `equal` depends on how
+    // each side happened to page: `emulated_list` sets sizes by position.)
+    assert_eq!(result["stats"]["objects"], 3, "{}", result);
+    assert_eq!(result["diff"]["left_only"], 0, "{}", result);
+    assert_eq!(result["diff"]["right_only"], 0, "{}", result);
     let right: Vec<RecordedRequest> = server
         .requests()
         .into_iter()
