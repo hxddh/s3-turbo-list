@@ -70,10 +70,10 @@ apply:
 
 ```json
 {
-  "schema": "s3tl.result/1", "version": "1.6.0", "command": "list",
+  "schema": "s3tl.result/1", "version": "1.6.1", "command": "list",
   "ok": true, "status": "success", "exit_code": 0, "error": null,
   "source": {"url": "s3://my-bucket/logs/", "bucket": "my-bucket", "prefix": "logs/",
-             "region": "us-east-2", "endpoint_url": null, "path_style": false},
+             "region": "us-east-2", "endpoint_url": null, "path_style": false, "delimiter": ""},
   "target": null,
   "output": {"format": "parquet", "path": "out", "rows": 1048576,
              "files": [{"path": "out/part-00000.parquet", "rows": 1048576, "bytes": 31457280}]},
