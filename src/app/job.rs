@@ -27,6 +27,7 @@ impl SideSpec {
             region: region.map(str::to_string),
             endpoint_url: self.endpoint.as_deref().map(s3tl::redact::redact_url),
             path_style: self.path_style,
+            delimiter: None,
         }
     }
 }
@@ -88,6 +89,16 @@ pub struct Job {
 impl Job {
     pub fn identity(&self) -> CheckpointIdentity {
         identity_of(&self.source, &self.delimiter, self.max_keys, self.versions)
+    }
+
+    /// The result's `source`: the listed side, with the delimiter of a
+    /// list run.
+    pub fn describe_source(&self, region: Option<&str>) -> Side {
+        let mut side = self.source.describe(region);
+        if self.mode == RunMode::List {
+            side.delimiter = Some(self.delimiter.clone());
+        }
+        side
     }
 
     /// Whether the run uses startup discovery, and why not if it does not.
@@ -375,24 +386,101 @@ fn check_trace_path(path: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The `_result.json` of a dataset that finished (`ok: true`) as a listing
-/// of this run's source: same bucket, prefix and endpoint (normalized, as a
-/// checkpoint compares them). A finished dataset of another source is not
+/// What `--resume` finds in a directory without a checkpoint.
+enum Finished {
+    /// No finished dataset (`_result.json` missing, unreadable, or not
+    /// `ok: true` for a list).
+    No,
+    /// A finished listing of this run's source with this run's options:
+    /// its `_result.json`, reported again.
+    Same(String),
+    /// A finished listing of something else: what differs.
+    Other(Vec<String>),
+}
+
+/// Whether `dir` holds a finished (`ok: true`) listing of exactly what this
+/// run lists: the same bucket, prefix and endpoint (normalized, as a
+/// checkpoint compares them), delimiter and `--versions` — the fields of
+/// `CheckpointIdentity` that decide which rows a listing holds (`max_keys`
+/// only sizes its pages). A finished dataset of another listing is not
 /// this run's, and is not reported as if it were.
-fn completed_result(dir: &Path, job: &Job) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("_result.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+///
+/// The delimiter is `source.delimiter` (since 1.6.1). An older result does
+/// not record it, and one listing's rows cannot always tell: such a dataset
+/// is taken as recursive only when it proves it — not resumed (so `stats`
+/// describe the whole dataset) and without folder rows (a `--delimiter`
+/// listing without folders holds the recursive rows anyway). Anything else
+/// it may hold is refused rather than reported as complete.
+fn finished_dataset(dir: &Path, job: &Job) -> Finished {
+    let Some(text) = std::fs::read_to_string(dir.join("_result.json")).ok() else {
+        return Finished::No;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Finished::No;
+    };
+    if value["ok"] != true || value["command"] != "list" {
+        return Finished::No;
+    }
     let source = &value["source"];
+    let mut differ = Vec::new();
+    let mut check = |field: &str, same: bool, was: String, now: String| {
+        if !same {
+            differ.push(format!("{}: dataset {}, this run {}", field, was, now));
+        }
+    };
+    let show = |v: &serde_json::Value| v.to_string();
+    check(
+        "bucket",
+        source["bucket"] == job.source.url.bucket.as_str(),
+        show(&source["bucket"]),
+        format!("{:?}", job.source.url.bucket),
+    );
+    check(
+        "prefix",
+        source["prefix"] == job.source.url.prefix.as_str(),
+        show(&source["prefix"]),
+        format!("{:?}", job.source.url.prefix),
+    );
     let stored_endpoint = source["endpoint_url"].as_str().map(str::to_string);
     let endpoint = job.source.endpoint.as_deref().map(s3tl::redact::redact_url);
-    let same = value["ok"] == true
-        && value["command"] == "list"
-        && source["bucket"] == job.source.url.bucket.as_str()
-        && source["prefix"] == job.source.url.prefix.as_str()
-        && s3tl::checkpoint::normalized_endpoint(&stored_endpoint)
-            == s3tl::checkpoint::normalized_endpoint(&endpoint)
-        && dataset_lists_versions(dir) == Some(job.versions);
-    same.then(|| text.trim_end().to_string())
+    let name = |e: &Option<String>| e.clone().unwrap_or_else(|| "AWS S3".to_string());
+    check(
+        "endpoint_url",
+        s3tl::checkpoint::normalized_endpoint(&stored_endpoint)
+            == s3tl::checkpoint::normalized_endpoint(&endpoint),
+        name(&stored_endpoint),
+        name(&endpoint),
+    );
+    match source["delimiter"].as_str() {
+        Some(stored) => check(
+            "delimiter",
+            stored == job.delimiter,
+            format!("{:?}", stored),
+            format!("{:?}", job.delimiter),
+        ),
+        None => {
+            let proven_recursive =
+                value["resume"]["resumed"] == false && value["stats"]["folders"] == 0;
+            check(
+                "delimiter",
+                job.delimiter.is_empty() && proven_recursive,
+                "not recorded (a result written before 1.6.1)".to_string(),
+                format!("{:?}", job.delimiter),
+            );
+        }
+    }
+    let versions = dataset_lists_versions(dir);
+    check(
+        "versions",
+        versions == Some(job.versions),
+        versions.map_or("unknown (no readable part)".to_string(), |v| v.to_string()),
+        job.versions.to_string(),
+    );
+    if differ.is_empty() {
+        Finished::Same(text.trim_end().to_string())
+    } else {
+        Finished::Other(differ)
+    }
 }
 
 /// Whether a dataset's parts hold versions (`--versions`), read off a part's
@@ -518,11 +606,26 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         // A dataset that finished (its result says so, and no checkpoint is
         // left) has nothing to resume: report its result again, so a retry
         // of `--resume` after a lost exit status succeeds.
-        if !Checkpoint::path(&dir).exists()
-            && let Some(stored) = completed_result(&dir, &job)
-        {
-            job.already_complete = Some(stored);
-            return Ok(job);
+        if !Checkpoint::path(&dir).exists() {
+            match finished_dataset(&dir, &job) {
+                Finished::Same(stored) => {
+                    job.already_complete = Some(stored);
+                    return Ok(job);
+                }
+                Finished::Other(differ) => {
+                    return Err(Failure::usage(
+                        "usage.no_checkpoint",
+                        format!(
+                            "'{}' holds a finished listing of something else, not one to \
+                             resume ({})",
+                            dir.display(),
+                            differ.join("; ")
+                        ),
+                    )
+                    .hint("drop --resume and write to a new directory"));
+                }
+                Finished::No => {}
+            }
         }
         let checkpoint = Checkpoint::load(&dir, &job.identity()).map_err(|e| match e {
             CheckpointError::Missing => Failure::usage(

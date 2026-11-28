@@ -33,13 +33,15 @@ pub async fn quit_requested(g_state: &core::GlobalState) {
 /// Key-space boundaries for one diff side from startup discovery, as in
 /// list mode (diff takes no --hints-file). Empty means one segment.
 ///
-/// `no_auto_hints`, `delimiter` and `max_keys` are the run's
-/// `--no-auto-hints`, `--delimiter` and `--max-keys`.
+/// `endpoint` and `force_path_style` are the side's own; `no_auto_hints`,
+/// `delimiter` and `max_keys` are the run's `--no-auto-hints`,
+/// `--delimiter` and `--max-keys`.
 #[allow(clippy::too_many_arguments)]
 pub async fn diff_side_boundaries(
     bucket: &str,
     region: Option<&str>,
     endpoint: Option<&str>,
+    force_path_style: bool,
     prefix: &str,
     cfg: &EngineConfig,
     no_auto_hints: bool,
@@ -54,7 +56,8 @@ pub async fn diff_side_boundaries(
         return Vec::new();
     }
 
-    let client = core::build_s3_client(sdk_config, region, endpoint, cfg.s3.force_path_style());
+    // The side's own addressing: the run's config carries the left side's.
+    let client = core::build_s3_client(sdk_config, region, endpoint, force_path_style);
     // A side runs at most `DIFF_SIDE_MAX_CONCURRENCY` segments at once.
     let (structural, flat) = startup_targets(
         cfg.runtime
@@ -72,6 +75,7 @@ pub async fn diff_side_boundaries(
         Some(early),
         structural,
         flat,
+        false,
     )
     .await
     .unwrap_or_default()
@@ -81,7 +85,9 @@ pub async fn diff_side_boundaries(
 /// `structural_target` CommonPrefix boundaries), flat leaves bisected when
 /// that finds too few, and single-key bisection of a flat namespace (up to
 /// `flat_target` boundaries). Raced against Ctrl-C / SIGTERM so an interrupt
-/// stops it at once: `None` then.
+/// stops it at once: `None` then. With `versions` (`list --versions`) the
+/// probes read ListObjectVersions, so keys with only a delete marker left
+/// — which ListObjectsV2 does not see — are partitioned too.
 #[allow(clippy::too_many_arguments)]
 pub async fn startup_boundaries(
     client: &aws_sdk_s3::Client,
@@ -94,6 +100,7 @@ pub async fn startup_boundaries(
     early: Option<&crate::tasks_s3::EarlyBoundaries>,
     structural_target: usize,
     flat_target: usize,
+    versions: bool,
 ) -> Option<Vec<String>> {
     let timeout_secs = cfg.s3.operation_timeout_secs;
     // Each round's boundaries so far go to the listing at once (see
@@ -115,6 +122,7 @@ pub async fn startup_boundaries(
                 timeout_secs,
                 window,
                 &emit,
+                versions,
             )
             .await;
             if !discovery.boundaries.is_empty() {
@@ -131,12 +139,12 @@ pub async fn startup_boundaries(
                     .max(flat_target)
                     .max(discovery.boundaries.len() + discovery.flat_runs.len());
                 let boundaries =
-                    refine_flat_leaves(client, bucket, window, discovery, refine_target, timeout_secs)
+                    refine_flat_leaves(client, bucket, window, discovery, refine_target, timeout_secs, versions)
                         .await;
                 if !tails.is_empty() {
                     emit(&boundaries);
                 }
-                bisect_tails(client, bucket, window, boundaries, &tails, flat_target, timeout_secs).await
+                bisect_tails(client, bucket, window, boundaries, &tails, flat_target, timeout_secs, versions).await
             } else if discovery.is_single_page_listing(max_keys) {
                 // The probe's page was not truncated and held no
                 // CommonPrefixes, and this run's page size returns those keys
@@ -157,13 +165,14 @@ pub async fn startup_boundaries(
                             keys: discovery.root_page_keys,
                         };
                         auto_hints::partition_flat_runs(&[run], flat_target, |p, start_after| {
-                            single_key_probe(client, bucket, window, p, start_after, timeout_secs)
+                            single_key_probe(client, bucket, window, p, start_after, timeout_secs, versions)
                         })
                         .await
                     }
                     (first, _) => {
                         discover_flat_boundaries_via_client(
                             client, bucket, window, prefix, flat_target, first, timeout_secs,
+                            versions,
                         )
                         .await
                     }
@@ -189,6 +198,7 @@ pub async fn refine_flat_leaves(
     discovery: auto_hints::StartupDiscovery,
     flat_target: usize,
     timeout_secs: u64,
+    versions: bool,
 ) -> Vec<String> {
     let mut boundaries = discovery.boundaries;
     let runs = discovery.flat_runs;
@@ -203,7 +213,15 @@ pub async fn refine_flat_leaves(
     let budget = flat_target - boundaries.len();
     boundaries.extend(
         auto_hints::partition_flat_runs(&runs, budget, |prefix, start_after| {
-            single_key_probe(client, bucket, window, prefix, start_after, timeout_secs)
+            single_key_probe(
+                client,
+                bucket,
+                window,
+                prefix,
+                start_after,
+                timeout_secs,
+                versions,
+            )
         })
         .await,
     );
@@ -229,6 +247,7 @@ pub async fn bisect_tails(
     tails: &[auto_hints::TailRun],
     flat_target: usize,
     timeout_secs: u64,
+    versions: bool,
 ) -> Vec<String> {
     if tails.is_empty() {
         return boundaries;
@@ -253,6 +272,7 @@ pub async fn bisect_tails(
                     tail.prefix.clone(),
                     start_after,
                     timeout_secs,
+                    versions,
                 )
             },
         )
@@ -275,6 +295,7 @@ pub async fn discover_flat_boundaries_via_client(
     target: usize,
     first_key: Option<String>,
     timeout_secs: u64,
+    versions: bool,
 ) -> Vec<String> {
     auto_hints::discover_flat_boundaries(prefix, target, first_key, |start_after| {
         single_key_probe(
@@ -284,13 +305,14 @@ pub async fn discover_flat_boundaries_via_client(
             prefix.to_string(),
             start_after,
             timeout_secs,
+            versions,
         )
     })
     .await
 }
 
 /// The first key under `prefix` strictly after `start_after` (the first of
-/// all when `None`): one `max-keys=1` ListObjectsV2 request.
+/// all when `None`): one `max-keys=1` probe (`probe::first_key`).
 fn single_key_probe(
     client: &aws_sdk_s3::Client,
     bucket: &str,
@@ -298,29 +320,21 @@ fn single_key_probe(
     prefix: String,
     start_after: Option<String>,
     timeout_secs: u64,
+    versions: bool,
 ) -> impl std::future::Future<Output = Result<Option<String>, String>> + use<> {
     let client = client.clone();
     let bucket = bucket.to_string();
     let window = Arc::clone(window);
     async move {
-        let resp = crate::probe::send(&window, timeout_secs, || {
-            let mut req = client
-                .list_objects_v2()
-                .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-                .bucket(&bucket)
-                .prefix(&prefix)
-                .max_keys(1);
-            if let Some(sa) = &start_after {
-                req = req.start_after(sa);
-            }
-            req.send()
-        })
-        .await?;
-        let url = resp.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-        Ok(resp
-            .contents()
-            .first()
-            .and_then(|o| o.key())
-            .map(|k| crate::list_page::response_key(url, k)))
+        crate::probe::first_key(
+            &window,
+            timeout_secs,
+            &client,
+            &bucket,
+            &prefix,
+            start_after.as_deref(),
+            versions,
+        )
+        .await
     }
 }

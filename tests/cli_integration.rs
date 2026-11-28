@@ -505,6 +505,7 @@ fn list_dry_run_plans_without_touching_anything() {
             "region": null,
             "endpoint_url": ENDPOINT,
             "path_style": true,
+            "delimiter": "",
         })
     );
     assert_eq!(result["target"], Value::Null);
@@ -531,6 +532,7 @@ fn list_dry_run_plans_without_touching_anything() {
             "max_keys": null,
             "resume_ranges": null,
             "first_part": 0,
+            "already_complete": false,
             "region": "AWS_REGION, else us-east-1",
         })
     );

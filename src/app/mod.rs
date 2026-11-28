@@ -77,17 +77,19 @@ fn dispatch(cli: &cli::Cli) -> Outcome {
             };
         }
     };
-    if let Some(stored) = job.already_complete.clone() {
-        return Outcome {
-            stdout_is_data,
-            stored: Some(stored),
-            ..Outcome::plain(result)
-        };
-    }
+    // A dry run plans, whatever the directory holds: even a finished
+    // dataset `--resume` would report again (the plan says so).
     if cli.global.dry_run {
         run::plan(&job, &mut result);
         return Outcome {
             stdout_is_data,
+            ..Outcome::plain(result)
+        };
+    }
+    if let Some(stored) = job.already_complete.clone() {
+        return Outcome {
+            stdout_is_data,
+            stored: Some(stored),
             ..Outcome::plain(result)
         };
     }

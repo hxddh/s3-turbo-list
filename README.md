@@ -156,7 +156,11 @@ counted, in the result's `diff.equal`. `--compare` decides when a key is
   different ETags; their full-object checksums still agree. A pair proven
   equal counts as equal (and in `diff.verified_equal`); a pair the
   checksums cannot settle (no algorithm in common, or composite per-part
-  checksums) stays `changed` and counts in `diff.unverified`.
+  checksums, or an object gone since it was listed) stays `changed` and
+  counts in `diff.unverified`. A throttled or failing HeadObject is retried
+  like a listing page (and counted in `stats.throttled` / `stats.timeouts`);
+  one that keeps failing, or that the setup refuses (no `s3:GetObject`),
+  fails the run with its error rather than leaving pairs unverified.
 
 NDJSON rows (`-o -`) have the `list` columns:
 `{"key":"logs/a.gz","size":123,"last_modified":"2026-05-17T00:00:00.123Z","etag":"…","storage_class":"STANDARD"}`;
@@ -178,11 +182,14 @@ Ctrl-C or SIGTERM stops a `list -o DIR` run gracefully: the parts written so
 far are committed, the key ranges not yet written are saved in
 `DIR/_checkpoint.json`, and the run exits 130. A run that fails on the
 network or on its setup (exit 4 or 3: throttled until the retry budget ran
-out, an expired token) after listing something keeps its progress the same
-way. Rerunning the same command with `--resume` lists exactly those ranges,
-adds its parts after the existing ones, and leaves `DIR` holding the
-complete listing; resuming a dataset that already finished reports its
-result again (exit 0):
+out, an expired token) after listing something — objects, or the folder
+rows of a `--delimiter` listing — keeps its progress the same way; a
+`--resume` that fails before listing anything leaves the checkpoint it
+started from, and its result names it. Rerunning the same command with
+`--resume` lists exactly those ranges, adds its parts after the existing
+ones, and leaves `DIR` holding the complete listing; resuming a dataset that
+already finished as the same listing (same source, `--delimiter` and
+`--versions`) reports its result again (exit 0):
 
 ```bash
 s3tl list s3://my-bucket/ -o out/            # interrupted: exit 130

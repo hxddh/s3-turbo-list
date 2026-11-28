@@ -104,12 +104,17 @@ pub async fn discover_startup_boundaries(
     timeout_secs: u64,
     window: &std::sync::Arc<crate::window::Window>,
     emit: &(dyn Fn(&[String]) + Sync),
+    versions: bool,
 ) -> StartupDiscovery {
     discover_with_paged_probe(prefix, target_boundaries, emit, |p, max_pages| {
         let client = client.clone();
         let window = std::sync::Arc::clone(window);
         let bucket = bucket.to_string();
         async move {
+            if versions {
+                return versions_probe_page(&client, &bucket, &window, &p, max_pages, timeout_secs)
+                    .await;
+            }
             let mut prefixes: Vec<String> = Vec::new();
             let mut total_keys = 0usize;
             let mut first: Option<String> = None;
@@ -188,6 +193,61 @@ pub async fn discover_startup_boundaries(
         }
     })
     .await
+}
+
+/// The structural probe of a `list --versions` run: the same pages over
+/// ListObjectVersions, whose keys include those with only a delete marker
+/// left (a namespace of deleted keys is empty to ListObjectsV2, and would
+/// list as one segment). Keys are counted in versions, as its listing pages
+/// are.
+async fn versions_probe_page(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    window: &crate::window::Window,
+    prefix: &str,
+    max_pages: usize,
+    timeout_secs: u64,
+) -> Result<ProbePage, String> {
+    let mut page = ProbePage {
+        prefixes: Vec::new(),
+        truncated: false,
+        keys: 0,
+        first_key: None,
+        last_key: None,
+    };
+    let (mut key_marker, mut version_marker): (Option<String>, Option<String>) = (None, None);
+    for pages in 1.. {
+        let got = crate::probe::versions_page(
+            window,
+            timeout_secs,
+            client,
+            bucket,
+            crate::probe::VersionsQuery {
+                prefix,
+                delimiter: Some("/"),
+                key_marker: key_marker.as_deref(),
+                version_marker: version_marker.as_deref(),
+                max_keys: None,
+            },
+        )
+        .await?;
+        page.keys += got.rows;
+        if page.first_key.is_none() {
+            page.first_key = got.keys.first().cloned();
+        }
+        page.last_key = got.keys.last().cloned();
+        page.truncated = got.truncated;
+        let more = !got.prefixes.is_empty();
+        page.prefixes.extend(got.prefixes);
+        let advanced = got.next_key_marker.is_some()
+            && (got.next_key_marker != key_marker || got.next_version_marker != version_marker);
+        if !(got.truncated && more && pages < max_pages && advanced) {
+            break;
+        }
+        key_marker = got.next_key_marker;
+        version_marker = got.next_version_marker;
+    }
+    Ok(page)
 }
 
 /// One structural probe's page: the CommonPrefixes it found and whether more

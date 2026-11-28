@@ -15,6 +15,7 @@ mod reactor;
 mod sdk_error;
 mod split;
 
+pub(crate) use chain::{retry_backoff, throttle_backoff};
 pub use diff::DIFF_SEGMENT_CHANNEL_CAP;
 pub use reactor::{
     DIFF_SIDE_MAX_CONCURRENCY, EarlyBoundaries, LateBoundaries, diff_side_task, flat_list_main_task,

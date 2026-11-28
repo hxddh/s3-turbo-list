@@ -39,6 +39,8 @@ struct MockResponse {
     reason: &'static str,
     body: String,
     drop_connection: bool,
+    /// Extra response headers (e.g. a HeadObject's checksums).
+    headers: Vec<(String, String)>,
 }
 
 impl MockResponse {
@@ -48,7 +50,14 @@ impl MockResponse {
             reason: "OK",
             body,
             drop_connection: false,
+            headers: Vec::new(),
         }
+    }
+
+    /// The response with `name: value` added.
+    fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
     }
 
     fn empty_ok() -> Self {
@@ -63,6 +72,7 @@ impl MockResponse {
             reason: "",
             body: String::new(),
             drop_connection: true,
+            headers: Vec::new(),
         }
     }
 
@@ -79,6 +89,7 @@ impl MockResponse {
                 code, message
             ),
             drop_connection: false,
+            headers: Vec::new(),
         }
     }
 }
@@ -310,11 +321,17 @@ fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
 
 fn write_response(stream: &mut TcpStream, response: MockResponse) {
     let body = response.body.as_bytes();
+    let extra: String = response
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{}: {}\r\n", name, value))
+        .collect();
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nContent-Type: application/xml\r\nx-amz-request-id: mock-request\r\nx-amz-id-2: mock-request-2\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nContent-Type: application/xml\r\nx-amz-request-id: mock-request\r\nx-amz-id-2: mock-request-2\r\n{}Connection: close\r\n\r\n",
         response.status,
         response.reason,
-        body.len()
+        body.len(),
+        extra
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(body);
@@ -5468,4 +5485,644 @@ fn local_mock_result_reports_requests_probes_segments_and_concurrency() {
     assert!((1..=8).contains(&peak), "never past -c: {stats}");
     let avg = stats["avg_concurrency"].as_f64().unwrap();
     assert!(avg > 0.0 && avg <= peak as f64, "{stats}");
+}
+
+// ── 1.6.1 audit regressions ─────────────────────────────────
+
+/// A server whose listing fails for every request, with `status`/`code`,
+/// until `healthy` is set; then it answers from `keys` (emulated, honouring
+/// prefix, delimiter, start-after, tokens and max-keys).
+fn switchable_server(
+    keys: &[&str],
+    healthy: Arc<AtomicBool>,
+    status: u16,
+    code: &'static str,
+) -> MockS3Server {
+    let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+    MockS3Server::start(move |request, _| {
+        if !healthy.load(Ordering::SeqCst) {
+            return MockResponse::error(status, code, "injected failure");
+        }
+        MockResponse::ok_xml(emulated_list(&keys, &request.query))
+    })
+}
+
+#[test]
+fn local_mock_failed_resume_reports_the_checkpoint_it_leaves() {
+    // A resume that fails before listing anything (exit 4, then exit 3)
+    // keeps the earlier checkpoint on disk: its result, stdout and
+    // `_result.json` alike, must say so, with the --resume hint, so the
+    // agent-usage recipe resumes instead of starting over into
+    // `usage.output_not_empty`.
+    let healthy = Arc::new(AtomicBool::new(false));
+    let server = switchable_server(
+        &["a.txt", "n.txt", "z.txt"],
+        healthy.clone(),
+        503,
+        "SlowDown",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    write_checkpoint(
+        &out,
+        "mock-bucket",
+        "",
+        &server.endpoint(),
+        "",
+        &[("m/", None)],
+    );
+    let checkpoint = checkpoint_path(&out).display().to_string();
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket", "-o", out.to_str().unwrap(), "--resume"],
+    );
+    for _ in 0..2 {
+        let (code, stdout, stderr) = run_cli(&args, dir.path());
+        let result = failed_result(code, &stdout, &stderr, 4, "net.throttled");
+        assert_eq!(result["resume"]["resumed"], true);
+        assert_eq!(result["resume"]["checkpoint"], checkpoint.as_str());
+        assert_eq!(result["resume"]["remaining_ranges"], 1);
+        let hint = result["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("--resume (1 key range(s) left)"), "{}", hint);
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join("_result.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["resume"], result["resume"]);
+        assert_eq!(
+            checkpoint_remaining_starts(&out),
+            Some(vec!["m/".to_string()])
+        );
+    }
+
+    // A setup failure (exit 3) keeps it too.
+    let denied = switchable_server(&[], Arc::new(AtomicBool::new(false)), 403, "AccessDenied");
+    let mut denied_args = args.clone();
+    denied_args[1] = denied.endpoint();
+    write_checkpoint(
+        &out,
+        "mock-bucket",
+        "",
+        &denied.endpoint(),
+        "",
+        &[("m/", None)],
+    );
+    let (code, stdout, stderr) = run_cli(&denied_args, dir.path());
+    let result = failed_result(code, &stdout, &stderr, 3, "auth.access_denied");
+    assert_eq!(result["resume"]["checkpoint"], checkpoint.as_str());
+    assert!(
+        result["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("then rerun the same command with --resume"),
+        "{}",
+        result
+    );
+
+    // Following the recipe: the endpoint recovers, --resume finishes.
+    write_checkpoint(
+        &out,
+        "mock-bucket",
+        "",
+        &server.endpoint(),
+        "",
+        &[("m/", None)],
+    );
+    healthy.store(true, Ordering::SeqCst);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["resume"]["checkpoint"], Value::Null);
+    assert_eq!(dataset_keys(&out), vec!["n.txt", "z.txt"]);
+    assert!(!checkpoint_path(&out).exists());
+}
+
+#[test]
+fn local_mock_delimiter_listing_of_only_folders_keeps_its_progress() {
+    // A --delimiter listing whose first page holds only CommonPrefixes,
+    // then fails: its folder rows are listed rows, so they are committed
+    // with a checkpoint like objects would be, and --resume lists each
+    // folder exactly once.
+    let healthy = Arc::new(AtomicBool::new(true));
+    let fail_after_first = Arc::new(AtomicBool::new(true));
+    let keys: Vec<String> = ["a/1", "b/1", "c/1", "d/1"]
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+    let server = {
+        let (healthy, fail_after_first) = (healthy.clone(), fail_after_first.clone());
+        MockS3Server::start(move |request, _| {
+            let later = request.query.contains_key("continuation-token")
+                || request.query.contains_key("start-after");
+            if later && fail_after_first.load(Ordering::SeqCst) {
+                healthy.store(false, Ordering::SeqCst);
+            }
+            if !healthy.load(Ordering::SeqCst) && later {
+                return MockResponse::error(500, "InternalError", "injected failure");
+            }
+            MockResponse::ok_xml(emulated_list(&keys, &request.query))
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket",
+            "--delimiter",
+            "/",
+            "--max-keys",
+            "2",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = failed_result(code, &stdout, &stderr, 4, "net.unavailable");
+    assert_eq!(result["stats"]["objects"], 0);
+    assert_eq!(result["stats"]["folders"], 2);
+    assert_eq!(
+        result["resume"]["checkpoint"],
+        checkpoint_path(&out).display().to_string().as_str()
+    );
+    assert_eq!(dataset_keys(&out), vec!["a/", "b/"]);
+    assert_eq!(
+        checkpoint_remaining_starts(&out),
+        Some(vec!["b/".to_string()])
+    );
+
+    fail_after_first.store(false, Ordering::SeqCst);
+    healthy.store(true, Ordering::SeqCst);
+    let mut resume = args.clone();
+    resume.push("--resume".into());
+    let (code, stdout, stderr) = run_cli(&resume, dir.path());
+    ok_result(code, &stdout, &stderr);
+    assert_eq!(sorted(dataset_keys(&out)), vec!["a/", "b/", "c/", "d/"]);
+    assert!(!checkpoint_path(&out).exists());
+}
+
+/// Rewrite `DIR/_result.json` as 1.6.0 wrote it: no `source.delimiter`.
+fn strip_recorded_delimiter(out: &Path) {
+    let path = out.join("_result.json");
+    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value["source"].as_object_mut().unwrap().remove("delimiter");
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+}
+
+#[test]
+fn local_mock_resume_replays_only_a_finished_dataset_of_the_same_listing() {
+    let keys = ["a/1", "a/2", "b/1", "top.txt"];
+    let server = switchable_server(&keys, Arc::new(AtomicBool::new(true)), 500, "x");
+    let dir = tempfile::tempdir().unwrap();
+    let run = |out: &Path, extra: &[&str]| {
+        let mut rest = vec!["s3://mock-bucket", "-o", out.to_str().unwrap()];
+        rest.extend_from_slice(extra);
+        run_cli(&cli(&server, "list", &rest), dir.path())
+    };
+
+    // A finished --delimiter listing records its delimiter.
+    let shallow = dir.path().join("shallow");
+    let (code, stdout, stderr) = run(&shallow, &["--delimiter", "/"]);
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["source"]["delimiter"], "/");
+    let requests = server.requests().len();
+
+    // A recursive --resume is not that listing: refused, nothing listed.
+    let (code, stdout, stderr) = run(&shallow, &["--resume"]);
+    let refused = failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("delimiter"), "{}", message);
+    // The same listing is replayed (exit 0); a dry run plans it.
+    let (code, stdout, stderr) = run(&shallow, &["--delimiter", "/", "--resume"]);
+    assert_eq!(ok_result(code, &stdout, &stderr)["stats"]["folders"], 2);
+    let (code, stdout, stderr) = run(&shallow, &["--delimiter", "/", "--resume", "--dry-run"]);
+    assert_eq!(code, 0, "{}", stderr);
+    let planned = result_of(&stdout);
+    assert_eq!(planned["status"], "planned");
+    assert_eq!(planned["plan"]["already_complete"], true);
+    assert_eq!(server.requests().len(), requests, "nothing listed");
+
+    // A 1.6.0 result does not record the delimiter: a dataset with folder
+    // rows is never taken for a recursive listing...
+    strip_recorded_delimiter(&shallow);
+    let (code, stdout, stderr) = run(&shallow, &["--resume"]);
+    failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+    // ...while a recursive one that proves it (not resumed, no folders)
+    // still replays, and only for a recursive resume.
+    let deep = dir.path().join("deep");
+    let (code, stdout, stderr) = run(&deep, &[]);
+    ok_result(code, &stdout, &stderr);
+    strip_recorded_delimiter(&deep);
+    let (code, stdout, stderr) = run(&deep, &["--resume"]);
+    assert_eq!(ok_result(code, &stdout, &stderr)["stats"]["objects"], 4);
+    let (code, stdout, stderr) = run(&deep, &["--delimiter", "/", "--resume"]);
+    failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+}
+
+/// One version (or delete marker) of a generated bucket.
+#[derive(Clone)]
+struct GenVersion {
+    key: String,
+    id: String,
+    latest: bool,
+    delete_marker: bool,
+}
+
+/// ListObjectVersions over `versions` (key ascending, newest first),
+/// honouring prefix, delimiter, key-marker, version-id-marker and max-keys.
+fn emulated_versions_of(versions: &[GenVersion], q: &BTreeMap<String, String>) -> String {
+    let prefix = q.get("prefix").map(String::as_str).unwrap_or("");
+    let delimiter = q.get("delimiter").map(String::as_str).unwrap_or("");
+    let max_keys: usize = q
+        .get("max-keys")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let key_marker = q.get("key-marker").map(String::as_str).unwrap_or("");
+    let version_marker = q.get("version-id-marker").map(String::as_str);
+    let mut after_marker = version_marker.is_none();
+    // (entry, rolled-up prefix)
+    let mut entries: Vec<(Option<&GenVersion>, Option<String>)> = Vec::new();
+    for v in versions.iter().filter(|v| v.key.starts_with(prefix)) {
+        if !after_marker {
+            if v.key == key_marker && Some(v.id.as_str()) == version_marker {
+                after_marker = true;
+            }
+            if v.key.as_str() <= key_marker {
+                continue;
+            }
+            after_marker = true;
+        }
+        if v.key.as_str() <= key_marker && version_marker.is_none() {
+            continue;
+        }
+        let rest = &v.key[prefix.len()..];
+        match (!delimiter.is_empty())
+            .then(|| rest.find(delimiter))
+            .flatten()
+        {
+            Some(i) => {
+                let rolled = format!("{}{}", prefix, &rest[..i + delimiter.len()]);
+                if rolled == key_marker
+                    || entries
+                        .last()
+                        .is_some_and(|(_, p)| p.as_deref() == Some(&rolled))
+                {
+                    continue;
+                }
+                entries.push((None, Some(rolled)));
+            }
+            None => entries.push((Some(v), None)),
+        }
+        if entries.len() > max_keys {
+            break;
+        }
+    }
+    let truncated = entries.len() > max_keys;
+    entries.truncate(max_keys);
+    let mut body = String::new();
+    for (v, rolled) in &entries {
+        match (v, rolled) {
+            (_, Some(p)) => body.push_str(&format!(
+                "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                form_encode(p)
+            )),
+            (Some(v), None) if v.delete_marker => body.push_str(&format!(
+                "<DeleteMarker><Key>{}</Key><VersionId>{}</VersionId><IsLatest>{}</IsLatest>\
+                 <LastModified>2026-01-01T00:00:02.000Z</LastModified></DeleteMarker>",
+                form_encode(&v.key),
+                v.id,
+                v.latest
+            )),
+            (Some(v), None) => body.push_str(&format!(
+                "<Version><Key>{}</Key><VersionId>{}</VersionId><IsLatest>{}</IsLatest>\
+                 <LastModified>2026-01-01T00:00:01.000Z</LastModified><ETag>\"{:032x}\"</ETag>\
+                 <Size>1</Size><StorageClass>STANDARD</StorageClass></Version>",
+                form_encode(&v.key),
+                v.id,
+                v.latest,
+                1
+            )),
+            (None, None) => unreachable!(),
+        }
+    }
+    let next = match (truncated, entries.last()) {
+        (true, Some((Some(v), _))) => format!(
+            "<NextKeyMarker>{}</NextKeyMarker><NextVersionIdMarker>{}</NextVersionIdMarker>",
+            form_encode(&v.key),
+            v.id
+        ),
+        (true, Some((None, Some(p)))) => {
+            format!("<NextKeyMarker>{}</NextKeyMarker>", form_encode(p))
+        }
+        _ => String::new(),
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult>\
+         <Name>mock-bucket</Name><Prefix>{}</Prefix><MaxKeys>{}</MaxKeys>\
+         <EncodingType>url</EncodingType><IsTruncated>{}</IsTruncated>{}{}</ListVersionsResult>",
+        form_encode(prefix),
+        max_keys,
+        truncated,
+        next,
+        body
+    )
+}
+
+#[test]
+fn local_mock_versions_of_a_deleted_namespace_are_partitioned() {
+    // Every key is deleted (a delete marker over one version): ListObjectsV2
+    // sees nothing, so probing it would list everything as one segment.
+    // Under --versions the probes read ListObjectVersions instead.
+    let mut versions = Vec::new();
+    for dir in ["d0", "d1", "d2", "d3"] {
+        for i in 0..40 {
+            let key = format!("{}/obj-{:04}", dir, i);
+            versions.push(GenVersion {
+                key: key.clone(),
+                id: format!("{}-dm", key),
+                latest: true,
+                delete_marker: true,
+            });
+            versions.push(GenVersion {
+                key: key.clone(),
+                id: format!("{}-v1", key),
+                latest: false,
+                delete_marker: false,
+            });
+        }
+    }
+    let all = versions.clone();
+    let server = MockS3Server::start(move |request, _| {
+        if request.query.contains_key("versions") {
+            MockResponse::ok_xml(emulated_versions_of(&all, &request.query))
+        } else {
+            MockResponse::ok_xml(emulated_list(&[], &request.query))
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket",
+            "--versions",
+            "--max-keys",
+            "20",
+            "-c",
+            "8",
+            "-o",
+            "-",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    assert_eq!(code, 0, "{}", stderr);
+    let mut got: Vec<(String, String)> = ndjson_rows(&stdout)
+        .iter()
+        .map(|r| {
+            (
+                r["key"].as_str().unwrap().to_string(),
+                r["version_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    got.sort();
+    let mut want: Vec<(String, String)> = versions
+        .iter()
+        .map(|v| (v.key.clone(), v.id.clone()))
+        .collect();
+    want.sort();
+    assert_eq!(got, want, "every version exactly once");
+    let result = stderr_result(&stderr);
+    assert!(
+        result["stats"]["segments"].as_u64().unwrap() > 1,
+        "a deleted namespace must still be partitioned: {}",
+        result["stats"]
+    );
+    let requests = server.requests();
+    assert!(
+        requests.iter().all(|r| r.query.contains_key("versions")),
+        "no ListObjectsV2 probe under --versions"
+    );
+    assert!(requests.iter().any(|r| query(r, "delimiter") == Some("/")));
+}
+
+#[test]
+fn local_mock_versions_page_repeating_its_markers_fails_instead_of_looping() {
+    // A truncated ListObjectVersions page that hands back the markers it
+    // was sent would be requested forever (holding its versions again each
+    // time): the attempt fails, and with no progress the budget runs out.
+    let page = |q: &BTreeMap<String, String>| {
+        let _ = q;
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult><Name>mock-bucket</Name>\
+         <Prefix></Prefix><MaxKeys>2</MaxKeys><IsTruncated>true</IsTruncated>\
+         <NextKeyMarker>a</NextKeyMarker><NextVersionIdMarker>a-2</NextVersionIdMarker>\
+         <Version><Key>a</Key><VersionId>a-3</VersionId><IsLatest>true</IsLatest>\
+         <LastModified>2026-01-01T00:00:03.000Z</LastModified><ETag>\"x\"</ETag><Size>1</Size></Version>\
+         <Version><Key>a</Key><VersionId>a-2</VersionId><IsLatest>false</IsLatest>\
+         <LastModified>2026-01-01T00:00:02.000Z</LastModified><ETag>\"x\"</ETag><Size>1</Size></Version>\
+         </ListVersionsResult>"
+            .to_string()
+    };
+    let server = MockS3Server::start(move |request, _| {
+        assert!(request.query.contains_key("versions"));
+        MockResponse::ok_xml(page(&request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket",
+            "--versions",
+            "--no-auto-hints",
+            "-o",
+            "-",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    assert_eq!(code, 4, "stdout: {}\nstderr: {}", stdout, stderr);
+    let result = stderr_result(&stderr);
+    assert_eq!(result["error"]["code"], "net.error");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("repeated the markers"),
+        "{}",
+        result
+    );
+    // Three attempts (S3TL_MAX_ATTEMPTS), each a first page and its repeat.
+    assert!(server.requests().len() <= 6, "{}", server.requests().len());
+    assert!(ndjson_rows(&stdout).is_empty(), "no partial key emitted");
+}
+
+#[test]
+fn local_mock_diff_right_side_discovery_uses_its_own_addressing() {
+    // The left side is an IP endpoint (path-style automatically); the right
+    // is a named endpoint addressed virtual-host style. Its startup
+    // discovery must use its own addressing, not the left side's. The mock
+    // is the forward proxy, so it sees each request's absolute target.
+    let keys: Vec<String> = ["a/1", "b/1", "c/1"]
+        .iter()
+        .map(|k| k.to_string())
+        .collect();
+    let server = MockS3Server::start(move |request, _| {
+        MockResponse::ok_xml(emulated_list(&keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left-bucket/",
+            "s3://right-bucket/",
+            "--target-endpoint-url",
+            "http://right-side.invalid:9000",
+        ],
+    );
+    let proxy = server.endpoint();
+    let (code, stdout, stderr) =
+        run_cli_with_env(&args, dir.path(), &[("HTTP_PROXY", proxy.as_str())]);
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["target"]["path_style"], false);
+    assert_eq!(result["diff"]["equal"], 3);
+    let right: Vec<RecordedRequest> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.path.contains("right-side.invalid"))
+        .collect();
+    assert!(
+        right.iter().any(is_delimiter_probe),
+        "the right side ran startup discovery: {:#?}",
+        right
+    );
+    for request in &right {
+        assert!(
+            request
+                .path
+                .starts_with("http://right-bucket.right-side.invalid:9000/"),
+            "right-side request not virtual-host addressed: {}",
+            request.path
+        );
+    }
+}
+
+/// A diff of one key whose sides have the same size and different ETags
+/// (a changed pair `--compare checksum` settles), and HeadObject answered
+/// by `head` (given each side's bucket and the request's sequence number).
+fn checksum_diff_server(
+    head: impl Fn(&str, usize) -> MockResponse + Send + Sync + 'static,
+) -> MockS3Server {
+    MockS3Server::start(move |request, sequence| {
+        let bucket = request
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap()
+            .to_string();
+        if request.method == "HEAD" {
+            return head(&bucket, sequence);
+        }
+        let etag = if bucket == "left" { "a" } else { "b" };
+        MockResponse::ok_xml(
+            PageXml {
+                prefix: "",
+                max_keys: 1000,
+                objects: vec![ObjectXml {
+                    key: "k",
+                    size: 5,
+                    etag: etag.repeat(32),
+                    last_modified: "2026-05-17T00:00:00.000Z".to_string(),
+                }],
+                common_prefixes: &[],
+                truncated: false,
+                next_token: None,
+                key_count: true,
+                url_encoded: false,
+            }
+            .render(),
+        )
+    })
+}
+
+fn checksum_diff_args(server: &MockS3Server) -> Vec<String> {
+    cli(
+        server,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "--compare",
+            "checksum",
+            "--no-auto-hints",
+        ],
+    )
+}
+
+fn head_with_crc32() -> MockResponse {
+    MockResponse::empty_ok()
+        .with_header("x-amz-checksum-crc32", "AAAAAA==")
+        .with_header("x-amz-checksum-type", "FULL_OBJECT")
+}
+
+#[test]
+fn local_mock_checksum_compare_retries_throttled_heads() {
+    // The first HeadObject of each side is throttled: retried with backoff
+    // and counted, the pair is still proven equal (not a false `changed`).
+    let throttled = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let server = checksum_diff_server(move |bucket, _| {
+        if throttled.lock().unwrap().insert(bucket.to_string()) {
+            return MockResponse::error(503, "SlowDown", "slow down");
+        }
+        head_with_crc32()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["verified_equal"], 1, "{}", result);
+    assert_eq!(result["diff"]["unverified"], 0);
+    assert_eq!(result["diff"]["changed"], 0);
+    assert!(
+        result["stats"]["throttled"].as_u64().unwrap() >= 2,
+        "{}",
+        result
+    );
+}
+
+#[test]
+fn local_mock_checksum_compare_fails_when_heads_are_refused_or_keep_failing() {
+    // Refused (no s3:GetObject): a setup error, not every pair unverified.
+    let server = checksum_diff_server(|_, _| MockResponse::error(403, "AccessDenied", "denied"));
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = failed_result(code, &stdout, &stderr, 3, "auth.access_denied");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("HeadObject"), "{}", message);
+    assert!(
+        result["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("s3:GetObject"),
+        "{}",
+        result
+    );
+
+    // Throttled past the retry budget: retryable, not a `changed` row.
+    let server = checksum_diff_server(|_, _| MockResponse::error(503, "SlowDown", "slow down"));
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    failed_result(code, &stdout, &stderr, 4, "net.throttled");
+    let heads = server
+        .requests()
+        .iter()
+        .filter(|r| r.method == "HEAD")
+        .count();
+    assert!(heads <= 6, "bounded by the attempts per side: {}", heads);
+
+    // An object gone since it was listed cannot be settled: unverified.
+    let server = checksum_diff_server(|_, _| MockResponse::error(404, "NotFound", "gone"));
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["unverified"], 1);
+    assert_eq!(result["diff"]["changed"], 1);
 }

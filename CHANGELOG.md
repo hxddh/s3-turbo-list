@@ -5,6 +5,45 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- A `--resume` that failed again before listing anything (exit 3 or 4)
+  reported `resume.checkpoint: null` and no `--resume` hint, though the
+  checkpoint it started from was still in the directory: a caller following
+  the recipe started over and hit `usage.output_not_empty`. The result now
+  names the checkpoint left, with its ranges and the hint.
+- A `--delimiter` listing that failed after listing only folder rows
+  discarded them; it now keeps them with a checkpoint, as objects are kept.
+- `--resume` replayed a finished dataset of another listing: a
+  `--delimiter` listing for a recursive resume (or the reverse). It now
+  replays only the same listing (bucket, prefix, endpoint, delimiter,
+  `--versions`) and otherwise fails with `usage.no_checkpoint` naming what
+  differs. The result's `source` gains `delimiter` (list runs) for this; a
+  1.6.0 result is replayed only when it proves a recursive listing (not
+  resumed, no folder rows).
+- `--resume --dry-run` of a finished dataset returned the stored result
+  instead of a plan; a dry run now always plans (`plan.already_complete`).
+- `list --versions`: a truncated ListObjectVersions page that repeated (or
+  moved back) its markers was requested forever, re-holding its versions;
+  it now fails the attempt like a repeated ListObjectsV2 token, so the retry
+  budget decides.
+- `list --versions` partitioning probes read ListObjectVersions: a
+  namespace of deleted keys (only delete markers left), empty to
+  ListObjectsV2, listed as one segment. Its segments report split parents,
+  feed runtime cuts from their pages, and emit
+  `ListObjectVersionsSegmentSummary` trace events.
+- A diff's right-side startup discovery used the left side's addressing
+  style (e.g. path-style for a virtual-hosted right endpoint).
+- `diff --compare checksum`: HeadObject was tried once and any error,
+  throttling included, left the pair `unverified` (counted `changed`). It is
+  now retried with backoff and counted in `stats.throttled` /
+  `stats.timeouts`; a refusal of the setup (e.g. no `s3:GetObject`) or a
+  HeadObject that keeps failing fails the run with its error. An object gone
+  since it was listed stays `unverified`.
+- A diff side with nothing running and segments waiting for the merge
+  spun its event loop until the merge moved; it now waits for it.
+
 ## [1.6.0] - 2026-11-19
 
 ### Performance
