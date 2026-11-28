@@ -331,8 +331,15 @@ async fn flat_reactor_task(
             break;
         }
 
+        // Nothing running, yet something waits to start (a diff side whose
+        // next segments are past the merge's reach): `join_next` on the
+        // empty set would answer `None` at once, every turn, and the loop
+        // would spin until the merge moved. It waits instead for what can
+        // let them start: the merge moving (`merge_head`), a split or
+        // discovery boundary, the tick, or the quit signal.
+        let wake = WakeOn::new(set.len(), held.is_some(), pending_children.len());
         tokio::select! {
-            joined = set.join_next() => match joined {
+            joined = set.join_next(), if wake.join => match joined {
                 Some(Ok(outcome)) => {
                     let control = controls.remove(&outcome.index);
                     if !outcome.completed {
@@ -387,12 +394,14 @@ async fn flat_reactor_task(
                     link_child(range, &mut pending_children);
                 }
             },
+            // The merge moved: a held static segment, or a split child
+            // past its reach, may start now.
             changed = async {
                 match merge_head.as_mut() {
                     Some(head) => head.changed().await,
                     None => std::future::pending().await,
                 }
-            }, if held.is_some() => {
+            }, if wake.merge => {
                 if changed.is_err() {
                     // The merge is gone; stop gating (the sends will fail).
                     merge_head = None;
@@ -416,6 +425,7 @@ async fn flat_reactor_task(
                     link_child(child, &mut pending_children);
                 }
             },
+            _ = ctx.g_state.quit_signalled(), if wake.quit => {}
             _ = split_check.tick() => {
                 let now = core::epoch_secs();
                 if now - last_ts >= core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
@@ -525,6 +535,30 @@ async fn flat_reactor_task(
     info!("Flat List S3 Task — {} — quit", ctx.s3_bucket_name);
 }
 
+/// Which events wake one turn of the reactor's `select!` (besides split
+/// children, startup discovery and the tick, which always do).
+#[derive(Debug, PartialEq, Eq)]
+struct WakeOn {
+    /// A segment task finishing: only while one runs. On an empty set
+    /// `join_next` is ready at once with `None`, and the loop would spin.
+    join: bool,
+    /// The merge moving on: what lets a held static segment, or a split
+    /// child past the merge's reach, start.
+    merge: bool,
+    /// The quit signal: with no segment running, nothing else reports it.
+    quit: bool,
+}
+
+impl WakeOn {
+    fn new(running: usize, held: bool, pending_children: usize) -> Self {
+        Self {
+            join: running > 0,
+            merge: held || pending_children > 0,
+            quit: running == 0,
+        }
+    }
+}
+
 /// The waiting split child to start next. A diff merges each side in key
 /// order, so it starts the lowest: when one round of cuts splits many
 /// segments at once, starting their children in any other order let
@@ -628,5 +662,38 @@ fn resume_progress(
     crate::checkpoint::ResumeProgress {
         remaining,
         ranges_with_progress,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WakeOn;
+
+    #[test]
+    fn an_idle_reactor_waits_for_the_merge_instead_of_spinning() {
+        // A diff side with nothing running and children past the merge's
+        // reach (or a held static segment): no `join_next` on the empty set,
+        // which would be ready at once every turn; the merge moving and the
+        // quit signal wake it.
+        for (held, pending) in [(false, 3), (true, 0), (true, 2)] {
+            assert_eq!(
+                WakeOn::new(0, held, pending),
+                WakeOn {
+                    join: false,
+                    merge: true,
+                    quit: true,
+                }
+            );
+        }
+        // Running segments report themselves (and quit through their join).
+        assert_eq!(
+            WakeOn::new(4, false, 0),
+            WakeOn {
+                join: true,
+                merge: false,
+                quit: false,
+            }
+        );
+        assert!(WakeOn::new(1, false, 2).merge);
     }
 }

@@ -390,39 +390,16 @@ async fn probe_split_candidate(
     // range with more to follow: a sample of the flat run the range lists.
     let mut leaf: Option<FlatRun> = None;
     for (rung, dir) in dirs.into_iter().take(SPLIT_PROBE_MAX_RUNGS).enumerate() {
-        let slot = ParsedPageSlot::default();
-        let response = match crate::probe::send(&ctx.window, ctx.operation_timeout_secs, || {
-            ctx.s3_client
-                .list_objects_v2()
-                .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-                .bucket(&ctx.s3_bucket_name)
-                .prefix(&dir)
-                .start_after(cursor)
-                .delimiter("/")
-                // At the leaf rung the page is up to 1000 `<Contents>`: let
-                // the fast parser take them (the SDK's per-object
-                // deserializer made these probes ~15% of a listing's CPU).
-                // The rows only matter when no rung has a CommonPrefix to
-                // cut at (see above).
-                .customize()
-                .interceptor(FastContentsInterceptor::new(slot.clone()))
-                .send()
-        })
-        .await
-        {
-            Ok(r) => r,
+        let rung_page = match rung_page(ctx, &dir, cursor).await {
+            Ok(page) => page,
             Err(e) => {
                 debug!("Split probe failed for prefix '{}': {}", dir, e);
                 return SplitProbe::Failed;
             }
         };
-        let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-        let dec = |k: &str| crate::list_page::response_key(url, k);
-        let mut candidates: Vec<String> = response
-            .common_prefixes()
-            .iter()
-            .filter_map(|cp| cp.prefix())
-            .map(dec)
+        let mut candidates: Vec<String> = rung_page
+            .prefixes
+            .into_iter()
             .filter(|c| c.as_str() > cursor && end.is_none_or(|e| c.as_str() < e))
             .collect();
         if !candidates.is_empty() {
@@ -430,9 +407,8 @@ async fn probe_split_candidate(
             candidates.dedup();
             return SplitProbe::Cut(spread_picks(candidates, k));
         }
-        let rows: Option<Vec<String>> = slot
-            .take()
-            .map(|rows| rows.into_iter().map(|(key, _)| dec(key.as_str())).collect());
+        let rows = rung_page.rows;
+        let truncated = rung_page.truncated;
         let in_range = |k: &String| k.as_str() > cursor && end.is_none_or(|e| k.as_str() < e);
         // The deepest rung's page reaches past the segment's end: it holds
         // every key left in the range (no CommonPrefix of it is inside), so
@@ -448,7 +424,7 @@ async fn probe_split_candidate(
             return SplitProbe::NoBoundary;
         }
         if rung == 0
-            && response.is_truncated() == Some(true)
+            && truncated == Some(true)
             && let Some(rows) = &rows
             && rows.len() >= 2
             && rows.iter().all(in_range)
@@ -463,7 +439,7 @@ async fn probe_split_candidate(
         if complete {
             // A truncated page, or one the fast parser left to the SDK, does
             // not show every key: fall back to the flat cut.
-            match (response.is_truncated(), rows) {
+            match (truncated, rows) {
                 (Some(false), Some(rows)) => known.extend(rows.into_iter().filter(in_range)),
                 _ => complete = false,
             }
@@ -490,6 +466,74 @@ async fn probe_split_candidate(
         return cut_flat_run(ctx, run, cursor, end, k).await;
     }
     probe_flat_cut(ctx, listing_prefix, cursor, end, flat_high, k).await
+}
+
+/// One rung of a split probe: a delimiter page of `dir` after `cursor`.
+struct RungPage {
+    prefixes: Vec<String>,
+    /// The page's keys; `None` when the fast parser left the page to the
+    /// SDK (they are not read then).
+    rows: Option<Vec<String>>,
+    truncated: Option<bool>,
+}
+
+async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungPage, String> {
+    if ctx.versions {
+        // `list --versions`: its keys include those with only a delete
+        // marker left, which ListObjectsV2 does not see.
+        let page = crate::probe::versions_page(
+            &ctx.window,
+            ctx.operation_timeout_secs,
+            &ctx.s3_client,
+            &ctx.s3_bucket_name,
+            crate::probe::VersionsQuery {
+                prefix: dir,
+                delimiter: Some("/"),
+                key_marker: Some(cursor),
+                version_marker: None,
+                max_keys: None,
+            },
+        )
+        .await?;
+        return Ok(RungPage {
+            prefixes: page.prefixes,
+            rows: Some(page.keys),
+            truncated: Some(page.truncated),
+        });
+    }
+    let slot = ParsedPageSlot::default();
+    let response = crate::probe::send(&ctx.window, ctx.operation_timeout_secs, || {
+        ctx.s3_client
+            .list_objects_v2()
+            .encoding_type(aws_sdk_s3::types::EncodingType::Url)
+            .bucket(&ctx.s3_bucket_name)
+            .prefix(dir)
+            .start_after(cursor)
+            .delimiter("/")
+            // At the leaf rung the page is up to 1000 `<Contents>`: let
+            // the fast parser take them (the SDK's per-object
+            // deserializer made these probes ~15% of a listing's CPU).
+            // The rows only matter when no rung has a CommonPrefix to
+            // cut at (see `probe_split_candidate`).
+            .customize()
+            .interceptor(FastContentsInterceptor::new(slot.clone()))
+            .send()
+    })
+    .await?;
+    let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
+    let dec = |k: &str| crate::list_page::response_key(url, k);
+    Ok(RungPage {
+        prefixes: response
+            .common_prefixes()
+            .iter()
+            .filter_map(|cp| cp.prefix())
+            .map(dec)
+            .collect(),
+        rows: slot
+            .take()
+            .map(|rows| rows.into_iter().map(|(key, _)| dec(key.as_str())).collect()),
+        truncated: response.is_truncated(),
+    })
 }
 
 /// Cut the rest of a flat run the segment lists, from a page of it (`run`,
@@ -608,26 +652,16 @@ async fn first_key_after(
     prefix: String,
     start_after: Option<String>,
 ) -> Result<Option<String>, String> {
-    let response = crate::probe::send(&ctx.window, ctx.operation_timeout_secs, || {
-        let mut request = ctx
-            .s3_client
-            .list_objects_v2()
-            .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-            .bucket(&ctx.s3_bucket_name)
-            .prefix(&prefix)
-            .max_keys(1);
-        if let Some(after) = &start_after {
-            request = request.start_after(after);
-        }
-        request.send()
-    })
-    .await?;
-    let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-    Ok(response
-        .contents()
-        .first()
-        .and_then(|o| o.key())
-        .map(|k| crate::list_page::response_key(url, k)))
+    crate::probe::first_key(
+        &ctx.window,
+        ctx.operation_timeout_secs,
+        &ctx.s3_client,
+        &ctx.s3_bucket_name,
+        &prefix,
+        start_after.as_deref(),
+        ctx.versions,
+    )
+    .await
 }
 
 /// `k` of `sorted` (distinct, ascending), evenly spread; the middle one for
@@ -688,24 +722,9 @@ async fn probe_flat_cut(
     k: usize,
 ) -> SplitProbe {
     let probe = |candidate: String| async move {
-        let response = crate::probe::send(&ctx.window, ctx.operation_timeout_secs, || {
-            ctx.s3_client
-                .list_objects_v2()
-                .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-                .bucket(&ctx.s3_bucket_name)
-                .prefix(listing_prefix)
-                .start_after(&candidate)
-                .max_keys(1)
-                .send()
-        })
-        .await
-        .map_err(|e| format!("probe at '{}' failed: {}", candidate, e))?;
-        let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-        Ok(response
-            .contents()
-            .first()
-            .and_then(|o| o.key())
-            .map(|k| crate::list_page::response_key(url, k)))
+        first_key_after(ctx, listing_prefix.to_string(), Some(candidate.clone()))
+            .await
+            .map_err(|e| format!("probe at '{}' failed: {}", candidate, e))
     };
     let known_high = flat_high.lock().unwrap().clone();
     match crate::flat_cut::find_flat_cuts(

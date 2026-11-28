@@ -36,8 +36,15 @@ meaning.
 **Continuing a run.** Whenever `resume.checkpoint` is a path, the same
 command plus `--resume` continues where the run stopped: after an interrupt,
 and (since 1.6) after a `list -o DIR` that failed with exit 3 or 4 once it had
-listed something. `--resume` of a dataset that already finished reports that
-dataset's `_result.json` again and exits 0, so retrying a resume is safe.
+listed something (objects, or folder rows of a `--delimiter` listing). A
+`--resume` that fails again before listing anything keeps the checkpoint it
+started from, and `resume.checkpoint` names it (since 1.6.1). `--resume` of
+a dataset that already finished reports that dataset's `_result.json` again
+and exits 0, so retrying a resume is safe — when it finished as the same
+listing: bucket, prefix, endpoint, `--delimiter` and `--versions` (else
+`usage.no_checkpoint`, naming what differs). A result written before 1.6.1
+does not record the delimiter: it is replayed only for a recursive resume of
+a dataset that was not resumed and holds no folder rows.
 
 ## The result (`s3tl.result/1`)
 
@@ -71,6 +78,7 @@ Every key below is always present; `null` means "does not apply".
 | `region` | the signing region used (`null` in a plan when it is detected at run time) |
 | `endpoint_url` | the endpoint, credentials and query removed; `null` means AWS S3 |
 | `path_style` | path-style addressing |
+| `delimiter` | `list`: its `--delimiter` (`""` for a recursive listing); `null` for `diff` and `check` (since 1.6.1) |
 
 `output`:
 
@@ -117,7 +125,10 @@ endpoint's latency calls for it, and `stats.peak_concurrency` shows what it
 reached), `compare` (`etag`,
 `size`, `checksum`; null for `list`), `versions` (bool; null for `diff`),
 `max_keys`,
-`resume_ranges`, `first_part`, `region` (how the region will be chosen).
+`resume_ranges`, `first_part`, `already_complete` (`--resume` of a dataset
+that already finished: the run would report its `_result.json` again and
+list nothing), `region` (how the region will be chosen). `--dry-run` always
+plans (exit 0, `status: planned`), whatever the directory holds.
 
 `check`: `credentials` (`{found, expires_at}` or `{found: false, error}`),
 `region`, `endpoint_url`, `path_style`, `request_url` (the URL a listing
@@ -139,7 +150,7 @@ answered); `source` describes the URL it checked.
 | `usage.output_not_a_directory` | 2 | `-o` names an existing file. |
 | `usage.output_not_empty` | 2 | `-o DIR` is not empty (the hint says whether it holds a resumable run), or `-o s3://…` already holds objects. |
 | `usage.resume_needs_output` | 2 | `--resume` without a local `-o DIR` (an S3 output is not resumable). |
-| `usage.no_checkpoint` | 2 | `--resume` into a directory without a checkpoint that did not finish either (a finished one is reported, exit 0). |
+| `usage.no_checkpoint` | 2 | `--resume` into a directory without a checkpoint that did not finish either (a finished one is reported, exit 0), or that finished as another listing (bucket, prefix, endpoint, delimiter or `--versions`; the message names what differs). |
 | `usage.checkpoint_mismatch` | 2 | The checkpoint belongs to another run (bucket, prefix, endpoint or options); the message names both values. Endpoints compare without case, default port or trailing slash. |
 | `usage.invalid_trace` | 2 | `--trace` names stdout, which carries the result. |
 | `usage.checkpoint_unreadable` | 2 | The checkpoint cannot be read. |
@@ -229,5 +240,7 @@ present; `""` for a recursive listing), `start_after`, `max_keys`,
 `fatal`, `is_truncated`, `next_continuation_token`, `key_count`,
 `contents_count`, `common_prefixes_count`, `first_key`, `last_key`, and a
 `ListObjectsV2SegmentSummary` event per segment (`segment_index`,
-`end_before`, `segment_pages`, `segment_objects`, `ended_by`). Optional
+`end_before`, `segment_pages`, `segment_objects`, `ended_by`;
+`ListObjectVersionsSegmentSummary` with `--versions`, whose
+`segment_objects` counts versions and delete markers). Optional
 fields are omitted when empty. Fields are only ever added.

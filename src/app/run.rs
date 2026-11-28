@@ -23,7 +23,7 @@ type ResumeSlot = Arc<Mutex<Option<ResumeProgress>>>;
 /// The `--dry-run` result: the job as it would run.
 pub fn plan(job: &Job, result: &mut RunResult) {
     result.status = Status::Planned;
-    result.source = Some(job.source.describe(job.source.region.as_deref()));
+    result.source = Some(job.describe_source(job.source.region.as_deref()));
     result.target = job.target.as_ref().map(|t| t.describe(t.region.as_deref()));
     result.output = Some(job.output_info());
     let (partitioning, reason) = job.partitioning();
@@ -36,6 +36,9 @@ pub fn plan(job: &Job, result: &mut RunResult) {
         "max_keys": job.max_keys,
         "resume_ranges": job.resume_from.as_ref().map(|c| c.remaining.len()),
         "first_part": job.first_part,
+        // `--resume` of a finished dataset: the run would report its
+        // `_result.json` again and list nothing.
+        "already_complete": job.already_complete.is_some(),
         "region": if job.source.region.is_some() {
             "explicit"
         } else if job.source.endpoint.is_some() {
@@ -84,7 +87,7 @@ struct Listing {
 pub fn execute(job: Job, mut result: RunResult) -> Outcome {
     let started = Instant::now();
     let stdout_is_data = matches!(job.output, Output::Stdout);
-    result.source = Some(job.source.describe(job.source.region.as_deref()));
+    result.source = Some(job.describe_source(job.source.region.as_deref()));
     result.target = job.target.as_ref().map(|t| t.describe(t.region.as_deref()));
     let fail = |mut result: RunResult, failure: Failure| {
         result.fail(failure);
@@ -136,7 +139,7 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
             return fail(result, f);
         }
     };
-    result.source = Some(job.source.describe(Some(&listing.source_region)));
+    result.source = Some(job.describe_source(Some(&listing.source_region)));
     if let (Some(t), Some(region)) = (&job.target, &listing.target_region) {
         result.target = Some(t.describe(Some(region)));
     }
@@ -385,7 +388,7 @@ fn list_partition(
     let prefix = job.source.url.prefix.clone();
     let cfg = contexts.cfg.clone();
     let g_state = contexts.g_state.clone();
-    let max_keys = job.max_keys;
+    let (max_keys, versions) = (job.max_keys, job.versions);
     let window = Arc::clone(window);
     let (structural, flat) = startup::startup_targets(job.concurrency);
     let discovery = tasks_s3::LateBoundaries::new(|early| async move {
@@ -400,6 +403,7 @@ fn list_partition(
             Some(&early),
             structural,
             flat,
+            versions,
         )
         .await
         .unwrap_or_default();
@@ -502,6 +506,7 @@ async fn spawn_diff(
                     &side.url.bucket,
                     Some(&region),
                     side.endpoint.as_deref(),
+                    side.path_style,
                     &side.url.prefix,
                     &cfg,
                     no_auto_hints,
@@ -596,7 +601,12 @@ async fn spawn_diff(
         s3tl::checksum::verifier(
             side(&job.source, source_region),
             side(target, target_region),
-            contexts.cfg.s3.operation_timeout_secs,
+            s3tl::checksum::Retry {
+                max_attempts: contexts.cfg.s3.max_attempts,
+                initial_backoff_secs: contexts.cfg.s3.initial_backoff_secs,
+                timeout: std::time::Duration::from_secs(contexts.cfg.s3.operation_timeout_secs),
+            },
+            contexts.g_state.clone(),
         )
     });
     let options = data_map::DiffOptions {
@@ -738,7 +748,8 @@ fn finish(
         // A list run that stops part-way keeps what it wrote and saves a
         // checkpoint, so `--resume` continues: interrupted, or failed on the
         // network or on its setup (an expired token, a revoked permission)
-        // after listing something. A run that failed before listing
+        // after listing something (objects, or the folder rows of a
+        // `--delimiter` listing). A run that failed before listing
         // anything, or on its output, leaves the directory as it was.
         let keep = match &failure {
             None => true,
@@ -746,7 +757,7 @@ fn finish(
                 job.mode == RunMode::List
                     && (f.exit == ExitCode::Interrupted
                         || (matches!(f.exit, ExitCode::Retryable | ExitCode::Setup)
-                            && data.objects > 0))
+                            && data.objects + data.folders > 0))
             }
         };
         if keep {
@@ -832,6 +843,18 @@ fn finish(
         }
     }
 
+    // The checkpoint left in the directory for `--resume`: the one this run
+    // saved, else — a failed resume that saved none — the one it started
+    // from, which every path above leaves in place with the dataset it
+    // describes. Reporting `null` for it made a caller following the
+    // recipe drop `--resume` and hit `usage.output_not_empty`.
+    let checkpoint_left = checkpoint_saved.clone().or_else(|| {
+        let (dir, cp) = (job.output.dir()?, job.resume_from.as_ref()?);
+        let path = Checkpoint::path(dir);
+        (failure.is_some() && path.exists())
+            .then(|| (path.display().to_string(), cp.remaining.len()))
+    });
+
     // An S3 dataset commits only a fully successful run.
     let mut s3_committed: Option<Vec<CommittedObject>> = None;
     if let Some(out) = &listing.s3_output {
@@ -876,7 +899,7 @@ fn finish(
     result.diff = data.diff.clone();
     if job.mode == RunMode::List && job.output.dir().is_some() {
         let resumed = job.resume_from.is_some();
-        result.resume = Some(match &checkpoint_saved {
+        result.resume = Some(match &checkpoint_left {
             Some((path, remaining)) => ResumeInfo {
                 resumed,
                 checkpoint: Some(path.clone()),
@@ -891,7 +914,12 @@ fn finish(
     }
     if let Some(mut f) = failure {
         if f.exit != ExitCode::Interrupted
-            && let Some((_, remaining)) = &checkpoint_saved
+            && let Some((_, remaining)) = &checkpoint_left
+            && !f
+                .error
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("--resume"))
         {
             // A failed run that kept its progress: fix the cause, then resume.
             let then = format!(
@@ -905,7 +933,7 @@ fn finish(
             f = f.hint(hint);
         }
         if f.exit == ExitCode::Interrupted {
-            f = match &checkpoint_saved {
+            f = match &checkpoint_left {
                 Some((_, remaining)) => Failure::interrupted(format!(
                     "interrupted; {} key range(s) left: rerun with --resume",
                     remaining

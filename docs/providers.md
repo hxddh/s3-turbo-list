@@ -47,6 +47,12 @@ s3tl list s3://my-bucket/ -o out/ --endpoint-url https://s3.bj.bcebos.com --regi
 s3tl diff s3://src/data/ s3://dst/data/ -o d/ --target-endpoint-url http://10.0.0.5:9000
 ```
 
+A diff's right side uses `--target-endpoint-url`, else the left side's
+endpoint; each side keeps its own addressing (path-style for an IP or
+`localhost` endpoint) and region. To compare AWS S3 with another endpoint,
+put the AWS side on the left without `--endpoint-url` (its region is then
+detected from the bucket) and the other on the right, as above.
+
 For an endpoint you use every day, set `AWS_ENDPOINT_URL_S3` (and
 `AWS_REGION`) in the environment or the AWS profile instead of repeating the
 flags.

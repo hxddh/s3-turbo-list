@@ -1,5 +1,6 @@
 //! Partitioning probes (startup discovery, bisection, runtime split probes):
-//! one bounded ListObjectsV2 request each.
+//! one bounded ListObjectsV2 request each (ListObjectVersions for `list
+//! --versions`, whose keys include those with only a delete marker left).
 //!
 //! Probes take their slot from their side's request window (`crate::window`),
 //! like listing pages, so they count against the same budget and feed the
@@ -110,4 +111,138 @@ where
         }
     }
     Err("probe throttled".to_string())
+}
+
+/// The first key under `prefix` strictly after `start_after` (the first of
+/// all when `None`): one `max-keys=1` probe. With `versions` (a `list
+/// --versions` run) it reads ListObjectVersions, whose keys include the ones
+/// with no current version (deleted, only a delete marker left): those are
+/// keys the run lists, and ListObjectsV2 does not see them.
+pub async fn first_key(
+    window: &crate::window::Window,
+    timeout_secs: u64,
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    versions: bool,
+) -> Result<Option<String>, String> {
+    if versions {
+        let page = versions_page(
+            window,
+            timeout_secs,
+            client,
+            bucket,
+            VersionsQuery {
+                prefix,
+                delimiter: None,
+                key_marker: start_after,
+                version_marker: None,
+                max_keys: Some(1),
+            },
+        )
+        .await?;
+        return Ok(page.keys.into_iter().next());
+    }
+    let response = send(window, timeout_secs, || {
+        let mut request = client
+            .list_objects_v2()
+            .encoding_type(aws_sdk_s3::types::EncodingType::Url)
+            .bucket(bucket)
+            .prefix(prefix)
+            .max_keys(1);
+        if let Some(after) = start_after {
+            request = request.start_after(after);
+        }
+        request.send()
+    })
+    .await?;
+    let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
+    Ok(response
+        .contents()
+        .first()
+        .and_then(|o| o.key())
+        .map(|k| crate::list_page::response_key(url, k)))
+}
+
+/// A ListObjectVersions probe request: keys under `prefix` after
+/// `key_marker` (after `version_marker` within that key, when set).
+pub struct VersionsQuery<'a> {
+    pub prefix: &'a str,
+    pub delimiter: Option<&'a str>,
+    pub key_marker: Option<&'a str>,
+    pub version_marker: Option<&'a str>,
+    pub max_keys: Option<i32>,
+}
+
+/// One ListObjectVersions page as a partitioning probe reads it: the
+/// counterpart, for `list --versions`, of the ListObjectsV2 page the probes
+/// read otherwise.
+#[derive(Debug, Default)]
+pub struct VersionsPage {
+    /// Distinct keys of its versions and delete markers, ascending.
+    pub keys: Vec<String>,
+    /// Versions and delete markers it held: what a `--versions` listing
+    /// page counts, so page-size estimates stay in the listing's units.
+    pub rows: usize,
+    pub prefixes: Vec<String>,
+    pub truncated: bool,
+    pub next_key_marker: Option<String>,
+    pub next_version_marker: Option<String>,
+}
+
+/// Send one ListObjectVersions probe (see [`send`]).
+pub async fn versions_page(
+    window: &crate::window::Window,
+    timeout_secs: u64,
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    query: VersionsQuery<'_>,
+) -> Result<VersionsPage, String> {
+    let response = send(window, timeout_secs, || {
+        let mut request = client
+            .list_object_versions()
+            .encoding_type(aws_sdk_s3::types::EncodingType::Url)
+            .bucket(bucket)
+            .prefix(query.prefix);
+        if let Some(delimiter) = query.delimiter {
+            request = request.delimiter(delimiter);
+        }
+        if let Some(marker) = query.key_marker.filter(|m| !m.is_empty()) {
+            request = request.key_marker(marker);
+        }
+        if let Some(marker) = query.version_marker {
+            request = request.version_id_marker(marker);
+        }
+        if let Some(max_keys) = query.max_keys {
+            request = request.max_keys(max_keys);
+        }
+        request.send()
+    })
+    .await?;
+    let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
+    let decode = |k: &str| crate::list_page::response_key(url, k);
+    let mut keys: Vec<String> = response
+        .versions()
+        .iter()
+        .filter_map(|v| v.key())
+        .chain(response.delete_markers().iter().filter_map(|m| m.key()))
+        .map(decode)
+        .collect();
+    let rows = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(VersionsPage {
+        keys,
+        rows,
+        prefixes: response
+            .common_prefixes()
+            .iter()
+            .filter_map(|cp| cp.prefix())
+            .map(decode)
+            .collect(),
+        truncated: response.is_truncated() == Some(true),
+        next_key_marker: response.next_key_marker().map(decode),
+        next_version_marker: response.next_version_id_marker().map(str::to_string),
+    })
 }

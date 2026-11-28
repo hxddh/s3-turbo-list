@@ -124,7 +124,9 @@ impl Failure {
             e::ERROR_ACCESS_DENIED => (
                 ExitCode::Setup,
                 "auth.access_denied",
-                Some("the credentials need s3:ListBucket on the bucket"),
+                Some(
+                    "the credentials need s3:ListBucket on the bucket (and s3:GetObject for diff --compare checksum)",
+                ),
             ),
             e::ERROR_SIGNATURE_DOES_NOT_MATCH => (
                 ExitCode::Setup,
@@ -204,6 +206,10 @@ pub struct Side {
     /// The endpoint, credentials redacted (`null`: AWS S3).
     pub endpoint_url: Option<String>,
     pub path_style: bool,
+    /// `list`: its `--delimiter` (`""` for a recursive listing), so a
+    /// finished dataset says which listing it holds; `null` for `diff` and
+    /// `check` (added in 1.6.1).
+    pub delimiter: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

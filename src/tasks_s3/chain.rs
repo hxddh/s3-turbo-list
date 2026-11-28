@@ -32,7 +32,16 @@ pub(super) async fn flat_list_run_to_complete(
     let mut retry_attempt: u32 = 0;
     loop {
         let attempt = if ctx.versions {
-            versions_list(ctx, prefix, &start_after, control, split_tx, retry_attempt).await
+            versions_list(
+                ctx,
+                segment_index,
+                prefix,
+                &start_after,
+                control,
+                split_tx,
+                retry_attempt,
+            )
+            .await
         } else {
             flat_list(
                 ctx,
@@ -159,7 +168,7 @@ pub(super) async fn quit_signalled(ctx: &S3TaskContext) {
 /// all — at which point waiting longer neither helps it nor hurts a run that
 /// is going to fail anyway, while unbounded growth would stall the reactor's
 /// view of a segment that is still nominally alive.
-fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
+pub(crate) fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
     if attempt == 0 || initial_backoff_secs == 0 {
         return Duration::ZERO;
     }
@@ -172,7 +181,7 @@ fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
 /// run's request rate (`crate::window`); this only spaces the segment's own
 /// retries, and the two-second first step of the plain schedule left
 /// throttled segments idle long after the endpoint had room again.
-fn throttle_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
+pub(crate) fn throttle_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
     if attempt == 0 || initial_backoff_secs == 0 {
         return Duration::ZERO;
     }
@@ -545,6 +554,7 @@ async fn flat_list(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_segment_summary(
     ctx: &S3TaskContext,
     segment_index: usize,
@@ -564,7 +574,11 @@ fn emit_segment_summary(
     };
 
     let mut event = S3CompatEvent::new(
-        "ListObjectsV2SegmentSummary",
+        if ctx.versions {
+            "ListObjectVersionsSegmentSummary"
+        } else {
+            "ListObjectsV2SegmentSummary"
+        },
         &ctx.endpoint_url,
         &ctx.s3_bucket_name,
         prefix,
@@ -692,8 +706,16 @@ fn order_versions(rows: &mut [(ObjectKey, ObjectProps, i64)]) {
 /// until the next page shows it ended: every batch sent ends on a key
 /// boundary, and the resume cursor (the last key sent) never splits a key's
 /// versions — a retry or `--resume` from it lists the next key whole.
+///
+/// The markers of a truncated page must move past the ones it was sent
+/// (`markers_advance`): a page handing back its own markers, or earlier
+/// ones, would otherwise be requested forever — re-holding (and growing)
+/// the same versions each time. Such a page fails the attempt at the last
+/// key sent, as `flat_list` does with a repeated token, so the retry budget
+/// decides: refunded while the listing advances, exhausted if it is stuck.
 async fn versions_list(
     ctx: &S3TaskContext,
+    segment_index: usize,
     prefix: &str,
     start_after: &str,
     control: &SegmentControl,
@@ -704,6 +726,8 @@ async fn versions_list(
     let mut key_marker = start_after.to_string();
     let mut version_marker: Option<String> = None;
     let mut held: Vec<(ObjectKey, ObjectProps)> = Vec::new();
+    let (mut page_count, mut row_count) = (0u32, 0usize);
+    let segment_start = Instant::now();
     loop {
         let mut request = ctx
             .s3_client
@@ -736,6 +760,16 @@ async fn versions_list(
         let page = match res {
             Err(_) => {
                 ctx.g_state.inc_task_next_stream_timeout();
+                write_trace(
+                    ctx,
+                    traced.failure(
+                        ctx,
+                        0,
+                        Some("StreamTimeout".into()),
+                        Some("ListObjectVersions stream timeout".into()),
+                        true,
+                    ),
+                );
                 return Err(FlatRuntimeError::new(
                     ERROR_S3_NEXT_STREAM_TIMEOUT,
                     "ListObjectVersions stream timeout".into(),
@@ -753,15 +787,6 @@ async fn versions_list(
         let url = page.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
         let decode = |k: &str| crate::list_page::response_key(url, k);
         let truncated = page.is_truncated() == Some(true);
-        write_trace(
-            ctx,
-            traced.event(ctx, 200).map(|mut event| {
-                event.is_truncated = truncated;
-                event.contents_count =
-                    Some((page.versions().len() + page.delete_markers().len()) as i32);
-                event
-            }),
-        );
 
         let mut rows: Vec<(ObjectKey, ObjectProps, i64)> = Vec::new();
         for v in page.versions() {
@@ -804,6 +829,19 @@ async fn versions_list(
         order_versions(&mut rows);
         let mut rows: Vec<(ObjectKey, ObjectProps)> =
             rows.into_iter().map(|(k, p, _)| (k, p)).collect();
+        write_trace(
+            ctx,
+            traced.event(ctx, 200).map(|mut event| {
+                event.is_truncated = truncated;
+                event.next_continuation_token = page.next_version_id_marker().map(str::to_string);
+                event.next_continuation_token_present =
+                    Some(page.next_version_id_marker().is_some());
+                event.contents_count = Some(rows.len() as i32);
+                event.first_key = rows.first().map(|(k, _)| k.as_str().to_string());
+                event.last_key = rows.last().map(|(k, _)| k.as_str().to_string());
+                event
+            }),
+        );
 
         // Keys never go backwards, and a fresh key marker means keys after it.
         let floor = held.last().map_or(next_start.as_str(), |(k, _)| k.as_str());
@@ -866,13 +904,19 @@ async fn versions_list(
             next_start = key.as_str().to_string();
         }
         control.record_page(&seen);
+        control.record_sample(&batch);
         if let (Some(tx), false) = (split_tx, ended || ctx.is_quit()) {
             for mut child in control.try_accept_split() {
-                child.parent = 0;
+                child.parent = segment_index;
+                info!(
+                    "Segment {} accepted runtime split at '{}'",
+                    segment_index, child.start
+                );
                 let _ = tx.send(child);
             }
         }
         drop(shaping);
+        row_count = row_count.saturating_add(batch.len());
         if !batch.is_empty() {
             if let Err(e) = send_batch(ctx, control, batch).await {
                 return Err(FlatRuntimeError::new(
@@ -885,18 +929,71 @@ async fn versions_list(
         if !next_start.is_empty() {
             control.record_sent(&next_start);
         }
+        page_count = page_count.saturating_add(1);
         if ended || !truncated {
+            let final_end = control.current_end();
+            emit_segment_summary(
+                ctx,
+                segment_index,
+                prefix,
+                start_after,
+                final_end.as_deref(),
+                retry_attempt,
+                page_count,
+                row_count,
+                0,
+                segment_start.elapsed().as_millis() as u64,
+                if ended { "boundary" } else { "pagination" },
+            );
             return Ok(());
         }
-        key_marker = page.next_key_marker().map(decode).unwrap_or_default();
-        version_marker = page.next_version_id_marker().map(str::to_string);
-        if key_marker.is_empty() {
+        let next_key = page.next_key_marker().map(decode).unwrap_or_default();
+        let next_version = page.next_version_id_marker().map(str::to_string);
+        if let Err(reason) = markers_advance(
+            &key_marker,
+            version_marker.as_deref(),
+            &next_key,
+            next_version.as_deref(),
+        ) {
+            warn!(
+                "Segment {}: ListObjectVersions {}; resuming after '{}'",
+                segment_index, reason, next_start
+            );
             return Err(FlatRuntimeError::new(
                 ERROR_S3_CLIENT_GENERIC,
-                "truncated ListObjectVersions page without NextKeyMarker".into(),
+                format!("truncated ListObjectVersions page: endpoint {}", reason),
                 next_start,
             ));
         }
+        key_marker = next_key;
+        version_marker = next_version;
+    }
+}
+
+/// Whether the markers of a truncated ListObjectVersions page move past
+/// the ones its request sent: past the key a bare key marker names (its
+/// versions are all behind it), or, after a version marker, past that
+/// version within the same key or to a later key. The reason otherwise.
+fn markers_advance(
+    sent_key: &str,
+    sent_version: Option<&str>,
+    next_key: &str,
+    next_version: Option<&str>,
+) -> Result<(), &'static str> {
+    if next_key.is_empty() {
+        return Err("reported IsTruncated=true without a NextKeyMarker");
+    }
+    let advanced = match sent_version {
+        _ if next_key > sent_key => true,
+        Some(sent) => next_key == sent_key && next_version.is_some_and(|v| v != sent),
+        None => false,
+    };
+    if advanced {
+        Ok(())
+    } else if next_key == sent_key && next_version == sent_version {
+        Err("repeated the markers it was sent")
+    } else {
+        Err("moved its markers backwards")
     }
 }
 
@@ -1028,6 +1125,37 @@ mod tests {
         keys.iter()
             .map(|k| (ObjectKey::from(*k), ObjectProps::default()))
             .collect()
+    }
+
+    #[test]
+    fn version_markers_must_advance_past_the_ones_sent() {
+        // A bare key marker: the next page starts at a later key.
+        assert!(markers_advance("", None, "a", Some("a-2")).is_ok());
+        assert!(markers_advance("a", None, "b", Some("b-1")).is_ok());
+        // After a version marker: a later version of the same key, or a
+        // later key.
+        assert!(markers_advance("a", Some("a-2"), "a", Some("a-1")).is_ok());
+        assert!(markers_advance("a", Some("a-2"), "b", None).is_ok());
+        // Handed back unchanged: requested forever otherwise.
+        assert_eq!(
+            markers_advance("a", Some("a-2"), "a", Some("a-2")),
+            Err("repeated the markers it was sent")
+        );
+        assert_eq!(
+            markers_advance("a", None, "a", None),
+            Err("repeated the markers it was sent")
+        );
+        // Backwards, or the key a bare marker already passed.
+        assert_eq!(
+            markers_advance("b", Some("b-1"), "a", Some("a-1")),
+            Err("moved its markers backwards")
+        );
+        assert!(markers_advance("a", None, "a", Some("a-1")).is_err());
+        assert!(markers_advance("a", Some("a-2"), "a", None).is_err());
+        assert_eq!(
+            markers_advance("a", Some("a-2"), "", None),
+            Err("reported IsTruncated=true without a NextKeyMarker")
+        );
     }
 
     #[test]
