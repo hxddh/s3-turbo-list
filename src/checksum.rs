@@ -3,9 +3,13 @@
 //! on). Multipart uploads and SSE-KMS/SSE-C give the same bytes different
 //! ETags; their stored checksums still agree.
 
+use crate::core::GlobalState;
 use crate::data_map::ChecksumVerifier;
-use std::sync::Arc;
-use std::time::Duration;
+use crate::window::{Kind, Outcome, Window};
+use aws_sdk_s3::error::ProvideErrorMetadata;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The checksums HeadObject reported for one object.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -61,14 +65,18 @@ enum HeadError {
     /// Credentials, permission, region: the setup is wrong for every object,
     /// so the run fails (exit 3) instead of reporting each pair unverified.
     Setup(u8, String),
-    /// This object cannot be settled (gone since it was listed, or refused
-    /// for its own reasons, e.g. SSE-C): the pair stays `unverified`.
+    /// A bare 400 or 403: a HEAD response has no body to say whether the
+    /// credentials (expired, revoked) or this one object (its ACL, a policy
+    /// on its prefix, SSE-C) were refused. `Side::refusal` asks the side.
+    Refused(u16),
+    /// This object cannot be settled (gone since it was listed, or another
+    /// error about it): the pair stays `unverified`.
     Inconclusive,
 }
 
 /// Classify a HeadObject error. A HEAD response has no body, so it is read
-/// off its status (403: access denied; 404: the object is gone; 503:
-/// throttled).
+/// off its status (400/403: refused, see `Refused`; 404: the object is gone;
+/// 503: throttled).
 fn classify<E>(err: &aws_sdk_s3::error::SdkError<E>) -> HeadError
 where
     E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
@@ -78,21 +86,21 @@ where
     match err {
         SdkError::ServiceError(service) => {
             let status = service.raw().status().as_u16();
+            let code = service.err().code();
             if status == 404 {
                 return HeadError::Inconclusive;
+            }
+            if code.is_none() && matches!(status, 400 | 401 | 403) {
+                return HeadError::Refused(status);
             }
             // Without a body a throttled HEAD is a bare 503 (S3's `SlowDown`
             // status): counted and paced as throttling, as a listing page
             // naming `SlowDown` would be.
-            let errno = match (service.err().code(), status) {
+            let errno = match (code, status) {
                 (None, 503) => ERROR_SLOW_DOWN,
                 (code, status) => service_error_errno(code, status),
             };
-            let message = format!(
-                "{} (HTTP {})",
-                service.err().code().unwrap_or("no error code"),
-                status
-            );
+            let message = format!("{} (HTTP {})", code.unwrap_or("no error code"), status);
             if is_retryable(errno) {
                 HeadError::Transient(errno, message)
             } else if is_setup_error(errno) {
@@ -125,6 +133,25 @@ where
     }
 }
 
+/// What a request's answer tells the side's window.
+fn window_outcome(error: Option<&HeadError>, latency: Duration) -> Outcome {
+    match error {
+        Some(HeadError::Transient(errno, _)) if crate::error::is_throttle(*errno) => {
+            Outcome::Throttled
+        }
+        Some(HeadError::Transient(errno, _))
+            if matches!(
+                *errno,
+                crate::error::ERROR_S3_CLIENT_CONNECTION_TIMEOUT
+                    | crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT
+            ) =>
+        {
+            Outcome::TimedOut
+        }
+        _ => Outcome::Answered(latency),
+    }
+}
+
 /// How HeadObject verifications retry: the listing's own policy (the SDK
 /// itself makes one attempt per request; see `core`).
 #[derive(Debug, Clone)]
@@ -136,27 +163,114 @@ pub struct Retry {
     pub timeout: Duration,
 }
 
+/// How long a side's answer to "can these credentials still list?" stands
+/// for later refusals.
+const REFUSAL_CHECK_TTL: Duration = Duration::from_secs(2);
+
+/// One diff side, for HeadObject requests.
+#[derive(Clone)]
+pub struct Side {
+    pub client: aws_sdk_s3::Client,
+    pub bucket: String,
+    pub prefix: String,
+    /// The side's request window: a HeadObject takes a slot, like a listing
+    /// page, so `-c` bounds it and its throttling slows the side.
+    pub window: Arc<Window>,
+}
+
+/// A side with its cached answer to a refusal check.
+struct SideState {
+    side: Side,
+    /// When the credentials were last seen to list this side, and the
+    /// failure if they could not.
+    checked: Mutex<Option<(Instant, Result<(), HeadFailure>)>>,
+}
+
+impl SideState {
+    /// A bare 400/403 on HeadObject: one ListObjectsV2 of the side's prefix
+    /// (`max-keys=1`) tells whether the credentials can still list it (the
+    /// refusal is about that object: `Ok`) or not (its error, which has a
+    /// body and a code: `Err`). Answers stand `REFUSAL_CHECK_TTL`.
+    async fn refusal(&self, status: u16, g_state: &GlobalState) -> Result<(), HeadFailure> {
+        if let Some((at, answer)) = self.checked.lock().unwrap().as_ref()
+            && at.elapsed() < REFUSAL_CHECK_TTL
+        {
+            return answer.clone();
+        }
+        let request = self
+            .side
+            .client
+            .list_objects_v2()
+            .bucket(&self.side.bucket)
+            .prefix(&self.side.prefix)
+            .max_keys(1)
+            .send();
+        let permit = self.side.window.acquire(Kind::List).await;
+        let sent = Instant::now();
+        let answer = match tokio::time::timeout(REFUSAL_CHECK_TIMEOUT, request).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => {
+                let code = err.code().map(str::to_string);
+                let http = err.raw_response().map(|r| r.status().as_u16()).unwrap_or(0);
+                let errno = crate::error::service_error_errno(code.as_deref(), http);
+                if crate::error::is_setup_error(errno) {
+                    Err(HeadFailure {
+                        errno,
+                        message: format!(
+                            "HTTP {} on HeadObject; listing the bucket now fails with {} (HTTP {})",
+                            status,
+                            code.as_deref().unwrap_or("no error code"),
+                            http
+                        ),
+                    })
+                } else {
+                    // Not a setup answer (throttled, a server fault): the
+                    // refusal stays about the object.
+                    Ok(())
+                }
+            }
+            Err(_) => Ok(()),
+        };
+        permit.finish(Outcome::Answered(sent.elapsed()));
+        if answer.is_ok() {
+            g_state.mark_answered();
+        }
+        *self.checked.lock().unwrap() = Some((Instant::now(), answer.clone()));
+        answer
+    }
+}
+
+/// Longest a refusal check waits for its answer.
+const REFUSAL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The checksums of one object: `Ok(None)` when it cannot be settled, an
-/// error when the run must stop. Throttled and timed-out attempts are
-/// counted in the run's statistics, as listing pages are.
+/// error when the run must stop. Each attempt holds a slot of the side's
+/// window; throttled and timed-out attempts are counted in the run's
+/// statistics, as listing pages are. A refused object is counted in
+/// `refused`.
 async fn head_checksums(
-    client: &aws_sdk_s3::Client,
-    bucket: &str,
+    state: &SideState,
     key: &str,
     retry: &Retry,
-    g_state: &crate::core::GlobalState,
+    g_state: &GlobalState,
+    refused: &AtomicUsize,
 ) -> Result<Option<Checksums>, HeadFailure> {
+    let side = &state.side;
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        let request = client
+        let permit = side.window.acquire(Kind::List).await;
+        let sent = Instant::now();
+        let request = side
+            .client
             .head_object()
-            .bucket(bucket)
+            .bucket(&side.bucket)
             .key(key)
             .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
             .send();
         let error = match tokio::time::timeout(retry.timeout, request).await {
             Ok(Ok(out)) => {
+                permit.finish(Outcome::Answered(sent.elapsed()));
                 g_state.mark_answered();
                 return Ok(Some(checksums_of(&out)));
             }
@@ -171,9 +285,15 @@ async fn head_checksums(
                 "HeadObject timed out".to_string(),
             ),
         };
+        permit.finish(window_outcome(Some(&error), sent.elapsed()));
         let (errno, message) = match error {
             HeadError::Inconclusive => return Ok(None),
             HeadError::Setup(errno, message) => return Err(HeadFailure { errno, message }),
+            HeadError::Refused(status) => {
+                state.refusal(status, g_state).await?;
+                refused.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
             HeadError::Transient(errno, message) => (errno, message),
         };
         let throttled = crate::error::is_throttle(errno);
@@ -229,38 +349,43 @@ fn checksums_of(out: &aws_sdk_s3::operation::head_object::HeadObjectOutput) -> C
     }
 }
 
-/// One diff side, for HeadObject requests.
-#[derive(Clone)]
-pub struct Side {
-    pub client: aws_sdk_s3::Client,
-    pub bucket: String,
-    pub prefix: String,
-}
-
-/// A verifier that HEADs `prefix + key` on both sides and settles the pair.
+/// A verifier that HEADs `prefix + key` on both sides and settles the pair,
+/// and the count of objects whose HeadObject was refused while the
+/// credentials could still list (left `unverified`; the run reports them).
 /// A HeadObject that keeps failing transiently, or that the setup refuses
-/// (e.g. no `s3:GetObject`), fails the run with its error instead of leaving
-/// every pair `unverified` — throttling must not read as changed objects,
-/// nor a missing permission as a store without checksums.
+/// (credentials that can no longer list, a wrong region), fails the run
+/// with its error instead of leaving every pair `unverified` — throttling
+/// must not read as changed objects, nor a broken setup as a store without
+/// checksums.
 pub fn verifier(
     left: Side,
     right: Side,
     retry: Retry,
-    g_state: crate::core::GlobalState,
-) -> ChecksumVerifier {
+    g_state: GlobalState,
+) -> (ChecksumVerifier, Arc<AtomicUsize>) {
     let retry = Arc::new(Retry {
         timeout: retry.timeout.max(Duration::from_secs(1)),
         ..retry
     });
-    Arc::new(move |key: String| {
-        let (left, right) = (left.clone(), right.clone());
+    let state = |side| {
+        Arc::new(SideState {
+            side,
+            checked: Mutex::new(None),
+        })
+    };
+    let (left, right) = (state(left), state(right));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&refused);
+    let verify: ChecksumVerifier = Arc::new(move |key: String| {
+        let (left, right) = (Arc::clone(&left), Arc::clone(&right));
         let (retry, g_state) = (Arc::clone(&retry), g_state.clone());
+        let refused = Arc::clone(&counted);
         Box::pin(async move {
-            let left_key = format!("{}{}", left.prefix, key);
-            let right_key = format!("{}{}", right.prefix, key);
+            let left_key = format!("{}{}", left.side.prefix, key);
+            let right_key = format!("{}{}", right.side.prefix, key);
             let (l, r) = tokio::join!(
-                head_checksums(&left.client, &left.bucket, &left_key, &retry, &g_state),
-                head_checksums(&right.client, &right.bucket, &right_key, &retry, &g_state)
+                head_checksums(&left, &left_key, &retry, &g_state, &refused),
+                head_checksums(&right, &right_key, &retry, &g_state, &refused)
             );
             let fail = |side: &Side, key: &str, f: HeadFailure| {
                 if !g_state.is_quit() {
@@ -276,17 +401,18 @@ pub fn verifier(
             };
             match (l, r) {
                 (Err(f), _) => {
-                    fail(&left, &left_key, f);
+                    fail(&left.side, &left_key, f);
                     None
                 }
                 (_, Err(f)) => {
-                    fail(&right, &right_key, f);
+                    fail(&right.side, &right_key, f);
                     None
                 }
                 (Ok(l), Ok(r)) => settle(&l?, &r?),
             }
         })
-    })
+    });
+    (verify, refused)
 }
 
 #[cfg(test)]

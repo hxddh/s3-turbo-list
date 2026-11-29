@@ -1487,8 +1487,10 @@ pub struct DiffOptions {
     pub verifier: Option<ChecksumVerifier>,
 }
 
-/// Concurrent checksum verifications per batch.
-const CHECKSUM_VERIFY_CONCURRENCY: usize = 32;
+/// Most checksum verifications of a batch in flight: each HeadObject takes
+/// a slot of its side's request window, which is what bounds them (`-c`,
+/// the endpoint's pushback); this only bounds the futures kept.
+const CHECKSUM_VERIFY_CONCURRENCY: usize = crate::window::AUTO_CEILING;
 
 /// Drop the changed pairs of `batch` whose checksums prove them equal;
 /// returns the kept rows (in order), and the proven-equal and unverified

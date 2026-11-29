@@ -31,6 +31,16 @@
 //! typical latency (never less than the configured floor, never more than a
 //! minute) before it counts as timed out, so a slow but healthy endpoint is
 //! not retried into the ground.
+//!
+//! And it decides when a slow page is hedged (`hedge_delay`, `claim_hedge`):
+//! a page still unanswered well past the side's recent page latencies (the
+//! larger of four medians and two 90th percentiles, at least
+//! `MIN_HEDGE_DELAY`) is sent once more, and the first answer wins. A few
+//! pages an endpoint serves seconds late otherwise set the length of the
+//! whole run. Only outliers are hedged: when every page slows down, the
+//! percentiles rise with them. None is hedged while the endpoint pushes back
+//! (a hedge is load it asked to shed), and hedges stay a small share of the
+//! side's pages.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,6 +79,24 @@ const QUIET_PAGES: usize = 4;
 const AUTO_SAMPLES: usize = 3;
 /// Pages after which the cap is set from whatever pages there were.
 const AUTO_FALLBACK_PAGES: usize = 32;
+/// Recent page latencies the hedge delay is read off.
+const HEDGE_SAMPLES: usize = 64;
+/// Page latencies needed before any page is hedged.
+const MIN_HEDGE_SAMPLES: usize = 8;
+/// A page is hedged past this many median page latencies...
+const HEDGE_MEDIANS: f64 = 4.0;
+/// ...and this many 90th percentiles...
+const HEDGE_P90S: f64 = 2.0;
+/// ...and never sooner than this.
+const MIN_HEDGE_DELAY: Duration = Duration::from_millis(100);
+/// No hedge for this many median latencies after the window shrank (at
+/// least `MIN_HEDGE_QUIET`): the endpoint is shedding load.
+const HEDGE_QUIET_MEDIANS: f64 = 20.0;
+const MIN_HEDGE_QUIET: Duration = Duration::from_secs(1);
+/// Hedges a side may send: a base, plus this share of its requests (a
+/// probe counting as a third).
+const HEDGE_BASE: u64 = 4;
+const HEDGE_SHARE: f64 = 0.05;
 
 #[derive(Debug)]
 struct State {
@@ -91,6 +119,10 @@ struct State {
     /// Latencies of quiet pages, and of all pages, until it is set, ms.
     quiet_ms: Vec<f64>,
     pages_ms: Vec<f64>,
+    /// Latencies of the latest answered pages, ms (a ring of
+    /// `HEDGE_SAMPLES`), and where the next one goes.
+    recent_ms: Vec<f64>,
+    recent_next: usize,
     // Statistics.
     peak: usize,
     started: Instant,
@@ -98,6 +130,7 @@ struct State {
     in_flight_ms: f64,
     list_requests: u64,
     probes: u64,
+    hedged: u64,
 }
 
 impl State {
@@ -115,13 +148,37 @@ impl State {
             auto_ceiling: None,
             quiet_ms: Vec::new(),
             pages_ms: Vec::new(),
+            recent_ms: Vec::with_capacity(HEDGE_SAMPLES),
+            recent_next: 0,
             peak: 0,
             started: now,
             last_change: now,
             in_flight_ms: 0.0,
             list_requests: 0,
             probes: 0,
+            hedged: 0,
         }
+    }
+
+    /// An answered page's latency, for the hedge delay.
+    fn record_recent(&mut self, ms: f64) {
+        if self.recent_ms.len() < HEDGE_SAMPLES {
+            self.recent_ms.push(ms);
+        } else {
+            self.recent_ms[self.recent_next] = ms;
+        }
+        self.recent_next = (self.recent_next + 1) % HEDGE_SAMPLES;
+    }
+
+    /// The median and 90th percentile of the recent page latencies, ms.
+    fn recent_percentiles(&self) -> Option<(f64, f64)> {
+        if self.recent_ms.len() < MIN_HEDGE_SAMPLES {
+            return None;
+        }
+        let mut sorted = self.recent_ms.clone();
+        sorted.sort_by(f64::total_cmp);
+        let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
+        Some((at(0.5), at(0.9)))
     }
 
     /// A listing page's latency, while the automatic cap is still to set.
@@ -232,6 +289,9 @@ impl Drop for Permit<'_> {
 pub struct WindowStats {
     pub list_requests: u64,
     pub probes: u64,
+    /// Requests sent again because the first went unanswered for long (see
+    /// `hedge_delay`); counted in `list_requests` or `probes` too.
+    pub hedged: u64,
     /// Most of the window in use at once, in slots (a page one, a probe a
     /// third): at most `-c` per side (a diff adds its sides' peaks).
     pub peak_concurrency: usize,
@@ -287,6 +347,38 @@ impl Window {
         }
     }
 
+    /// A slot now, if the window has one free (a hedge is never worth
+    /// waiting for: a full window means the side is busy).
+    pub fn try_acquire(&self, kind: Kind) -> Option<Permit<'_>> {
+        let mut s = self.state.lock().unwrap();
+        let cost = match kind {
+            Kind::List => PAGE_UNITS,
+            Kind::Probe => PROBE_UNITS,
+        };
+        let capacity = (s.limit.floor() as usize).max(1) * PAGE_UNITS;
+        if s.units + cost > capacity {
+            return None;
+        }
+        s.tick();
+        let quiet = s.pages_in_flight <= QUIET_PAGES;
+        s.units += cost;
+        s.in_flight += 1;
+        if kind == Kind::List {
+            s.pages_in_flight += 1;
+        }
+        s.peak = s.peak.max(s.units);
+        match kind {
+            Kind::List => s.list_requests += 1,
+            Kind::Probe => s.probes += 1,
+        }
+        Some(Permit {
+            window: self,
+            cost,
+            quiet,
+            done: false,
+        })
+    }
+
     fn release(&self, cost: usize, quiet: bool, outcome: Option<Outcome>) {
         {
             let mut s = self.state.lock().unwrap();
@@ -301,6 +393,7 @@ impl Window {
                     let ms = latency.as_secs_f64() * 1000.0;
                     if cost == PAGE_UNITS {
                         s.record_page(ms, quiet);
+                        s.record_recent(ms);
                     }
                     s.latency_ms = Some(match s.latency_ms {
                         Some(avg) => avg * 0.9 + ms * 0.1,
@@ -350,6 +443,51 @@ impl Window {
         adaptive.max(floor).min(MAX_TIMEOUT.max(floor))
     }
 
+    /// How long a page may go unanswered before it is hedged (sent once
+    /// more): the larger of four median and two 90th-percentile recent page
+    /// latencies, at least `MIN_HEDGE_DELAY`. `None` when no page is hedged
+    /// now: too few pages answered yet, or the endpoint pushed back
+    /// recently.
+    pub fn hedge_delay(&self) -> Option<Duration> {
+        let s = self.state.lock().unwrap();
+        let (median, p90) = s.recent_percentiles()?;
+        let quiet =
+            Duration::from_secs_f64(median * HEDGE_QUIET_MEDIANS / 1000.0).max(MIN_HEDGE_QUIET);
+        if s.last_decrease.is_some_and(|t| t.elapsed() < quiet) {
+            return None;
+        }
+        Some(
+            Duration::from_secs_f64((median * HEDGE_MEDIANS).max(p90 * HEDGE_P90S) / 1000.0)
+                .max(MIN_HEDGE_DELAY),
+        )
+    }
+
+    /// Take one hedge from the side's budget (a base plus a share of its
+    /// pages); `false` when it is spent, or the endpoint pushed back since
+    /// `hedge_delay` was read.
+    pub fn claim_hedge(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        // Probes count at their share of a slot.
+        let requests =
+            s.list_requests as f64 + s.probes as f64 * PROBE_UNITS as f64 / PAGE_UNITS as f64;
+        let budget = HEDGE_BASE + (requests * HEDGE_SHARE) as u64;
+        let pushed_back = s
+            .last_decrease
+            .is_some_and(|t| t.elapsed() < MIN_HEDGE_QUIET);
+        if pushed_back || s.hedged >= budget {
+            return false;
+        }
+        s.hedged += 1;
+        true
+    }
+
+    /// Give back a hedge claimed but never sent (the first request answered
+    /// while the hedge waited for a slot).
+    pub fn unclaim_hedge(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.hedged = s.hedged.saturating_sub(1);
+    }
+
     /// How long a probe waits for its answer before the caller goes on
     /// without it: four typical latencies (at least a second), never past the
     /// request timeout. Before any latency is known, the request timeout.
@@ -370,6 +508,7 @@ impl Window {
         WindowStats {
             list_requests: s.list_requests,
             probes: s.probes,
+            hedged: s.hedged,
             peak_concurrency: s.peak.div_ceil(PAGE_UNITS),
             avg_concurrency: if elapsed_ms > 0.0 {
                 s.in_flight_ms / elapsed_ms / PAGE_UNITS as f64
@@ -412,6 +551,7 @@ pub fn run_stats() -> WindowStats {
         let s = w.stats();
         total.list_requests += s.list_requests;
         total.probes += s.probes;
+        total.hedged += s.hedged;
         total.peak_concurrency += s.peak_concurrency;
         total.avg_concurrency += s.avg_concurrency;
         total.final_limit += s.final_limit;

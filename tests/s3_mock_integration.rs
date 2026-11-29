@@ -1095,6 +1095,10 @@ fn local_mock_list_empty_delimiter_omits_request_parameter() {
             "{:?}",
             request.query
         );
+        // The listing does not wait for startup discovery: a one-page
+        // listing answering at once could end the run before the probe is
+        // sent. Answered late, the probe always goes out.
+        thread::sleep(Duration::from_millis(200));
         MockResponse::ok_xml(list_bucket_xml(
             query(&request, "prefix").unwrap_or(""),
             1000,
@@ -6023,6 +6027,22 @@ fn local_mock_diff_right_side_discovery_uses_its_own_addressing() {
 fn checksum_diff_server(
     head: impl Fn(&str, usize) -> MockResponse + Send + Sync + 'static,
 ) -> MockS3Server {
+    checksum_diff_server_with(1, head, |_| None)
+}
+
+/// `checksum_diff_server` over `keys` changed pairs (`k00000`, ...), with
+/// `list` answering a ListObjectsV2 request first when it returns a response
+/// (e.g. the one-key listing that checks a refused HeadObject).
+fn checksum_diff_server_with(
+    keys: usize,
+    head: impl Fn(&str, usize) -> MockResponse + Send + Sync + 'static,
+    list: impl Fn(&RecordedRequest) -> Option<MockResponse> + Send + Sync + 'static,
+) -> MockS3Server {
+    let names: Vec<String> = if keys == 1 {
+        vec!["k".to_string()]
+    } else {
+        (0..keys).map(|i| format!("k{:05}", i)).collect()
+    };
     MockS3Server::start(move |request, sequence| {
         let bucket = request
             .path
@@ -6034,17 +6054,23 @@ fn checksum_diff_server(
         if request.method == "HEAD" {
             return head(&bucket, sequence);
         }
+        if let Some(response) = list(&request) {
+            return response;
+        }
         let etag = if bucket == "left" { "a" } else { "b" };
         MockResponse::ok_xml(
             PageXml {
                 prefix: "",
                 max_keys: 1000,
-                objects: vec![ObjectXml {
-                    key: "k",
-                    size: 5,
-                    etag: etag.repeat(32),
-                    last_modified: "2026-05-17T00:00:00.000Z".to_string(),
-                }],
+                objects: names
+                    .iter()
+                    .map(|key| ObjectXml {
+                        key,
+                        size: 5,
+                        etag: etag.repeat(32),
+                        last_modified: "2026-05-17T00:00:00.000Z".to_string(),
+                    })
+                    .collect(),
                 common_prefixes: &[],
                 truncated: false,
                 next_token: None,
@@ -6102,21 +6128,54 @@ fn local_mock_checksum_compare_retries_throttled_heads() {
 
 #[test]
 fn local_mock_checksum_compare_fails_when_heads_are_refused_or_keep_failing() {
-    // Refused (no s3:GetObject): a setup error, not every pair unverified.
+    // A bare 403 while the credentials can still list the bucket: that
+    // object is refused (its ACL, a policy on its prefix). The run goes on,
+    // the pair stays unverified, and the result says why (1.6.1 failed the
+    // whole diff here).
     let server = checksum_diff_server(|_, _| MockResponse::error(403, "AccessDenied", "denied"));
     let dir = tempfile::tempdir().unwrap();
     let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
-    let result = failed_result(code, &stdout, &stderr, 3, "auth.access_denied");
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["unverified"], 1, "{}", result);
+    let warnings = result["warnings"].to_string();
+    assert!(
+        // The pair's object on each side.
+        warnings.contains("HeadObject was refused for 2 object(s)"),
+        "{}",
+        warnings
+    );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|r| query(r, "max-keys") == Some("1")),
+        "the refusal was checked with a one-key listing"
+    );
+
+    // Credentials that expire mid-run: the HEAD gets a bare 400, and the
+    // check's listing names the cause, which fails the run (1.6.1 left
+    // every remaining pair unverified and exited 0).
+    let expired = Arc::new(AtomicBool::new(false));
+    let server = {
+        let (on_head, on_list) = (Arc::clone(&expired), Arc::clone(&expired));
+        checksum_diff_server_with(
+            1,
+            move |_, _| {
+                on_head.store(true, Ordering::SeqCst);
+                MockResponse::error(400, "ExpiredToken", "expired")
+            },
+            move |_| {
+                on_list.load(Ordering::SeqCst).then(|| {
+                    MockResponse::error(400, "ExpiredToken", "The provided token has expired.")
+                })
+            },
+        )
+    };
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = failed_result(code, &stdout, &stderr, 3, "auth.expired_token");
     let message = result["error"]["message"].as_str().unwrap();
     assert!(message.contains("HeadObject"), "{}", message);
-    assert!(
-        result["error"]["hint"]
-            .as_str()
-            .unwrap()
-            .contains("s3:GetObject"),
-        "{}",
-        result
-    );
+    assert!(message.contains("ExpiredToken"), "{}", message);
 
     // Throttled past the retry budget: retryable, not a `changed` row.
     let server = checksum_diff_server(|_, _| MockResponse::error(503, "SlowDown", "slow down"));
@@ -6135,4 +6194,162 @@ fn local_mock_checksum_compare_fails_when_heads_are_refused_or_keep_failing() {
     let result = ok_result(code, &stdout, &stderr);
     assert_eq!(result["diff"]["unverified"], 1);
     assert_eq!(result["diff"]["changed"], 1);
+}
+
+// ── Hedged pages (1.7) ──────────────────────────────────────
+
+#[test]
+fn local_mock_a_slow_page_is_hedged_instead_of_waited_for() {
+    // A 40-page chain whose page after `k-01199` stalls 5 s the first time
+    // it is asked for (an endpoint's tail latency). The run sends it again
+    // once it is well past the pages' typical latency and uses the first
+    // answer: it neither waits the 5 s nor times out (the timeout is 30 s
+    // here), and every key is listed exactly once.
+    let keys: Vec<String> = (0..2000).map(|i| format!("k-{:05}", i)).collect();
+    let stalled = Arc::new(AtomicBool::new(false));
+    let server = {
+        let (keys, stalled) = (keys.clone(), Arc::clone(&stalled));
+        MockS3Server::start(move |request, _| {
+            if query(&request, "continuation-token") == Some("k-01199")
+                && !stalled.swap(true, Ordering::SeqCst)
+            {
+                thread::sleep(Duration::from_secs(5));
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+            MockResponse::ok_xml(emulated_list(&keys, &request.query))
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    let args = cli(
+        &server,
+        "list",
+        // A `--delimiter` listing is one chain, never split: every page
+        // follows the token chain, the stalled one included. (Split, a
+        // child starts with start-after and may never ask for that token.)
+        // The keys hold no `/`: it lists the same objects.
+        &[
+            "s3://mock-bucket",
+            "--delimiter",
+            "/",
+            "--max-keys",
+            "50",
+            "--trace",
+            trace.to_str().unwrap(),
+            "-o",
+            "-",
+        ],
+    );
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) =
+        run_cli_with_env(&args, dir.path(), &[("S3TL_TIMEOUT_SECS", "30")]);
+    let elapsed = started.elapsed();
+    assert_eq!(code, 0, "{}", stderr);
+    assert_eq!(
+        ndjson_keys(&stdout),
+        keys,
+        "every key exactly once, in order"
+    );
+    let result = stderr_result(&stderr);
+    assert_eq!(result["stats"]["hedged"], 1, "{}", result["stats"]);
+    assert_eq!(result["stats"]["timeouts"], 0);
+    assert!(
+        elapsed < Duration::from_millis(3500),
+        "the stalled page was waited for: {:?} (run: {} s)\n{}",
+        elapsed,
+        result["stats"]["elapsed_secs"],
+        stderr
+    );
+    let hedged: Vec<Value> = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["hedged"] == true)
+        .collect();
+    assert_eq!(hedged.len(), 1, "{:?}", hedged);
+    assert_eq!(hedged[0]["continuation_token"], "k-01199");
+}
+
+#[test]
+fn local_mock_checksum_compare_heads_stay_within_the_concurrency_cap() {
+    // HeadObject takes a slot of its side's request window like a listing
+    // page: with -c 2, at most two per side are in flight (1.6.1 sent 32 a
+    // side whatever -c said).
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let (in_flight, peak) = (Arc::clone(&in_flight), Arc::clone(&peak));
+        checksum_diff_server_with(
+            40,
+            move |_, _| {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(20));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                head_with_crc32()
+            },
+            |_| None,
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = checksum_diff_args(&server);
+    args.extend(strings(&["-c", "2"]));
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["verified_equal"], 40, "{}", result);
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(peak <= 4, "two sides x -c 2, saw {} HEADs at once", peak);
+    assert!(peak >= 2, "HEADs ran concurrently: {}", peak);
+}
+
+#[test]
+fn local_mock_versions_markers_alternating_within_a_key_fail_instead_of_looping() {
+    // Two version markers of one key handed out in turn: each page passes
+    // the "moved past the markers it was sent" check, so only noticing a
+    // marker seen before for that key ends the loop.
+    let page = |q: &BTreeMap<String, String>| {
+        let next = match q.get("version-id-marker").map(String::as_str) {
+            Some("A") => "B",
+            _ => "A",
+        };
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult><Name>mock-bucket</Name>\
+             <Prefix></Prefix><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated>\
+             <NextKeyMarker>a</NextKeyMarker><NextVersionIdMarker>{}</NextVersionIdMarker>\
+             <Version><Key>a</Key><VersionId>{}</VersionId><IsLatest>false</IsLatest>\
+             <LastModified>2026-01-01T00:00:02.000Z</LastModified><ETag>\"x\"</ETag><Size>1</Size></Version>\
+             </ListVersionsResult>",
+            next, next
+        )
+    };
+    let server = MockS3Server::start(move |request, _| {
+        assert!(request.query.contains_key("versions"));
+        MockResponse::ok_xml(page(&request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket",
+            "--versions",
+            "--no-auto-hints",
+            "-o",
+            "-",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    assert_eq!(code, 4, "stdout: {}\nstderr: {}", stdout, stderr);
+    let result = stderr_result(&stderr);
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("version marker of this key again"),
+        "{}",
+        result
+    );
+    // Three attempts (S3TL_MAX_ATTEMPTS), each a few pages before the cycle.
+    assert!(server.requests().len() <= 12, "{}", server.requests().len());
 }

@@ -24,6 +24,7 @@ pub mod core; // ObjectKey, ObjectProps, MatchResult, KeySpaceHints, GlobalState
 pub mod data_map; // streaming list output + diff merge-join
 pub mod error; // FlatRuntimeError, error code constants
 mod flat_cut; // flat key-range cut search (startup bisection + runtime splits)
+mod hedge; // hedged listing requests (pages and probes)
 mod list_page; // ListObjectsV2 <Contents> fast path used by tasks_s3::chain::flat_list
 pub mod mon;
 pub mod probe; // bounded, retried partitioning probes
