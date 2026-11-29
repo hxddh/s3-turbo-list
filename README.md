@@ -70,7 +70,7 @@ apply:
 
 ```json
 {
-  "schema": "s3tl.result/1", "version": "1.6.1", "command": "list",
+  "schema": "s3tl.result/1", "version": "1.7.0", "command": "list",
   "ok": true, "status": "success", "exit_code": 0, "error": null,
   "source": {"url": "s3://my-bucket/logs/", "bucket": "my-bucket", "prefix": "logs/",
              "region": "us-east-2", "endpoint_url": null, "path_style": false, "delimiter": ""},
@@ -79,7 +79,7 @@ apply:
              "files": [{"path": "out/part-00000.parquet", "rows": 1048576, "bytes": 31457280}]},
   "stats": {"objects": 1048576, "folders": 0, "bytes": 52428800000, "elapsed_secs": 4.2,
             "throttled": 0, "timeouts": 0, "top_prefixes": [...],
-            "requests": 1060, "probes": 214, "segments": 99,
+            "requests": 1060, "probes": 214, "hedged": 2, "segments": 99,
             "avg_concurrency": 96.4, "peak_concurrency": 100},
   "diff": null, "resume": {"resumed": false, "checkpoint": null, "remaining_ranges": 0},
   "plan": null, "check": null, "warnings": []
@@ -223,9 +223,11 @@ come from, in order:
 One adaptive request window per side, capped at `-c`, paces every request:
 it backs off when the endpoint throttles or times out and grows back when it
 does not, so a rate-limited bucket is listed just under its ceiling instead
-of above it. Partitioning takes few probes (two candidates per cut, runtime
-splits scoped to the directory they cut), and its boundaries reach the
-listing round by round. Listings that
+of above it. A page the endpoint answers far later than the rest (tail
+latency) is sent once more and the first answer is used, so a handful of
+slow requests no longer set the length of the run. Partitioning takes few
+probes (two candidates per cut, runtime splits scoped to the directory they
+cut), and its boundaries reach the listing round by round. Listings that
 fit in one page, and `--delimiter` listings, are a single request chain.
 Details in [docs/tuning.md](docs/tuning.md).
 

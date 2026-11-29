@@ -5,6 +5,38 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - Unreleased
+
+### Performance
+- **Slow requests are hedged.** A listing page or partitioning probe still
+  unanswered past the side's hedge delay (the larger of four median and two
+  90th-percentile recent page latencies, at least 100 ms) is sent once more,
+  and the first answer is used; at most two hedges a request. Only outliers
+  are hedged (the delay rises when every page slows), nothing while the
+  endpoint pushes back, only into a free window slot, and within 4 + 5% of
+  the side's requests. A few pages an endpoint serves seconds late no longer
+  set the length of the run: HEDGE_NUMBERS
+- `diff --compare checksum`: HeadObject takes a slot of its side's request
+  window instead of a fixed 32 a side, so it runs at the window's
+  concurrency (raised by latency without `-c`). CHECKSUM_NUMBERS
+
+### Fixed
+- `diff --compare checksum` ignored `-c` (32 HeadObject requests a side
+  whatever it said), and a throttled HEAD did not slow the side.
+- `diff --compare checksum` failed the whole diff when one object refused
+  HeadObject (1.6.1), and passed silently over credentials that expired
+  mid-run. A bare 400/403 is now checked with a one-key listing of the side:
+  credentials that can no longer list fail the run with the listing's error
+  code (e.g. `auth.expired_token`); otherwise the object alone was refused,
+  its pair stays unverified, and a warning counts such objects.
+- `list --versions`: runtime split probes sized ranges in keys against a
+  page counted in versions, leaving segments of many-version keys uncut; a
+  version marker handed out twice for one key (markers alternating) looped
+  forever and now fails the attempt like a repeated token.
+
+### Added
+- `stats.hedged`, and `"hedged": true` on the trace event of a hedged page.
+
 ## [1.6.1] - 2026-11-28
 
 ### Fixed

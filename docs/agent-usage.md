@@ -102,15 +102,19 @@ Every key below is always present; `null` means "does not apply".
 | `top_prefixes` | the 10 directories (key prefix up to the last `/`) with the most objects: `[{prefix, objects, bytes}]` |
 | `requests` | listing requests sent (pages, retries included) |
 | `probes` | partitioning probes sent (startup discovery and runtime splits) |
+| `hedged` | requests sent again because the first was slow (pages, counted in `requests`, and probes, counted in `probes`; since 1.7) |
 | `segments` | segments listed (startup partitions and split children) |
-| `avg_concurrency` | request slots in use on average over the run (a listing page takes a slot, a probe a third; a diff adds its sides') |
+| `avg_concurrency` | request slots in use on average over the run (a listing page or a `--compare checksum` HeadObject takes a slot, a probe a third; a diff adds its sides') |
 | `peak_concurrency` | most request slots in use at once (at most `-c`; a diff adds its two sides' peaks) |
 
 `diff`: `{left_only, right_only, changed, equal, verified_equal,
 unverified}` — key counts. `verified_equal` (included in `equal`) and
 `unverified` (included in `changed`) are the same-size pairs with different
 ETags that `--compare checksum` proved equal or could not settle; both are 0
-in the other modes.
+in the other modes. With `--compare checksum`, a HeadObject refused for an
+object whose bucket the credentials can still list leaves that pair
+unverified and adds a `warnings` entry with the count; credentials that can
+no longer list fail the run with their error code (e.g. `auth.expired_token`).
 
 `resume`: `{resumed, checkpoint, remaining_ranges}` — `resumed` is true when
 this run continued a checkpoint; `checkpoint` is the path of the checkpoint
@@ -238,7 +242,9 @@ present; `""` for a recursive listing), `start_after`, `max_keys`,
 `continuation_token`, `http_status`, `s3_error_code`, `s3_error_message`,
 `request_id`, `request_id_2`, `retry_attempt`, `latency_ms`, `retryable`,
 `fatal`, `is_truncated`, `next_continuation_token`, `key_count`,
-`contents_count`, `common_prefixes_count`, `first_key`, `last_key`, and a
+`contents_count`, `common_prefixes_count`, `first_key`, `last_key`,
+`hedged` (`true` when the page was sent again for being slow; since 1.7),
+and a
 `ListObjectsV2SegmentSummary` event per segment (`segment_index`,
 `end_before`, `segment_pages`, `segment_objects`, `ended_by`;
 `ListObjectVersionsSegmentSummary` with `--versions`, whose

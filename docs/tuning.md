@@ -166,6 +166,34 @@ A failed probe only means "no cut there": it can cost
 parallelism, never correctness. Probes appear in `--trace` as `Probe`
 events, and the result counts them (`stats.probes`).
 
+## Slow requests are hedged
+
+An endpoint serves a small share of requests far later than the rest (tail
+latency: seconds, where a page takes tens of milliseconds). Each such page
+held its segment, and the segments split off it, for its full delay, so a
+handful of them set the length of the whole run: on the local mock, 1% of
+requests 6 s late made a 0.8 s listing take 8 s.
+
+A listing page or probe still unanswered past the side's *hedge delay* is
+sent once more, and the first answer is used (the requests are reads with
+the same parameters, so any answer is the page). The hedge delay is the
+larger of four median and two 90th-percentile latencies of the side's
+recent pages, at least 100 ms. A hedge still unanswered one more delay
+later is followed by another, at most two per request. Limits:
+
+- only outliers are hedged: when every page slows down, the percentiles
+  rise with them;
+- nothing is hedged while the endpoint pushes back (a window shrink in the
+  last 20 median latencies, at least a second): a hedge is load the endpoint
+  asked to shed;
+- a hedge takes a slot of the window, only a free one, and hedges stay
+  within 4 + 5% of the side's requests (a probe counting a third);
+- a page sent before latencies were known (the first pages of a run, sent
+  at once) is hedged as soon as they are.
+
+The result counts them (`stats.hedged`); a hedged page's trace event has
+`"hedged": true`.
+
 ## Requests and retries
 
 | Setting | Value | |
@@ -229,7 +257,15 @@ page back until the next page: every batch ends on a key boundary, and a
 retry or `--resume` restarts at the next whole key.
 
 `diff --compare checksum` sends one HeadObject per side only for same-size
-pairs whose ETags differ, a few dozen at a time, as the merge reaches them.
+pairs whose ETags differ, as the merge reaches them. Each takes a slot of its
+side's request window, like a listing page: `-c` bounds them, a throttled
+HEAD (a bare 503: a HEAD response has no body) shrinks the window and is
+retried like a page, and without `-c` they get the window's raised cap. A
+HEAD refused with a bare 400 or 403 is checked with one `max-keys=1` listing
+of the side (its answer stands two seconds): if the credentials can no
+longer list (expired, revoked), the run fails with that listing's error;
+otherwise the object alone is refused and its pair stays unverified, counted
+in a warning.
 
 The binary uses mimalloc as its allocator: a listing allocates per key and
 per request, and on the local mock it cut client CPU per page by 20–28%
