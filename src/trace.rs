@@ -89,6 +89,10 @@ pub struct S3CompatEvent {
     pub segment_common_prefixes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_by: Option<String>,
+    /// `true` when the page was sent a second time, being slow (a hedged
+    /// request; the first answer was used).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hedged: Option<bool>,
 
     // ── error body ────────────────────────────────────────
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,6 +139,7 @@ impl S3CompatEvent {
             segment_objects: None,
             segment_common_prefixes: None,
             ended_by: None,
+            hedged: None,
             truncated_raw_body: None,
         }
     }

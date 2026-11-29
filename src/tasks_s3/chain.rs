@@ -10,7 +10,7 @@ use crate::list_page::{FastContentsInterceptor, ParsedPageSlot, url_decode_key};
 use crate::trace::S3CompatEvent;
 use log::{debug, error, info, warn};
 use std::time::Duration;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 
 /// Largest exponent applied to `initial_backoff_secs` between consecutive
 /// retries of one segment.
@@ -254,32 +254,45 @@ async fn flat_list(
 
     let window = &ctx.window;
     loop {
-        // One slot of the run's request window per page (see `window`).
-        let permit = window.acquire(crate::window::Kind::List).await;
+        // One slot of the run's request window per request (see `window`);
+        // a slow page is sent once more (`hedge`), with its own slot.
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
-        let page_start = Instant::now();
         let mut page_request = request.clone();
         if let Some(token) = page_token.as_deref() {
             page_request = page_request.continuation_token(token);
         }
-        let parsed_slot = ParsedPageSlot::default();
-        let send = page_request
-            .customize()
-            .interceptor(FastContentsInterceptor::new(parsed_slot.clone()))
-            .send();
-        let res = timeout_at(Instant::now() + timeout_dur, send).await;
-        let latency_ms = page_start.elapsed().as_millis() as u64;
-        permit.finish(page_outcome(&res, page_start.elapsed()));
+        let sent = crate::hedge::send_page(
+            window,
+            crate::window::Kind::List,
+            timeout_dur,
+            || {
+                let slot = ParsedPageSlot::default();
+                let send = page_request
+                    .clone()
+                    .customize()
+                    .interceptor(FastContentsInterceptor::new(slot.clone()))
+                    .send();
+                async move { (send.await, slot) }
+            },
+            page_outcome,
+            Result::is_ok,
+        )
+        .await;
+        let (res, parsed_slot) = match sent.answer {
+            Some((res, slot)) => (Some(res), slot),
+            None => (None, ParsedPageSlot::default()),
+        };
         let traced = TracedRequest {
             prefix,
             start_after,
             continuation_token: page_token.as_deref(),
             retry_attempt,
-            latency_ms,
+            latency_ms: sent.latency.as_millis() as u64,
+            hedged: sent.hedged,
         };
 
         match res {
-            Err(_elapsed) => {
+            None => {
                 debug!("flat_list timeout at next_start: {}", next_start);
                 ctx.g_state.inc_task_next_stream_timeout();
 
@@ -301,10 +314,10 @@ async fn flat_list(
                     next_start,
                 ));
             }
-            Ok(Err(sdk_err)) => {
+            Some(Err(sdk_err)) => {
                 return handle_sdk_error(sdk_err, &next_start, ctx, traced);
             }
-            Ok(Ok(response)) => {
+            Some(Ok(response)) => {
                 ctx.g_state.mark_answered();
                 let mut objects = response;
                 // Rows the fast path parsed; `None` means this page fell back
@@ -516,6 +529,7 @@ async fn flat_list(
                     ctx,
                     TracedRequest {
                         latency_ms: 0,
+                        hedged: false,
                         ..traced
                     }
                     .event(ctx, 200)
@@ -648,7 +662,7 @@ async fn send_batch(
 }
 
 fn page_outcome<T, E>(
-    res: &Result<Result<T, aws_sdk_s3::error::SdkError<E>>, tokio::time::error::Elapsed>,
+    res: Option<&Result<T, aws_sdk_s3::error::SdkError<E>>>,
     latency: Duration,
 ) -> crate::window::Outcome
 where
@@ -656,8 +670,8 @@ where
 {
     use crate::window::Outcome;
     match res {
-        Err(_) => Outcome::TimedOut,
-        Ok(Err(err)) => {
+        None => Outcome::TimedOut,
+        Some(Err(err)) => {
             let status = err.raw_response().map(|r| r.status().as_u16());
             let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
             if status == Some(429)
@@ -679,7 +693,7 @@ where
                 Outcome::Answered(latency)
             }
         }
-        Ok(Ok(_)) => Outcome::Answered(latency),
+        Some(Ok(_)) => Outcome::Answered(latency),
     }
 }
 
@@ -745,20 +759,29 @@ async fn versions_list(
             request = request.max_keys(mk);
         }
         let window = &ctx.window;
-        let permit = window.acquire(crate::window::Kind::List).await;
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
-        let page_start = Instant::now();
-        let res = timeout_at(Instant::now() + timeout_dur, request.send()).await;
-        permit.finish(page_outcome(&res, page_start.elapsed()));
+        let sent = crate::hedge::send_page(
+            window,
+            crate::window::Kind::List,
+            timeout_dur,
+            || {
+                let send = request.clone().send();
+                async move { (send.await, ()) }
+            },
+            page_outcome,
+            Result::is_ok,
+        )
+        .await;
         let traced = TracedRequest {
             prefix,
             start_after,
             continuation_token: version_marker.as_deref(),
             retry_attempt,
-            latency_ms: page_start.elapsed().as_millis() as u64,
+            latency_ms: sent.latency.as_millis() as u64,
+            hedged: sent.hedged,
         };
-        let page = match res {
-            Err(_) => {
+        let page = match sent.answer.map(|(res, ())| res) {
+            None => {
                 ctx.g_state.inc_task_next_stream_timeout();
                 write_trace(
                     ctx,
@@ -776,10 +799,10 @@ async fn versions_list(
                     next_start,
                 ));
             }
-            Ok(Err(sdk_err)) => {
+            Some(Err(sdk_err)) => {
                 return handle_sdk_error(sdk_err, &next_start, ctx, traced);
             }
-            Ok(Ok(page)) => {
+            Some(Ok(page)) => {
                 ctx.g_state.mark_answered();
                 page
             }

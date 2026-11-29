@@ -249,6 +249,9 @@ pub struct Stats {
     pub requests: u64,
     /// Partitioning probes sent (startup discovery and runtime splits).
     pub probes: u64,
+    /// Requests sent again because the first was slow (hedged listing pages,
+    /// counted in `requests`, and probes, counted in `probes`). Added in 1.7.
+    pub hedged: u64,
     /// Segments listed: startup partitions and runtime split children.
     pub segments: usize,
     /// Request slots in use on average over the run (time-weighted; a

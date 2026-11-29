@@ -892,6 +892,7 @@ fn finish(
         top_prefixes: data.top_prefixes.clone(),
         requests: window.list_requests,
         probes: window.probes,
+        hedged: window.hedged,
         segments: g_state.segments_started(),
         avg_concurrency: (window.avg_concurrency * 10.0).round() / 10.0,
         peak_concurrency: window.peak_concurrency,

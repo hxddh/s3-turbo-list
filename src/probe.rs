@@ -15,7 +15,7 @@ use crate::window::{Kind, Outcome};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Pause before retrying a throttled probe: as short as a throttled page's
 /// first retry, so a round of discovery does not stall on its throttled
@@ -71,31 +71,44 @@ where
 {
     let floor = Duration::from_secs(timeout_secs.max(1));
     for attempt in 0..2 {
-        let permit = window.acquire(Kind::Probe).await;
         let deadline = window.probe_deadline(floor);
-        let timeout = window.timeout(floor);
-        let started = Instant::now();
-        let result = tokio::time::timeout(deadline, make()).await;
-        let latency = started.elapsed();
-        match result {
-            Err(_) => {
-                // Past the probe deadline: a congestion signal only when it
-                // was the full request timeout too.
-                permit.finish(if deadline >= timeout {
-                    Outcome::TimedOut
-                } else {
-                    Outcome::Abandoned
-                });
+        // Past the probe deadline: a congestion signal only when it is the
+        // full request timeout too.
+        let past_deadline = if deadline >= window.timeout(floor) {
+            Outcome::TimedOut
+        } else {
+            Outcome::Abandoned
+        };
+        // A slow probe is hedged like a page (`crate::hedge`): one probe
+        // the endpoint serves seconds late otherwise holds a whole round of
+        // startup discovery to its deadline, while the listing waits.
+        let sent = crate::hedge::send_page(
+            window,
+            Kind::Probe,
+            deadline,
+            || {
+                let request = make();
+                async move { (request.await, ()) }
+            },
+            |answer, latency| match answer {
+                None => past_deadline,
+                Some(Err(err)) if is_throttle(err) => Outcome::Throttled,
+                Some(_) => Outcome::Answered(latency),
+            },
+            Result::is_ok,
+        )
+        .await;
+        let latency = sent.latency;
+        match sent.answer.map(|(answer, ())| answer) {
+            None => {
                 trace(latency, 0, Some("ProbeDeadline".into()));
                 return Err("probe gave up waiting".to_string());
             }
-            Ok(Ok(value)) => {
-                permit.finish(Outcome::Answered(latency));
+            Some(Ok(value)) => {
                 trace(latency, 200, None);
                 return Ok(value);
             }
-            Ok(Err(err)) if is_throttle(&err) => {
-                permit.finish(Outcome::Throttled);
+            Some(Err(err)) if is_throttle(&err) => {
                 trace(latency, 503, err.code().map(str::to_string));
                 if attempt == 0 {
                     tokio::time::sleep(THROTTLE_RETRY_DELAY).await;
@@ -103,8 +116,7 @@ where
                 }
                 return Err(crate::error::concise_sdk_error(&err));
             }
-            Ok(Err(err)) => {
-                permit.finish(Outcome::Answered(latency));
+            Some(Err(err)) => {
                 trace(latency, 0, err.code().map(str::to_string));
                 return Err(crate::error::concise_sdk_error(&err));
             }

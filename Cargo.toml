@@ -48,6 +48,8 @@ http = "1"
 # Integration tests read Parquet outputs back through `arrow::array`.
 arrow = "60"
 tempfile = "3"
+# A paused clock for timing tests (`#[tokio::test(start_paused = true)]`).
+tokio = { version = "1", features = ["test-util"] }
 
 
 # Release artifacts ship from `cargo build --release` (see the release workflow),

@@ -16,6 +16,8 @@ pub(super) struct TracedRequest<'a> {
     pub(super) continuation_token: Option<&'a str>,
     pub(super) retry_attempt: u32,
     pub(super) latency_ms: u64,
+    /// The page was sent a second time, being slow (`hedge`).
+    pub(super) hedged: bool,
 }
 
 impl TracedRequest<'_> {
@@ -43,6 +45,7 @@ impl TracedRequest<'_> {
         event.latency_ms = self.latency_ms;
         event.http_status = http_status;
         event.next_continuation_token_present = Some(false);
+        event.hedged = self.hedged.then_some(true);
         Some(event)
     }
 

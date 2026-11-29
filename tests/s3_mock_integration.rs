@@ -6136,3 +6136,68 @@ fn local_mock_checksum_compare_fails_when_heads_are_refused_or_keep_failing() {
     assert_eq!(result["diff"]["unverified"], 1);
     assert_eq!(result["diff"]["changed"], 1);
 }
+
+// ── Hedged pages (1.7) ──────────────────────────────────────
+
+#[test]
+fn local_mock_a_slow_page_is_hedged_instead_of_waited_for() {
+    // A 40-page chain whose page after `k-01199` stalls 3 s the first time
+    // it is asked for (an endpoint's tail latency). The run sends it again
+    // once it is well past the pages' typical latency and uses the first
+    // answer: it neither waits the 3 s nor times out (the timeout is 30 s
+    // here), and every key is listed exactly once.
+    let keys: Vec<String> = (0..2000).map(|i| format!("k-{:05}", i)).collect();
+    let stalled = Arc::new(AtomicBool::new(false));
+    let server = {
+        let (keys, stalled) = (keys.clone(), Arc::clone(&stalled));
+        MockS3Server::start(move |request, _| {
+            if query(&request, "continuation-token") == Some("k-01199")
+                && !stalled.swap(true, Ordering::SeqCst)
+            {
+                thread::sleep(Duration::from_secs(3));
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+            MockResponse::ok_xml(emulated_list(&keys, &request.query))
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket",
+            "--no-auto-hints",
+            "--max-keys",
+            "50",
+            "--trace",
+            trace.to_str().unwrap(),
+            "-o",
+            "-",
+        ],
+    );
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) =
+        run_cli_with_env(&args, dir.path(), &[("S3TL_TIMEOUT_SECS", "30")]);
+    let elapsed = started.elapsed();
+    assert_eq!(code, 0, "{}", stderr);
+    // Every key exactly once (runtime splits may reorder segments).
+    assert_eq!(sorted(ndjson_keys(&stdout)), keys);
+    let result = stderr_result(&stderr);
+    assert_eq!(result["stats"]["hedged"], 1, "{}", result["stats"]);
+    assert_eq!(result["stats"]["timeouts"], 0);
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "the stalled page was waited for: {:?}",
+        elapsed
+    );
+    let hedged: Vec<Value> = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["hedged"] == true)
+        .collect();
+    assert_eq!(hedged.len(), 1, "{:?}", hedged);
+    assert_eq!(hedged[0]["continuation_token"], "k-01199");
+}
