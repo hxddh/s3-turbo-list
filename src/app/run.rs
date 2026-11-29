@@ -897,12 +897,15 @@ fn finish(
         folders: data.folders,
         bytes: data.bytes,
         elapsed_secs: (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-        throttled: metrics.throttled_responses,
+        // Pages and HEADs are counted by their callers; probes by the
+        // windows they were sent through.
+        throttled: metrics.throttled_responses + window.probes_throttled as usize,
         timeouts: metrics.s3_client_timeouts + metrics.stream_timeouts,
         top_prefixes: data.top_prefixes.clone(),
         requests: window.list_requests,
         probes: window.probes,
         hedged: window.hedged,
+        head_requests: window.head_requests,
         segments: g_state.segments_started(),
         avg_concurrency: (window.avg_concurrency * 10.0).round() / 10.0,
         peak_concurrency: window.peak_concurrency,

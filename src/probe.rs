@@ -40,13 +40,42 @@ fn trace(latency: Duration, status: u16, error: Option<String>) {
     }
 }
 
-fn is_throttle<E: ProvideErrorMetadata, R>(
-    err: &aws_smithy_runtime_api::client::result::SdkError<E, R>,
-) -> bool {
-    matches!(
-        err.code(),
-        Some("SlowDown" | "TooManyRequests" | "ThrottlingException" | "RequestLimitExceeded")
-    )
+type ProbeError<E> = aws_smithy_runtime_api::client::result::SdkError<
+    E,
+    aws_smithy_runtime_api::client::orchestrator::HttpResponse,
+>;
+
+/// The HTTP status of a failed probe (0: no response, e.g. a transport
+/// error), as its trace event reports it.
+fn http_status<E>(err: &ProbeError<E>) -> u16 {
+    err.raw_response().map_or(0, |r| r.status().as_u16())
+}
+
+/// Whether the endpoint refused the probe for load: the rule listing pages
+/// follow (`error::is_throttle_response`: 429, 503, a throttle code).
+fn is_throttle<E: ProvideErrorMetadata>(err: &ProbeError<E>) -> bool {
+    crate::error::is_throttle_response(err.code(), Some(http_status(err)).filter(|s| *s != 0))
+}
+
+/// How decisive a failed probe is when every request of a hedged probe
+/// failed (see `hedge::send_page`): a setup error first.
+fn rank<T, E: ProvideErrorMetadata>(answer: &Result<T, ProbeError<E>>) -> u8 {
+    match answer {
+        Ok(_) => 0,
+        Err(err) => {
+            let errno = crate::error::service_error_errno(err.code(), http_status(err));
+            if crate::error::is_setup_error(errno) {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Trace a probe's error answer.
+fn trace_error<E: ProvideErrorMetadata>(latency: Duration, err: &ProbeError<E>) {
+    trace(latency, http_status(err), err.code().map(str::to_string));
 }
 
 /// Send one probe request (`make` builds and sends it) under the shared
@@ -96,9 +125,14 @@ where
                 Some(_) => Outcome::Answered(latency),
             },
             Result::is_ok,
+            rank,
         )
         .await;
         let latency = sent.latency;
+        // The other requests' answers are traced like any probe's.
+        for err in sent.discarded.iter().filter_map(|a| a.as_ref().err()) {
+            trace_error(latency, err);
+        }
         match sent.answer.map(|(answer, ())| answer) {
             None => {
                 trace(latency, 0, Some("ProbeDeadline".into()));
@@ -109,7 +143,7 @@ where
                 return Ok(value);
             }
             Some(Err(err)) if is_throttle(&err) => {
-                trace(latency, 503, err.code().map(str::to_string));
+                trace_error(latency, &err);
                 if attempt == 0 {
                     tokio::time::sleep(THROTTLE_RETRY_DELAY).await;
                     continue;
@@ -117,7 +151,7 @@ where
                 return Err(crate::error::concise_sdk_error(&err));
             }
             Some(Err(err)) => {
-                trace(latency, 0, err.code().map(str::to_string));
+                trace_error(latency, &err);
                 return Err(crate::error::concise_sdk_error(&err));
             }
         }

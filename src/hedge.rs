@@ -42,6 +42,9 @@ pub(crate) struct Sent<A, X> {
     pub(crate) latency: Duration,
     /// More than one request was sent.
     pub(crate) hedged: bool,
+    /// The other answers (errors: a success is used): each is a request the
+    /// endpoint answered, for the caller to count and trace like any other.
+    pub(crate) discarded: Vec<A>,
 }
 
 /// One request of a page: the request, its slot (`None` once it answered),
@@ -55,7 +58,10 @@ struct Attempt<'w, Fut> {
 /// Send one page (`make` builds and sends a request), within `timeout` of
 /// the first send, hedging it when it is slow. `outcome` reads what an
 /// answer (`None`: no answer in time) tells the window; `is_ok` whether an
-/// answer is the page (an error answer waits for the other requests).
+/// answer is the page (an error answer waits for the other requests);
+/// `rank` how decisive an error is, when every request fails: the highest
+/// is the answer (e.g. a setup error over a transient one), the earliest
+/// on a tie.
 pub(crate) async fn send_page<A, X, F, Fut>(
     window: &Window,
     kind: Kind,
@@ -63,6 +69,7 @@ pub(crate) async fn send_page<A, X, F, Fut>(
     mut make: F,
     outcome: impl Fn(Option<&A>, Duration) -> Outcome,
     is_ok: impl Fn(&A) -> bool,
+    rank: impl Fn(&A) -> u8,
 ) -> Sent<A, X>
 where
     F: FnMut() -> Fut,
@@ -70,6 +77,7 @@ where
 {
     let permit = window.acquire(kind).await;
     let started = Instant::now();
+    let mut discarded: Vec<A> = Vec::new();
     let deadline = started + timeout;
     let mut attempts = vec![Attempt {
         request: Box::pin(make()),
@@ -113,13 +121,25 @@ where
                 permit.finish(outcome(Some(&out.0), attempt.sent.elapsed()));
                 if is_ok(&out.0) {
                     // Requests still out are dropped with their slots.
+                    discarded.extend(fallback.map(|(a, _)| a));
                     return Sent {
                         answer: Some(out),
                         latency: started.elapsed(),
                         hedged: attempts.len() > 1,
+                        discarded,
                     };
                 }
-                fallback.get_or_insert(out);
+                fallback = match fallback {
+                    Some(kept) if rank(&out.0) > rank(&kept.0) => {
+                        discarded.push(kept.0);
+                        Some(out)
+                    }
+                    Some(kept) => {
+                        discarded.push(out.0);
+                        Some(kept)
+                    }
+                    None => Some(out),
+                };
             }
             Err(_) if Instant::now() >= deadline => {
                 for attempt in &mut attempts {
@@ -175,6 +195,7 @@ where
         answer: fallback,
         latency: started.elapsed(),
         hedged: attempts.len() > 1,
+        discarded,
     }
 }
 
@@ -228,6 +249,7 @@ mod tests {
             requests(&[6_000, 30], Arc::clone(&calls)),
             outcome,
             |a| a.is_ok(),
+            |_| 0,
         )
         .await;
         assert!(sent.hedged);
@@ -249,6 +271,7 @@ mod tests {
             requests(&[6_000, 6_000, 30], Arc::clone(&calls)),
             outcome,
             |a| a.is_ok(),
+            |_| 0,
         )
         .await;
         assert_eq!(sent.answer.unwrap().0, Ok(2), "the second hedge answered");
@@ -269,6 +292,7 @@ mod tests {
             requests(&[1_000], Arc::clone(&calls)),
             outcome,
             |a| a.is_ok(),
+            |_| 0,
         )
         .await;
         assert!(!sent.hedged);
@@ -287,6 +311,7 @@ mod tests {
             requests(&[90], Arc::clone(&calls)),
             outcome,
             |a| a.is_ok(),
+            |_| 0,
         )
         .await;
         assert!(!sent.hedged);
@@ -305,6 +330,7 @@ mod tests {
             requests(&[6_000], Arc::clone(&calls)),
             outcome,
             |a| a.is_ok(),
+            |_| 0,
         )
         .await;
         assert!(!sent.hedged, "no latency known while it was out");
@@ -319,6 +345,7 @@ mod tests {
             requests(&[6_000, 30], Arc::clone(&calls)),
             outcome,
             |a| a.is_ok(),
+            |_| 0,
         );
         let warm = async {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -353,6 +380,7 @@ mod tests {
                 requests(&[6_000, 30], calls),
                 outcome,
                 |a| a.is_ok(),
+                |_| 0,
             )
             .await;
             hedged += sent.hedged as u64;
@@ -387,10 +415,85 @@ mod tests {
             make,
             outcome,
             |a| a.is_ok(),
+            |_| 0,
         )
         .await;
         assert!(sent.hedged);
         assert_eq!(sent.answer.unwrap().0, Ok(7));
+    }
+
+    /// Requests answering `script[n].1` after `script[n].0` ms.
+    fn scripted<E: Copy + Send + Sync + 'static>(
+        script: &'static [(u64, Result<u32, E>)],
+        calls: Arc<AtomicUsize>,
+    ) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = (Result<u32, E>, ())> + Send>> {
+        move || {
+            let (delay, answer) = script[calls.fetch_add(1, Ordering::SeqCst)];
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                (answer, ())
+            })
+        }
+    }
+
+    fn answered<E>(a: Option<&Result<u32, E>>, latency: Duration) -> Outcome {
+        match a {
+            None => Outcome::TimedOut,
+            Some(_) => Outcome::Answered(latency),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_the_page_does_not_use_is_handed_back() {
+        // 0 ms: the page; 120 ms: a hedge; 200 ms: the page is refused
+        // (a throttle, say); 240 ms: a second hedge; 270 ms: the first hedge
+        // succeeds. The refusal is an answer the endpoint gave: it comes
+        // back for the caller to count and trace.
+        let w = warmed(10).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sent = send_page(
+            &w,
+            Kind::List,
+            Duration::from_secs(60),
+            scripted(
+                &[(200, Err(())), (150, Ok(9)), (1_000, Ok(10))],
+                Arc::clone(&calls),
+            ),
+            answered,
+            |a| a.is_ok(),
+            |_| 1,
+        )
+        .await;
+        assert_eq!(sent.answer.unwrap().0, Ok(9));
+        assert_eq!(sent.discarded, vec![Err(())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_every_request_fails_the_most_decisive_error_is_the_answer() {
+        // 150 ms: the page fails transiently (rank 1); 220 ms: the hedge
+        // fails on the setup (rank 2); the second hedge outlives the
+        // deadline. The setup error is the answer, though it came second
+        // (1.7.0 kept the first).
+        let w = warmed(10).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sent = send_page(
+            &w,
+            Kind::List,
+            Duration::from_secs(1),
+            scripted(
+                &[(150, Err(1u8)), (100, Err(2u8)), (5_000, Ok(0))],
+                Arc::clone(&calls),
+            ),
+            answered,
+            |a| a.is_ok(),
+            |a| match a {
+                Err(rank) => *rank,
+                Ok(_) => 0,
+            },
+        )
+        .await;
+        assert_eq!(sent.answer.unwrap().0, Err(2));
+        assert_eq!(sent.discarded, vec![Err(1)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -404,6 +507,7 @@ mod tests {
             requests(&[6_000, 6_000, 6_000], calls),
             outcome,
             |a| a.is_ok(),
+            |_| 0,
         )
         .await;
         assert!(sent.hedged);

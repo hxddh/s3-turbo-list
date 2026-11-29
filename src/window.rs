@@ -131,6 +131,8 @@ struct State {
     list_requests: u64,
     probes: u64,
     hedged: u64,
+    head_requests: u64,
+    probes_throttled: u64,
 }
 
 impl State {
@@ -157,6 +159,8 @@ impl State {
             list_requests: 0,
             probes: 0,
             hedged: 0,
+            head_requests: 0,
+            probes_throttled: 0,
         }
     }
 
@@ -168,6 +172,16 @@ impl State {
             self.recent_ms[self.recent_next] = ms;
         }
         self.recent_next = (self.recent_next + 1) % HEDGE_SAMPLES;
+    }
+
+    /// Whether the window shrank lately: within 20 median page latencies,
+    /// at least `MIN_HEDGE_QUIET`. No hedge is sent then — the first of a
+    /// request (`hedge_delay`) or a later one (`claim_hedge`).
+    fn pushed_back_recently(&self) -> bool {
+        let median = self.recent_percentiles().map_or(0.0, |(median, _)| median);
+        let quiet =
+            Duration::from_secs_f64(median * HEDGE_QUIET_MEDIANS / 1000.0).max(MIN_HEDGE_QUIET);
+        self.last_decrease.is_some_and(|t| t.elapsed() < quiet)
     }
 
     /// The median and 90th percentile of the recent page latencies, ms.
@@ -251,18 +265,37 @@ pub enum Outcome {
     Abandoned,
 }
 
-/// Which budget a request counts against in the statistics.
+/// What a request is: its share of the window, and what it tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// A listing page: a slot; its latency is the side's page latency
+    /// (request timeout, hedge delay, the automatic cap).
     List,
+    /// A partitioning probe: a third of a slot.
     Probe,
+    /// A `diff --compare checksum` HeadObject (or the one-key listing that
+    /// checks a refused one): a slot, held to `-c` and shrinking the window
+    /// when throttled or timed out, but no page: its latency (a bodiless
+    /// answer) sets no page timeout or hedge delay, and it counts neither
+    /// in `list_requests` nor in the hedge budget.
+    Head,
+}
+
+impl Kind {
+    /// Slot units the request holds (a slot is `PAGE_UNITS`).
+    fn units(self) -> usize {
+        match self {
+            Kind::List | Kind::Head => PAGE_UNITS,
+            Kind::Probe => PROBE_UNITS,
+        }
+    }
 }
 
 /// A slot in the window, held for the duration of one request.
 #[must_use]
 pub struct Permit<'a> {
     window: &'a Window,
-    cost: usize,
+    kind: Kind,
     /// A listing page sent with few pages in flight (see `QUIET_PAGES`).
     quiet: bool,
     done: bool,
@@ -272,14 +305,14 @@ impl Permit<'_> {
     /// Release the slot and report how the request went.
     pub fn finish(mut self, outcome: Outcome) {
         self.done = true;
-        self.window.release(self.cost, self.quiet, Some(outcome));
+        self.window.release(self.kind, self.quiet, Some(outcome));
     }
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.window.release(self.cost, self.quiet, None);
+            self.window.release(self.kind, self.quiet, None);
         }
     }
 }
@@ -292,6 +325,11 @@ pub struct WindowStats {
     /// Requests sent again because the first went unanswered for long (see
     /// `hedge_delay`); counted in `list_requests` or `probes` too.
     pub hedged: u64,
+    /// `Kind::Head` requests (not in `list_requests`).
+    pub head_requests: u64,
+    /// Probes the endpoint throttled (pages and HEADs are counted by their
+    /// callers, which classify the error).
+    pub probes_throttled: u64,
     /// Most of the window in use at once, in slots (a page one, a probe a
     /// third): at most `-c` per side (a diff adds its sides' peaks).
     pub peak_concurrency: usize,
@@ -312,33 +350,8 @@ impl Window {
     /// Wait for a slot.
     pub async fn acquire(&self, kind: Kind) -> Permit<'_> {
         loop {
-            {
-                let mut s = self.state.lock().unwrap();
-                let cost = match kind {
-                    Kind::List => PAGE_UNITS,
-                    Kind::Probe => PROBE_UNITS,
-                };
-                let capacity = (s.limit.floor() as usize).max(1) * PAGE_UNITS;
-                if s.units + cost <= capacity {
-                    s.tick();
-                    let quiet = s.pages_in_flight <= QUIET_PAGES;
-                    s.units += cost;
-                    s.in_flight += 1;
-                    if kind == Kind::List {
-                        s.pages_in_flight += 1;
-                    }
-                    s.peak = s.peak.max(s.units);
-                    match kind {
-                        Kind::List => s.list_requests += 1,
-                        Kind::Probe => s.probes += 1,
-                    }
-                    return Permit {
-                        window: self,
-                        cost,
-                        quiet,
-                        done: false,
-                    };
-                }
+            if let Some(permit) = self.try_acquire(kind) {
+                return permit;
             }
             tokio::select! {
                 _ = self.freed.notified() => {}
@@ -351,10 +364,7 @@ impl Window {
     /// waiting for: a full window means the side is busy).
     pub fn try_acquire(&self, kind: Kind) -> Option<Permit<'_>> {
         let mut s = self.state.lock().unwrap();
-        let cost = match kind {
-            Kind::List => PAGE_UNITS,
-            Kind::Probe => PROBE_UNITS,
-        };
+        let cost = kind.units();
         let capacity = (s.limit.floor() as usize).max(1) * PAGE_UNITS;
         if s.units + cost > capacity {
             return None;
@@ -370,35 +380,42 @@ impl Window {
         match kind {
             Kind::List => s.list_requests += 1,
             Kind::Probe => s.probes += 1,
+            Kind::Head => s.head_requests += 1,
         }
         Some(Permit {
             window: self,
-            cost,
+            kind,
             quiet,
             done: false,
         })
     }
 
-    fn release(&self, cost: usize, quiet: bool, outcome: Option<Outcome>) {
+    fn release(&self, kind: Kind, quiet: bool, outcome: Option<Outcome>) {
         {
             let mut s = self.state.lock().unwrap();
             s.tick();
-            s.units = s.units.saturating_sub(cost);
+            s.units = s.units.saturating_sub(kind.units());
             s.in_flight = s.in_flight.saturating_sub(1);
-            if cost == PAGE_UNITS {
+            if kind == Kind::List {
                 s.pages_in_flight = s.pages_in_flight.saturating_sub(1);
+            }
+            if kind == Kind::Probe && outcome == Some(Outcome::Throttled) {
+                s.probes_throttled += 1;
             }
             match outcome {
                 Some(Outcome::Answered(latency)) => {
                     let ms = latency.as_secs_f64() * 1000.0;
-                    if cost == PAGE_UNITS {
+                    if kind == Kind::List {
                         s.record_page(ms, quiet);
                         s.record_recent(ms);
                     }
-                    s.latency_ms = Some(match s.latency_ms {
-                        Some(avg) => avg * 0.9 + ms * 0.1,
-                        None => ms,
-                    });
+                    // A HEAD's latency is no listing request's.
+                    if kind != Kind::Head {
+                        s.latency_ms = Some(match s.latency_ms {
+                            Some(avg) => avg * 0.9 + ms * 0.1,
+                            None => ms,
+                        });
+                    }
                     s.answered += 1;
                     if s.answered >= (s.limit as usize).max(1) && s.limit < s.max as f64 {
                         s.limit = (s.limit + 1.0).min(s.max as f64);
@@ -451,9 +468,7 @@ impl Window {
     pub fn hedge_delay(&self) -> Option<Duration> {
         let s = self.state.lock().unwrap();
         let (median, p90) = s.recent_percentiles()?;
-        let quiet =
-            Duration::from_secs_f64(median * HEDGE_QUIET_MEDIANS / 1000.0).max(MIN_HEDGE_QUIET);
-        if s.last_decrease.is_some_and(|t| t.elapsed() < quiet) {
+        if s.pushed_back_recently() {
             return None;
         }
         Some(
@@ -471,10 +486,9 @@ impl Window {
         let requests =
             s.list_requests as f64 + s.probes as f64 * PROBE_UNITS as f64 / PAGE_UNITS as f64;
         let budget = HEDGE_BASE + (requests * HEDGE_SHARE) as u64;
-        let pushed_back = s
-            .last_decrease
-            .is_some_and(|t| t.elapsed() < MIN_HEDGE_QUIET);
-        if pushed_back || s.hedged >= budget {
+        // The quiet period `hedge_delay` keeps (20 median latencies, at
+        // least a second): a later hedge of the same request asks here only.
+        if s.pushed_back_recently() || s.hedged >= budget {
             return false;
         }
         s.hedged += 1;
@@ -509,6 +523,8 @@ impl Window {
             list_requests: s.list_requests,
             probes: s.probes,
             hedged: s.hedged,
+            head_requests: s.head_requests,
+            probes_throttled: s.probes_throttled,
             peak_concurrency: s.peak.div_ceil(PAGE_UNITS),
             avg_concurrency: if elapsed_ms > 0.0 {
                 s.in_flight_ms / elapsed_ms / PAGE_UNITS as f64
@@ -552,6 +568,8 @@ pub fn run_stats() -> WindowStats {
         total.list_requests += s.list_requests;
         total.probes += s.probes;
         total.hedged += s.hedged;
+        total.head_requests += s.head_requests;
+        total.probes_throttled += s.probes_throttled;
         total.peak_concurrency += s.peak_concurrency;
         total.avg_concurrency += s.avg_concurrency;
         total.final_limit += s.final_limit;
@@ -562,6 +580,54 @@ pub fn run_stats() -> WindowStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn head_requests_share_the_cap_but_not_the_page_statistics() {
+        let w = Window::new(2);
+        for _ in 0..32 {
+            w.acquire(Kind::List)
+                .await
+                .finish(Outcome::Answered(Duration::from_millis(100)));
+        }
+        let delay = w.hedge_delay();
+        let timeout = w.timeout(Duration::from_millis(1));
+        // Fast, bodiless HEAD answers: no page latency, no page count.
+        for _ in 0..200 {
+            w.acquire(Kind::Head)
+                .await
+                .finish(Outcome::Answered(Duration::from_millis(2)));
+        }
+        let stats = w.stats();
+        assert_eq!(stats.list_requests, 32);
+        assert_eq!(stats.head_requests, 200);
+        assert_eq!(w.hedge_delay(), delay, "the hedge delay reads pages only");
+        assert_eq!(w.timeout(Duration::from_millis(1)), timeout);
+        // A HEAD holds a whole slot of the cap...
+        let held = [w.acquire(Kind::Head).await, w.acquire(Kind::List).await];
+        assert!(w.try_acquire(Kind::Head).is_none(), "-c 2 is two requests");
+        drop(held);
+        // ...and a throttled HEAD shrinks the window.
+        w.acquire(Kind::Head).await.finish(Outcome::Throttled);
+        assert_eq!(w.limit(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_later_hedge_keeps_the_same_quiet_period_as_the_first() {
+        // Pages of 100 ms: the quiet period after a pushback is 20 medians,
+        // 2 s. A throttle 1.5 s ago is inside it for both questions.
+        let w = Window::new(10);
+        for _ in 0..32 {
+            w.acquire(Kind::List)
+                .await
+                .finish(Outcome::Answered(Duration::from_millis(100)));
+        }
+        w.state.lock().unwrap().last_decrease = Some(Instant::now() - Duration::from_millis(1500));
+        assert_eq!(w.hedge_delay(), None);
+        assert!(!w.claim_hedge(), "1.7.0 checked only the 1 s floor here");
+        w.state.lock().unwrap().last_decrease = Some(Instant::now() - Duration::from_secs(3));
+        assert!(w.hedge_delay().is_some());
+        assert!(w.claim_hedge());
+    }
 
     #[tokio::test]
     async fn throttles_shrink_the_window_once_per_round_trip() {

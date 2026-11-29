@@ -105,7 +105,9 @@ where
 
             let retryable = is_retryable(errno);
 
-            if is_throttle(errno) {
+            // Counted as the window reads it (`is_throttle_response`): a
+            // bare 503 is throttling there, whatever errno it maps to.
+            if is_throttle(errno) || is_throttle_response(s3_code.as_deref(), Some(http_code)) {
                 ctx.g_state.inc_throttled();
             }
 

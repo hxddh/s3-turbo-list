@@ -82,6 +82,27 @@ pub fn is_setup_error(errno: u8) -> bool {
     )
 }
 
+/// Error codes S3 and S3-compatible endpoints (and the gateways in front of
+/// them) answer a request rate they refuse with.
+pub const THROTTLE_CODES: &[&str] = &[
+    "SlowDown",
+    "SlowDownException",
+    "TooManyRequests",
+    "TooManyRequestsException",
+    "ThrottlingException",
+    "Throttling",
+    "RequestLimitExceeded",
+    "BandwidthLimitExceeded",
+];
+
+/// Whether a response refuses load: HTTP 429 or 503 (with or without a
+/// body: a HEAD response or a gateway has none), or a throttle code. The
+/// one rule for every request kind — listing pages, partitioning probes and
+/// HeadObject — for the request window's back-off and `stats.throttled`.
+pub fn is_throttle_response(code: Option<&str>, http_status: Option<u16>) -> bool {
+    matches!(http_status, Some(429 | 503)) || code.is_some_and(|c| THROTTLE_CODES.contains(&c))
+}
+
 /// Whether this error is the endpoint refusing load, as opposed to failing.
 /// Retry pacing keys on this: back-pressure deserves a longer pause than a
 /// one-off internal error.
@@ -327,8 +348,8 @@ pub fn s3_error_code_to_errno(code: Option<&str>) -> u8 {
         Some("PermanentRedirect") => ERROR_PERMANENT_REDIRECT,
         Some("SignatureDoesNotMatch") => ERROR_SIGNATURE_DOES_NOT_MATCH,
         Some("AuthorizationHeaderMalformed") => ERROR_AUTH_HEADER_MALFORMED,
-        Some("SlowDown") => ERROR_SLOW_DOWN,
-        Some("TooManyRequests") | Some("ThrottlingException") => ERROR_TOO_MANY_REQUESTS,
+        Some("SlowDown") | Some("SlowDownException") => ERROR_SLOW_DOWN,
+        Some(code) if THROTTLE_CODES.contains(&code) => ERROR_TOO_MANY_REQUESTS,
         Some("InternalError") | Some("InternalFailure") => ERROR_INTERNAL_ERROR,
         Some("ServiceUnavailable") | Some("RequestTimeout") => ERROR_SERVICE_UNAVAILABLE,
         _ => ERROR_UNKNOWN,
@@ -371,6 +392,21 @@ pub fn service_error_errno(code: Option<&str>, http_status: u16) -> u8 {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn throttles_are_read_alike_for_every_request_kind() {
+        // Status alone: a HEAD or a gateway answers 429/503 without a body.
+        assert!(is_throttle_response(None, Some(429)));
+        assert!(is_throttle_response(None, Some(503)));
+        // Codes alone, or with an unusual status.
+        for code in THROTTLE_CODES {
+            assert!(is_throttle_response(Some(code), Some(400)), "{code}");
+            assert!(is_throttle(s3_error_code_to_errno(Some(code))), "{code}");
+        }
+        assert!(!is_throttle_response(Some("AccessDenied"), Some(403)));
+        assert!(!is_throttle_response(None, Some(500)));
+        assert!(!is_throttle_response(None, None));
+    }
 
     #[test]
     fn test_service_error_errno_falls_back_on_http_status() {

@@ -7,8 +7,8 @@ use crate::core::GlobalState;
 use crate::data_map::ChecksumVerifier;
 use crate::window::{Kind, Outcome, Window};
 use aws_sdk_s3::error::ProvideErrorMetadata;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The checksums HeadObject reported for one object.
@@ -178,70 +178,164 @@ pub struct Side {
     pub window: Arc<Window>,
 }
 
-/// A side with its cached answer to a refusal check.
+/// Objects of a side whose HeadObject was refused, none allowed, before
+/// the side is taken for one whose credentials cannot read objects at all
+/// (no `s3:GetObject`): a refusal of the bucket, not of a few objects (an
+/// ACL, a policy on a prefix, SSE-C), which leave others readable. One
+/// allowed HEAD proves reads are granted, and refusals stay per object.
+const BUCKET_REFUSALS: usize = 32;
+
+/// A side, with what its refusals have shown.
 struct SideState {
     side: Side,
-    /// When the credentials were last seen to list this side, and the
-    /// failure if they could not.
-    checked: Mutex<Option<(Instant, Result<(), HeadFailure>)>>,
+    /// When the credentials were last seen to list this side (`Ok`), or
+    /// could not (the setup failure). Only a definite answer is kept: a
+    /// throttled, failing or timed-out check says nothing. Held across a
+    /// check, so refusals that meet it in flight wait for its answer instead
+    /// of each sending their own (single flight).
+    checked: tokio::sync::Mutex<Option<(Instant, Result<(), HeadFailure>)>>,
+    /// Objects refused while the credentials could list the side.
+    refused: AtomicUsize,
+    /// A HeadObject of this side was allowed.
+    allowed: std::sync::atomic::AtomicBool,
 }
 
 impl SideState {
+    fn new(side: Side) -> Self {
+        Self {
+            side,
+            checked: tokio::sync::Mutex::new(None),
+            refused: AtomicUsize::new(0),
+            allowed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     /// A bare 400/403 on HeadObject: one ListObjectsV2 of the side's prefix
     /// (`max-keys=1`) tells whether the credentials can still list it (the
-    /// refusal is about that object: `Ok`) or not (its error, which has a
-    /// body and a code: `Err`). Answers stand `REFUSAL_CHECK_TTL`.
-    async fn refusal(&self, status: u16, g_state: &GlobalState) -> Result<(), HeadFailure> {
-        if let Some((at, answer)) = self.checked.lock().unwrap().as_ref()
+    /// refusal is about the object: `Ok`) or not (the listing's error, which
+    /// has a body and a code: `Err`). A definite answer stands
+    /// `REFUSAL_CHECK_TTL`; a check that is throttled, fails or times out is
+    /// retried like a HeadObject, and fails the run once its attempts run out.
+    async fn refusal(
+        &self,
+        status: u16,
+        retry: &Retry,
+        g_state: &GlobalState,
+    ) -> Result<(), HeadFailure> {
+        let mut checked = self.checked.lock().await;
+        if let Some((at, answer)) = checked.as_ref()
             && at.elapsed() < REFUSAL_CHECK_TTL
         {
             return answer.clone();
         }
-        let request = self
-            .side
-            .client
-            .list_objects_v2()
-            .bucket(&self.side.bucket)
-            .prefix(&self.side.prefix)
-            .max_keys(1)
-            .send();
-        let permit = self.side.window.acquire(Kind::List).await;
-        let sent = Instant::now();
-        let answer = match tokio::time::timeout(REFUSAL_CHECK_TIMEOUT, request).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => {
-                let code = err.code().map(str::to_string);
-                let http = err.raw_response().map(|r| r.status().as_u16()).unwrap_or(0);
-                let errno = crate::error::service_error_errno(code.as_deref(), http);
-                if crate::error::is_setup_error(errno) {
-                    Err(HeadFailure {
-                        errno,
-                        message: format!(
-                            "HTTP {} on HeadObject; listing the bucket now fails with {} (HTTP {})",
-                            status,
-                            code.as_deref().unwrap_or("no error code"),
-                            http
+        let answer = self.check_listing(status, retry, g_state).await;
+        match &answer {
+            Ok(()) => *checked = Some((Instant::now(), Ok(()))),
+            Err(Check::Setup(f)) => *checked = Some((Instant::now(), Err(f.clone()))),
+            Err(Check::Unsettled(_)) => {}
+        }
+        answer.map_err(Check::into_failure)
+    }
+
+    /// The one-key listing of a refusal check, retried while it says
+    /// nothing definite.
+    async fn check_listing(
+        &self,
+        status: u16,
+        retry: &Retry,
+        g_state: &GlobalState,
+    ) -> Result<(), Check> {
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            let request = self
+                .side
+                .client
+                .list_objects_v2()
+                .bucket(&self.side.bucket)
+                .prefix(&self.side.prefix)
+                .max_keys(1)
+                .send();
+            let permit = self.side.window.acquire(Kind::Head).await;
+            let sent = Instant::now();
+            let (errno, message) = match tokio::time::timeout(retry.timeout, request).await {
+                Ok(Ok(_)) => {
+                    permit.finish(Outcome::Answered(sent.elapsed()));
+                    g_state.mark_answered();
+                    return Ok(());
+                }
+                Ok(Err(err)) => {
+                    let code = err.code().map(str::to_string);
+                    let http = err.raw_response().map_or(0, |r| r.status().as_u16());
+                    let errno = crate::error::service_error_errno(code.as_deref(), http);
+                    let message = format!(
+                        "HTTP {} on HeadObject; listing the bucket now fails with {} (HTTP {})",
+                        status,
+                        code.as_deref().unwrap_or("no error code"),
+                        http
+                    );
+                    if crate::error::is_throttle_response(code.as_deref(), Some(http)) {
+                        permit.finish(Outcome::Throttled);
+                        g_state.inc_throttled();
+                        (crate::error::ERROR_SLOW_DOWN, message)
+                    } else {
+                        permit.finish(Outcome::Answered(sent.elapsed()));
+                        if crate::error::is_setup_error(errno) {
+                            return Err(Check::Setup(HeadFailure { errno, message }));
+                        }
+                        (errno, message)
+                    }
+                }
+                Err(_) => {
+                    permit.finish(Outcome::TimedOut);
+                    g_state.inc_s3_client_timeout();
+                    (
+                        crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT,
+                        format!(
+                            "HTTP {} on HeadObject; the listing that checks it timed out",
+                            status
                         ),
-                    })
-                } else {
-                    // Not a setup answer (throttled, a server fault): the
-                    // refusal stays about the object.
-                    Ok(())
+                    )
+                }
+            };
+            let retryable = crate::error::is_retryable(errno);
+            if !retryable || attempt >= retry.max_attempts.max(1) || g_state.is_quit() {
+                return Err(Check::Unsettled(HeadFailure {
+                    errno,
+                    message: format!("{} after {} attempt(s)", message, attempt),
+                }));
+            }
+            let delay = if crate::error::is_throttle(errno) {
+                crate::tasks_s3::throttle_backoff(retry.initial_backoff_secs, attempt)
+            } else {
+                crate::tasks_s3::retry_backoff(retry.initial_backoff_secs, attempt)
+            };
+            if !delay.is_zero() {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = g_state.quit_signalled() => {}
                 }
             }
-            Err(_) => Ok(()),
-        };
-        permit.finish(Outcome::Answered(sent.elapsed()));
-        if answer.is_ok() {
-            g_state.mark_answered();
         }
-        *self.checked.lock().unwrap() = Some((Instant::now(), answer.clone()));
-        answer
     }
 }
 
-/// Longest a refusal check waits for its answer.
-const REFUSAL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// What a refusal check that did not clear the credentials found.
+enum Check {
+    /// The credentials cannot list the side: a setup failure, kept.
+    Setup(HeadFailure),
+    /// No definite answer (throttled, failing, timing out) after every
+    /// attempt: the run fails with it, and nothing is kept.
+    Unsettled(HeadFailure),
+}
+
+impl Check {
+    fn into_failure(self) -> HeadFailure {
+        match self {
+            Check::Setup(f) | Check::Unsettled(f) => f,
+        }
+    }
+}
 
 /// The checksums of one object: `Ok(None)` when it cannot be settled, an
 /// error when the run must stop. Each attempt holds a slot of the side's
@@ -259,7 +353,7 @@ async fn head_checksums(
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        let permit = side.window.acquire(Kind::List).await;
+        let permit = side.window.acquire(Kind::Head).await;
         let sent = Instant::now();
         let request = side
             .client
@@ -272,6 +366,7 @@ async fn head_checksums(
             Ok(Ok(out)) => {
                 permit.finish(Outcome::Answered(sent.elapsed()));
                 g_state.mark_answered();
+                state.allowed.store(true, Ordering::Relaxed);
                 return Ok(Some(checksums_of(&out)));
             }
             Ok(Err(err)) => {
@@ -290,8 +385,20 @@ async fn head_checksums(
             HeadError::Inconclusive => return Ok(None),
             HeadError::Setup(errno, message) => return Err(HeadFailure { errno, message }),
             HeadError::Refused(status) => {
-                state.refusal(status, g_state).await?;
+                state.refusal(status, retry, g_state).await?;
                 refused.fetch_add(1, Ordering::Relaxed);
+                let on_side = state.refused.fetch_add(1, Ordering::Relaxed) + 1;
+                if on_side >= BUCKET_REFUSALS && !state.allowed.load(Ordering::Relaxed) {
+                    return Err(HeadFailure {
+                        errno: crate::error::ERROR_ACCESS_DENIED,
+                        message: format!(
+                            "HTTP {} for {} objects and allowed for none, while the \
+                             credentials can list s3://{}/{}: they cannot read objects \
+                             there (s3:GetObject)",
+                            status, on_side, side.bucket, side.prefix
+                        ),
+                    });
+                }
                 return Ok(None);
             }
             HeadError::Transient(errno, message) => (errno, message),
@@ -367,12 +474,7 @@ pub fn verifier(
         timeout: retry.timeout.max(Duration::from_secs(1)),
         ..retry
     });
-    let state = |side| {
-        Arc::new(SideState {
-            side,
-            checked: Mutex::new(None),
-        })
-    };
+    let state = |side| Arc::new(SideState::new(side));
     let (left, right) = (state(left), state(right));
     let refused = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&refused);

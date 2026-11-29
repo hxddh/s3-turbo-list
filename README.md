@@ -79,7 +79,7 @@ apply:
              "files": [{"path": "out/part-00000.parquet", "rows": 1048576, "bytes": 31457280}]},
   "stats": {"objects": 1048576, "folders": 0, "bytes": 52428800000, "elapsed_secs": 4.2,
             "throttled": 0, "timeouts": 0, "top_prefixes": [...],
-            "requests": 1060, "probes": 214, "hedged": 2, "segments": 99,
+            "requests": 1060, "probes": 214, "hedged": 2, "head_requests": 0, "segments": 99,
             "avg_concurrency": 96.4, "peak_concurrency": 100},
   "diff": null, "resume": {"resumed": false, "checkpoint": null, "remaining_ranges": 0},
   "plan": null, "check": null, "warnings": []
@@ -159,8 +159,13 @@ counted, in the result's `diff.equal`. `--compare` decides when a key is
   checksums, or an object gone since it was listed) stays `changed` and
   counts in `diff.unverified`. A throttled or failing HeadObject is retried
   like a listing page (and counted in `stats.throttled` / `stats.timeouts`);
-  one that keeps failing, or that the setup refuses (no `s3:GetObject`),
-  fails the run with its error rather than leaving pairs unverified.
+  one that keeps failing fails the run with its error. A refused HeadObject
+  (a bare 400/403: a HEAD has no error body) is checked with a one-key
+  listing: credentials that can no longer list (expired, revoked) fail the
+  run with the listing's error; a side whose objects are all refused (32 and
+  none allowed: no `s3:GetObject`) fails it with `auth.access_denied`;
+  otherwise the object alone is refused (an ACL, SSE-C), its pair stays
+  unverified, and a warning counts such objects.
 
 NDJSON rows (`-o -`) have the `list` columns:
 `{"key":"logs/a.gz","size":123,"last_modified":"2026-05-17T00:00:00.123Z","etag":"…","storage_class":"STANDARD"}`;

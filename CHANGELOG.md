@@ -5,6 +5,45 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `diff --compare checksum` with credentials that list a bucket but read no
+  object (no `s3:GetObject`) exited 0 with every pair unverified, though the
+  docs said it fails. A side whose HeadObject is refused for 32 objects and
+  allowed for none now fails the run with `auth.access_denied`; objects
+  refused among readable ones still leave their pairs unverified, counted in
+  a warning.
+- The one-key listing that checks a refused HeadObject cleared the refusal
+  when it was itself throttled, failed or timed out, and kept that answer
+  for 2 s: expired credentials could pass with exit 0. It is now retried
+  like a HEAD and fails the run if it never settles; only a definite answer
+  is kept. Concurrent refusals share the check in flight instead of each
+  sending one.
+- HeadObject requests were counted in `stats.requests` and fed the listing's
+  page latency (request timeout, hedge delay, automatic cap) and hedge
+  budget. They still take a slot of the side's window (`-c`, throttling),
+  but count in the new `stats.head_requests` and set none of those.
+- A hedged page that used its hedge dropped the other request's answer: a
+  throttle there was not counted in `stats.throttled` or traced. Such
+  answers are now recorded like any request's; when every request fails,
+  the most decisive error (a setup error over a transient one) is the
+  page's, not the earliest.
+- A later hedge of a request checked only a 1 s quiet period after the
+  endpoint pushed back, where the first hedge waits 20 median latencies.
+  Both now keep the same one.
+- Partitioning probes recognized four throttle codes only: a 429, a bare
+  503 or another throttle code (`Throttling`, `SlowDownException`,
+  `TooManyRequestsException`, `BandwidthLimitExceeded`) read as an answer
+  (widening the window), was not retried or counted, and was traced with
+  status 0. Pages, probes and HeadObject now share one rule
+  (`error::is_throttle_response`); probe trace events carry the real HTTP
+  status, and throttled probes count in `stats.throttled`. The added codes
+  also classify listing errors as `net.throttled`.
+
+### Added
+- `stats.head_requests`.
+
 ## [1.7.0] - 2026-11-29
 
 ### Performance
