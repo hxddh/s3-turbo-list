@@ -1095,6 +1095,10 @@ fn local_mock_list_empty_delimiter_omits_request_parameter() {
             "{:?}",
             request.query
         );
+        // The listing does not wait for startup discovery: a one-page
+        // listing answering at once could end the run before the probe is
+        // sent. Answered late, the probe always goes out.
+        thread::sleep(Duration::from_millis(200));
         MockResponse::ok_xml(list_bucket_xml(
             query(&request, "prefix").unwrap_or(""),
             1000,
@@ -6196,10 +6200,10 @@ fn local_mock_checksum_compare_fails_when_heads_are_refused_or_keep_failing() {
 
 #[test]
 fn local_mock_a_slow_page_is_hedged_instead_of_waited_for() {
-    // A 40-page chain whose page after `k-01199` stalls 3 s the first time
+    // A 40-page chain whose page after `k-01199` stalls 5 s the first time
     // it is asked for (an endpoint's tail latency). The run sends it again
     // once it is well past the pages' typical latency and uses the first
-    // answer: it neither waits the 3 s nor times out (the timeout is 30 s
+    // answer: it neither waits the 5 s nor times out (the timeout is 30 s
     // here), and every key is listed exactly once.
     let keys: Vec<String> = (0..2000).map(|i| format!("k-{:05}", i)).collect();
     let stalled = Arc::new(AtomicBool::new(false));
@@ -6209,7 +6213,7 @@ fn local_mock_a_slow_page_is_hedged_instead_of_waited_for() {
             if query(&request, "continuation-token") == Some("k-01199")
                 && !stalled.swap(true, Ordering::SeqCst)
             {
-                thread::sleep(Duration::from_secs(3));
+                thread::sleep(Duration::from_secs(5));
             } else {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -6221,9 +6225,14 @@ fn local_mock_a_slow_page_is_hedged_instead_of_waited_for() {
     let args = cli(
         &server,
         "list",
+        // A `--delimiter` listing is one chain, never split: every page
+        // follows the token chain, the stalled one included. (Split, a
+        // child starts with start-after and may never ask for that token.)
+        // The keys hold no `/`: it lists the same objects.
         &[
             "s3://mock-bucket",
-            "--no-auto-hints",
+            "--delimiter",
+            "/",
             "--max-keys",
             "50",
             "--trace",
@@ -6237,15 +6246,20 @@ fn local_mock_a_slow_page_is_hedged_instead_of_waited_for() {
         run_cli_with_env(&args, dir.path(), &[("S3TL_TIMEOUT_SECS", "30")]);
     let elapsed = started.elapsed();
     assert_eq!(code, 0, "{}", stderr);
-    // Every key exactly once (runtime splits may reorder segments).
-    assert_eq!(sorted(ndjson_keys(&stdout)), keys);
+    assert_eq!(
+        ndjson_keys(&stdout),
+        keys,
+        "every key exactly once, in order"
+    );
     let result = stderr_result(&stderr);
     assert_eq!(result["stats"]["hedged"], 1, "{}", result["stats"]);
     assert_eq!(result["stats"]["timeouts"], 0);
     assert!(
-        elapsed < Duration::from_millis(2500),
-        "the stalled page was waited for: {:?}",
-        elapsed
+        elapsed < Duration::from_millis(3500),
+        "the stalled page was waited for: {:?} (run: {} s)\n{}",
+        elapsed,
+        result["stats"]["elapsed_secs"],
+        stderr
     );
     let hedged: Vec<Value> = std::fs::read_to_string(&trace)
         .unwrap()
