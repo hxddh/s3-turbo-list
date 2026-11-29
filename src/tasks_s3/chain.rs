@@ -276,12 +276,9 @@ async fn flat_list(
             },
             page_outcome,
             Result::is_ok,
+            page_rank,
         )
         .await;
-        let (res, parsed_slot) = match sent.answer {
-            Some((res, slot)) => (Some(res), slot),
-            None => (None, ParsedPageSlot::default()),
-        };
         let traced = TracedRequest {
             prefix,
             start_after,
@@ -289,6 +286,11 @@ async fn flat_list(
             retry_attempt,
             latency_ms: sent.latency.as_millis() as u64,
             hedged: sent.hedged,
+        };
+        record_discarded(ctx, sent.discarded, &next_start, traced);
+        let (res, parsed_slot) = match sent.answer {
+            Some((res, slot)) => (Some(res), slot),
+            None => (None, ParsedPageSlot::default()),
         };
 
         match res {
@@ -661,6 +663,54 @@ async fn send_batch(
     sent
 }
 
+/// How decisive a failed page is, when every request of a hedged page
+/// failed: a setup error (credentials, permission, region) is the run's
+/// answer over a transient one, which a retry may get past.
+fn page_rank<T, E>(res: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> u8
+where
+    E: aws_sdk_s3::error::ProvideErrorMetadata,
+{
+    match res {
+        Ok(_) => 0,
+        Err(err) => {
+            let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
+            let status = err.raw_response().map_or(0, |r| r.status().as_u16());
+            match err {
+                aws_sdk_s3::error::SdkError::ServiceError(_)
+                    if is_setup_error(service_error_errno(code, status)) =>
+                {
+                    2
+                }
+                _ => 1,
+            }
+        }
+    }
+}
+
+/// The answers of a hedged page's other requests, which the endpoint served
+/// and the page did not use: recorded like any failed page (throttle and
+/// error counts, a `--trace` event marked hedged), but not acted on.
+fn record_discarded<T, E>(
+    ctx: &S3TaskContext,
+    discarded: Vec<Result<T, aws_sdk_s3::error::SdkError<E>>>,
+    next_start: &str,
+    traced: TracedRequest<'_>,
+) where
+    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    for err in discarded.into_iter().filter_map(Result::err) {
+        let _ = handle_sdk_error(
+            err,
+            next_start,
+            ctx,
+            TracedRequest {
+                hedged: true,
+                ..traced
+            },
+        );
+    }
+}
+
 fn page_outcome<T, E>(
     res: Option<&Result<T, aws_sdk_s3::error::SdkError<E>>>,
     latency: Duration,
@@ -674,18 +724,7 @@ where
         Some(Err(err)) => {
             let status = err.raw_response().map(|r| r.status().as_u16());
             let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
-            if status == Some(429)
-                || status == Some(503)
-                || matches!(
-                    code,
-                    Some(
-                        "SlowDown"
-                            | "TooManyRequests"
-                            | "ThrottlingException"
-                            | "RequestLimitExceeded"
-                    )
-                )
-            {
+            if crate::error::is_throttle_response(code, status) {
                 Outcome::Throttled
             } else if matches!(err, aws_sdk_s3::error::SdkError::TimeoutError(_)) {
                 Outcome::TimedOut
@@ -772,6 +811,7 @@ async fn versions_list(
             },
             page_outcome,
             Result::is_ok,
+            page_rank,
         )
         .await;
         let traced = TracedRequest {
@@ -782,6 +822,7 @@ async fn versions_list(
             latency_ms: sent.latency.as_millis() as u64,
             hedged: sent.hedged,
         };
+        record_discarded(ctx, sent.discarded, &next_start, traced);
         let page = match sent.answer.map(|(res, ())| res) {
             None => {
                 ctx.g_state.inc_task_next_stream_timeout();

@@ -6025,7 +6025,7 @@ fn local_mock_diff_right_side_discovery_uses_its_own_addressing() {
 /// (a changed pair `--compare checksum` settles), and HeadObject answered
 /// by `head` (given each side's bucket and the request's sequence number).
 fn checksum_diff_server(
-    head: impl Fn(&str, usize) -> MockResponse + Send + Sync + 'static,
+    head: impl Fn(&str, &str) -> MockResponse + Send + Sync + 'static,
 ) -> MockS3Server {
     checksum_diff_server_with(1, head, |_| None)
 }
@@ -6033,9 +6033,10 @@ fn checksum_diff_server(
 /// `checksum_diff_server` over `keys` changed pairs (`k00000`, ...), with
 /// `list` answering a ListObjectsV2 request first when it returns a response
 /// (e.g. the one-key listing that checks a refused HeadObject).
+/// `head` answers a HeadObject given the side's bucket and the object key.
 fn checksum_diff_server_with(
     keys: usize,
-    head: impl Fn(&str, usize) -> MockResponse + Send + Sync + 'static,
+    head: impl Fn(&str, &str) -> MockResponse + Send + Sync + 'static,
     list: impl Fn(&RecordedRequest) -> Option<MockResponse> + Send + Sync + 'static,
 ) -> MockS3Server {
     let names: Vec<String> = if keys == 1 {
@@ -6043,16 +6044,15 @@ fn checksum_diff_server_with(
     } else {
         (0..keys).map(|i| format!("k{:05}", i)).collect()
     };
-    MockS3Server::start(move |request, sequence| {
-        let bucket = request
+    MockS3Server::start(move |request, _| {
+        let (bucket, key) = request
             .path
             .trim_start_matches('/')
-            .split('/')
-            .next()
-            .unwrap()
-            .to_string();
+            .split_once('/')
+            .map_or((request.path.trim_start_matches('/'), ""), |(b, k)| (b, k));
+        let bucket = bucket.to_string();
         if request.method == "HEAD" {
-            return head(&bucket, sequence);
+            return head(&bucket, key);
         }
         if let Some(response) = list(&request) {
             return response;
@@ -6352,4 +6352,283 @@ fn local_mock_versions_markers_alternating_within_a_key_fail_instead_of_looping(
     );
     // Three attempts (S3TL_MAX_ATTEMPTS), each a few pages before the cycle.
     assert!(server.requests().len() <= 12, "{}", server.requests().len());
+}
+
+// ── --compare checksum refusals, accounting (1.7.1) ─────────
+
+/// One-key listings that checked a refused HeadObject.
+fn refusal_checks(server: &MockS3Server) -> usize {
+    server
+        .requests()
+        .iter()
+        .filter(|r| r.method == "GET" && query(r, "max-keys") == Some("1"))
+        .count()
+}
+
+#[test]
+fn local_mock_checksum_compare_fails_when_no_object_can_be_read() {
+    // Credentials that list the bucket but read no object (no s3:GetObject):
+    // every HEAD a bare 403, the one-key listing fine. A refusal of the
+    // bucket, not of a few objects: exit 3 (1.7.0 exited 0 with every pair
+    // unverified).
+    let server = checksum_diff_server_with(
+        40,
+        |_, _| MockResponse::error(403, "AccessDenied", "denied"),
+        |_| None,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = failed_result(code, &stdout, &stderr, 3, "auth.access_denied");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("allowed for none"), "{}", message);
+    assert!(message.contains("s3:GetObject"), "{}", message);
+}
+
+#[test]
+fn local_mock_checksum_compare_keeps_going_past_objects_refused_on_their_own() {
+    // Half the left side's objects refuse HeadObject (an ACL, a policy on
+    // their keys), the rest answer: reads are granted, the refusals are per
+    // object. The run succeeds; those pairs stay unverified and are counted.
+    let server = checksum_diff_server_with(
+        40,
+        |bucket, key| {
+            let even = key
+                .trim_start_matches('k')
+                .parse::<u32>()
+                .is_ok_and(|n| n % 2 == 0);
+            if bucket == "left" && even {
+                MockResponse::error(403, "AccessDenied", "denied")
+            } else {
+                head_with_crc32()
+            }
+        },
+        |_| None,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["unverified"], 20, "{}", result);
+    assert_eq!(result["diff"]["verified_equal"], 20);
+    assert!(
+        result["warnings"]
+            .to_string()
+            .contains("HeadObject was refused for 20 object(s)"),
+        "{}",
+        result["warnings"]
+    );
+}
+
+#[test]
+fn local_mock_checksum_refusal_check_that_says_nothing_fails_instead_of_clearing() {
+    // A bare 400 on HeadObject, and the one-key listing that checks it keeps
+    // being throttled: nothing says the credentials still work. It is
+    // retried like a HEAD and fails the run as throttling (1.7.0 cleared the
+    // refusal on the first throttled check, kept that 2 s, and exited 0).
+    let server = checksum_diff_server_with(
+        1,
+        |_, _| MockResponse::error(400, "ExpiredToken", "expired"),
+        |request| {
+            (query(request, "max-keys") == Some("1"))
+                .then(|| MockResponse::error(503, "SlowDown", "slow down"))
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    failed_result(code, &stdout, &stderr, 4, "net.throttled");
+    // S3TL_MAX_ATTEMPTS checks, not one; the first side to give up fails
+    // the run.
+    assert!(refusal_checks(&server) >= 3, "{}", refusal_checks(&server));
+}
+
+#[test]
+fn local_mock_checksum_refusal_checks_in_flight_are_shared() {
+    // Twenty left objects refused at once (fewer than a side needs to be
+    // taken for unreadable): one check answers them all, instead of a
+    // listing per refusal (1.7.0 sent one for each HEAD that met no answer
+    // yet).
+    let server = checksum_diff_server_with(
+        20,
+        |bucket, _| {
+            if bucket == "left" {
+                MockResponse::error(403, "AccessDenied", "denied")
+            } else {
+                head_with_crc32()
+            }
+        },
+        |_| None,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["unverified"], 20, "{}", result);
+    assert_eq!(refusal_checks(&server), 1);
+}
+
+#[test]
+fn local_mock_checksum_heads_are_counted_apart_from_listing_requests() {
+    // stats.requests counts listing requests (1.7.0 added every HeadObject
+    // to it); HEADs and refusal checks are stats.head_requests.
+    let server = checksum_diff_server_with(40, |_, _| head_with_crc32(), |_| None);
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    let stats = &result["stats"];
+    assert_eq!(stats["head_requests"], 80, "{}", stats);
+    let listing = server
+        .requests()
+        .iter()
+        .filter(|r| r.method == "GET")
+        .count() as u64;
+    assert_eq!(
+        stats["requests"].as_u64().unwrap() + stats["probes"].as_u64().unwrap(),
+        listing,
+        "{}",
+        stats
+    );
+}
+
+#[test]
+fn local_mock_a_hedged_page_counts_and_traces_the_request_it_did_not_use() {
+    // The page after `k-01199` is throttled 300 ms in the first time, after
+    // its hedge went out; the hedge answers 600 ms later. The page uses the
+    // hedge, and the throttle is still a request the endpoint refused:
+    // counted in stats.throttled and traced (1.7.0 dropped both).
+    let keys: Vec<String> = (0..2000).map(|i| format!("k-{:05}", i)).collect();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let (keys, asked) = (keys.clone(), Arc::clone(&asked));
+        MockS3Server::start(move |request, _| {
+            if query(&request, "continuation-token") == Some("k-01199") {
+                if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                    thread::sleep(Duration::from_millis(300));
+                    return MockResponse::error(503, "SlowDown", "slow down");
+                }
+                thread::sleep(Duration::from_millis(600));
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+            MockResponse::ok_xml(emulated_list(&keys, &request.query))
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    let args = cli(
+        &server,
+        "list",
+        // One chain (a delimiter listing is never split) whose keys hold no
+        // `/`: every page follows the token chain.
+        &[
+            "s3://mock-bucket",
+            "--delimiter",
+            "/",
+            "--max-keys",
+            "50",
+            "--trace",
+            trace.to_str().unwrap(),
+            "-o",
+            "-",
+        ],
+    );
+    let (code, stdout, stderr) =
+        run_cli_with_env(&args, dir.path(), &[("S3TL_TIMEOUT_SECS", "30")]);
+    assert_eq!(code, 0, "{}", stderr);
+    assert_eq!(ndjson_keys(&stdout).len(), 2000);
+    let result = stderr_result(&stderr);
+    // The first hedge is slow too: a second may go out before the throttle.
+    assert!(
+        result["stats"]["hedged"].as_u64().unwrap() >= 1,
+        "{}",
+        result["stats"]
+    );
+    assert_eq!(result["stats"]["throttled"], 1, "{}", result["stats"]);
+    let refused: Vec<Value> = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["http_status"] == 503)
+        .collect();
+    assert_eq!(refused.len(), 1, "{:?}", refused);
+    assert_eq!(refused[0]["hedged"], true);
+    assert_eq!(refused[0]["s3_error_code"], "SlowDown");
+}
+
+#[test]
+fn local_mock_probes_read_a_bare_429_as_throttling() {
+    // The root discovery probe is refused with a bare 429 the first time (a
+    // gateway's rate limit: no S3 code). Like a page, the probe is
+    // throttled: retried, counted, traced with its status (1.7.0 read it as
+    // an answer, widened the window, and traced status 0).
+    let refused = Arc::new(AtomicBool::new(false));
+    let server = {
+        let refused = Arc::clone(&refused);
+        MockS3Server::start(move |request, _| {
+            if is_delimiter_probe(&request) && !refused.swap(true, Ordering::SeqCst) {
+                return MockResponse {
+                    status: 429,
+                    reason: "Too Many Requests",
+                    body: String::new(),
+                    drop_connection: false,
+                    headers: Vec::new(),
+                };
+            }
+            // The listing answers late, so discovery runs (it does not
+            // wait, and a one-page listing could end the run first).
+            if !is_delimiter_probe(&request) {
+                thread::sleep(Duration::from_millis(400));
+            }
+            MockResponse::ok_xml(list_bucket_xml("", 1000, &["a/1", "b/1"], &[], false, None))
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.jsonl");
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket", "--trace", trace.to_str().unwrap()],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["stats"]["throttled"], 1, "{}", result["stats"]);
+    let probes: Vec<Value> = std::fs::read_to_string(&trace)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["operation"] == "Probe")
+        .collect();
+    assert!(
+        probes.iter().any(|e| e["http_status"] == 429),
+        "{:?}",
+        probes
+    );
+    let root_probes = server
+        .requests()
+        .iter()
+        .filter(|r| is_delimiter_probe(r))
+        .count();
+    assert!(root_probes >= 2, "the throttled probe was retried");
+}
+
+#[test]
+fn local_mock_checksum_refusal_check_retries_a_dropped_connection() {
+    // The one-key listing that checks a refused HeadObject loses its
+    // connection the first time: a transport failure, retried, after which
+    // the credentials are seen to list and the refusal stays per object
+    // (classified as an unknown error, it failed the diff at once).
+    let dropped = Arc::new(AtomicBool::new(false));
+    let server = {
+        let dropped = Arc::clone(&dropped);
+        checksum_diff_server_with(
+            1,
+            |_, _| MockResponse::error(403, "AccessDenied", "denied"),
+            move |request| {
+                (query(request, "max-keys") == Some("1") && !dropped.swap(true, Ordering::SeqCst))
+                    .then(MockResponse::drop_connection)
+            },
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["unverified"], 1, "{}", result);
+    assert!(refusal_checks(&server) >= 2, "{}", refusal_checks(&server));
 }

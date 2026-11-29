@@ -161,7 +161,10 @@ typical latencies (at least a second), and a probe that failed or gave up is
 a missing answer, not a failed round, so one slow request does not hold
 discovery back. Runtime splitting waits for startup discovery at most two
 seconds. Runtime probes stay within about one per eight listed pages (plus
-two per slot). A throttled probe is retried once after 100 ms.
+two per slot). A throttled probe — HTTP 429 or 503, or a throttle code, the
+rule listing pages follow (`error::is_throttle_response`) — is retried once
+after 100 ms, shrinks the window, and counts in `stats.throttled`; its trace
+event carries the response's HTTP status.
 A failed probe only means "no cut there": it can cost
 parallelism, never correctness. Probes appear in `--trace` as `Probe`
 events, and the result counts them (`stats.probes`).
@@ -192,7 +195,11 @@ later is followed by another, at most two per request. Limits:
   at once) is hedged as soon as they are.
 
 The result counts them (`stats.hedged`); a hedged page's trace event has
-`"hedged": true`.
+`"hedged": true`. An answer a page did not use (its first request throttled
+while the hedge succeeded) is still a request the endpoint answered: it is
+counted (`stats.throttled`, the error counts) and traced like any other.
+When every request fails, the most decisive error is the page's — a setup
+error (credentials, permission, region) over a transient one.
 
 ## Requests and retries
 
@@ -258,14 +265,22 @@ retry or `--resume` restarts at the next whole key.
 
 `diff --compare checksum` sends one HeadObject per side only for same-size
 pairs whose ETags differ, as the merge reaches them. Each takes a slot of its
-side's request window, like a listing page: `-c` bounds them, a throttled
-HEAD (a bare 503: a HEAD response has no body) shrinks the window and is
-retried like a page, and without `-c` they get the window's raised cap. A
-HEAD refused with a bare 400 or 403 is checked with one `max-keys=1` listing
-of the side (its answer stands two seconds): if the credentials can no
-longer list (expired, revoked), the run fails with that listing's error;
-otherwise the object alone is refused and its pair stays unverified, counted
-in a warning.
+side's request window: `-c` bounds them, a throttled HEAD (a bare 503: a
+HEAD response has no body) shrinks the window and is retried like a page,
+and without `-c` they get the window's raised cap. They are not pages: a
+HEAD's latency (a bodiless answer) sets no page timeout, hedge delay or
+automatic cap, and HEADs count in `stats.head_requests`, not in
+`stats.requests` or the hedge budget. A HEAD refused with a bare 400 or 403
+is checked with one `max-keys=1` listing of the side — one at a time: the
+refusals that meet a check in flight wait for its answer. If the credentials
+can no longer list (expired, revoked), the run fails with that listing's
+error; a check that stays throttled or failing is retried like a HEAD and
+then fails the run; only a definite answer stands, for two seconds. A side
+whose HEADs were refused for 32 objects and allowed for none cannot read
+objects at all (no `s3:GetObject`): the run fails with
+`auth.access_denied`. Otherwise the object alone is refused (an ACL, a
+policy on its key, SSE-C) and its pair stays unverified, counted in a
+warning.
 
 The binary uses mimalloc as its allocator: a listing allocates per key and
 per request, and on the local mock it cut client CPU per page by 20–28%

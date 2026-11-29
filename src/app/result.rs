@@ -252,6 +252,9 @@ pub struct Stats {
     /// Requests sent again because the first was slow (hedged listing pages,
     /// counted in `requests`, and probes, counted in `probes`). Added in 1.7.
     pub hedged: u64,
+    /// `diff --compare checksum`: HeadObject requests, and the one-key
+    /// listings that check a refused one (not in `requests`). Added in 1.7.1.
+    pub head_requests: u64,
     /// Segments listed: startup partitions and runtime split children.
     pub segments: usize,
     /// Request slots in use on average over the run (time-weighted; a

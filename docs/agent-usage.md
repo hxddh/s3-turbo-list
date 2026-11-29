@@ -97,12 +97,13 @@ Every key below is always present; `null` means "does not apply".
 | `folders` | folder rows of a `--delimiter` listing |
 | `bytes` | total object size (a diff: of the differing keys) |
 | `elapsed_secs` | wall time |
-| `throttled` | requests the endpoint rejected for rate (`SlowDown`, 429, …) |
+| `throttled` | requests the endpoint rejected for rate: HTTP 429 or 503, or a throttle code (`SlowDown`, `Throttling`, `RequestLimitExceeded`, …) — listing pages, probes (since 1.7.1) and HeadObject alike, a hedged request's included |
 | `timeouts` | requests that timed out and were retried |
 | `top_prefixes` | the 10 directories (key prefix up to the last `/`) with the most objects: `[{prefix, objects, bytes}]` |
-| `requests` | listing requests sent (pages, retries included) |
+| `requests` | listing requests sent (pages, retries and hedges included; not HeadObject, since 1.7.1) |
 | `probes` | partitioning probes sent (startup discovery and runtime splits) |
 | `hedged` | requests sent again because the first was slow (pages, counted in `requests`, and probes, counted in `probes`; since 1.7) |
+| `head_requests` | `diff --compare checksum`: HeadObject requests, and the one-key listings that check a refused one (since 1.7.1; 1.7.0 counted them in `requests`) |
 | `segments` | segments listed (startup partitions and split children) |
 | `avg_concurrency` | request slots in use on average over the run (a listing page or a `--compare checksum` HeadObject takes a slot, a probe a third; a diff adds its sides') |
 | `peak_concurrency` | most request slots in use at once (at most `-c`; a diff adds its two sides' peaks) |
@@ -111,10 +112,15 @@ Every key below is always present; `null` means "does not apply".
 unverified}` — key counts. `verified_equal` (included in `equal`) and
 `unverified` (included in `changed`) are the same-size pairs with different
 ETags that `--compare checksum` proved equal or could not settle; both are 0
-in the other modes. With `--compare checksum`, a HeadObject refused for an
-object whose bucket the credentials can still list leaves that pair
-unverified and adds a `warnings` entry with the count; credentials that can
-no longer list fail the run with their error code (e.g. `auth.expired_token`).
+in the other modes. With `--compare checksum`, a refused HeadObject (a bare
+400/403) is checked with one `max-keys=1` listing of the side, shared by
+refusals that meet it in flight: credentials that can no longer list fail
+the run with that listing's error code (e.g. `auth.expired_token`); a check
+that stays throttled or failing fails it as `net.*`; a side whose HeadObject
+was refused for 32 objects and allowed for none fails it with
+`auth.access_denied` (no `s3:GetObject`). Otherwise the object alone is
+refused: its pair stays unverified, and a `warnings` entry counts such
+objects.
 
 `resume`: `{resumed, checkpoint, remaining_ranges}` — `resumed` is true when
 this run continued a checkpoint; `checkpoint` is the path of the checkpoint
