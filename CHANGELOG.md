@@ -5,7 +5,7 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.7.0] - Unreleased
+## [1.7.0] - 2026-11-29
 
 ### Performance
 - **Slow requests are hedged.** A listing page or partitioning probe still
@@ -15,10 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are hedged (the delay rises when every page slows), nothing while the
   endpoint pushes back, only into a free window slot, and within 4 + 5% of
   the side's requests. A few pages an endpoint serves seconds late no longer
-  set the length of the run: HEDGE_NUMBERS
+  set the length of the run. Local mock, 1% of requests 6 s late: 1M keys
+  7.88 s → 1.43 s, 1M in 20 directories 8.32 s → 1.40 s, a diff of 1M
+  8.05 s → 2.02 s; 0.1% late over 5M keys 9.29 s → 3.80 s. Other scenarios
+  unchanged within noise; hedges outside slow tails are 0-1.4% of requests,
+  and none while an endpoint throttles.
 - `diff --compare checksum`: HeadObject takes a slot of its side's request
   window instead of a fixed 32 a side, so it runs at the window's
-  concurrency (raised by latency without `-c`). CHECKSUM_NUMBERS
+  concurrency (raised by latency without `-c`). 20,000 changed pairs:
+  13.9 s → 5.5 s at 20 ms, 64.6 s → 6.5 s at 100 ms.
 
 ### Fixed
 - `diff --compare checksum` ignored `-c` (32 HeadObject requests a side
@@ -36,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `stats.hedged`, and `"hedged": true` on the trace event of a hedged page.
+
+Tried and dropped: skipping refinement probes while an endpoint throttles
+halved a rate-limited tree's requests but not its time (too few segments
+without them). Details in
+`docs/validation-results/hedged-requests-and-checksum-window-20261129.md`.
 
 ## [1.6.1] - 2026-11-28
 
