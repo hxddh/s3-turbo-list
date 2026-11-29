@@ -76,6 +76,9 @@ fn install_interrupt_handler(g_state: &core::GlobalState) -> Result<Arc<AtomicBo
 struct Listing {
     source_region: String,
     target_region: Option<String>,
+    /// `--compare checksum`: objects whose HeadObject was refused while the
+    /// credentials could still list (their pairs stay unverified).
+    refused_heads: Option<Arc<std::sync::atomic::AtomicUsize>>,
     resume_slot: Option<ResumeSlot>,
     /// The S3 prefix of `-o s3://` (its uploads await commit or abort).
     s3_output: Option<Arc<S3Output>>,
@@ -307,9 +310,10 @@ async fn run_listing(
     );
 
     let mut set = tokio::task::JoinSet::new();
+    let mut refused_heads = None;
     let resume_slot = match (&job.target, &target_region) {
         (Some(target), Some(t_region)) => {
-            spawn_diff(&mut set, &contexts, &source_region, target, t_region).await;
+            refused_heads = spawn_diff(&mut set, &contexts, &source_region, target, t_region).await;
             None
         }
         _ => Some(spawn_list(&mut set, &contexts, &source_region).await),
@@ -320,6 +324,7 @@ async fn run_listing(
     Ok(Listing {
         source_region,
         target_region,
+        refused_heads,
         resume_slot,
         s3_output,
         rt: tokio::runtime::Handle::current(),
@@ -483,7 +488,7 @@ async fn spawn_diff(
     source_region: &str,
     target: &SideSpec,
     target_region: &str,
-) {
+) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
     let job = contexts.job;
     // Each side lists from its first key at once, as one segment; its
     // startup discovery runs alongside and splits that segment when it
@@ -588,19 +593,22 @@ async fn spawn_diff(
     let sink = contexts.sink.clone();
     let output = contexts.cfg.output.clone();
     let verifier = (job.compare == core::CompareMode::Checksum).then(|| {
-        let side = |spec: &SideSpec, region: &str| s3tl::checksum::Side {
-            client: core::build_s3_client(
-                contexts.sdk,
-                Some(region),
-                spec.endpoint.as_deref(),
-                spec.path_style,
-            ),
-            bucket: spec.url.bucket.clone(),
-            prefix: spec.url.prefix.clone(),
+        let side = |spec: &SideSpec, region: &str, window: &Arc<s3tl::window::Window>| {
+            s3tl::checksum::Side {
+                client: core::build_s3_client(
+                    contexts.sdk,
+                    Some(region),
+                    spec.endpoint.as_deref(),
+                    spec.path_style,
+                ),
+                bucket: spec.url.bucket.clone(),
+                prefix: spec.url.prefix.clone(),
+                window: Arc::clone(window),
+            }
         };
         s3tl::checksum::verifier(
-            side(&job.source, source_region),
-            side(target, target_region),
+            side(&job.source, source_region, &left_window),
+            side(target, target_region, &right_window),
             s3tl::checksum::Retry {
                 max_attempts: contexts.cfg.s3.max_attempts,
                 initial_backoff_secs: contexts.cfg.s3.initial_backoff_secs,
@@ -609,6 +617,7 @@ async fn spawn_diff(
             contexts.g_state.clone(),
         )
     });
+    let (verifier, refused) = verifier.unzip();
     let options = data_map::DiffOptions {
         compare: job.compare,
         verifier,
@@ -617,6 +626,7 @@ async fn spawn_diff(
         data_map::data_map_task_diff_streaming(g_state, sides, Some(heads), sink, output, options)
             .await
     });
+    refused
 }
 
 /// Wait for every task. A panicking task is a fatal error (reported as an
@@ -898,6 +908,18 @@ fn finish(
         peak_concurrency: window.peak_concurrency,
     });
     result.diff = data.diff.clone();
+    let refused = listing
+        .refused_heads
+        .as_ref()
+        .map_or(0, |n| n.load(Ordering::Relaxed));
+    if refused > 0 {
+        result.warnings.push(format!(
+            "--compare checksum: HeadObject was refused for {} object(s) whose bucket the \
+             credentials can list (an object ACL, a policy on its prefix, SSE-C); \
+             their pairs are counted in diff.unverified",
+            refused
+        ));
+    }
     if job.mode == RunMode::List && job.output.dir().is_some() {
         let resumed = job.resume_from.is_some();
         result.resume = Some(match &checkpoint_left {

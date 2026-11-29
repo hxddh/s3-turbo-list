@@ -386,6 +386,8 @@ async fn probe_split_candidate(
     // are all of them — no flat-cut probes needed.
     let mut complete = dirs.len() <= SPLIT_PROBE_MAX_RUNGS;
     let mut known: Vec<String> = Vec::new();
+    // Listing rows per key seen on the rung pages (1 but under `--versions`).
+    let mut rows_per_key: f64 = 1.0;
     // The deepest rung's page, when it is a full page of keys inside the
     // range with more to follow: a sample of the flat run the range lists.
     let mut leaf: Option<FlatRun> = None;
@@ -409,6 +411,10 @@ async fn probe_split_candidate(
         }
         let rows = rung_page.rows;
         let truncated = rung_page.truncated;
+        // Rows are keys, and a listing page counts versions under
+        // `--versions`: a page holds this many keys.
+        rows_per_key = rows_per_key.max(rung_page.rows_per_key);
+        let page_keys = |page: usize| keys_per_page(page, rows_per_key);
         let in_range = |k: &String| k.as_str() > cursor && end.is_none_or(|e| k.as_str() < e);
         // The deepest rung's page reaches past the segment's end: it holds
         // every key left in the range (no CommonPrefix of it is inside), so
@@ -419,7 +425,7 @@ async fn probe_split_candidate(
         if rung == 0
             && let (Some(rows), Some(e)) = (&rows, end)
             && rows.iter().any(|k| k.as_str() >= e)
-            && rows.iter().filter(|k| in_range(k)).count() <= page
+            && rows.iter().filter(|k| in_range(k)).count() <= page_keys(page)
         {
             return SplitProbe::NoBoundary;
         }
@@ -433,7 +439,8 @@ async fn probe_split_candidate(
                 prefix: dir.clone(),
                 first_key: rows[0].clone(),
                 last_key: rows[rows.len() - 1].clone(),
-                keys: rows.len(),
+                // In the listing's units (versions under `--versions`).
+                keys: (rows.len() as f64 * rows_per_key) as usize,
             });
         }
         if complete {
@@ -452,6 +459,7 @@ async fn probe_split_candidate(
         // a page. With fewer than two keys in hand, take the flat cut as
         // before rather than retire the segment on the rung pages' word.
         let page = ctx.max_keys.filter(|m| *m > 0).map_or(1000, |m| m as usize);
+        let page = keys_per_page(page, rows_per_key);
         if known.len() >= 2 && known.len() <= page {
             return SplitProbe::NoBoundary;
         }
@@ -468,6 +476,12 @@ async fn probe_split_candidate(
     probe_flat_cut(ctx, listing_prefix, cursor, end, flat_high, k).await
 }
 
+/// Keys a listing page of `page` rows holds, at `rows_per_key` rows a key
+/// (versions and delete markers under `--versions`; 1 otherwise).
+fn keys_per_page(page: usize, rows_per_key: f64) -> usize {
+    ((page as f64 / rows_per_key.max(1.0)) as usize).max(1)
+}
+
 /// One rung of a split probe: a delimiter page of `dir` after `cursor`.
 struct RungPage {
     prefixes: Vec<String>,
@@ -475,6 +489,9 @@ struct RungPage {
     /// SDK (they are not read then).
     rows: Option<Vec<String>>,
     truncated: Option<bool>,
+    /// Listing rows per key on the page: versions and delete markers per
+    /// key under `--versions` (a listing page counts those), else 1.
+    rows_per_key: f64,
 }
 
 async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungPage, String> {
@@ -497,6 +514,11 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
         .await?;
         return Ok(RungPage {
             prefixes: page.prefixes,
+            rows_per_key: if page.keys.is_empty() {
+                1.0
+            } else {
+                page.rows as f64 / page.keys.len() as f64
+            },
             rows: Some(page.keys),
             truncated: Some(page.truncated),
         });
@@ -533,6 +555,7 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
             .take()
             .map(|rows| rows.into_iter().map(|(key, _)| dec(key.as_str())).collect()),
         truncated: response.is_truncated(),
+        rows_per_key: 1.0,
     })
 }
 
@@ -1081,6 +1104,17 @@ mod tests {
         let original = SegmentControl::new(None);
         original.record_page("k");
         assert!(!original.is_split_candidate());
+    }
+
+    #[test]
+    fn test_versions_pages_are_sized_in_keys() {
+        // `--versions --max-keys 100` over keys of 10 versions each: a page
+        // holds 10 keys, so 90 keys left are 9 pages (worth cutting), not
+        // "one page".
+        assert_eq!(keys_per_page(100, 10.0), 10);
+        assert_eq!(keys_per_page(1000, 1.0), 1000);
+        assert_eq!(keys_per_page(5, 50.0), 1, "at least one key a page");
+        assert_eq!(keys_per_page(1000, 0.0), 1000, "no rows is no scaling");
     }
 
     #[test]

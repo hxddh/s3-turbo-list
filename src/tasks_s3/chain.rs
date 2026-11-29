@@ -742,6 +742,8 @@ async fn versions_list(
     let mut held: Vec<(ObjectKey, ObjectProps)> = Vec::new();
     let (mut page_count, mut row_count) = (0u32, 0usize);
     let segment_start = Instant::now();
+    // Version markers handed out for the key of `key_marker`.
+    let mut seen_versions: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         let mut request = ctx
             .s3_client
@@ -972,12 +974,27 @@ async fn versions_list(
         }
         let next_key = page.next_key_marker().map(decode).unwrap_or_default();
         let next_version = page.next_version_id_marker().map(str::to_string);
-        if let Err(reason) = markers_advance(
+        // Version ids have no order: within one key, a marker handed out
+        // twice is a cycle (two markers alternating would pass the
+        // pairwise check forever).
+        if next_key != key_marker {
+            seen_versions.clear();
+        }
+        let cycled = next_version
+            .as_ref()
+            .is_some_and(|v| !seen_versions.insert(v.clone()));
+        let advance = markers_advance(
             &key_marker,
             version_marker.as_deref(),
             &next_key,
             next_version.as_deref(),
-        ) {
+        )
+        .and(if cycled {
+            Err("handed out a version marker of this key again")
+        } else {
+            Ok(())
+        });
+        if let Err(reason) = advance {
             warn!(
                 "Segment {}: ListObjectVersions {}; resuming after '{}'",
                 segment_index, reason, next_start
