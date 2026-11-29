@@ -264,6 +264,37 @@ impl SideState {
                     g_state.mark_answered();
                     return Ok(());
                 }
+                // No answer from the endpoint (a reset connection, an SDK
+                // timeout): a transport failure, read as a HeadObject's is
+                // (`classify`) — retried, not an unknown error.
+                Ok(Err(err)) if !matches!(err, aws_sdk_s3::error::SdkError::ServiceError(_)) => {
+                    let (errno, cause) = match classify(&err) {
+                        HeadError::Setup(errno, message) => {
+                            permit.finish(Outcome::Answered(sent.elapsed()));
+                            return Err(Check::Setup(HeadFailure { errno, message }));
+                        }
+                        HeadError::Transient(errno, cause) => (errno, cause),
+                        _ => (crate::error::ERROR_S3_CLIENT_GENERIC, err.to_string()),
+                    };
+                    let timed_out = matches!(
+                        errno,
+                        crate::error::ERROR_S3_CLIENT_CONNECTION_TIMEOUT
+                            | crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT
+                    );
+                    if timed_out {
+                        permit.finish(Outcome::TimedOut);
+                        g_state.inc_s3_client_timeout();
+                    } else {
+                        permit.finish(Outcome::Answered(sent.elapsed()));
+                    }
+                    (
+                        errno,
+                        format!(
+                            "HTTP {} on HeadObject; the listing that checks it failed: {}",
+                            status, cause
+                        ),
+                    )
+                }
                 Ok(Err(err)) => {
                     let code = err.code().map(str::to_string);
                     let http = err.raw_response().map_or(0, |r| r.status().as_u16());

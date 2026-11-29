@@ -6607,3 +6607,28 @@ fn local_mock_probes_read_a_bare_429_as_throttling() {
         .count();
     assert!(root_probes >= 2, "the throttled probe was retried");
 }
+
+#[test]
+fn local_mock_checksum_refusal_check_retries_a_dropped_connection() {
+    // The one-key listing that checks a refused HeadObject loses its
+    // connection the first time: a transport failure, retried, after which
+    // the credentials are seen to list and the refusal stays per object
+    // (classified as an unknown error, it failed the diff at once).
+    let dropped = Arc::new(AtomicBool::new(false));
+    let server = {
+        let dropped = Arc::clone(&dropped);
+        checksum_diff_server_with(
+            1,
+            |_, _| MockResponse::error(403, "AccessDenied", "denied"),
+            move |request| {
+                (query(request, "max-keys") == Some("1") && !dropped.swap(true, Ordering::SeqCst))
+                    .then(MockResponse::drop_connection)
+            },
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (code, stdout, stderr) = run_cli(&checksum_diff_args(&server), dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["unverified"], 1, "{}", result);
+    assert!(refusal_checks(&server) >= 2, "{}", refusal_checks(&server));
+}
