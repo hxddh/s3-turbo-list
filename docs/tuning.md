@@ -159,7 +159,7 @@ hundreds of pages in flight right where the merge reads. Until 1.8 each
 segment buffered up to 8 pages and a side started segments within 128 of the
 merge, at most 64 listing at once: segments far ahead filled their buffers
 and held the reach while those the merge needed next waited, and a 5M-key
-diff at 200 ms ran at 18-64 requests in flight (35 s, now about 12 s). Before
+diff at 200 ms ran at 18-64 requests in flight (36 s, now about 14 s). Before
 1.6, segments with full buffers kept their slots and their unlisted ranges,
 and a large diff listed one page per round trip: 5M keys took 56 s at 30 ms.
 

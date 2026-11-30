@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   segments within 128 of the merge: segments far ahead filled their buffers
   and held that reach while the ones the merge needed next waited (a 5M-key
   diff at 200 ms buffered 2,400 pages a side with 18-64 requests in flight).
-  That diff now takes about 12 s instead of 35 s, with less memory; see
+  That diff now takes about 14 s instead of 36 s, with less memory; see
   `docs/validation-results/diff-page-budget-20261130.md`.
 - `-v` logs how long the merge waited for each side's listing.
 
