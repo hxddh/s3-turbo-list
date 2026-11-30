@@ -135,25 +135,33 @@ Segments beyond the window are cheap — they wait for a slot. The result
 reports `stats.avg_concurrency` and `stats.peak_concurrency` (a diff adds
 its sides').
 
-`diff` splits each side the same way, each side with its own window (and at
-most 64 segments listing at once). A side's segments are read by the merge
-in key order: a split child is linked right after its parent, and the merge
-moves past a segment only once it can no longer gain children (see
-`src/segment_order.rs`). The side keeps listing ahead of the merge:
+`diff` splits each side the same way, each side with its own window. A
+side's segments are read by the merge in key order: a split child is linked
+right after its parent, and the merge moves past a segment only once it can
+no longer gain children (see `src/segment_order.rs`). The side keeps listing
+ahead of the merge, within a page budget:
 
-- each segment buffers at most 8 pages; one whose buffer is full hands the
-  rest of its range to a child and ends there, so no segment waits for the
-  merge with part of its range unlisted;
-- a segment waiting for the merge sends no requests and does not count
-  against the side's concurrency;
-- a side starts segments only within 128 of where the merge reads, so it
-  buffers at most 1,024 pages whatever the bucket size;
+- a side may have at most 2,048 pages requested and not yet merged (about
+  2M keys), the segment the merge reads aside. A segment takes a page of the
+  budget before each request; the merge gives it back as it reads the rows;
+- pages go where the merge reads next: its own segment never waits, the 64
+  segments after it share the whole budget, and the rest share half of it,
+  lowest key first;
+- a segment waiting for a page, or for room in its buffer (64 pages), sends
+  no requests and does not count against the side's concurrency; one whose
+  buffer is full hands the rest of its range to a child;
+- a side starts segments only within 256 of where the merge reads;
 - runtime cuts go to the segments lowest in key order (the ones the merge
   reads next), checked every 50 ms.
 
-(Before 1.6, segments with full buffers kept their slots and their unlisted
-ranges, and a large diff listed one page per round trip: 5M keys took 56 s at
-30 ms.)
+The budget is what keeps a high-latency diff fed: at 200 ms a side needs
+hundreds of pages in flight right where the merge reads. Until 1.8 each
+segment buffered up to 8 pages and a side started segments within 128 of the
+merge, at most 64 listing at once: segments far ahead filled their buffers
+and held the reach while those the merge needed next waited, and a 5M-key
+diff at 200 ms ran at 18-64 requests in flight (35 s, now about 12 s). Before
+1.6, segments with full buffers kept their slots and their unlisted ranges,
+and a large diff listed one page per round trip: 5M keys took 56 s at 30 ms.
 
 Partitioning probes (discovery, bisection, split probes) take their slots
 from the same window. A probe is optional work: it gives up after four

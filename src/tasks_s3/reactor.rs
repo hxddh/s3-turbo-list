@@ -90,20 +90,22 @@ pub async fn flat_list_main_task(
 /// Longest runtime splitting waits for startup discovery's boundaries.
 const DISCOVERY_SPLIT_GATE: Duration = Duration::from_secs(2);
 
-/// Upper bound on concurrently listing segments per diff side.
-pub const DIFF_SIDE_MAX_CONCURRENCY: usize = 64;
+/// Segments startup discovery cuts a diff side into (at most; fewer with a
+/// lower `-c`). Runtime splits cut them further.
+pub const DIFF_STARTUP_SEGMENTS: usize = 64;
+/// Pages a diff side may have requested and not yet merged (its page
+/// budget, see `segment_order`), the segment the merge reads aside. At about
+/// 1,000 keys a page this bounds what a side buffers whatever the latency;
+/// it is also what lets it keep about 1,000 pages in flight at 200 ms. The
+/// 1.7 bound — 8 pages a segment, 128 segments ahead of the merge — counted
+/// only segments it started: 2,400 pages a side were buffered in a 5M-key
+/// diff at 200 ms, by segments far ahead, while 18 requests were in flight.
+pub const DIFF_SIDE_PAGE_BUDGET: usize = 2048;
 /// How far ahead of the merge, in segments of the side's key order, a diff
-/// side starts segments: with `DIFF_SEGMENT_CHANNEL_CAP` pages each, it
-/// buffers at most 128 x 8 = 1,024 pages (as 32 x 32 did). Segments near
-/// the merge are short (cut as it reaches them), so the reach is counted in
-/// many of them: 64 left cut ranges waiting while slots sat idle.
-const DIFF_SIDE_AHEAD_SEGMENTS: usize = 128;
-/// Static segments a diff side may start ahead of the one the merge is
-/// reading. With the channel capacity this bounds a side's buffered batches
-/// whatever the segment count (32 segments x 32 pages). It used to be half
-/// the side's concurrency, so a diff side ran at most 16 segments at once
-/// whatever `-c` allowed.
-const DIFF_SIDE_LOOKAHEAD_SEGMENTS: usize = DIFF_SIDE_MAX_CONCURRENCY;
+/// side starts segments. Started ones wait for pages of the budget lowest
+/// key first; this keeps the budget off segments the merge reaches last
+/// (with no reach, a 5M-key diff at 200 ms took 15-18 s instead of 12).
+const DIFF_SIDE_AHEAD_SEGMENTS: usize = 256;
 
 /// List one diff side: its static segments (`hints`), split at runtime like
 /// list mode, each segment writing to its channel in `order`. Any segment
@@ -120,7 +122,7 @@ pub async fn diff_side_task(
     flat_reactor_task(
         ctx,
         start_prefix,
-        concurrency.clamp(1, DIFF_SIDE_MAX_CONCURRENCY),
+        concurrency.max(1),
         hints,
         Some(order),
         merge_head,
@@ -214,9 +216,9 @@ async fn flat_reactor_task(
     // does not count, so the segments the merge waits on are started and
     // cut while those ahead wait. (Counted, they held every slot while the
     // merge's own segment listed one page per round trip: a 5M-key diff
-    // took 56 s at 30 ms.) A diff side starts only segments within
-    // `DIFF_SIDE_AHEAD_SEGMENTS` of where the merge reads, which bounds what
-    // it buffers.
+    // took 56 s at 30 ms.) A segment waiting for a page of its side's
+    // budget does not count either. A diff side starts only segments within
+    // `DIFF_SIDE_AHEAD_SEGMENTS` of where the merge reads.
     let in_key_order = order.is_some();
     let busy = |set_len: usize, controls: &HashMap<usize, Arc<SegmentControl>>| {
         if in_key_order {
@@ -246,9 +248,7 @@ async fn flat_reactor_task(
             {
                 (index, child.start, child.end, false)
             } else if let Some(pair) = held.take().or_else(|| hints.next()) {
-                if let Some(head) = &merge_head
-                    && pair.index >= *head.borrow() + DIFF_SIDE_LOOKAHEAD_SEGMENTS
-                {
+                if !admit(pair.index) {
                     held = Some(pair);
                     break;
                 }
@@ -260,7 +260,10 @@ async fn flat_reactor_task(
             let mut task_ctx = ctx.clone();
             if let Some(order) = &order {
                 match order.take_sender(index) {
-                    Some(sender) => task_ctx.data_map_channel = sender,
+                    Some(sender) => {
+                        task_ctx.data_map_channel = sender;
+                        task_ctx.diff_order = Some(Arc::clone(order));
+                    }
                     None => {
                         error!("diff segment {} has no channel", index);
                         ctx.g_state.inc_fatal_error();

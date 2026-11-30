@@ -18,7 +18,8 @@ mod split;
 pub(crate) use chain::{retry_backoff, throttle_backoff};
 pub use diff::DIFF_SEGMENT_CHANNEL_CAP;
 pub use reactor::{
-    DIFF_SIDE_MAX_CONCURRENCY, EarlyBoundaries, LateBoundaries, diff_side_task, flat_list_main_task,
+    DIFF_SIDE_PAGE_BUDGET, DIFF_STARTUP_SEGMENTS, EarlyBoundaries, LateBoundaries, diff_side_task,
+    flat_list_main_task,
 };
 
 /// What a segment task's `JoinError` means for the run.

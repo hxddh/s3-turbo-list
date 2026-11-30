@@ -1020,6 +1020,9 @@ pub struct S3TaskContext {
     pub resume_progress: Arc<Mutex<Option<crate::checkpoint::ResumeProgress>>>,
     /// This side's request window: every page and probe takes a slot.
     pub window: Arc<crate::window::Window>,
+    /// A diff segment's side order: each page request takes a page of the
+    /// side's budget from it (`SegmentOrder::acquire`). `None` when listing.
+    pub diff_order: Option<Arc<crate::segment_order::SegmentOrder>>,
 }
 
 /// What `S3TaskContext::new` builds a list side's context from.
@@ -1102,6 +1105,7 @@ impl S3TaskContext {
             operation_timeout_secs: p.s3_config.operation_timeout_secs.max(1),
             resume_progress: Arc::new(Mutex::new(None)),
             window: p.window,
+            diff_order: None,
         }
     }
 

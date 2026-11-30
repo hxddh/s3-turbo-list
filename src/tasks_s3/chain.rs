@@ -254,6 +254,17 @@ async fn flat_list(
 
     let window = &ctx.window;
     loop {
+        // A diff segment takes a page of its side's budget first (see
+        // `segment_order`), waiting meanwhile like a segment whose buffer
+        // is full.
+        let page = match &ctx.diff_order {
+            Some(order) => Some(
+                order
+                    .acquire(segment_index, &next_start, |w| control.set_waiting(w))
+                    .await,
+            ),
+            None => None,
+        };
         // One slot of the run's request window per request (see `window`);
         // a slow page is sent once more (`hedge`), with its own slot.
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
@@ -462,8 +473,12 @@ async fn flat_list(
                 }
                 drop(shaping);
 
-                // Send batch to data_map via bounded channel.
+                // Send batch to data_map via bounded channel. Its page of
+                // the budget goes with it (the merge gives it back).
                 if !batch.is_empty() {
+                    if let Some(page) = page {
+                        page.sent();
+                    }
                     if let Err(e) = send_batch(ctx, control, batch).await {
                         if !ctx.is_quit() {
                             error!("Failed to send data to data_map channel: {}", e);

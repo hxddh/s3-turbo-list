@@ -221,9 +221,8 @@ async fn test_merge_same_side_duplicate_keeps_latest() {
 
 /// Guards the parallel-diff completion contract: the merge consumes each
 /// side's per-segment receivers strictly in index order while producers fill
-/// them concurrently under bounded backpressure. With more segments than the
-/// production per-side concurrency cap (32), capacity-`DIFF_SEGMENT_CHANNEL_CAP`
-/// channels, and more batches per segment than that capacity, higher-index
+/// them concurrently under bounded backpressure. With many segments, small
+/// channels, and more batches per segment than their capacity, higher-index
 /// producers block on `send` while the merge is still draining lower-index
 /// segments. Because segments are emitted and consumed in the same index
 /// order, this never deadlocks — this test pins that invariant on a
@@ -231,9 +230,10 @@ async fn test_merge_same_side_duplicate_keeps_latest() {
 /// regression fails loudly instead of hanging.
 #[tokio::test]
 async fn test_merge_many_parallel_segments_does_not_deadlock() {
-    use s3tl::tasks_s3::DIFF_SEGMENT_CHANNEL_CAP;
-
-    const SEGMENTS: usize = 40; // exceeds the 32-way per-side concurrency cap
+    // Smaller than production's (`DIFF_SEGMENT_CHANNEL_CAP`) so that
+    // producers block.
+    const CHANNEL_CAP: usize = 2;
+    const SEGMENTS: usize = 40;
     const KEYS_PER_SEGMENT: usize = 12;
     const BATCH: usize = 2; // 6 batches/segment > channel cap, so senders block
 
@@ -243,7 +243,7 @@ async fn test_merge_many_parallel_segments_does_not_deadlock() {
     fn build_side(is_left: bool) -> Vec<tokio::sync::mpsc::Receiver<Batch>> {
         let mut receivers = Vec::with_capacity(SEGMENTS);
         for seg in 0..SEGMENTS {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(DIFF_SEGMENT_CHANNEL_CAP);
+            let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(CHANNEL_CAP);
             receivers.push(rx);
             tokio::spawn(async move {
                 let mut batch: Batch = Vec::new();
@@ -301,6 +301,67 @@ async fn test_merge_many_parallel_segments_does_not_deadlock() {
         0,
         "prefix stats cover differing keys"
     );
+}
+
+/// A side's page budget: every segment of both sides lists at once, far
+/// more of them than the budget has pages, and each takes a page before
+/// each batch as the listing does. The merge gives pages back as it reads
+/// and never waits on a segment that cannot get one (the one it reads always
+/// can), so the merge finishes, whatever order the producers run in.
+#[tokio::test]
+async fn test_merge_under_a_tight_page_budget_does_not_deadlock() {
+    use s3tl::segment_order::{NEAR_SEGMENTS, SegmentOrder};
+    use std::sync::Arc;
+
+    const SEGMENTS: usize = NEAR_SEGMENTS * 2 + 8;
+    const BATCHES: usize = 5;
+    const BUDGET: usize = 4;
+
+    fn build_side(is_left: bool) -> Arc<SegmentOrder> {
+        let order = Arc::new(SegmentOrder::new(SEGMENTS, 2).with_page_budget(BUDGET));
+        // Highest first, so the segments the merge reads last ask first.
+        for seg in (0..SEGMENTS).rev() {
+            let tx = order.take_sender(seg).unwrap();
+            let order = Arc::clone(&order);
+            tokio::spawn(async move {
+                for b in 0..BATCHES {
+                    let key = format!("seg-{:03}/key-{:03}", seg, b);
+                    order.acquire(seg, &key, |_| {}).await.sent();
+                    let obj = if is_left {
+                        left_obj(&key, 100, [7; 16])
+                    } else {
+                        right_obj(&key, 100, [7; 16])
+                    };
+                    if tx.send(vec![obj]).await.is_err() {
+                        return;
+                    }
+                }
+                order.seal(seg);
+            });
+        }
+        order
+    }
+
+    let sides = DiffStreamSides {
+        left: build_side(true),
+        right: build_side(false),
+        left_prefix: String::new(),
+        right_prefix: String::new(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = tokio::fs::File::create(dir.path().join("diff.parquet"))
+        .await
+        .unwrap();
+    let mut parquet = AsyncParquetOutput::new(tokio::io::BufWriter::new(file), Layout::Diff);
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run_diff_merge(sides, Some(&mut parquet), || false),
+    )
+    .await
+    .expect("a diff merge under a page budget must not hang")
+    .expect("diff merge should succeed");
+    parquet.close().await.unwrap();
+    assert_eq!(outcome.equal, SEGMENTS * BATCHES);
 }
 
 #[tokio::test]
