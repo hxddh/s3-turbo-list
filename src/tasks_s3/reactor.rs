@@ -464,12 +464,17 @@ async fn flat_reactor_task(
                 // and its children list that range in parallel.
                 // While startup discovery runs, its boundaries are the cuts
                 // to wait for: runtime probes would cut the same range blind.
+                // Children waiting to start take the idle slots first; those
+                // past a diff side's reach cannot, and do not hold splits
+                // back (they did, and the merge's own segment, never cut,
+                // listed a page per round trip: a 5M-key diff at 200 ms took
+                // 70 s).
                 let busy = busy(set.len(), &controls);
                 if allow_split
                     && !discovering
                     && within_budget
                     && busy < cap
-                    && pending_children.is_empty()
+                    && !children_to_start(&pending_children, admit)
                     && (held.is_some() || hints.is_empty())
                 {
                     let idle = cap - busy;
@@ -560,6 +565,13 @@ impl WakeOn {
             quit: running == 0,
         }
     }
+}
+
+/// Whether a split child waits that may start now: it takes the idle slots
+/// before any new split. A diff side's children past the merge's reach may
+/// not start yet, and do not count.
+fn children_to_start(pending: &[(usize, SplitRange)], admit: impl Fn(usize) -> bool) -> bool {
+    pending.iter().any(|(index, _)| admit(*index))
 }
 
 /// The waiting split child to start next. A diff merges each side in key
@@ -670,7 +682,30 @@ fn resume_progress(
 
 #[cfg(test)]
 mod tests {
-    use super::WakeOn;
+    use super::{SplitRange, WakeOn, children_to_start};
+
+    #[test]
+    fn children_past_the_merges_reach_do_not_hold_splits_back() {
+        let child = |index: usize| {
+            (
+                index,
+                SplitRange {
+                    parent: 0,
+                    start: format!("k{index}"),
+                    end: None,
+                },
+            )
+        };
+        let pending = vec![child(300), child(301)];
+        // Out of reach: runtime splits go on (the merge's own segment must
+        // still be cut).
+        assert!(!children_to_start(&pending, |i| i < 256));
+        // One may start: it takes the idle slots first.
+        assert!(children_to_start(&[child(5), child(300)], |i| i < 256));
+        assert!(!children_to_start(&[], |_| true));
+        // A listing admits every child.
+        assert!(children_to_start(&pending, |_| true));
+    }
 
     #[test]
     fn an_idle_reactor_waits_for_the_merge_instead_of_spinning() {

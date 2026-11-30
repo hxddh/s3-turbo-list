@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/validation-results/diff-page-budget-20261130.md`.
 - `-v` logs how long the merge waited for each side's listing.
 
+### Fixed
+- A diff side stopped splitting at runtime while any split child waited
+  beyond the merge's reach: the segment the merge read, never cut, then
+  listed one page per round trip. Only children that may start now hold
+  splits back.
+
 ## [1.7.1] - 2026-11-29
 
 ### Fixed
