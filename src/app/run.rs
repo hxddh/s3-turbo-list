@@ -529,8 +529,13 @@ async fn spawn_diff(
         };
     let left_discovery = side_discovery(&job.source, source_region, "left", &left_window);
     let right_discovery = side_discovery(target, target_region, "right", &right_window);
-    let left_order = Arc::new(SegmentOrder::new(1, tasks_s3::DIFF_SEGMENT_CHANNEL_CAP));
-    let right_order = Arc::new(SegmentOrder::new(1, tasks_s3::DIFF_SEGMENT_CHANNEL_CAP));
+    let side_order = || {
+        Arc::new(
+            SegmentOrder::new(1, tasks_s3::DIFF_SEGMENT_CHANNEL_CAP)
+                .with_page_budget(tasks_s3::DIFF_SIDE_PAGE_BUDGET),
+        )
+    };
+    let (left_order, right_order) = (side_order(), side_order());
     // Each segment task takes its own sender from the order.
     let (placeholder, _) = tokio::sync::mpsc::channel(1);
     let left_ctx = contexts.side(

@@ -5,6 +5,31 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-11-30
+
+### Changed
+- A diff side lists ahead of the merge within one page budget instead of
+  fixed buffers: at most 2,048 pages a side requested and not yet merged
+  (the segment the merge reads aside). A segment takes a page before each
+  request and the merge gives it back as it reads the rows. Pages go where
+  the merge reads next — its own segment never waits, the 64 segments after
+  it share the whole budget, the rest half of it, lowest key first — and a
+  side starts segments within 256 of the merge. The per-side cap of 64
+  segments listing at once is gone (the request window and `-c` bound the
+  requests). Before, each segment buffered up to 8 pages and a side started
+  segments within 128 of the merge: segments far ahead filled their buffers
+  and held that reach while the ones the merge needed next waited (a 5M-key
+  diff at 200 ms buffered 2,400 pages a side with 18-64 requests in flight).
+  That diff now takes about 14 s instead of 36 s, with less memory; see
+  `docs/validation-results/diff-page-budget-20261130.md`.
+- `-v` logs how long the merge waited for each side's listing.
+
+### Fixed
+- A diff side stopped splitting at runtime while any split child waited
+  beyond the merge's reach: the segment the merge read, never cut, then
+  listed one page per round trip. Only children that may start now hold
+  splits back.
+
 ## [1.7.1] - 2026-11-29
 
 ### Fixed

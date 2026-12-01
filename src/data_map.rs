@@ -1121,8 +1121,8 @@ impl DiffStreamSides {
 }
 
 /// Where the merge publishes the static segment it is reading on each side
-/// (for a split child, the static segment it descends from), so the listing
-/// can hold back segments too far ahead of it.
+/// (for a split child, the static segment it descends from): the listing
+/// starts the segments that came within its reach as it moves.
 pub struct DiffMergeHeads {
     pub left: tokio::sync::watch::Sender<usize>,
     pub right: tokio::sync::watch::Sender<usize>,
@@ -1140,6 +1140,21 @@ struct DiffSideStream {
     received_batches: usize,
     received_objects: usize,
     head: Option<tokio::sync::watch::Sender<usize>>,
+    /// Time the merge spent waiting for this side's listing.
+    waited: std::time::Duration,
+}
+
+impl Drop for DiffSideStream {
+    fn drop(&mut self) {
+        // Segments waiting for a page no longer wait for this merge.
+        self.order.close();
+        log::info!(
+            "Diff merge: waited {:.1}s for the {} listing ({} batches)",
+            self.waited.as_secs_f64(),
+            self.name,
+            self.received_batches
+        );
+    }
 }
 
 impl DiffSideStream {
@@ -1161,6 +1176,7 @@ impl DiffSideStream {
             received_batches: 0,
             received_objects: 0,
             head,
+            waited: std::time::Duration::ZERO,
         }
     }
 
@@ -1169,12 +1185,25 @@ impl DiffSideStream {
     async fn recv_next(&mut self) -> Option<Vec<(ObjectKey, ObjectProps)>> {
         loop {
             let id = self.current?;
-            if let Some(rx) = self.rx.as_mut()
-                && let Some(batch) = rx.recv().await
-            {
-                return Some(batch);
+            if let Some(rx) = self.rx.as_mut() {
+                let batch = match rx.try_recv() {
+                    Ok(batch) => Some(batch),
+                    Err(_) => {
+                        let started = std::time::Instant::now();
+                        let batch = rx.recv().await;
+                        self.waited += started.elapsed();
+                        batch
+                    }
+                };
+                if let Some(batch) = batch {
+                    // Its page leaves the side's budget.
+                    self.order.release();
+                    return Some(batch);
+                }
             }
+            let started = std::time::Instant::now();
             self.current = self.order.successor(id).await;
+            self.waited += started.elapsed();
             self.rx = self.current.and_then(|next| self.order.take_receiver(next));
             if let (Some(head), Some(next)) = (&self.head, self.current) {
                 head.send_replace(self.order.root(next));

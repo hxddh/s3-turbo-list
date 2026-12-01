@@ -223,7 +223,10 @@ come from, in order:
    is split while it runs — into as many pieces as there are idle workers —
    at prefix boundaries where the range has structure and spread over its
    remaining keys where it is flat. `diff` splits each side the same way
-   while reading both sides in key order.
+   while reading both sides in key order; each side lists ahead of the
+   merge within a fixed page budget (about 2M keys), spent first where the
+   merge reads next, so a high-latency diff stays fed and memory stays
+   bounded.
 
 One adaptive request window per side, capped at `-c`, paces every request:
 it backs off when the endpoint throttles or times out and grows back when it
