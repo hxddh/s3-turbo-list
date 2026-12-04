@@ -6,7 +6,9 @@ use super::split::{SegmentControl, SplitSender};
 use crate::core;
 use crate::core::{ObjectKey, ObjectProps, S3TaskContext};
 use crate::error::*;
-use crate::list_page::{FastContentsInterceptor, ParsedPageSlot, url_decode_key};
+use crate::list_page::{
+    FastContentsInterceptor, ParsedPageSlot, ParsedVersionsSlot, url_decode_key,
+};
 use crate::trace::S3CompatEvent;
 use log::{debug, error, info, warn};
 use std::time::Duration;
@@ -821,8 +823,15 @@ async fn versions_list(
             crate::window::Kind::List,
             timeout_dur,
             || {
-                let send = request.clone().send();
-                async move { (send.await, ()) }
+                // Each request parses its `<Version>` and `<DeleteMarker>`
+                // elements itself (`list_page`), as pages do `<Contents>`.
+                let slot = ParsedVersionsSlot::default();
+                let send = request
+                    .clone()
+                    .customize()
+                    .interceptor(FastContentsInterceptor::versions(slot.clone()))
+                    .send();
+                async move { (send.await, slot) }
             },
             page_outcome,
             Result::is_ok,
@@ -838,7 +847,11 @@ async fn versions_list(
             hedged: sent.hedged,
         };
         record_discarded(ctx, sent.discarded, &next_start, traced);
-        let page = match sent.answer.map(|(res, ())| res) {
+        let (page, parsed) = match sent.answer {
+            Some((res, slot)) => (Some(res), slot.take()),
+            None => (None, None),
+        };
+        let page = match page {
             None => {
                 ctx.g_state.inc_task_next_stream_timeout();
                 write_trace(
@@ -870,6 +883,14 @@ async fn versions_list(
         let truncated = page.is_truncated() == Some(true);
 
         let mut rows: Vec<(ObjectKey, ObjectProps, i64)> = Vec::new();
+        if let Some(parsed) = parsed {
+            // The same rows as below, read off the bytes: versions, then
+            // delete markers.
+            rows.reserve(parsed.versions.len() + parsed.markers.len());
+            for (key, props, ms) in parsed.versions.into_iter().chain(parsed.markers) {
+                rows.push((ObjectKey::from(decode(&key)), props, ms));
+            }
+        }
         for v in page.versions() {
             let Some(key) = v.key() else { continue };
             let mut props =

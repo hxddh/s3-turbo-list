@@ -48,42 +48,83 @@ const MAX_DEPTH: usize = 32;
 
 /// Where one request's interceptor leaves the rows it parsed.  Each request
 /// gets a fresh slot, so a page can never be attributed to another request.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ParsedPageSlot(Arc<Mutex<Option<PageObjects>>>);
+#[derive(Debug)]
+pub(crate) struct ParsedSlot<T>(Arc<Mutex<Option<T>>>);
 
-impl ParsedPageSlot {
+impl<T> Clone for ParsedSlot<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for ParsedSlot<T> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+}
+
+impl<T> ParsedSlot<T> {
     /// The rows parsed from the response, or `None` when the page must be read
     /// from the SDK output (fallback, non-200 response, or no response).
-    pub(crate) fn take(&self) -> Option<PageObjects> {
+    pub(crate) fn take(&self) -> Option<T> {
         self.lock().take()
     }
 
-    fn put(&self, objects: Option<PageObjects>) {
+    fn put(&self, objects: Option<T>) {
         *self.lock() = objects;
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PageObjects>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<T>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
+/// The slot of a ListObjectsV2 request.
+pub(crate) type ParsedPageSlot = ParsedSlot<PageObjects>;
+
+/// The slot of a ListObjectVersions request.
+pub(crate) type ParsedVersionsSlot = ParsedSlot<VersionRows>;
+
+/// How a page's bytes become rows plus the document left for the SDK.
+type PageParser<T> = fn(&[u8]) -> Option<(T, Vec<u8>)>;
+
 /// Operation-level interceptor that routes a ListObjectsV2 response body
 /// through [`parse_list_page`].  Attach it with
 /// `.customize().interceptor(FastContentsInterceptor::new(slot))`.
-#[derive(Debug)]
-pub(crate) struct FastContentsInterceptor {
-    slot: ParsedPageSlot,
+pub(crate) struct FastContentsInterceptor<T = PageObjects> {
+    slot: ParsedSlot<T>,
+    parse: PageParser<T>,
+}
+
+impl<T> std::fmt::Debug for FastContentsInterceptor<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FastContentsInterceptor")
+    }
 }
 
 impl FastContentsInterceptor {
     pub(crate) fn new(slot: ParsedPageSlot) -> Self {
-        Self { slot }
+        Self {
+            slot,
+            parse: parse_list_page,
+        }
     }
 }
 
-impl Intercept for FastContentsInterceptor {
+impl FastContentsInterceptor<VersionRows> {
+    /// The ListObjectVersions counterpart: `<Version>` and `<DeleteMarker>`
+    /// elements are parsed here (see [`parse_versions_page`]).
+    pub(crate) fn versions(slot: ParsedVersionsSlot) -> Self {
+        Self {
+            slot,
+            parse: parse_versions_page,
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> Intercept for FastContentsInterceptor<T> {
     fn name(&self) -> &'static str {
         "S3TurboListFastContents"
     }
@@ -108,6 +149,7 @@ impl Intercept for FastContentsInterceptor {
             first: None,
             rest: Vec::new(),
             slot: self.slot.clone(),
+            parse: self.parse,
             done: false,
         });
         Ok(())
@@ -117,13 +159,14 @@ impl Intercept for FastContentsInterceptor {
 /// Response body wrapper: collects the whole body, then yields either the
 /// document with its `<Contents>` elements removed (rows go to the slot) or
 /// the original bytes unchanged.
-struct StripContentsBody {
+struct StripContentsBody<T> {
     inner: SdkBody,
     /// First data chunk, kept as-is so a single-chunk body is never copied.
     first: Option<Bytes>,
     /// Concatenation of all chunks once a second one arrives.
     rest: Vec<u8>,
-    slot: ParsedPageSlot,
+    slot: ParsedSlot<T>,
+    parse: PageParser<T>,
     done: bool,
 }
 
@@ -131,7 +174,7 @@ struct StripContentsBody {
 /// ListObjectsV2 page of 1,000 long keys is a few hundred KiB).
 const MAX_RESERVE_HINT: usize = 16 * 1024 * 1024;
 
-impl StripContentsBody {
+impl<T> StripContentsBody<T> {
     fn push(&mut self, chunk: Bytes) {
         if chunk.is_empty() {
             return;
@@ -157,7 +200,7 @@ impl StripContentsBody {
             Some(first) => first,
             None => Bytes::from(std::mem::take(&mut self.rest)),
         };
-        match parse_list_page(&original) {
+        match (self.parse)(&original) {
             Some((objects, stripped)) => {
                 self.slot.put(Some(objects));
                 Bytes::from(stripped)
@@ -167,7 +210,7 @@ impl StripContentsBody {
     }
 }
 
-impl http_body::Body for StripContentsBody {
+impl<T> http_body::Body for StripContentsBody<T> {
     type Data = Bytes;
     type Error = BoxError;
 
@@ -508,6 +551,45 @@ fn leaf_text<'a>(text: &'a str, start: usize, name: &[u8]) -> Option<(&'a str, u
 /// `None` when the page is outside the fast subset (the caller then passes
 /// the body to the SDK unchanged).
 pub(crate) fn parse_list_page(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
+    let template = ObjectProps::from(&aws_sdk_s3::types::Object::builder().build());
+    let mut objects: PageObjects = Vec::with_capacity((body.len() / 256).min(1024));
+    let stripped = strip_page(
+        body,
+        b"ListBucketResult",
+        |text, name, after, top_level, self_closing, scratch| {
+            if name != b"Contents" {
+                return Some(None);
+            }
+            // The SDK treats the children of elements it does not know as
+            // siblings, so a nested `<Contents>` could still be read as an
+            // object.  Only top-level ones are cut out.
+            if !top_level || self_closing {
+                return None;
+            }
+            let (row, end) = parse_contents(text, after, &template, scratch)?;
+            objects.push(row);
+            Some(Some(end))
+        },
+    )?;
+    Some((objects, stripped))
+}
+
+/// What one element of a page is to [`strip_page`]'s caller: `None` gives up
+/// on the page, `Some(None)` leaves the element to the SDK, `Some(Some(end))`
+/// says the caller parsed it up to `end` and it is cut out.
+type ElementVerdict = Option<Option<usize>>;
+
+/// The one forward pass over a listing page shared by the fast paths: checks
+/// the page is in the fast subset, and cuts out the top-level elements
+/// `element` parses (given the text, the element's name, the index after its
+/// start tag, whether it is a child of the root, whether it is
+/// self-closing, and a scratch buffer). Returns the document left for the
+/// SDK.
+fn strip_page(
+    body: &[u8],
+    root: &[u8],
+    mut element: impl FnMut(&str, &[u8], usize, bool, bool, &mut String) -> ElementVerdict,
+) -> Option<Vec<u8>> {
     // One vectorized pass finds forbidden controls, whether any byte is
     // non-ASCII and whether any `]` occurs; the UTF-8 check, the U+FFFE/FFFF
     // scan and the `]]>` search then run only on pages that need them.
@@ -541,17 +623,14 @@ pub(crate) fn parse_list_page(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
 
     // Root start tag.  Its attributes (the S3 namespace) pass through to the
     // SDK untouched; only the end of the tag has to be found.
-    const ROOT: &[u8] = b"ListBucketResult";
-    if !b[pos..].starts_with(b"<") || name_end(b, pos + 1)? != pos + 1 + ROOT.len() {
+    if !b[pos..].starts_with(b"<") || name_end(b, pos + 1)? != pos + 1 + root.len() {
         return None;
     }
-    if &b[pos + 1..pos + 1 + ROOT.len()] != ROOT {
+    if &b[pos + 1..pos + 1 + root.len()] != root {
         return None;
     }
-    pos = root_tag_end(b, pos + 1 + ROOT.len())?;
+    pos = root_tag_end(b, pos + 1 + root.len())?;
 
-    let template = ObjectProps::from(&aws_sdk_s3::types::Object::builder().build());
-    let mut objects: PageObjects = Vec::with_capacity((b.len() / 256).min(1024));
     let mut stripped: Vec<u8> = Vec::with_capacity(1024);
     let mut copied = 0;
     let mut scratch = String::new();
@@ -572,41 +651,239 @@ pub(crate) fn parse_list_page(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
                     Some(open) if open == name => pos = after,
                     Some(_) => return None,
                     None => {
-                        if name != ROOT || !all_xml_space(&b[after..]) {
+                        if name != root || !all_xml_space(&b[after..]) {
                             return None;
                         }
                         stripped.extend_from_slice(&b[copied..]);
-                        return Some((objects, stripped));
+                        return Some(stripped);
                     }
                 }
             }
             b'!' | b'?' => return None,
             _ => {
                 let (name, after, self_closing) = open_tag(b, lt)?;
-                if name == b"Contents" {
-                    // The SDK treats the children of elements it does not
-                    // know as siblings, so a nested `<Contents>` could still
-                    // be read as an object.  Only top-level ones are cut out.
-                    if !stack.is_empty() || self_closing {
-                        return None;
+                match element(
+                    text,
+                    name,
+                    after,
+                    stack.is_empty(),
+                    self_closing,
+                    &mut scratch,
+                )? {
+                    Some(end) => {
+                        stripped.extend_from_slice(&b[copied..lt]);
+                        copied = end;
+                        pos = end;
                     }
-                    let (row, end) = parse_contents(text, after, &template, &mut scratch)?;
-                    objects.push(row);
-                    stripped.extend_from_slice(&b[copied..lt]);
-                    copied = end;
-                    pos = end;
-                } else {
-                    if !self_closing {
-                        if stack.len() >= MAX_DEPTH {
-                            return None;
+                    None => {
+                        if !self_closing {
+                            if stack.len() >= MAX_DEPTH {
+                                return None;
+                            }
+                            stack.push(name);
                         }
-                        stack.push(name);
+                        pos = after;
                     }
-                    pos = after;
                 }
             }
         }
     }
+}
+
+/// One row of a ListObjectVersions page: the key as the response has it
+/// (before URL decoding), the row, and its LastModified in ms (0 when absent),
+/// as `chain::versions_list` builds them from the SDK's output.
+pub(crate) type VersionRow = (String, ObjectProps, i64);
+
+/// A ListObjectVersions page's rows: its versions and its delete markers,
+/// each in document order (the two lists the SDK output has).
+#[derive(Debug, Default)]
+pub(crate) struct VersionRows {
+    pub(crate) versions: Vec<VersionRow>,
+    pub(crate) markers: Vec<VersionRow>,
+}
+
+/// Parse a ListObjectVersions response body: the rows of its top-level
+/// `<Version>` and `<DeleteMarker>` elements and the document without them,
+/// or `None` when the page is outside the fast subset (the SDK parses it).
+pub(crate) fn parse_versions_page(body: &[u8]) -> Option<(VersionRows, Vec<u8>)> {
+    let mut rows = VersionRows {
+        versions: Vec::with_capacity((body.len() / 320).min(1024)),
+        markers: Vec::new(),
+    };
+    let stripped = strip_page(
+        body,
+        b"ListVersionsResult",
+        |text, name, after, top_level, self_closing, scratch| {
+            let marker = match name {
+                b"Version" => false,
+                b"DeleteMarker" => true,
+                _ => return Some(None),
+            };
+            // Only top-level ones, as for `<Contents>`.
+            if !top_level || self_closing {
+                return None;
+            }
+            let (row, end) = parse_version(text, after, marker, scratch)?;
+            if marker {
+                rows.markers.push(row);
+            } else {
+                rows.versions.push(row);
+            }
+            Some(Some(end))
+        },
+    )?;
+    Some((rows, stripped))
+}
+
+/// One `<Version>` or `<DeleteMarker>` element, starting just after its
+/// start tag; the row as `chain::versions_list` builds it from the SDK's
+/// `ObjectVersion` / `DeleteMarkerEntry`. Returns the index after its end
+/// tag. A field the SDK would reject (a size or `IsLatest` it cannot read),
+/// a duplicate field or a missing key gives the page up.
+fn parse_version(
+    text: &str,
+    mut pos: usize,
+    marker: bool,
+    scratch: &mut String,
+) -> Option<(VersionRow, usize)> {
+    let b = text.as_bytes();
+    let close: &[u8] = if marker { b"DeleteMarker" } else { b"Version" };
+    let mut key: Option<String> = None;
+    let mut version_id: Option<String> = None;
+    let mut latest: Option<bool> = None;
+    let mut last_modified: Option<i64> = None;
+    let mut etag: Option<([u8; 16], u32, Option<String>)> = None;
+    let mut size: Option<i64> = None;
+    let mut storage_class: Option<u8> = None;
+
+    loop {
+        let lt = if b.get(pos) == Some(&b'<') {
+            pos
+        } else {
+            pos + memchr(b'<', &b[pos..])?
+        };
+        if lt > pos && memchr(b'&', &b[pos..lt]).is_some() {
+            return None;
+        }
+        match *b.get(lt + 1)? {
+            b'/' => {
+                let (name, after) = close_tag(b, lt)?;
+                if name != close {
+                    return None;
+                }
+                pos = after;
+                break;
+            }
+            b'!' | b'?' => return None,
+            _ => {}
+        }
+        let (name, after, self_closing) = open_tag(b, lt)?;
+        // Fields the SDK reads for this element; any other is text it skips.
+        let field = match (name, marker) {
+            (b"Key", _) => Some(Field::Key),
+            (b"LastModified", _) => Some(Field::LastModified),
+            (b"Owner", _) => Some(Field::Owner),
+            (b"VersionId" | b"IsLatest", _) => None,
+            (b"ETag", false) => Some(Field::ETag),
+            (b"Size", false) => Some(Field::Size),
+            (b"StorageClass", false) => Some(Field::StorageClass),
+            (b"RestoreStatus", false) => Some(Field::RestoreStatus),
+            _ => Some(Field::Other),
+        };
+        if let Some(field @ (Field::Owner | Field::RestoreStatus)) = field {
+            pos = if self_closing {
+                after
+            } else {
+                parse_struct(text, after, name, field, scratch)?
+            };
+            continue;
+        }
+        let (raw, end, has_ref) = if self_closing {
+            ("", after, false)
+        } else {
+            leaf_text(text, after, name)?
+        };
+        pos = end;
+        let owned = |raw: &str| {
+            if has_ref {
+                unescape_owned(raw)
+            } else {
+                Some(raw.to_owned())
+            }
+        };
+        macro_rules! value {
+            () => {
+                if has_ref {
+                    unescape_scratch(raw, scratch)?
+                } else {
+                    raw
+                }
+            };
+        }
+        match (name, field) {
+            (b"VersionId", _) => {
+                if version_id.is_some() {
+                    return None;
+                }
+                version_id = Some(owned(raw)?);
+            }
+            (b"IsLatest", _) => {
+                if latest.is_some() {
+                    return None;
+                }
+                latest = Some(match value!() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return None,
+                });
+            }
+            (_, Some(Field::Key)) => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(owned(raw)?);
+            }
+            (_, Some(Field::LastModified)) => {
+                if last_modified.is_some() {
+                    return None;
+                }
+                last_modified = Some(parse_timestamp_millis(value!())?);
+            }
+            (_, Some(Field::ETag)) => {
+                if etag.is_some() {
+                    return None;
+                }
+                etag = Some(parse_etag(value!()));
+            }
+            (_, Some(Field::Size)) => {
+                if size.is_some() {
+                    return None;
+                }
+                size = Some(value!().parse::<i64>().ok()?);
+            }
+            // A repeated StorageClass is legal for the SDK (the last wins).
+            (_, Some(Field::StorageClass)) => {
+                storage_class = Some(crate::core::storage_class_code(value!()));
+            }
+            _ if has_ref => validate_text(raw, scratch)?,
+            _ => {}
+        }
+    }
+
+    let ms = last_modified.unwrap_or(0);
+    let mut props = ObjectProps::new_open(0, size.map_or(0, |s| s.max(0) as u64), [0; 16]);
+    if let Some((md5, parts, other)) = etag {
+        props.etag_md5 = md5;
+        props.etag_parts = parts;
+        props.set_etag_other(other);
+    }
+    props.set_last_modified_millis(crate::core::epoch_millis_u64(ms));
+    if let Some(class) = storage_class {
+        props.storage_class = class;
+    }
+    props.set_version(version_id, latest == Some(true), marker);
+    Some(((key?, props, ms), pos))
 }
 
 /// Skip the root's attributes (`S Name S? = S? "value"`), returning the index

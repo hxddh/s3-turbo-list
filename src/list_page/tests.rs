@@ -431,7 +431,10 @@ impl HttpConnector for PageServer {
         let uri = request.uri().to_string();
         let index: usize = uri
             .split(['?', '&'])
-            .find_map(|part| part.strip_prefix("continuation-token="))
+            .find_map(|part| {
+                part.strip_prefix("continuation-token=")
+                    .or_else(|| part.strip_prefix("key-marker="))
+            })
             .and_then(|n| n.parse().ok())
             .expect("page index in continuation token");
         let (status, body) = &self.pages[index];
@@ -858,6 +861,307 @@ async fn differential_against_sdk_deserializer() {
     );
     assert!(
         fast_pages > 350,
+        "fast {fast_pages}, fallback {fallback_pages}"
+    );
+    assert!(fallback_pages > 10, "fallback {fallback_pages}");
+    assert!(error_pages > 5, "errors {error_pages}");
+    assert!(rows_compared > 5_000, "rows {rows_compared}");
+}
+
+// ── ListObjectVersions ────────────────────────────────────
+
+/// A version row as `chain::versions_list` builds it from the SDK output.
+fn sdk_version_rows(
+    output: &aws_sdk_s3::operation::list_object_versions::ListObjectVersionsOutput,
+) -> Vec<(String, PropsView, Option<String>, Option<String>, i64)> {
+    let mut rows = Vec::new();
+    for v in output.versions() {
+        let Some(key) = v.key() else { continue };
+        let mut props = ObjectProps::new_open(0, v.size().map_or(0, |s| s.max(0) as u64), [0; 16]);
+        if let Some(etag) = v.e_tag() {
+            props.set_etag(etag);
+        }
+        let ms = v
+            .last_modified()
+            .and_then(|t| t.to_millis().ok())
+            .unwrap_or(0);
+        props.set_last_modified_millis(crate::core::epoch_millis_u64(ms));
+        if let Some(class) = v.storage_class() {
+            props.set_storage_class(class.as_str());
+        }
+        props.set_version(
+            v.version_id().map(str::to_string),
+            v.is_latest() == Some(true),
+            false,
+        );
+        rows.push(version_view(key, &props, ms));
+    }
+    for m in output.delete_markers() {
+        let Some(key) = m.key() else { continue };
+        let mut props = ObjectProps::new_open(0, 0, [0; 16]);
+        let ms = m
+            .last_modified()
+            .and_then(|t| t.to_millis().ok())
+            .unwrap_or(0);
+        props.set_last_modified_millis(crate::core::epoch_millis_u64(ms));
+        props.set_version(
+            m.version_id().map(str::to_string),
+            m.is_latest() == Some(true),
+            true,
+        );
+        rows.push(version_view(key, &props, ms));
+    }
+    rows
+}
+
+fn version_view(
+    key: &str,
+    props: &ObjectProps,
+    ms: i64,
+) -> (String, PropsView, Option<String>, Option<String>, i64) {
+    (
+        key.to_string(),
+        view(props),
+        props.version_id().map(str::to_string),
+        props.etag_other().map(str::to_string),
+        ms,
+    )
+}
+
+/// A random `<Version>` or `<DeleteMarker>` and whether it stays in the
+/// fast subset.
+fn gen_version(rng: &mut Rng, marker: bool, pretty: bool) -> (String, bool) {
+    let mut fast = true;
+    let mut children: Vec<String> = Vec::new();
+    children.push(format!("<Key>{}</Key>", gen_key(rng)));
+    if rng.chance(95) {
+        children.push(if rng.chance(3) {
+            "<VersionId/>".into()
+        } else {
+            format!("<VersionId>{}</VersionId>", gen_key(rng))
+        });
+    }
+    if rng.chance(95) {
+        let latest = match rng.below(40) {
+            0 => {
+                fast = false;
+                "yes" // the SDK rejects it
+            }
+            n if n % 2 == 0 => "true",
+            _ => "false",
+        };
+        children.push(format!("<IsLatest>{latest}</IsLatest>"));
+    }
+    if let Some(ts) = gen_timestamp(rng) {
+        children.push(format!("<LastModified>{ts}</LastModified>"));
+    }
+    if rng.chance(20) {
+        children.push(format!(
+            "<Owner><ID>{}</ID><DisplayName>{}</DisplayName></Owner>",
+            gen_hex(rng, 16),
+            gen_key(rng)
+        ));
+    }
+    if !marker || rng.chance(10) {
+        // Fields a delete marker does not have are text the SDK skips there.
+        if let Some(etag) = gen_etag(rng) {
+            children.push(if etag.is_empty() && rng.chance(50) {
+                "<ETag/>".into()
+            } else {
+                format!("<ETag>{etag}</ETag>")
+            });
+        }
+        if let Some(size) = gen_size(rng) {
+            children.push(format!("<Size>{size}</Size>"));
+        }
+        if rng.chance(60) {
+            children.push(format!(
+                "<StorageClass>{}</StorageClass>",
+                rng.pick(&["STANDARD", "GLACIER", "DEEP_ARCHIVE", "X&amp;Y"])
+            ));
+        }
+    }
+    if !marker && rng.chance(10) {
+        children.push(format!(
+            "<RestoreStatus><IsRestoreInProgress>{}</IsRestoreInProgress></RestoreStatus>",
+            rng.pick(&["true", "false"])
+        ));
+    }
+    if rng.chance(20) {
+        children.push("<ChecksumAlgorithm>CRC32</ChecksumAlgorithm>".into());
+    }
+    if rng.chance(10) {
+        children.push(format!("<FutureField>{}</FutureField>", gen_key(rng)));
+    }
+    if rng.chance(1) {
+        fast = false;
+        children.push(
+            match rng.below(4) {
+                0 => "<!-- note -->",
+                1 => "<Key>duplicate</Key>",
+                2 => "<IsLatest>true</IsLatest>",
+                _ => "<Wrap><Key>nested</Key></Wrap>",
+            }
+            .to_string(),
+        );
+    }
+    for i in (1..children.len()).rev() {
+        let j = rng.below(i as u64 + 1) as usize;
+        children.swap(i, j);
+    }
+    let name = if marker { "DeleteMarker" } else { "Version" };
+    let sep = if pretty { "\n    " } else { "" };
+    let mut xml = format!("<{name}>");
+    for child in children {
+        xml.push_str(sep);
+        xml.push_str(&child);
+    }
+    xml.push_str(&format!("{}</{name}>", if pretty { "\n  " } else { "" }));
+    (xml, fast)
+}
+
+fn gen_versions_page(rng: &mut Rng) -> (u16, String, bool) {
+    if rng.chance(2) {
+        return (
+            503,
+            "<Error><Code>SlowDown</Code><Message>x</Message></Error>".into(),
+            false,
+        );
+    }
+    let pretty = rng.chance(30);
+    let nl = if pretty { "\n  " } else { "" };
+    let mut fast = true;
+    let mut body = String::new();
+    if rng.chance(80) {
+        body.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    }
+    body.push_str("<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
+    body.push_str(&format!(
+        "{nl}<Name>bucket</Name>{nl}<Prefix></Prefix>{nl}<KeyMarker></KeyMarker>{nl}<VersionIdMarker></VersionIdMarker>{nl}<MaxKeys>1000</MaxKeys>"
+    ));
+    match rng.below(3) {
+        0 => body.push_str(&format!("{nl}<IsTruncated>true</IsTruncated>")),
+        1 => body.push_str(&format!("{nl}<IsTruncated>false</IsTruncated>")),
+        _ => {}
+    }
+    for _ in 0..rng.below(30) {
+        let marker = rng.chance(25);
+        let (xml, ok) = gen_version(rng, marker, pretty);
+        fast &= ok;
+        body.push_str(nl);
+        body.push_str(&xml);
+    }
+    if rng.chance(20) {
+        body.push_str(&format!(
+            "{nl}<CommonPrefixes><Prefix>{}/</Prefix></CommonPrefixes>",
+            gen_key(rng)
+        ));
+    }
+    if rng.chance(50) {
+        body.push_str(&format!(
+            "{nl}<NextKeyMarker>{}</NextKeyMarker>{nl}<NextVersionIdMarker>{}</NextVersionIdMarker>",
+            gen_key(rng),
+            gen_key(rng)
+        ));
+    }
+    body.push_str(if pretty {
+        "\n</ListVersionsResult>\n"
+    } else {
+        "</ListVersionsResult>"
+    });
+    (200, body, fast)
+}
+
+#[tokio::test]
+async fn versions_differential_against_sdk_deserializer() {
+    let mut rng = Rng(0x0fed_cba9_8765_4321);
+    let generated: Vec<(u16, String, bool)> =
+        (0..800).map(|_| gen_versions_page(&mut rng)).collect();
+    let client = test_client(
+        generated
+            .iter()
+            .map(|(status, body, _)| (*status, body.clone()))
+            .collect(),
+    );
+    let (mut fast_pages, mut fallback_pages, mut error_pages, mut rows_compared) = (0, 0, 0, 0);
+    for (index, (_, body, expect_fast)) in generated.iter().enumerate() {
+        let marker = index.to_string();
+        let sdk = client
+            .list_object_versions()
+            .bucket("bucket")
+            .key_marker(&marker)
+            .send()
+            .await;
+        let slot = ParsedVersionsSlot::default();
+        let fast = client
+            .list_object_versions()
+            .bucket("bucket")
+            .key_marker(&marker)
+            .customize()
+            .interceptor(FastContentsInterceptor::versions(slot.clone()))
+            .send()
+            .await;
+        let parsed = slot.take();
+        let was_fast = parsed.is_some();
+        match (sdk, fast) {
+            (Ok(sdk), Ok(fast)) => {
+                let fast_rows = match parsed {
+                    Some(rows) => {
+                        assert!(
+                            fast.versions().is_empty() && fast.delete_markers().is_empty(),
+                            "page {index}: {body}"
+                        );
+                        fast_pages += 1;
+                        rows.versions
+                            .iter()
+                            .chain(&rows.markers)
+                            .map(|(k, p, ms)| version_view(k, p, *ms))
+                            .collect()
+                    }
+                    None => {
+                        fallback_pages += 1;
+                        sdk_version_rows(&fast)
+                    }
+                };
+                let expected = sdk_version_rows(&sdk);
+                rows_compared += expected.len();
+                assert_eq!(fast_rows, expected, "page {index}: {body}");
+                assert_eq!(
+                    (
+                        fast.is_truncated(),
+                        fast.next_key_marker(),
+                        fast.next_version_id_marker(),
+                        fast.common_prefixes().len()
+                    ),
+                    (
+                        sdk.is_truncated(),
+                        sdk.next_key_marker(),
+                        sdk.next_version_id_marker(),
+                        sdk.common_prefixes().len()
+                    ),
+                    "page {index}"
+                );
+                if *expect_fast {
+                    assert!(was_fast, "page {index} fell back: {body}");
+                }
+            }
+            (Err(_), Err(_)) => {
+                error_pages += 1;
+                assert!(!was_fast, "page {index}: {body}");
+            }
+            (sdk, fast) => panic!(
+                "page {index}: SDK ok={} but fast ok={}: {body}",
+                sdk.is_ok(),
+                fast.is_ok()
+            ),
+        }
+    }
+    eprintln!(
+        "versions differential: {fast_pages} fast, {fallback_pages} fallback, \
+         {error_pages} error pages, {rows_compared} rows compared"
+    );
+    assert!(
+        fast_pages > 300,
         "fast {fast_pages}, fallback {fallback_pages}"
     );
     assert!(fallback_pages > 10, "fallback {fallback_pages}");
