@@ -102,7 +102,7 @@ Every key below is always present; `null` means "does not apply".
 | `top_prefixes` | the 10 directories (key prefix up to the last `/`) with the most objects: `[{prefix, objects, bytes}]` |
 | `requests` | listing requests sent (pages, retries and hedges included; not HeadObject, since 1.7.1) |
 | `probes` | partitioning probes sent (startup discovery and runtime splits) |
-| `hedged` | requests sent again because the first was slow (pages, counted in `requests`, and probes, counted in `probes`; since 1.7) |
+| `hedged` | requests sent again because the first was slow (pages, counted in `requests`, and probes, counted in `probes`; since 1.7; HeadObject requests of `--compare checksum`, counted in `head_requests`, since 1.9) |
 | `head_requests` | `diff --compare checksum`: HeadObject requests, and the one-key listings that check a refused one (since 1.7.1; 1.7.0 counted them in `requests`) |
 | `segments` | segments listed (startup partitions and split children) |
 | `avg_concurrency` | request slots in use on average over the run (a listing page or a `--compare checksum` HeadObject takes a slot, a probe a third; a diff adds its sides') |

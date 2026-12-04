@@ -61,15 +61,32 @@ struct Inner {
 /// children listed a page at a time.
 pub const NEAR_SEGMENTS: usize = 64;
 
+/// How many segments, finished ones included, `Inner::within` walks for
+/// each place: bounds the walk (done under the lock, for every page) when
+/// finished segments pile up ahead of the merge.
+const WITHIN_STEPS: usize = 16;
+
 impl Inner {
-    /// Whether `id` is among the first `n` segments from where the merge
-    /// reads.
+    /// Whether `id` is among the first `n` segments still listing from
+    /// where the merge reads. A finished (sealed) segment only holds pages
+    /// for the merge: it takes no place, or short segments that finished
+    /// would keep the next ones from starting and from their pages. At most
+    /// `WITHIN_STEPS` times `n` segments are walked.
     fn within(&self, id: usize, n: usize) -> bool {
         let mut at = self.reached.or(self.first);
-        for _ in 0..n {
+        let mut listing = 0;
+        for _ in 0..n.saturating_mul(WITHIN_STEPS) {
             match at {
                 Some(seg) if seg == id => return true,
-                Some(seg) => at = self.next.get(&seg).copied(),
+                Some(seg) => {
+                    if !self.sealed.contains(&seg) {
+                        listing += 1;
+                        if listing >= n {
+                            return false;
+                        }
+                    }
+                    at = self.next.get(&seg).copied();
+                }
                 None => return false,
             }
         }
@@ -90,6 +107,40 @@ impl Inner {
 pub struct PagePermit<'a> {
     order: &'a SegmentOrder,
     counted: bool,
+}
+
+/// A segment's place among the waiters, left when `acquire` ends or is
+/// dropped while waiting (its task aborted): a waiter left behind would be
+/// the lowest for good, and pages would go to nobody.
+struct Waiting<'a> {
+    order: &'a SegmentOrder,
+    key: String,
+    id: usize,
+    notify: Arc<Notify>,
+    queued: bool,
+}
+
+impl Waiting<'_> {
+    fn leave(&mut self, inner: &mut Inner) {
+        if self.queued {
+            inner
+                .waiters
+                .remove(&(std::mem::take(&mut self.key), self.id));
+            inner.waiting_keys.remove(&self.id);
+            self.queued = false;
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.queued {
+            let mut inner = self.order.inner.lock().unwrap();
+            self.leave(&mut inner);
+            // It may have been woken for a page: pass it on.
+            inner.wake_lowest();
+        }
+    }
 }
 
 impl PagePermit<'_> {
@@ -189,7 +240,12 @@ impl SegmentOrder {
 
     /// No more children will be linked after `id`.
     pub fn seal(&self, id: usize) {
-        self.inner.lock().unwrap().sealed.insert(id);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.sealed.insert(id);
+            // A finished segment frees its place near the merge.
+            inner.wake_lowest();
+        }
         self.changed.notify_waiters();
     }
 
@@ -246,15 +302,17 @@ impl SegmentOrder {
     /// after `key`, waiting while the side is at its budget. `waiting` is
     /// told when the segment starts and stops waiting.
     pub async fn acquire(&self, id: usize, key: &str, waiting: impl Fn(bool)) -> PagePermit<'_> {
-        let mut queued: Option<Arc<Notify>> = None;
+        let mut queued: Option<Waiting<'_>> = None;
         loop {
             let notify = {
                 let mut inner = self.inner.lock().unwrap();
                 if self.budget == 0 || inner.closed {
-                    if queued.is_some() {
-                        inner.waiters.remove(&(key.to_string(), id));
-                        inner.waiting_keys.remove(&id);
-                        drop(inner);
+                    let was_queued = queued.as_mut().is_some_and(|q| {
+                        q.leave(&mut inner);
+                        true
+                    });
+                    drop(inner);
+                    if was_queued {
                         waiting(false);
                     }
                     return PagePermit {
@@ -272,16 +330,16 @@ impl SegmentOrder {
                     || (inner.pages < self.budget / 2 && lowest);
                 if grant {
                     inner.pages += 1;
-                    if queued.is_some() {
-                        inner.waiters.remove(&(key.to_string(), id));
-                        inner.waiting_keys.remove(&id);
-                    }
+                    let was_queued = queued.as_mut().is_some_and(|q| {
+                        q.leave(&mut inner);
+                        true
+                    });
                     // Room may be left for the next one.
                     if inner.pages < self.budget {
                         inner.wake_lowest();
                     }
                     drop(inner);
-                    if queued.is_some() {
+                    if was_queued {
                         waiting(false);
                     }
                     return PagePermit {
@@ -290,12 +348,18 @@ impl SegmentOrder {
                     };
                 }
                 match &queued {
-                    Some(n) => Arc::clone(n),
+                    Some(q) => Arc::clone(&q.notify),
                     None => {
                         let n = Arc::new(Notify::new());
                         inner.waiters.insert((key.to_string(), id), Arc::clone(&n));
                         inner.waiting_keys.insert(id, key.to_string());
-                        queued = Some(Arc::clone(&n));
+                        queued = Some(Waiting {
+                            order: self,
+                            key: key.to_string(),
+                            id,
+                            notify: Arc::clone(&n),
+                            queued: true,
+                        });
                         drop(inner);
                         waiting(true);
                         n
@@ -425,6 +489,51 @@ mod tests {
         let _ = order.take_receiver(5);
         assert!(order.within_reach(2, 3));
         assert!(!order.within_reach(0, 3), "behind the merge");
+    }
+
+    #[tokio::test]
+    async fn finished_segments_take_no_place_in_reach() {
+        let order = SegmentOrder::new(10, 4);
+        assert!(!order.within_reach(5, 3));
+        // 1 to 4 finished (holding pages for the merge): 5 is the third
+        // segment still listing.
+        for id in 1..5 {
+            order.seal(id);
+        }
+        assert!(order.within_reach(5, 3));
+        assert!(!order.within_reach(7, 3));
+        // The walk is bounded: past WITHIN_STEPS per place, nothing is near.
+        let many = SegmentOrder::new(100, 4);
+        for id in 1..99 {
+            many.seal(id);
+        }
+        assert!(many.within_reach(99, 7), "98 finished, within 7 x 16");
+        assert!(!many.within_reach(99, 6), "past 6 x 16 steps");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_dropped_while_waiting_leaves_the_queue() {
+        let order = budgeted(200, 2);
+        let far = NEAR_SEGMENTS + 10;
+        assert!(take(&order, far, "m").await);
+        // The lowest key waits, then its task is aborted.
+        let low = {
+            let order = Arc::clone(&order);
+            tokio::spawn(async move { order.acquire(far + 1, "a", |_| {}).await.sent() })
+        };
+        tokio::task::yield_now().await;
+        let high = {
+            let order = Arc::clone(&order);
+            tokio::spawn(async move { order.acquire(far + 2, "z", |_| {}).await.sent() })
+        };
+        tokio::task::yield_now().await;
+        low.abort();
+        let _ = low.await;
+        order.release();
+        tokio::time::timeout(std::time::Duration::from_secs(1), high)
+            .await
+            .expect("the page goes to the next waiter, not to the aborted one")
+            .unwrap();
     }
 
     /// Segment `id` takes a page (and keeps it counted, as a sent batch),

@@ -251,6 +251,8 @@ pub struct Stats {
     pub probes: u64,
     /// Requests sent again because the first was slow (hedged listing pages,
     /// counted in `requests`, and probes, counted in `probes`). Added in 1.7.
+    /// Since 1.9 also hedged HeadObject requests, counted in
+    /// `head_requests`.
     pub hedged: u64,
     /// `diff --compare checksum`: HeadObject requests, and the one-key
     /// listings that check a refused one (not in `requests`). Added in 1.7.1.

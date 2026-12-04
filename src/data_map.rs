@@ -946,7 +946,12 @@ struct PrefixRunFolder {
 
 impl PrefixRunFolder {
     fn add(&mut self, prefix_stats: &mut PrefixStats, prefix: &str, size: u64) {
-        if self.objects > 0 && self.prefix == prefix {
+        // Lengths first: most runs are flat keys (an empty prefix), and a
+        // byte compare is a call into memcmp for every object.
+        if self.objects > 0
+            && self.prefix.len() == prefix.len()
+            && (prefix.is_empty() || self.prefix == prefix)
+        {
             self.objects += 1;
             self.bytes = self.bytes.saturating_add(size);
             return;
@@ -1516,65 +1521,122 @@ pub struct DiffOptions {
     pub verifier: Option<ChecksumVerifier>,
 }
 
-/// Most checksum verifications of a batch in flight: each HeadObject takes
-/// a slot of its side's request window, which is what bounds them (`-c`,
-/// the endpoint's pushback); this only bounds the futures kept.
+/// Most checksum verifications in flight (a pair holds one HeadObject a
+/// side): each HeadObject also takes a slot of its side's request window,
+/// which is what bounds requests (`-c`, the endpoint's pushback); this
+/// bounds the tasks kept waiting for one.
 const CHECKSUM_VERIFY_CONCURRENCY: usize = crate::window::AUTO_CEILING;
 
-/// Drop the changed pairs of `batch` whose checksums prove them equal;
-/// returns the kept rows (in order), and the proven-equal and unverified
-/// counts. Only pairs of equal size are candidates. Once `aborted` turns
-/// true no further verification starts (the run is quitting; at most the
-/// requests already in flight finish).
-async fn verify_batch(
-    batch: DiffWriteBatch,
-    verifier: &ChecksumVerifier,
-    aborted: &(dyn Fn() -> bool + Send + Sync),
-) -> (DiffWriteBatch, usize, usize) {
-    use futures::StreamExt;
-    let candidates: Vec<usize> = batch
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            row.status == DiffStatus::Changed
-                && matches!((&row.left, &row.right), (Some(l), Some(r)) if l.size() == r.size())
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if candidates.is_empty() {
-        return (batch, 0, 0);
-    }
-    let verdicts: Vec<(usize, Option<bool>)> = futures::stream::iter(candidates)
-        .map(|i| {
-            let fut = (!aborted()).then(|| verifier(batch[i].key.as_str().to_string()));
-            async move {
-                match fut {
-                    Some(fut) => (i, fut.await),
-                    None => (i, None),
-                }
-            }
-        })
-        .buffer_unordered(CHECKSUM_VERIFY_CONCURRENCY)
-        .collect()
-        .await;
-    let mut equal = vec![false; batch.len()];
-    let (mut proven, mut unverified) = (0, 0);
-    for (i, verdict) in verdicts {
-        match verdict {
-            Some(true) => {
-                equal[i] = true;
-                proven += 1;
-            }
-            Some(false) => {}
-            None => unverified += 1,
+/// Batches whose verifications may run ahead of the batch being written: a
+/// pair the endpoint answers late holds back the writing of its batch, not
+/// the verification of the pairs after it.
+const CHECKSUM_VERIFY_AHEAD_BATCHES: usize = 8;
+
+/// Whether a row is a checksum candidate: a changed pair of equal size.
+fn checksum_candidate(row: &DiffRow) -> bool {
+    row.status == DiffStatus::Changed
+        && matches!((&row.left, &row.right), (Some(l), Some(r)) if l.size() == r.size())
+}
+
+/// Where the writer stage takes its batches from.
+enum WriterSource {
+    /// The merge (no checksum verification).
+    Direct(tokio::sync::mpsc::Receiver<DiffWriteBatch>),
+    /// The verification stage.
+    Verified(tokio::sync::mpsc::Receiver<VerifyingBatch>),
+}
+
+impl WriterSource {
+    async fn next(&mut self) -> Option<VerifyingBatch> {
+        match self {
+            WriterSource::Direct(rx) => rx.recv().await.map(VerifyingBatch::unverified),
+            WriterSource::Verified(rx) => rx.recv().await,
         }
     }
-    let kept = batch
-        .into_iter()
-        .zip(equal)
-        .filter_map(|(row, eq)| (!eq).then_some(row))
-        .collect();
-    (kept, proven, unverified)
+}
+
+/// A batch on its way to the writer, its checksum verifications started.
+struct VerifyingBatch {
+    batch: DiffWriteBatch,
+    /// The candidates' rows and their verifications (`None`: not started,
+    /// the run is quitting).
+    verdicts: Vec<(usize, Option<tokio::task::JoinHandle<Option<bool>>>)>,
+}
+
+impl VerifyingBatch {
+    fn unverified(batch: DiffWriteBatch) -> Self {
+        Self {
+            batch,
+            verdicts: Vec::new(),
+        }
+    }
+
+    /// Start the verification of every candidate of `batch`, in key order,
+    /// each as its own task once it holds one of `slots`: a HeadObject's
+    /// client-side work (signing, the SDK's orchestration) then runs on
+    /// every core, not on the writer's. Once `aborted` turns true no further
+    /// verification starts (the run is quitting; at most the requests
+    /// already in flight finish).
+    async fn start(
+        batch: DiffWriteBatch,
+        verifier: &ChecksumVerifier,
+        slots: &Arc<tokio::sync::Semaphore>,
+        aborted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Self {
+        let mut verdicts = Vec::new();
+        for (i, row) in batch.iter().enumerate() {
+            if !checksum_candidate(row) {
+                continue;
+            }
+            if aborted() {
+                verdicts.push((i, None));
+                continue;
+            }
+            let slot = Arc::clone(slots)
+                .acquire_owned()
+                .await
+                .expect("verification slots are never closed");
+            let verification = verifier(row.key.as_str().to_string());
+            let task = tokio::spawn(async move {
+                let verdict = verification.await;
+                drop(slot);
+                verdict
+            });
+            verdicts.push((i, Some(task)));
+        }
+        Self { batch, verdicts }
+    }
+
+    /// Wait for the verifications; returns the rows not proven equal (in
+    /// order), and the proven-equal and unverified counts.
+    async fn settle(self) -> (DiffWriteBatch, usize, usize) {
+        if self.verdicts.is_empty() {
+            return (self.batch, 0, 0);
+        }
+        let mut equal = vec![false; self.batch.len()];
+        let (mut proven, mut unverified) = (0, 0);
+        for (i, task) in self.verdicts {
+            let verdict = match task {
+                Some(task) => task.await.ok().flatten(),
+                None => None,
+            };
+            match verdict {
+                Some(true) => {
+                    equal[i] = true;
+                    proven += 1;
+                }
+                Some(false) => {}
+                None => unverified += 1,
+            }
+        }
+        let kept = self
+            .batch
+            .into_iter()
+            .zip(equal)
+            .filter_map(|(row, eq)| (!eq).then_some(row))
+            .collect();
+        (kept, proven, unverified)
+    }
 }
 
 /// [`run_diff_merge`] with the merge's segment position published and the
@@ -1590,7 +1652,7 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
         Some(heads) => (Some(heads.left), Some(heads.right)),
         None => (None, None),
     };
-    let (writer_tx, mut writer_rx) =
+    let (writer_tx, writer_rx) =
         tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
 
     let strip = (sides.left_prefix.len(), sides.right_prefix.len());
@@ -1614,44 +1676,77 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
         ))
     });
 
-    // Writer stage: verifies checksums, keeps the statistics of the rows
-    // that remain different, and writes them. Drains until the merge task
-    // drops its sender, or a write fails (dropping the receiver unblocks the
-    // merge, whose sends then fail fast).
+    // Verification stage: starts each batch's checksum verifications in key
+    // order, up to CHECKSUM_VERIFY_AHEAD_BATCHES ahead of the writer. It
+    // drops `writer_rx` once the writer stops (its sends fail), which
+    // unblocks the merge, whose sends then fail fast.
+    // Without a verifier the writer reads the merge's batches directly (no
+    // stage, no buffering ahead: a failed write stops the merge's input at
+    // once).
+    let (verify_tx, verify_rx) =
+        tokio::sync::mpsc::channel::<VerifyingBatch>(CHECKSUM_VERIFY_AHEAD_BATCHES);
+    let (mut source, issuer_rx) = match options.verifier.clone() {
+        Some(verifier) => (
+            WriterSource::Verified(verify_rx),
+            Some((writer_rx, verifier)),
+        ),
+        None => (WriterSource::Direct(writer_rx), None),
+    };
+    let issuer_aborted = Arc::clone(&writer_aborted);
+    let issuer = async move {
+        let Some((mut writer_rx, verifier)) = issuer_rx else {
+            return;
+        };
+        let slots = Arc::new(tokio::sync::Semaphore::new(CHECKSUM_VERIFY_CONCURRENCY));
+        while let Some(batch) = writer_rx.recv().await {
+            if verify_tx.is_closed() {
+                break;
+            }
+            let started = VerifyingBatch::start(batch, &verifier, &slots, &*issuer_aborted).await;
+            if verify_tx.send(started).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    // Writer stage: settles the verifications, keeps the statistics of the
+    // rows that remain different, and writes them, in key order. Drains
+    // until the verification stage ends, or a write fails.
     let mut write_error: Option<String> = None;
     let mut prefix_stats = PrefixStats::default();
     let mut prefix_run = PrefixRunFolder::default();
     let (mut rows, mut verified_equal, mut unverified) = (0usize, 0usize, 0usize);
-    while let Some(mut batch) = writer_rx.recv().await {
-        if let Some(verifier) = &options.verifier {
+    let verifying = options.verifier.is_some();
+    let writer = async {
+        while let Some(started) = source.next().await {
             // A quitting run fails anyway: stop verifying (and writing).
-            if writer_aborted() {
+            if verifying && writer_aborted() {
                 write_error = Some("diff aborted".to_string());
                 break;
             }
-            let (kept, proven, unsettled) = verify_batch(batch, verifier, &*writer_aborted).await;
-            batch = kept;
+            let (batch, proven, unsettled) = started.settle().await;
             verified_equal += proven;
             unverified += unsettled;
+            for row in &batch {
+                let size = row
+                    .left
+                    .as_ref()
+                    .or(row.right.as_ref())
+                    .map_or(0, |p| p.size());
+                prefix_run.add(&mut prefix_stats, row.key.prefix(), size);
+            }
+            rows += batch.len();
+            let Some(parquet) = parquet.as_deref_mut() else {
+                continue;
+            };
+            if let Err(e) = parquet.write_diff_rows(batch).await {
+                write_error = Some(e);
+                break;
+            }
         }
-        for row in &batch {
-            let size = row
-                .left
-                .as_ref()
-                .or(row.right.as_ref())
-                .map_or(0, |p| p.size());
-            prefix_run.add(&mut prefix_stats, row.key.prefix(), size);
-        }
-        rows += batch.len();
-        let Some(parquet) = parquet.as_deref_mut() else {
-            continue;
-        };
-        if let Err(e) = parquet.write_diff_rows(batch).await {
-            write_error = Some(e);
-            break;
-        }
-    }
-    drop(writer_rx);
+        drop(source);
+    };
+    tokio::join!(issuer, writer);
     prefix_run.flush(&mut prefix_stats);
 
     let merged = merge_task
@@ -1827,23 +1922,63 @@ mod verify_tests {
         })
     }
 
+    async fn verify(
+        batch: DiffWriteBatch,
+        verifier: &ChecksumVerifier,
+        aborted: &(dyn Fn() -> bool + Send + Sync),
+    ) -> (DiffWriteBatch, usize, usize) {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        VerifyingBatch::start(batch, verifier, &slots, aborted)
+            .await
+            .settle()
+            .await
+    }
+
     #[tokio::test]
     async fn verify_batch_proves_equal_pairs() {
         let calls = Arc::new(AtomicUsize::new(0));
         let verifier = counting_verifier(Arc::clone(&calls));
         let (kept, proven, unverified) =
-            verify_batch(vec![changed("a"), changed("b")], &verifier, &|| false).await;
+            verify(vec![changed("a"), changed("b")], &verifier, &|| false).await;
         assert!(kept.is_empty());
         assert_eq!((proven, unverified), (2, 0));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_verification_does_not_hold_back_the_next_ones() {
+        // The first pair is answered after 60 s, the others at once: with
+        // two slots, every later pair is verified while the first waits.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let verifier: ChecksumVerifier = Arc::new(move |key: String| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if key == "a" {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                Some(true)
+            })
+        });
+        let slots = Arc::new(tokio::sync::Semaphore::new(2));
+        let keys = ["a", "b", "c", "d", "e"];
+        let started = tokio::time::timeout(
+            Duration::from_secs(1),
+            VerifyingBatch::start(keys.map(changed).to_vec(), &verifier, &slots, &|| false),
+        )
+        .await
+        .expect("the late pair holds one slot, not the batch");
+        assert_eq!(calls.load(Ordering::SeqCst), keys.len());
+        let (kept, proven, unverified) = started.settle().await;
+        assert!(kept.is_empty());
+        assert_eq!((proven, unverified), (keys.len(), 0));
     }
 
     #[tokio::test]
     async fn verify_batch_starts_nothing_once_aborted() {
         let calls = Arc::new(AtomicUsize::new(0));
         let verifier = counting_verifier(Arc::clone(&calls));
-        let (kept, proven, _) =
-            verify_batch(vec![changed("a"), changed("b")], &verifier, &|| true).await;
+        let (kept, proven, _) = verify(vec![changed("a"), changed("b")], &verifier, &|| true).await;
         assert_eq!(kept.len(), 2);
         assert_eq!(proven, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);

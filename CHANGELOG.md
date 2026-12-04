@@ -5,6 +5,44 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-04
+
+### Changed
+- `diff --compare checksum` verifies pairs 2.3-5.5x faster on the local
+  mock (100k pairs: 26 s to 9.6 s at 20 ms, 29 s to 13 s at 100 ms, 57 s to
+  10 s with 0.5% of HEADs 2 s late):
+  - each pair is verified as a task of its own, so a HeadObject's client
+    work runs on every core (1.8 ran every verification on one task);
+  - verifications start in key order up to 8 batches ahead of the batch
+    being written, instead of one batch of 8,192 rows at a time: a slow pair
+    holds back the writing of its batch, not the pairs after it;
+  - without `-c`, a side's first HeadObject opens its request window to the
+    automatic ceiling (1,024); the cap sized from page latency held HEADs to
+    about 100 a side. The window still shrinks when the endpoint pushes back;
+  - slow HeadObject requests are hedged like listing pages, by HEAD
+    latencies and within a budget of their own; `stats.hedged` counts them.
+  Peak memory rises by about 50-100 MB at 100k pairs.
+- A diff side's finished segments no longer take a place among the 64
+  segments that share the whole page budget, nor among the 256 a side starts
+  ahead of the merge: short segments that finished kept the next ones from
+  starting. A 5M-key diff at 200 ms takes about 13 s instead of 17 s, with
+  the same requests and memory.
+
+- `list --versions` parses ListObjectVersions pages with the fast path
+  ListObjectsV2 pages use (one pass over the response bytes, per-page
+  fallback to the SDK): 1M keys of 5 versions each list in 1.4 s instead of
+  6.2 s on the local mock, at a fifth of the client CPU. Rows are identical.
+- A listing's statistics fold compares prefix lengths before their bytes:
+  about 14% less client CPU on a flat 5M-key listing at 0 ms.
+
+### Fixed
+- A diff segment whose task was dropped while waiting for a page stayed
+  queued as the lowest waiter: pages given back went to it. Only an aborted
+  task could do this (never seen in a run).
+
+See `docs/validation-results/checksum-cores-and-finished-segments-20261204.md`
+and `docs/validation-results/versions-parser-and-startup-20261204.md`.
+
 ## [1.8.0] - 2026-11-30
 
 ### Changed

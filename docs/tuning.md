@@ -145,12 +145,14 @@ ahead of the merge, within a page budget:
   2M keys), the segment the merge reads aside. A segment takes a page of the
   budget before each request; the merge gives it back as it reads the rows;
 - pages go where the merge reads next: its own segment never waits, the 64
-  segments after it share the whole budget, and the rest share half of it,
-  lowest key first;
+  segments still listing after it share the whole budget, and the rest share
+  half of it, lowest key first. A finished segment only holds pages for the
+  merge and takes no place (since 1.9);
 - a segment waiting for a page, or for room in its buffer (64 pages), sends
   no requests and does not count against the side's concurrency; one whose
   buffer is full hands the rest of its range to a child;
-- a side starts segments only within 256 of where the merge reads;
+- a side starts segments only within 256 still listing from where the merge
+  reads (finished ones not counted, at most 16 walked a place);
 - runtime cuts go to the segments lowest in key order (the ones the merge
   reads next), checked every 50 ms.
 
@@ -201,6 +203,10 @@ later is followed by another, at most two per request. Limits:
   within 4 + 5% of the side's requests (a probe counting a third);
 - a page sent before latencies were known (the first pages of a run, sent
   at once) is hedged as soon as they are.
+
+`diff --compare checksum` hedges HeadObject requests the same way (since
+1.9), by the latencies of the side's recent HEADs and within a budget of
+4 + 5% of its HEADs; `stats.hedged` counts them too.
 
 The result counts them (`stats.hedged`); a hedged page's trace event has
 `"hedged": true`. An answer a page did not use (its first request throttled
@@ -273,12 +279,19 @@ retry or `--resume` restarts at the next whole key.
 
 `diff --compare checksum` sends one HeadObject per side only for same-size
 pairs whose ETags differ, as the merge reaches them. Each takes a slot of its
-side's request window: `-c` bounds them, a throttled HEAD (a bare 503: a
-HEAD response has no body) shrinks the window and is retried like a page,
-and without `-c` they get the window's raised cap. They are not pages: a
-HEAD's latency (a bodiless answer) sets no page timeout, hedge delay or
-automatic cap, and HEADs count in `stats.head_requests`, not in
-`stats.requests` or the hedge budget. A HEAD refused with a bare 400 or 403
+side's request window: `-c` bounds them, and a throttled HEAD (a bare 503: a
+HEAD response has no body) shrinks the window and is retried like a page.
+Without `-c`, a side's first HEAD opens its window to the automatic ceiling
+(1,024): the cap sized from page latency keeps the client's cores busy with
+pages, and a bodiless answer is a small share of a page's work. They are not
+pages: a HEAD's latency sets no page timeout, page hedge delay or automatic
+cap, and HEADs count in `stats.head_requests`, not in `stats.requests`.
+Each pair is verified as a task of its own (the client work of a HEAD —
+signing, the SDK's orchestration — runs on every core), up to 1,024 pairs at
+once, started in key order up to 8 batches of 8,192 rows ahead of the one
+being written: a pair answered late holds back the writing of its batch,
+not the verification of the pairs after it (1.8 verified a batch at a time,
+from one task). A HEAD refused with a bare 400 or 403
 is checked with one `max-keys=1` listing of the side — one at a time: the
 refusals that meet a check in flight wait for its answer. If the credentials
 can no longer list (expired, revoked), the run fails with that listing's
@@ -301,6 +314,10 @@ elements. Rows are identical to the SDK's (a differential test checks), and
 anything outside a strict XML subset falls back to the SDK per page. Locally
 this cut listing CPU about 3x
 (`docs/validation-results/listobjectsv2-fast-contents-parser-20260929.md`).
+ListObjectVersions pages (`--versions`) take the same path since 1.9: their
+`<Version>` and `<DeleteMarker>` rows are built in one pass, with the same
+per-page fallback; 1M keys of 5 versions each took 4.3 CPU-s instead of 22
+(`docs/validation-results/versions-parser-and-startup-20261204.md`).
 
 ## Reading a trace
 

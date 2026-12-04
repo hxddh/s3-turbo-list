@@ -86,7 +86,7 @@ where
     }];
     // When a hedge is due, read off the latest request's age: a page sent
     // before the delay was known is hedged as soon as it is.
-    let schedule = |since: Instant| match window.hedge_delay() {
+    let schedule = |since: Instant| match window.hedge_delay(kind) {
         Some(delay) => Next::Hedge(since + delay, delay),
         None => Next::Check(Instant::now() + RECHECK),
     };
@@ -162,7 +162,7 @@ where
                         }
                     },
                 };
-                let permit = window.claim_hedge().then(|| window.try_acquire(kind));
+                let permit = window.claim_hedge(kind).then(|| window.try_acquire(kind));
                 next = match permit {
                     Some(Some(permit)) => {
                         let now = Instant::now();
@@ -180,7 +180,7 @@ where
                     Some(None) => {
                         // No free slot: give the claim back, ask again a
                         // delay later.
-                        window.unclaim_hedge();
+                        window.unclaim_hedge(kind);
                         Next::Hedge(Instant::now() + delay, delay)
                     }
                     // The budget is spent for now, or the endpoint pushed
@@ -363,7 +363,11 @@ mod tests {
 
         let w = warmed(10).await;
         w.acquire(Kind::List).await.finish(Outcome::Throttled);
-        assert_eq!(w.hedge_delay(), None, "the endpoint is shedding load");
+        assert_eq!(
+            w.hedge_delay(Kind::List),
+            None,
+            "the endpoint is shedding load"
+        );
     }
 
     #[tokio::test(start_paused = true)]
