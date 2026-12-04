@@ -101,6 +101,16 @@ fn infer_alphabet(lo_run: &str, hi_run: &str) -> Vec<u8> {
             _ => max_lower = max_lower.max(Some(b)),
         }
     }
+    // Letters seen only up to `f` (or `F`), in one case: hex, whose
+    // largest digits two short tails often do not show (a UUID page's ends
+    // share their leading digits). Reading it in a smaller alphabet puts no
+    // cut past the largest letter seen, leaving the rest of the run to one
+    // segment.
+    match (max_lower, max_upper) {
+        (Some(top), None) if top <= b'f' => (digits, max_lower) = (true, Some(b'f')),
+        (None, Some(top)) if top <= b'F' => (digits, max_upper) = (true, Some(b'F')),
+        _ => {}
+    }
     let mut alphabet: Vec<u8> = Vec::new();
     if digits {
         alphabet.extend(b'0'..=b'9');
@@ -112,6 +122,28 @@ fn infer_alphabet(lo_run: &str, hi_run: &str) -> Vec<u8> {
         alphabet.extend(b'a'..=top);
     }
     alphabet
+}
+
+/// Whether `tail` reads as hex in one case, as UUIDs and hashes are written:
+/// hex digits and `-` only (within the first 36 characters), at least one of
+/// them a letter.  The letters may all lie past the alphanumeric run the
+/// number is read from (`00032917-c0de-...`), which alone would read as
+/// decimal and put no cut among the keys that start with a letter.
+fn hex_shaped(tail: &str) -> Option<bool> {
+    let (mut lower, mut upper) = (false, false);
+    for b in tail.bytes().take(36) {
+        match b {
+            b'0'..=b'9' | b'-' => {}
+            b'a'..=b'f' => lower = true,
+            b'A'..=b'F' => upper = true,
+            _ => return None,
+        }
+    }
+    match (lower, upper) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
 }
 
 /// Midpoint of two alphanumeric tails read as base-R numbers over their
@@ -780,8 +812,12 @@ impl RunScale {
                 .take_while(|b| pred(b))
                 .count()
         };
+        // Both keys hex in the same case (`None` otherwise).
+        let hex = hex_shaped(&first[floor.len()..])
+            .filter(|upper| hex_shaped(&last[floor.len()..]) == Some(*upper));
         if lo_b.is_ascii_digit()
             && hi_b.is_ascii_digit()
+            && hex.is_none()
             && !lettered(&first[d..])
             && !lettered(&last[d..])
         {
@@ -796,7 +832,11 @@ impl RunScale {
             // outgrows the differing position carries into the ones before it.
             let start = d - back(u8::is_ascii_alphanumeric).min(SIZE_MAX_POSITIONS / 2);
             let (lo_run, hi_run) = (alnum_run(&first[start..]), alnum_run(&last[start..]));
-            let alphabet = infer_alphabet(lo_run, hi_run);
+            let alphabet = match hex {
+                Some(false) => (b'0'..=b'9').chain(b'a'..=b'f').collect(),
+                Some(true) => (b'0'..=b'9').chain(b'A'..=b'F').collect(),
+                None => infer_alphabet(lo_run, hi_run),
+            };
             let width = (d - start + SIZE_EXTRA_POSITIONS)
                 .min(SIZE_MAX_POSITIONS)
                 .min(lo_run.len().max(hi_run.len()));
@@ -1313,6 +1353,33 @@ mod tests {
         assert_eq!(s.scope, "logs/2024-");
         assert_eq!(RunScale::new("a/x.txt", "a/x.txt", "a/"), None);
         assert_eq!(RunScale::new("a/x-!", "a/x-~", "a/"), None);
+    }
+
+    #[test]
+    fn test_hex_keys_are_read_in_the_whole_hex_alphabet() {
+        // Two page ends whose tails show letters only up to `c`: still hex.
+        assert_eq!(infer_alphabet("0000a3b1", "0002c907"), b"0123456789abcdef");
+        assert_eq!(infer_alphabet("0000A3B1", "0002C907"), b"0123456789ABCDEF");
+        // Letters past `f`, or both cases: as before.
+        assert_eq!(infer_alphabet("a0", "g9").len(), 17);
+        assert_eq!(infer_alphabet("aB", "cD"), b"ABCDabc");
+        // UUID page ends whose leading groups show no letter at all: hex
+        // by their later groups, not decimal (which reaches no key that
+        // starts with a letter).
+        let scale = RunScale::new(
+            "00000027-4410-4a3d-9c1e-0123456789ab",
+            "00032917-c0de-4f00-8b2a-ba9876543210",
+            "",
+        )
+        .unwrap();
+        assert_eq!(scale.alphabet, b"0123456789abcdef");
+        // 16,384 page spans past the first key: about 0xca000000.
+        assert!(scale.at(16_384).is_some_and(|k| k.as_str() > "c"));
+        // Decimal keys stay decimal; other tails stay as before.
+        let scale = RunScale::new("obj-000000123.parquet", "obj-000001122.parquet", "").unwrap();
+        assert_eq!(scale.alphabet, b"0123456789");
+        let scale = RunScale::new("logs/2024-01-01-0001", "logs/2024-01-01-0999", "logs/");
+        assert_eq!(scale.unwrap().alphabet, b"0123456789");
     }
 
     #[tokio::test]

@@ -1478,4 +1478,101 @@ mod tests {
         assert!(discovery.boundaries.is_empty());
         assert!(discovery.root_page_truncated);
     }
+
+    /// A key space of `n` UUID-shaped keys spread evenly over the 128 bits,
+    /// each jittered within its step by `seed`: the shape of random UUIDv4
+    /// keys, without holding them.
+    struct UuidSpace {
+        n: u128,
+        step: u128,
+        seed: u64,
+    }
+
+    impl UuidSpace {
+        fn new(n: u128, seed: u64) -> Self {
+            Self {
+                n,
+                step: u128::MAX / n,
+                seed,
+            }
+        }
+
+        fn key(&self, i: u128) -> String {
+            let mix = |x: u64| {
+                let mut h = x ^ self.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h = (h ^ (h >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+                h = (h ^ (h >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+                h ^ (h >> 33)
+            };
+            let jitter = (u128::from(mix(i as u64)) << 64) | u128::from(mix(!(i as u64)));
+            let v = i * self.step + jitter % self.step;
+            let hex = format!("{:032x}", v);
+            format!(
+                "{}-{}-{}-{}-{}",
+                &hex[..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..]
+            )
+        }
+
+        /// The first key after `after`.
+        fn after(&self, after: &str) -> Option<String> {
+            let hex: String = after
+                .chars()
+                .filter(|c| *c != '-')
+                .take(32)
+                .map(|c| if c.is_ascii_hexdigit() { c } else { 'f' })
+                .collect();
+            let v = u128::from_str_radix(&format!("{:0<32}", hex), 16).unwrap_or(u128::MAX);
+            let i = (v / self.step).saturating_sub(1);
+            (i..self.n)
+                .map(|i| self.key(i))
+                .find(|k| k.as_str() > after)
+        }
+
+        /// Fraction of the keys at or before `key`.
+        fn fraction(&self, key: &str) -> f64 {
+            let hex: String = key.chars().filter(|c| *c != '-').collect();
+            let v = u128::from_str_radix(&format!("{:0<32}", hex), 16).unwrap();
+            v as f64 / u128::MAX as f64
+        }
+    }
+
+    #[tokio::test]
+    async fn uuid_buckets_are_cut_across_the_whole_key_space() {
+        for n in [20_000_000u128, 100_000_000] {
+            for seed in 1..=12u64 {
+                let space = UuidSpace::new(n, seed);
+                let run = FlatRun {
+                    prefix: String::new(),
+                    first_key: space.key(0),
+                    last_key: space.key(999),
+                    keys: 1000,
+                };
+                let cuts = partition_flat_runs(&[run], 99, |_prefix, start_after| {
+                    std::future::ready(Ok(space.after(&start_after.unwrap_or_default())))
+                })
+                .await;
+                assert!(
+                    cuts.len() >= 90,
+                    "{n} keys, seed {seed}: {} cuts",
+                    cuts.len()
+                );
+                let mut points: Vec<f64> = cuts.iter().map(|c| space.fraction(c)).collect();
+                points.push(1.0);
+                let widest = points
+                    .windows(2)
+                    .map(|w| w[1] - w[0])
+                    .fold(points[0], f64::max);
+                assert!(
+                    widest < 0.03,
+                    "{n} keys, seed {seed}: a segment holds {:.1}% of the keys (last cut at {:.1}%)",
+                    widest * 100.0,
+                    points[points.len() - 2] * 100.0
+                );
+            }
+        }
+    }
 }
