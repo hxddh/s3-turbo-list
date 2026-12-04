@@ -5,6 +5,35 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- A high-latency diff keeps far more requests in flight: the 256 segments a
+  side starts ahead of the merge now share its whole page budget (64 did),
+  and a segment too short to cut no longer holds a runtime-split place
+  every round. A 5M-key diff at 200 ms takes about 7 s instead of 11 on the
+  local mock (1M keys: 2.9 s to 2.5 s); peak memory rises to 800-900 MB,
+  within the documented 2,048 pages a side.
+- Startup sizes flat runs longer than 16,384 pages in one more probe round
+  (up to about a million pages): for a 100M-key bucket it cut only the
+  first 16M keys and left the rest as one segment for runtime splitting.
+  100M flat keys at 200 ms: 35-38 s to about 29 s, 5% fewer requests.
+- `list --versions` reads quoted ETags in place, as ListObjectsV2 rows do.
+
+### Fixed
+- `diff --compare checksum`: a failed write, or a run stopping, left
+  verifications already started running (their HeadObject requests too),
+  and a verification stage waiting for a slot went on starting the rest of
+  its batch (up to 8,192 HEADs) before the run could end. They are now
+  cancelled, and nothing more starts.
+- Without `-c`, the first HeadObject opens its side's request window even
+  when pages fill it, and wakes the requests waiting for a slot at once
+  (they took the new slots one 50 ms recheck at a time).
+- A diff segment whose batch could not be delivered (a run already
+  stopping) kept its page of the budget counted.
+
+See `docs/validation-results/boundaries-and-diff-concurrency-20261204.md`.
+
 ## [1.9.0] - 2026-12-04
 
 ### Changed
