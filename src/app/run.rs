@@ -409,6 +409,7 @@ fn list_partition(
             structural,
             flat,
             versions,
+            true,
         )
         .await
         .unwrap_or_default();

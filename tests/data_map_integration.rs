@@ -942,3 +942,178 @@ async fn test_checksum_verification_stops_when_the_run_aborts() {
         "verifications left running"
     );
 }
+
+// ── Prompt stop on a failed or stalled write ────────────────────────────
+//
+// A failed write discards the diff: the merge must not be awaited while it
+// waits on a slow side (listing tasks keep retrying until the run quits,
+// which happens only once the merge returns). A stopping run must not wait
+// on a stalled write (an upload that hangs) either.
+
+/// A writer whose writes fail (`Some(..)`) or never complete (`None`).
+struct TestWriter(Option<&'static str>);
+impl tokio::io::AsyncWrite for TestWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.0 {
+            Some(e) => std::task::Poll::Ready(Err(std::io::Error::other(e))),
+            None => std::task::Poll::Pending,
+        }
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.0 {
+            Some(e) => std::task::Poll::Ready(Err(std::io::Error::other(e))),
+            None => std::task::Poll::Pending,
+        }
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// `pairs` differing pairs on both sides, after which the left side stays
+/// open and silent (a slow or retrying listing). The senders are returned
+/// so they stay alive.
+fn pairs_then_a_silent_side(
+    pairs: usize,
+) -> (
+    tokio::sync::mpsc::Receiver<Batch>,
+    tokio::sync::mpsc::Receiver<Batch>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (ltx, lrx) = tokio::sync::mpsc::channel(4);
+    let (rtx, rrx) = tokio::sync::mpsc::channel(4);
+    let feeder = tokio::spawn(async move {
+        for chunk in (0..pairs).collect::<Vec<_>>().chunks(1000) {
+            let make = |left: bool| -> Batch {
+                chunk
+                    .iter()
+                    .map(|i| {
+                        let key = format!("k{:06}", i);
+                        if left {
+                            left_obj(&key, 5, [1; 16])
+                        } else {
+                            right_obj(&key, 5, [2; 16])
+                        }
+                    })
+                    .collect()
+            };
+            if ltx.send(make(true)).await.is_err() || rtx.send(make(false)).await.is_err() {
+                return;
+            }
+        }
+        // The right side ends; the left side never answers again.
+        drop(rtx);
+        std::future::pending::<()>().await;
+        drop(ltx);
+    });
+    (lrx, rrx, feeder)
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_a_failed_write_does_not_wait_for_a_slow_side() {
+    use s3tl::core::CompareMode;
+    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    for verifying in [false, true] {
+        let (lrx, rrx, feeder) = pairs_then_a_silent_side(20_000);
+        let mut parquet = AsyncParquetOutput::with_settings(
+            TestWriter(Some("injected write failure")),
+            Layout::Diff,
+            512,
+            "uncompressed",
+            0,
+        );
+        let options = if verifying {
+            let counters = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            DiffOptions {
+                compare: CompareMode::Checksum,
+                verifier: Some(hanging_verifier(usize::MAX, counters.0, counters.1)),
+            }
+        } else {
+            DiffOptions::default()
+        };
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            run_diff_merge_with(
+                DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
+                None,
+                Some(&mut parquet),
+                options,
+                || false,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("verifying {verifying}: waited for a discarded merge"))
+        .unwrap_err();
+        assert!(err.contains("Parquet write error"), "{}", err);
+        feeder.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_a_stopping_run_does_not_wait_for_a_stalled_write() {
+    use s3tl::core::CompareMode;
+    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    for verifying in [false, true] {
+        let (calls, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let quit = Arc::new(AtomicBool::new(false));
+        let flag = quit.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        // Every verification answers at once; every write hangs.
+        let (lrx, rrx) = checksum_pairs(40_000);
+        let mut parquet = AsyncParquetOutput::with_settings(
+            TestWriter(None),
+            Layout::Diff,
+            512,
+            "uncompressed",
+            0,
+        );
+        let options = if verifying {
+            DiffOptions {
+                compare: CompareMode::Checksum,
+                verifier: Some(hanging_verifier(8192, calls.clone(), dropped.clone())),
+            }
+        } else {
+            DiffOptions::default()
+        };
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            run_diff_merge_with(
+                DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
+                None,
+                Some(&mut parquet),
+                options,
+                move || quit.load(Ordering::SeqCst),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("verifying {verifying}: waited for a stalled write"))
+        .unwrap_err();
+        assert!(err.contains("aborted"), "{}", err);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        let calls = calls.load(Ordering::SeqCst);
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            calls.saturating_sub(8192),
+            "verifying {verifying}: verifications left running"
+        );
+    }
+}

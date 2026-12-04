@@ -118,6 +118,8 @@ struct State {
     pages_in_flight: usize,
     /// Automatic cap still to set (no `-c`): up to this ceiling.
     auto_ceiling: Option<usize>,
+    /// The automatic ceiling, for good (no `-c`).
+    auto_max: Option<usize>,
     /// The automatic ceiling, until the side's first HeadObject opens the
     /// window to it (see `Kind::Head`).
     head_ceiling: Option<usize>,
@@ -162,6 +164,7 @@ impl State {
             latency_ms: None,
             pages_in_flight: 0,
             auto_ceiling: None,
+            auto_max: None,
             head_ceiling: None,
             quiet_ms: Vec::new(),
             pages_ms: Vec::new(),
@@ -256,11 +259,7 @@ impl State {
         let mut samples = samples;
         samples.sort_by(f64::total_cmp);
         let latency_ms = samples[samples.len() / 2];
-        let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) as f64;
-        // Enough pages in flight to keep the client's cores busy at this
-        // latency (Little's law), never below the start.
-        let target = (cores * PAGES_PER_CORE_SECOND * latency_ms / 1000.0).round() as usize;
-        let target = target.clamp(self.max, ceiling);
+        let target = latency_cap(latency_ms).clamp(self.max, ceiling);
         if target > self.max {
             self.max = target;
             // Unless the endpoint already pushed back, open to it at once.
@@ -273,6 +272,17 @@ impl State {
                 target
             );
         }
+    }
+
+    /// Without `-c`, the cap the latency seen so far calls for (what the
+    /// first pages will set), never below the start; `None` with `-c`,
+    /// before any answer, or once the endpoint pushed back.
+    fn latency_target(&self) -> Option<usize> {
+        let ceiling = self.auto_max?;
+        if self.last_decrease.is_some() {
+            return None;
+        }
+        Some(latency_cap(self.latency_ms?).clamp(self.max, ceiling))
     }
 
     /// Without `-c`, HeadObject requests may fill the automatic ceiling: a
@@ -301,6 +311,13 @@ impl State {
             self.units as f64 * now.duration_since(self.last_change).as_secs_f64() * 1000.0;
         self.last_change = now;
     }
+}
+
+/// Enough pages in flight to keep the client's cores busy at `latency_ms`
+/// a page (Little's law).
+fn latency_cap(latency_ms: f64) -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get()) as f64;
+    (cores * PAGES_PER_CORE_SECOND * latency_ms / 1000.0).round() as usize
 }
 
 /// The window of one listing side (see `open`).
@@ -412,6 +429,13 @@ impl Window {
     pub async fn acquire(&self, kind: Kind) -> Permit<'_> {
         loop {
             if let Some(permit) = self.try_acquire(kind) {
+                // One release can free room for several waiters (a page's
+                // units fit three probes): pass the wake-up on while room
+                // is left, rather than leave the rest to the next release
+                // or the recheck.
+                if self.has_room() {
+                    self.freed.notify_one();
+                }
                 return permit;
             }
             tokio::select! {
@@ -463,9 +487,16 @@ impl Window {
         })
     }
 
+    /// Whether the window has room for one more probe now.
+    fn has_room(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.units < (s.limit.floor() as usize).max(1) * PAGE_UNITS
+    }
+
     fn release(&self, kind: Kind, quiet: bool, outcome: Option<Outcome>) {
-        {
+        let grew = {
             let mut s = self.state.lock().unwrap();
+            let before = s.limit;
             s.tick();
             s.units = s.units.saturating_sub(kind.units());
             s.in_flight = s.in_flight.saturating_sub(1);
@@ -516,8 +547,20 @@ impl Window {
                 }
                 Some(Outcome::Abandoned) | None => {}
             }
+            s.limit > before
+        };
+        if grew {
+            // The window opened (the cap set from page latency, or one more
+            // slot): every waiter may now have room.
+            self.freed.notify_waiters();
         }
         self.freed.notify_one();
+    }
+
+    /// Without `-c`, how many requests the endpoint's latency so far calls
+    /// for in flight (see `State::latency_target`); `None` with `-c`.
+    pub fn latency_target(&self) -> Option<usize> {
+        self.state.lock().unwrap().latency_target()
     }
 
     /// The window (requests the run may have in flight now).
@@ -643,6 +686,7 @@ pub fn open_auto(ceiling: usize) -> Arc<Window> {
     {
         let mut s = window.state.lock().unwrap();
         s.auto_ceiling = Some(ceiling.max(AUTO_START));
+        s.auto_max = Some(ceiling.max(AUTO_START));
         s.head_ceiling = Some(ceiling.max(AUTO_START));
     }
     let window = Arc::new(window);
@@ -892,6 +936,83 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO, "waiters were not woken");
         assert_eq!(w.limit(), AUTO_CEILING);
         drop((held, pages, head));
+    }
+
+    #[tokio::test]
+    async fn without_c_the_latency_so_far_gives_a_target() {
+        let w = open_auto(AUTO_CEILING);
+        assert_eq!(w.latency_target(), None, "no answer yet");
+        w.acquire(Kind::Probe)
+            .await
+            .finish(Outcome::Answered(Duration::from_secs(1)));
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        assert_eq!(
+            w.latency_target(),
+            Some((cores * 1000).clamp(AUTO_START, AUTO_CEILING))
+        );
+        // A fast endpoint: never below the start.
+        let fast = open_auto(AUTO_CEILING);
+        fast.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(1)));
+        assert_eq!(fast.latency_target(), Some(AUTO_START));
+        // With -c, or once the endpoint pushed back: none.
+        let fixed = open(64);
+        fixed
+            .acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_secs(1)));
+        assert_eq!(fixed.latency_target(), None);
+        w.acquire(Kind::List).await.finish(Outcome::Throttled);
+        assert_eq!(w.latency_target(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_opened_by_page_latency_wakes_every_waiter() {
+        let w = open_auto(AUTO_CEILING);
+        let held: Vec<_> = (0..AUTO_START)
+            .map(|_| w.try_acquire(Kind::List).expect("a free slot"))
+            .collect();
+        assert!(w.try_acquire(Kind::List).is_none(), "pages fill the window");
+        let started = tokio::time::Instant::now();
+        // Pages wait; the held pages answer at 1 s, which sets the cap (and
+        // opens the window past the waiters, on any core count) once enough
+        // have answered.
+        let waiting = futures::future::join_all((0..200).map(|_| w.acquire(Kind::List)));
+        let answer = async {
+            tokio::task::yield_now().await;
+            for permit in held {
+                permit.finish(Outcome::Answered(Duration::from_secs(1)));
+            }
+        };
+        let (pages, ()) = futures::join!(waiting, answer);
+        assert!(w.limit() >= AUTO_START + 200, "window {}", w.limit());
+        assert_eq!(started.elapsed(), Duration::ZERO, "waiters were not woken");
+        drop(pages);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_released_page_wakes_as_many_probes_as_fit() {
+        let w = Window::new(2);
+        let pages: Vec<_> = (0..2)
+            .map(|_| w.try_acquire(Kind::List).expect("a free slot"))
+            .collect();
+        let started = tokio::time::Instant::now();
+        // Three probes wait; one page's release frees room for all three.
+        let waiting = futures::future::join_all((0..3).map(|_| w.acquire(Kind::Probe)));
+        let release = async {
+            tokio::task::yield_now().await;
+            let mut pages = pages;
+            pages.pop().unwrap().finish(Outcome::Abandoned);
+            pages
+        };
+        let (probes, pages) = futures::join!(waiting, release);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "probes waited for a recheck"
+        );
+        drop((probes, pages));
     }
 
     #[tokio::test]

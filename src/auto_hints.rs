@@ -475,7 +475,7 @@ const FLAT_BISECT_MAX_IN_FLIGHT: usize = 64;
 /// round of seven probes per run, and the runs number fewer than the flat
 /// target (at most 64), so this lets twenty runs size in one round-trip
 /// while still bounding the burst.
-const FLAT_SIZING_MAX_IN_FLIGHT: usize = 256;
+const FLAT_SIZING_MAX_IN_FLIGHT: usize = 512;
 /// Fewest pages startup partitioning gives a segment of a sized flat run.
 const MIN_SEGMENT_PAGES: usize = 4;
 /// Cuts one range takes per wave (one probe each, concurrently).
@@ -613,6 +613,23 @@ where
     F: Fn(String, Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<Option<String>, String>>,
 {
+    partition_flat_runs_emitting(runs, budget, probe, |_| {}).await
+}
+
+/// [`partition_flat_runs`], handing a run's first-round cuts to `emit` as
+/// soon as a second round is to follow (startup gives them to the listing
+/// a round trip earlier; the second round's cuts come with the result).
+pub async fn partition_flat_runs_emitting<F, Fut, E>(
+    runs: &[FlatRun],
+    budget: usize,
+    probe: F,
+    emit: E,
+) -> Vec<String>
+where
+    F: Fn(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+    E: Fn(&[String]),
+{
     if budget == 0 || runs.is_empty() {
         return Vec::new();
     }
@@ -667,7 +684,7 @@ where
             .zip(spans)
             .filter(|((_, share), _)| *share > 0)
             .map(|((run, share), span)| {
-                let probe = &probe;
+                let (probe, emit) = (&probe, &emit);
                 let scoped = scoped(run);
                 async move {
                     // Cuts read off the run's scale in one round; bisection
@@ -693,13 +710,24 @@ where
                             && !found.is_empty()
                             && found.len() < share
                         {
-                            let n = (share * 2) as u64;
+                            // The first candidate past the run (candidates
+                            // are spread evenly over `upto`): the run ends
+                            // before it.
+                            let n = crate::flat_cut::scale_candidates(share) as u64;
                             let extent = (upto * (found.len() as u64 + 1))
                                 .div_ceil(n + 1)
                                 .max(reached);
+                            // More cuts, not over less of the run: a round
+                            // that stops short (by more than the first
+                            // round's spacing) leaves the rest to one
+                            // segment.
+                            if extent < upto {
+                                emit(found);
+                            }
                             if extent < upto
                                 && let Ok(Some(more)) = scale_round(extent).await
                                 && more.len() > found.len()
+                                && more.last() >= found.iter().nth_back(1)
                             {
                                 cuts = Ok(Some(more));
                             }
@@ -1477,5 +1505,150 @@ mod tests {
         .await;
         assert!(discovery.boundaries.is_empty());
         assert!(discovery.root_page_truncated);
+    }
+
+    /// The first key of `obj-000000000 .. obj-{n-1}` after `after`.
+    fn decimal_after(n: u64, after: &str) -> Option<String> {
+        let digits: String = after
+            .get(4..)
+            .unwrap_or("")
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        let v = match digits.len() {
+            0 => 0,
+            9.. => digits[..9].parse::<u64>().unwrap() + 1,
+            _ => format!("{:0<9}", digits).parse::<u64>().unwrap(),
+        };
+        (v < n).then(|| format!("obj-{:09}", v))
+    }
+
+    #[tokio::test]
+    async fn many_cuts_of_a_large_run_cover_all_of_it() {
+        // More cuts than candidates per round leave room for (512): the
+        // second round over the run's extent must still reach its end, and
+        // the first round's cuts are handed over before it.
+        for (n, budget) in [(5_000_000u64, 511usize), (20_000_000, 511), (5_000_000, 99)] {
+            let run = FlatRun {
+                prefix: String::new(),
+                first_key: "obj-000000000".into(),
+                last_key: "obj-000000999".into(),
+                keys: 1000,
+            };
+            let emitted = std::sync::Mutex::new(Vec::new());
+            let cuts = partition_flat_runs_emitting(
+                &[run],
+                budget,
+                |_p, sa| std::future::ready(Ok(decimal_after(n, &sa.unwrap_or_default()))),
+                |first: &[String]| emitted.lock().unwrap().push(first.len()),
+            )
+            .await;
+            assert!(cuts.len() * 10 >= budget * 9, "{n}: {} cuts", cuts.len());
+            let last: u64 = cuts.last().unwrap()[4..].parse().unwrap();
+            assert!(
+                last * 100 >= n * 99,
+                "{n} keys, {budget} cuts: last at {last}"
+            );
+            let emitted = emitted.into_inner().unwrap();
+            assert_eq!(emitted.len(), 1, "{n}: the first round is handed over");
+            assert!(emitted[0] > 0 && emitted[0] < cuts.len());
+        }
+    }
+
+    /// A key space of `n` UUID-shaped keys spread evenly over the 128 bits,
+    /// each jittered within its step by `seed`: the shape of random UUIDv4
+    /// keys, without holding them.
+    struct UuidSpace {
+        n: u128,
+        step: u128,
+        seed: u64,
+    }
+
+    impl UuidSpace {
+        fn new(n: u128, seed: u64) -> Self {
+            Self {
+                n,
+                step: u128::MAX / n,
+                seed,
+            }
+        }
+
+        fn key(&self, i: u128) -> String {
+            let mix = |x: u64| {
+                let mut h = x ^ self.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h = (h ^ (h >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+                h = (h ^ (h >> 33)).wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+                h ^ (h >> 33)
+            };
+            let jitter = (u128::from(mix(i as u64)) << 64) | u128::from(mix(!(i as u64)));
+            let v = i * self.step + jitter % self.step;
+            let hex = format!("{:032x}", v);
+            format!(
+                "{}-{}-{}-{}-{}",
+                &hex[..8],
+                &hex[8..12],
+                &hex[12..16],
+                &hex[16..20],
+                &hex[20..]
+            )
+        }
+
+        /// The first key after `after`.
+        fn after(&self, after: &str) -> Option<String> {
+            let hex: String = after
+                .chars()
+                .filter(|c| *c != '-')
+                .take(32)
+                .map(|c| if c.is_ascii_hexdigit() { c } else { 'f' })
+                .collect();
+            let v = u128::from_str_radix(&format!("{:0<32}", hex), 16).unwrap_or(u128::MAX);
+            let i = (v / self.step).saturating_sub(1);
+            (i..self.n)
+                .map(|i| self.key(i))
+                .find(|k| k.as_str() > after)
+        }
+
+        /// Fraction of the keys at or before `key`.
+        fn fraction(&self, key: &str) -> f64 {
+            let hex: String = key.chars().filter(|c| *c != '-').collect();
+            let v = u128::from_str_radix(&format!("{:0<32}", hex), 16).unwrap();
+            v as f64 / u128::MAX as f64
+        }
+    }
+
+    #[tokio::test]
+    async fn uuid_buckets_are_cut_across_the_whole_key_space() {
+        for n in [20_000_000u128, 100_000_000] {
+            for seed in 1..=12u64 {
+                let space = UuidSpace::new(n, seed);
+                let run = FlatRun {
+                    prefix: String::new(),
+                    first_key: space.key(0),
+                    last_key: space.key(999),
+                    keys: 1000,
+                };
+                let cuts = partition_flat_runs(&[run], 99, |_prefix, start_after| {
+                    std::future::ready(Ok(space.after(&start_after.unwrap_or_default())))
+                })
+                .await;
+                assert!(
+                    cuts.len() >= 90,
+                    "{n} keys, seed {seed}: {} cuts",
+                    cuts.len()
+                );
+                let mut points: Vec<f64> = cuts.iter().map(|c| space.fraction(c)).collect();
+                points.push(1.0);
+                let widest = points
+                    .windows(2)
+                    .map(|w| w[1] - w[0])
+                    .fold(points[0], f64::max);
+                assert!(
+                    widest < 0.03,
+                    "{n} keys, seed {seed}: a segment holds {:.1}% of the keys (last cut at {:.1}%)",
+                    widest * 100.0,
+                    points[points.len() - 2] * 100.0
+                );
+            }
+        }
     }
 }

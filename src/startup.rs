@@ -76,6 +76,7 @@ pub async fn diff_side_boundaries(
         structural,
         flat,
         false,
+        false,
     )
     .await
     .unwrap_or_default()
@@ -101,6 +102,7 @@ pub async fn startup_boundaries(
     structural_target: usize,
     flat_target: usize,
     versions: bool,
+    latency_sized: bool,
 ) -> Option<Vec<String>> {
     let timeout_secs = cfg.s3.operation_timeout_secs;
     // Each round's boundaries so far go to the listing at once (see
@@ -158,15 +160,30 @@ pub async fn startup_boundaries(
                     // The root page is a page of the flat run the whole
                     // listing is: size and cut it in two rounds.
                     (Some(first_key), Some(last_key)) if discovery.root_page_keys >= 2 => {
+                        // Without `-c`, as many segments as the latency the
+                        // root page and the sizing round showed calls for
+                        // in flight: the window opens to that soon after,
+                        // and segments listing a page a round trip are what
+                        // fill it (at 200 ms, 99 segments of 10 pages each
+                        // left it two-thirds empty until runtime splits).
+                        let flat_target = match window.latency_target() {
+                            Some(cap) if latency_sized => flat_target.max(cap.saturating_sub(1)),
+                            _ => flat_target,
+                        };
                         let run = auto_hints::FlatRun {
                             prefix: prefix.to_string(),
                             first_key,
                             last_key,
                             keys: discovery.root_page_keys,
                         };
-                        auto_hints::partition_flat_runs(&[run], flat_target, |p, start_after| {
-                            single_key_probe(client, bucket, window, p, start_after, timeout_secs, versions)
-                        })
+                        auto_hints::partition_flat_runs_emitting(
+                            &[run],
+                            flat_target,
+                            |p, start_after| {
+                                single_key_probe(client, bucket, window, p, start_after, timeout_secs, versions)
+                            },
+                            emit,
+                        )
                         .await
                     }
                     (first, _) => {
