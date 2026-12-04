@@ -427,6 +427,13 @@ async fn head_checksums(
             },
         )
         .await;
+        // The other request's answer, when the endpoint served one the HEAD
+        // did not use: counted like any attempt, as listing pages do.
+        for discarded in sent.discarded {
+            if let Err(HeadError::Transient(errno, _)) = discarded {
+                count_transient(errno, g_state);
+            }
+        }
         let error = match sent.answer {
             Some((Ok(checksums), ())) => {
                 g_state.mark_answered();
@@ -461,16 +468,8 @@ async fn head_checksums(
             }
             HeadError::Transient(errno, message) => (errno, message),
         };
+        count_transient(errno, g_state);
         let throttled = crate::error::is_throttle(errno);
-        if throttled {
-            g_state.inc_throttled();
-        } else if matches!(
-            errno,
-            crate::error::ERROR_S3_CLIENT_CONNECTION_TIMEOUT
-                | crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT
-        ) {
-            g_state.inc_s3_client_timeout();
-        }
         if attempt >= retry.max_attempts.max(1) {
             return Err(HeadFailure {
                 errno,
@@ -492,6 +491,20 @@ async fn head_checksums(
             // The run is stopping for another reason: no verdict.
             return Ok(None);
         }
+    }
+}
+
+/// Counts a HEAD attempt that was throttled or timed out in the run's
+/// statistics.
+fn count_transient(errno: u8, g_state: &GlobalState) {
+    if crate::error::is_throttle(errno) {
+        g_state.inc_throttled();
+    } else if matches!(
+        errno,
+        crate::error::ERROR_S3_CLIENT_CONNECTION_TIMEOUT
+            | crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT
+    ) {
+        g_state.inc_s3_client_timeout();
     }
 }
 
