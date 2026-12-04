@@ -39,17 +39,25 @@ Segments come from, in order:
    probes. Each cut aims at the middle of its range: the candidate comes from
    the first position where the range's low key and its upper end differ (a
    digit run there is read as a number, other characters over the alphabet
-   the keys use), so long constant suffixes such as
+   the keys use; keys that read as hex, such as UUIDs, over the whole hex
+   alphabet since 1.11), so long constant suffixes such as
    `obj-000000123.snappy.parquet` do not skew it. Bisection runs in waves (up
    to seven candidates per open range per wave, all ranges concurrently).
    A flat namespace gets one segment per worker (`-c` − 1 cuts): one more
    would wait for a free worker and then list its whole range alone at the
-   end of the run. Where the keys read as numbers (`obj-000000123…`, or an
+   end of the run. Without `-c` (since 1.11), "one per worker" is the window
+   the first pages' latency opens (see *The request window*), up to 1,023
+   cuts: at 200 ms the default 99 cuts left most of the window idle until
+   runtime splitting caught up. A diff side keeps the default, since its
+   page budget, not the window, bounds it. Where the keys read as numbers (`obj-000000123…`, or an
    alphanumeric run), the cuts take two rounds instead: one round of probes
    at growing distances along the number finds how far the run reaches (up
    to 4,096 pages; a run that reaches that far gets one more round, up to
    about a million pages, since 1.10), and one round at evenly spread
-   positions (two candidates per cut) returns the cuts. Bisection is the fallback. The same bisection runs *inside*
+   positions (two candidates per cut, at most 512) returns the cuts. When
+   the run ends short of what sizing bounded, so that round finds too few
+   cuts, one more round spreads them over the run's reach; since 1.11 the
+   first round's cuts go to the listing before it starts. Bisection is the fallback. The same bisection runs *inside*
    prefixes when discovery found large flat directories (`data/part-…`
    under a single `data/`) or files listed next to subdirectories: up to one
    segment per worker and at least one cut per run, shared by each run's

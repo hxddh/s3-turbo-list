@@ -5,6 +5,44 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] - 2026-12-04
+
+### Changed
+- Without `-c`, a flat listing's startup cuts follow the window its first
+  pages' latency opens (up to 1,023 cuts) instead of the default 99: at
+  200 ms the window held about 800 requests while startup gave 99
+  segments, and runtime splitting took seconds to fill it. On the local
+  mock: 1M keys at 200 ms 2.44 s to 1.77 s, at 30 ms 0.62 s to 0.53 s,
+  with jitter 1.79 s to 1.40 s; 5M keys and diff within noise (diff sides
+  keep 99, bounded by their page budget). About 6% more requests at 5M.
+- Startup sizes flat runs with up to 512 probes in flight (256 did), so a
+  512-candidate round takes one round trip, and hands a run's first-round
+  cuts to the listing before a second round starts.
+
+### Fixed
+- Startup cut a run into more than 256 pieces only up to the first 4,096
+  pages' worth of its estimated reach, leaving the rest (18% of a 5M-key
+  run) to one segment: the second round's reach assumed two candidates a
+  cut where a round is capped at 512. It now uses the real candidate count,
+  and keeps a second round only when it covers what the first did.
+- Startup read UUID and other hex keys over the letters the first and last
+  keys happened to use (`0-9a-c`, say), so cuts stopped short of keys
+  starting `d`-`f`: across seeds the last startup cut landed between 60%
+  and 99% of a 20M or 100M UUID bucket, the rest one segment. Hex-shaped
+  keys are now read over the whole hex alphabet; the last cut lands past
+  99%. 20M UUID keys at 200 ms: 11.9-16.7 s to 9.4-9.6 s, with 304-350
+  probes instead of 594-1,876.
+- `diff`: a failed local write waited for the merge to finish reading a
+  slow or stalled side before the run failed, and a stopping run (Ctrl-C,
+  SIGTERM) waited for a write in progress, also with
+  `--compare checksum`. Both now stop at once.
+- The request window woke one waiter per release even when the latency
+  cap had just risen by hundreds of slots, and none when a waiter took a
+  slot with more still free; the rest waited for the 50 ms recheck. (No
+  run measured faster: hardening.)
+
+See `docs/validation-results/boundaries-and-startup-sizing-20261204.md`.
+
 ## [1.10.0] - 2026-12-04
 
 ### Changed
