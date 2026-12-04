@@ -768,3 +768,177 @@ async fn test_compare_modes_size_and_checksum() {
     asked.sort();
     assert_eq!(asked, vec!["a".to_string(), "b".to_string()]);
 }
+
+// ── Checksum verification stops with the writer or the run ──────────────
+//
+// Verifications run as tasks of their own, up to 1,024 at once. A writer
+// that fails, or a run that is stopping, must stop starting them (even one
+// already waiting for a slot) and cancel those still out, not leave
+// HeadObject requests running or wait for them.
+
+/// `pairs` same-size pairs whose ETags differ, fed to both sides.
+fn checksum_pairs(
+    pairs: usize,
+) -> (
+    tokio::sync::mpsc::Receiver<Batch>,
+    tokio::sync::mpsc::Receiver<Batch>,
+) {
+    let (ltx, lrx) = tokio::sync::mpsc::channel(4);
+    let (rtx, rrx) = tokio::sync::mpsc::channel(4);
+    for (tx, left) in [(ltx, true), (rtx, false)] {
+        tokio::spawn(async move {
+            for chunk in (0..pairs).collect::<Vec<_>>().chunks(1000) {
+                let batch: Batch = chunk
+                    .iter()
+                    .map(|i| {
+                        let key = format!("k{:06}", i);
+                        if left {
+                            left_obj(&key, 5, [1; 16])
+                        } else {
+                            right_obj(&key, 5, [2; 16])
+                        }
+                    })
+                    .collect();
+                if tx.send(batch).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    (lrx, rrx)
+}
+
+/// A verifier whose first `answered` calls say "differs" at once and the
+/// rest never answer; counts the calls and the verifications dropped.
+fn hanging_verifier(
+    answered: usize,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> s3tl::data_map::ChecksumVerifier {
+    use std::sync::atomic::Ordering;
+    struct Counted(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    std::sync::Arc::new(move |_key: String| {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        let guard = (call >= answered).then(|| Counted(dropped.clone()));
+        Box::pin(async move {
+            if guard.is_some() {
+                std::future::pending::<()>().await;
+            }
+            drop(guard);
+            Some(false)
+        })
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_checksum_verification_stops_when_the_writer_fails() {
+    use s3tl::core::CompareMode;
+    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    struct FailingWriter;
+    impl tokio::io::AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::Error::other("injected write failure")))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::other("injected write failure")))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // The first batch (8,192 pairs) is verified at once and its write
+    // fails; the second batch's verifications never answer, so its stage
+    // waits for a slot (1,024 out) when the writer stops.
+    let (calls, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (lrx, rrx) = checksum_pairs(40_000);
+    let mut parquet =
+        AsyncParquetOutput::with_settings(FailingWriter, Layout::Diff, 512, "uncompressed", 0);
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        run_diff_merge_with(
+            DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
+            None,
+            Some(&mut parquet),
+            DiffOptions {
+                compare: CompareMode::Checksum,
+                verifier: Some(hanging_verifier(8192, calls.clone(), dropped.clone())),
+            },
+            || false,
+        ),
+    )
+    .await
+    .expect("the merge waited for verifications the writer no longer needs")
+    .unwrap_err();
+    assert!(err.contains("Parquet write error"), "{}", err);
+    // Let the cancelled tasks run their drops.
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    let calls = calls.load(Ordering::SeqCst);
+    assert!(
+        calls <= 8192 + 1024,
+        "verifications kept starting: {}",
+        calls
+    );
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        calls - 8192,
+        "verifications left running"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_checksum_verification_stops_when_the_run_aborts() {
+    use s3tl::core::CompareMode;
+    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // No verification ever answers; the run is told to stop after 10 s.
+    let (calls, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let quit = Arc::new(AtomicBool::new(false));
+    let flag = quit.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        flag.store(true, Ordering::SeqCst);
+    });
+    let (lrx, rrx) = checksum_pairs(40_000);
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        run_diff_merge_with::<tokio::io::Sink>(
+            DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
+            None,
+            None,
+            DiffOptions {
+                compare: CompareMode::Checksum,
+                verifier: Some(hanging_verifier(0, calls.clone(), dropped.clone())),
+            },
+            move || quit.load(Ordering::SeqCst),
+        ),
+    )
+    .await
+    .expect("the merge waited for verifications of a stopping run")
+    .unwrap_err();
+    assert!(err.contains("aborted"), "{}", err);
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    let calls = calls.load(Ordering::SeqCst);
+    assert_eq!(calls, 1024, "every slot taken, none after the abort");
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        calls,
+        "verifications left running"
+    );
+}

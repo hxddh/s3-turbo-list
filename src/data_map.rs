@@ -1555,12 +1555,34 @@ impl WriterSource {
     }
 }
 
+/// How often the verification stages look at the run's abort flag while
+/// they wait (for a slot, or for a verification to answer).
+const ABORT_POLL: Duration = Duration::from_millis(50);
+
+/// Resolves once `aborted` turns true (polled every `ABORT_POLL`).
+async fn aborted_signal(aborted: &(dyn Fn() -> bool + Send + Sync)) {
+    while !aborted() {
+        tokio::time::sleep(ABORT_POLL).await;
+    }
+}
+
+/// A pair's verification task, cancelled when dropped unsettled: a batch
+/// the writer will not settle (a write failed, the run is stopping) takes
+/// its HeadObject requests with it instead of leaving them running.
+struct Verification(tokio::task::JoinHandle<Option<bool>>);
+
+impl Drop for Verification {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A batch on its way to the writer, its checksum verifications started.
 struct VerifyingBatch {
     batch: DiffWriteBatch,
     /// The candidates' rows and their verifications (`None`: not started,
-    /// the run is quitting).
-    verdicts: Vec<(usize, Option<tokio::task::JoinHandle<Option<bool>>>)>,
+    /// the run is quitting or the writer stopped).
+    verdicts: Vec<(usize, Option<Verification>)>,
 }
 
 impl VerifyingBatch {
@@ -1574,35 +1596,50 @@ impl VerifyingBatch {
     /// Start the verification of every candidate of `batch`, in key order,
     /// each as its own task once it holds one of `slots`: a HeadObject's
     /// client-side work (signing, the SDK's orchestration) then runs on
-    /// every core, not on the writer's. Once `aborted` turns true no further
-    /// verification starts (the run is quitting; at most the requests
-    /// already in flight finish).
+    /// every core, not on the writer's. Once `aborted` turns true, or `stop`
+    /// resolves (the writer stopped), no further verification starts, even
+    /// one already waiting for a slot.
     async fn start(
         batch: DiffWriteBatch,
         verifier: &ChecksumVerifier,
         slots: &Arc<tokio::sync::Semaphore>,
         aborted: &(dyn Fn() -> bool + Send + Sync),
+        stop: impl Future<Output = ()>,
     ) -> Self {
         let mut verdicts = Vec::new();
+        let stop = stop;
+        tokio::pin!(stop);
+        let mut stopped = false;
         for (i, row) in batch.iter().enumerate() {
             if !checksum_candidate(row) {
                 continue;
             }
-            if aborted() {
+            if stopped || aborted() {
                 verdicts.push((i, None));
                 continue;
             }
-            let slot = Arc::clone(slots)
-                .acquire_owned()
-                .await
-                .expect("verification slots are never closed");
+            let slot = tokio::select! {
+                slot = Arc::clone(slots).acquire_owned() => {
+                    slot.expect("verification slots are never closed")
+                }
+                _ = &mut stop => {
+                    stopped = true;
+                    verdicts.push((i, None));
+                    continue;
+                }
+                _ = aborted_signal(aborted) => {
+                    stopped = true;
+                    verdicts.push((i, None));
+                    continue;
+                }
+            };
             let verification = verifier(row.key.as_str().to_string());
             let task = tokio::spawn(async move {
                 let verdict = verification.await;
                 drop(slot);
                 verdict
             });
-            verdicts.push((i, Some(task)));
+            verdicts.push((i, Some(Verification(task))));
         }
         Self { batch, verdicts }
     }
@@ -1617,7 +1654,7 @@ impl VerifyingBatch {
         let (mut proven, mut unverified) = (0, 0);
         for (i, task) in self.verdicts {
             let verdict = match task {
-                Some(task) => task.await.ok().flatten(),
+                Some(mut task) => (&mut task.0).await.ok().flatten(),
                 None => None,
             };
             match verdict {
@@ -1702,7 +1739,16 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
             if verify_tx.is_closed() {
                 break;
             }
-            let started = VerifyingBatch::start(batch, &verifier, &slots, &*issuer_aborted).await;
+            // A writer that stops (a write failed) drops its receiver: no
+            // further verification starts, even one waiting for a slot.
+            let started = VerifyingBatch::start(
+                batch,
+                &verifier,
+                &slots,
+                &*issuer_aborted,
+                verify_tx.closed(),
+            )
+            .await;
             if verify_tx.send(started).await.is_err() {
                 break;
             }
@@ -1724,7 +1770,16 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
                 write_error = Some("diff aborted".to_string());
                 break;
             }
-            let (batch, proven, unsettled) = started.settle().await;
+            // A quitting run stops waiting for verifications at once (the
+            // unsettled ones are cancelled with the batch).
+            let settled = tokio::select! {
+                settled = started.settle() => Some(settled),
+                _ = aborted_signal(&*writer_aborted), if verifying => None,
+            };
+            let Some((batch, proven, unsettled)) = settled else {
+                write_error = Some("diff aborted".to_string());
+                break;
+            };
             verified_equal += proven;
             unverified += unsettled;
             for row in &batch {
@@ -1928,7 +1983,7 @@ mod verify_tests {
         aborted: &(dyn Fn() -> bool + Send + Sync),
     ) -> (DiffWriteBatch, usize, usize) {
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
-        VerifyingBatch::start(batch, verifier, &slots, aborted)
+        VerifyingBatch::start(batch, verifier, &slots, aborted, std::future::pending())
             .await
             .settle()
             .await
@@ -1964,7 +2019,13 @@ mod verify_tests {
         let keys = ["a", "b", "c", "d", "e"];
         let started = tokio::time::timeout(
             Duration::from_secs(1),
-            VerifyingBatch::start(keys.map(changed).to_vec(), &verifier, &slots, &|| false),
+            VerifyingBatch::start(
+                keys.map(changed).to_vec(),
+                &verifier,
+                &slots,
+                &|| false,
+                std::future::pending(),
+            ),
         )
         .await
         .expect("the late pair holds one slot, not the batch");
