@@ -1,4 +1,4 @@
-# s3tl 1.9 (unreleased): checksum verification on every core, finished segments make way (2026-12-04)
+# s3tl 1.9.0: checksum verification on every core, finished segments make way (2026-12-04)
 
 This round looked for structural, multi-fold speed-ups in four areas (high
 latency diff and very large flat listings; `--compare checksum`; parsing and

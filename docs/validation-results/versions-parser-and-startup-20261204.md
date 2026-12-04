@@ -1,4 +1,4 @@
-# s3tl 1.9 (unreleased): client CPU, versions parsing, startup at high latency (2026-12-04)
+# s3tl 1.9.0: client CPU, versions parsing, startup at high latency (2026-12-04)
 
 Second half of the round recorded in
 `checksum-cores-and-finished-segments-20261204.md`, which left client CPU,
