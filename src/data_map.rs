@@ -1735,10 +1735,18 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
             return;
         };
         let slots = Arc::new(tokio::sync::Semaphore::new(CHECKSUM_VERIFY_CONCURRENCY));
-        while let Some(batch) = writer_rx.recv().await {
-            if verify_tx.is_closed() {
+        loop {
+            // The merge may wait long on a slow side: a writer that stopped
+            // or a run that is stopping ends this stage at once, not at the
+            // merge's next batch.
+            let batch = tokio::select! {
+                batch = writer_rx.recv() => batch,
+                _ = verify_tx.closed() => None,
+                _ = aborted_signal(&*issuer_aborted) => None,
+            };
+            let Some(batch) = batch else {
                 break;
-            }
+            };
             // A writer that stops (a write failed) drops its receiver: no
             // further verification starts, even one waiting for a slot.
             let started = VerifyingBatch::start(
@@ -1749,7 +1757,18 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
                 verify_tx.closed(),
             )
             .await;
-            if verify_tx.send(started).await.is_err() {
+            // A batch cut short goes nowhere: dropping it cancels the
+            // verifications it did start.
+            if verify_tx.is_closed() || issuer_aborted() {
+                break;
+            }
+            // The writer may be slow (a stalled upload): a stopping run
+            // drops the batch, and its verifications, instead of waiting.
+            let sent = tokio::select! {
+                sent = verify_tx.send(started) => sent.is_ok(),
+                _ = aborted_signal(&*issuer_aborted) => false,
+            };
+            if !sent {
                 break;
             }
         }
@@ -1764,14 +1783,25 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
     let (mut rows, mut verified_equal, mut unverified) = (0usize, 0usize, 0usize);
     let verifying = options.verifier.is_some();
     let writer = async {
-        while let Some(started) = source.next().await {
-            // A quitting run fails anyway: stop verifying (and writing).
-            if verifying && writer_aborted() {
+        loop {
+            // A quitting run fails anyway (its output is discarded): it
+            // stops waiting for input, for verifications (the unsettled
+            // ones are cancelled with the batch) and for writes, with or
+            // without verification.
+            let next = tokio::select! {
+                next = source.next() => next,
+                _ = aborted_signal(&*writer_aborted) => {
+                    write_error = Some("diff aborted".to_string());
+                    break;
+                }
+            };
+            let Some(started) = next else {
+                break;
+            };
+            if writer_aborted() {
                 write_error = Some("diff aborted".to_string());
                 break;
             }
-            // A quitting run stops waiting for verifications at once (the
-            // unsettled ones are cancelled with the batch).
             let settled = tokio::select! {
                 settled = started.settle() => Some(settled),
                 _ = aborted_signal(&*writer_aborted), if verifying => None,
@@ -1794,7 +1824,11 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
             let Some(parquet) = parquet.as_deref_mut() else {
                 continue;
             };
-            if let Err(e) = parquet.write_diff_rows(batch).await {
+            let written = tokio::select! {
+                written = parquet.write_diff_rows(batch) => written,
+                _ = aborted_signal(&*writer_aborted) => Err("diff aborted".to_string()),
+            };
+            if let Err(e) = written {
                 write_error = Some(e);
                 break;
             }
@@ -1804,14 +1838,18 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
     tokio::join!(issuer, writer);
     prefix_run.flush(&mut prefix_stats);
 
+    if let Some(e) = write_error {
+        // The result is discarded: stop the merge now rather than wait for
+        // it to notice (it may be waiting on a slow or retrying side), and
+        // drop the sides' receivers with it. The write error is the root
+        // cause; the merge error it would induce is secondary.
+        merge_task.abort();
+        let _ = merge_task.await;
+        return Err(e);
+    }
     let merged = merge_task
         .await
         .map_err(|e| format!("diff merge task failed: {}", e))?;
-    if let Some(e) = write_error {
-        // The write error is the root cause; the merge error it induced
-        // ("writer stopped") is secondary.
-        return Err(e);
-    }
     let (sink, received_batches, received_objects) = merged?;
     let bytes_total = prefix_stats
         .values()
@@ -1895,6 +1933,9 @@ pub async fn data_map_task_diff_streaming(
     };
 
     let parquet_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
+    // A failed merge's part is discarded below: closing it first would only
+    // wait on its last writes (a stalled upload included).
+    let parquet = parquet.filter(|_| outcome.is_some());
     if let Some(parquet) = parquet
         && let Err(e) = parquet.close().await
     {
