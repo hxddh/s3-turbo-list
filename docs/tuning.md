@@ -144,10 +144,10 @@ ahead of the merge, within a page budget:
 - a side may have at most 2,048 pages requested and not yet merged (about
   2M keys), the segment the merge reads aside. A segment takes a page of the
   budget before each request; the merge gives it back as it reads the rows;
-- pages go where the merge reads next: its own segment never waits, the 64
-  segments still listing after it share the whole budget, and the rest share
-  half of it, lowest key first. A finished segment only holds pages for the
-  merge and takes no place (since 1.9);
+- pages go where the merge reads next: its own segment never waits, the 256
+  segments still listing after it (64 before 1.10) share the whole budget,
+  and the rest share half of it, lowest key first. A finished segment only
+  holds pages for the merge and takes no place (since 1.9);
 - a segment waiting for a page, or for room in its buffer (64 pages), sends
   no requests and does not count against the side's concurrency; one whose
   buffer is full hands the rest of its range to a child;
