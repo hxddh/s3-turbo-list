@@ -946,7 +946,12 @@ struct PrefixRunFolder {
 
 impl PrefixRunFolder {
     fn add(&mut self, prefix_stats: &mut PrefixStats, prefix: &str, size: u64) {
-        if self.objects > 0 && self.prefix == prefix {
+        // Lengths first: most runs are flat keys (an empty prefix), and a
+        // byte compare is a call into memcmp for every object.
+        if self.objects > 0
+            && self.prefix.len() == prefix.len()
+            && (prefix.is_empty() || self.prefix == prefix)
+        {
             self.objects += 1;
             self.bytes = self.bytes.saturating_add(size);
             return;
