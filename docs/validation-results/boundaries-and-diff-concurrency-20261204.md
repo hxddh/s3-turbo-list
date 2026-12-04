@@ -1,4 +1,4 @@
-# s3tl after 1.9.0: boundary fixes, diff concurrency, very large flat buckets (2026-12-04)
+# s3tl 1.10.0: boundary fixes, diff concurrency, very large flat buckets (2026-12-04)
 
 Two parts: check and close the concurrency and state-machine edges 1.9.0
 introduced, then look for the next large speed-ups, keeping only what won in
