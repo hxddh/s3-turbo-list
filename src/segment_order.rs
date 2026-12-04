@@ -58,8 +58,14 @@ struct Inner {
 /// budget; the segments past them share half of it. They are the ones the
 /// merge reaches next, including the children cut off its own segment:
 /// with one budget for all, segments further ahead had filled it and those
-/// children listed a page at a time.
-pub const NEAR_SEGMENTS: usize = 64;
+/// children listed a page at a time. As many as a diff side starts ahead of
+/// the merge (256): with 64, a 5M-key diff at 200 ms kept about 100 pages in
+/// flight a side once half the budget was taken (each segment lists one page
+/// a round trip) and took 9.4-11.7 s; with 256, 6.9-7.8 s. Every segment
+/// sharing the whole budget (no half for the rest) was as fast in most runs,
+/// but in some a startup burst filled it with pages far ahead and requests
+/// in flight fell to about 30 (9-11 s, 1.1 GB).
+pub const NEAR_SEGMENTS: usize = 256;
 
 /// How many segments, finished ones included, `Inner::within` walks for
 /// each place: bounds the walk (done under the lock, for every page) when

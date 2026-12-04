@@ -476,12 +476,18 @@ async fn flat_list(
                 drop(shaping);
 
                 // Send batch to data_map via bounded channel. Its page of
-                // the budget goes with it (the merge gives it back).
+                // the budget goes with it once it is in the channel (the
+                // merge gives it back); a send that fails or is cancelled
+                // gives the page back as the permit drops. (The budget is a
+                // count: the merge may give it back before `sent` runs.)
                 if !batch.is_empty() {
-                    if let Some(page) = page {
+                    let delivered = send_batch(ctx, control, batch).await;
+                    if delivered.is_ok()
+                        && let Some(page) = page
+                    {
                         page.sent();
                     }
-                    if let Err(e) = send_batch(ctx, control, batch).await {
+                    if let Err(e) = delivered {
                         if !ctx.is_quit() {
                             error!("Failed to send data to data_map channel: {}", e);
                         }

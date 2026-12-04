@@ -728,6 +728,12 @@ where
 /// round): steps of 4 up to 4,096 pages, with 2 added so the common small run
 /// (a page or two) is told apart from one of several pages.
 const SIZE_POINTS: [u64; 7] = [2, 4, 16, 64, 256, 1024, 4096];
+/// Further points, probed in a second round only for a run that reaches the
+/// last of `SIZE_POINTS`: up to about a million pages (a billion keys).
+/// Without them a run of 100M keys was sized as 16,384 pages, and startup cut
+/// only its first 16M keys (the rest left to runtime splitting).  Past the
+/// last point a run is sized as four times it.
+const SIZE_FAR_POINTS: [u64; 4] = [16384, 65536, 262_144, 1_048_576];
 /// Positions a radix run is read over, past the first differing one.
 const SIZE_EXTRA_POSITIONS: usize = 4;
 /// Most positions a radix value spans (62^20 fits in a u128).
@@ -922,28 +928,42 @@ where
     let Some(scale) = RunScale::new(first, last, floor) else {
         return Ok(None);
     };
-    // Points past the run's number system (a key cannot be written there)
-    // are not probed: the run cannot reach them.
-    let points: Vec<(u64, String)> = SIZE_POINTS
-        .iter()
-        .map_while(|&m| scale.at(m).map(|c| (m, c)))
-        .collect();
-    let found = futures::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
-    let mut reached = 1u64;
-    for ((m, _), key) in points.iter().zip(found) {
-        // A probe that failed or gave up says nothing: the run is sized by
-        // the points that answered (a failed probe must not hold back or
-        // void the round).
-        if key
-            .ok()
-            .flatten()
-            .is_some_and(|k| k.starts_with(&scale.scope))
-        {
-            reached = reached.max(*m);
+    // The farthest of `points` the run still reaches (1 when none).
+    let farthest = |points: &'static [u64]| {
+        let scale = &scale;
+        async move {
+            // Points past the run's number system (a key cannot be written
+            // there) are not probed: the run cannot reach them.
+            let points: Vec<(u64, String)> = points
+                .iter()
+                .map_while(|&m| scale.at(m).map(|c| (m, c)))
+                .collect();
+            let found =
+                futures::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
+            let mut reached = 1u64;
+            for ((m, _), key) in points.iter().zip(found) {
+                // A probe that failed or gave up says nothing: the run is
+                // sized by the points that answered (a failed probe must not
+                // hold back or void the round).
+                if key
+                    .ok()
+                    .flatten()
+                    .is_some_and(|k| k.starts_with(&scale.scope))
+                {
+                    reached = reached.max(*m);
+                }
+            }
+            reached
         }
+    };
+    let mut reached = farthest(&SIZE_POINTS).await;
+    let last = SIZE_POINTS[SIZE_POINTS.len() - 1];
+    if reached == last {
+        reached = reached.max(farthest(&SIZE_FAR_POINTS).await);
     }
     let next = SIZE_POINTS
         .iter()
+        .chain(&SIZE_FAR_POINTS)
         .copied()
         .find(|&m| m > reached)
         .unwrap_or(reached * 4);
@@ -1296,6 +1316,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_run_past_the_near_points_is_sized_by_the_far_ones() {
+        // `obj-000000000` .. 30M keys: 30,000 pages of 1,000. The near
+        // points end at 4,096 pages; the second round tells it reaches
+        // 16,384 but not 65,536 (one more round, only for such a run).
+        let keys: u64 = 30_000_000;
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&rounds);
+        let probe = move |after: String| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let digits: String = after["obj-".len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            let next = digits.parse::<u64>().map_or(0, |n| n + 1);
+            async move { Ok((next < keys).then(|| format!("obj-{:09}", next))) }
+        };
+        let sized = size_run_pages("obj-000000000", "obj-000000999", "", &probe)
+            .await
+            .unwrap();
+        assert_eq!(sized, Some((16384, 65536)));
+        // The last far point (about 1.05 billion keys) needs a tenth digit:
+        // not probed.
+        assert_eq!(
+            rounds.load(Ordering::Relaxed),
+            SIZE_POINTS.len() + SIZE_FAR_POINTS.len() - 1
+        );
+        // A run the near points bound sends no far probe.
+        rounds.store(0, Ordering::Relaxed);
+        let small = move |after: String| {
+            let probe = probe.clone();
+            async move {
+                let key = probe(after).await?;
+                Ok(key.filter(|k| k.as_str() < "obj-000500000"))
+            }
+        };
+        let sized = size_run_pages("obj-000000000", "obj-000000999", "", &small)
+            .await
+            .unwrap();
+        assert_eq!(sized, Some((256, 1024)));
+        assert_eq!(rounds.load(Ordering::Relaxed), SIZE_POINTS.len());
+    }
+
+    #[tokio::test]
     async fn test_run_size_estimate_is_within_the_step() {
         for n in [1_050usize, 20_000, 180_000] {
             let keys: Vec<String> = (0..n)
@@ -1310,7 +1373,7 @@ mod tests {
                 .unwrap()
                 .unwrap() as usize;
             assert!(est >= n / 4 && est <= n * 4, "{n} keys estimated at {est}");
-            assert!(count.load(Ordering::Relaxed) <= SIZE_POINTS.len());
+            assert!(count.load(Ordering::Relaxed) <= SIZE_POINTS.len() + SIZE_FAR_POINTS.len());
         }
         let hex: Vec<String> = {
             let mut v: Vec<String> = (0u64..100_000)

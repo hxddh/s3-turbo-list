@@ -426,14 +426,21 @@ impl Window {
     pub fn try_acquire(&self, kind: Kind) -> Option<Permit<'_>> {
         let mut s = self.state.lock().unwrap();
         let cost = kind.units();
-        let capacity = (s.limit.floor() as usize).max(1) * PAGE_UNITS;
-        if s.units + cost > capacity {
-            return None;
-        }
+        // The first HEAD opens the window before it is counted: pages that
+        // fill the window as it was do not hold it back.
         if kind == Kind::Head
             && let Some(ceiling) = s.head_ceiling.take()
         {
+            let before = s.limit;
             s.open_for_heads(ceiling);
+            if s.limit > before {
+                // Every request waiting for a slot may now have one.
+                self.freed.notify_waiters();
+            }
+        }
+        let capacity = (s.limit.floor() as usize).max(1) * PAGE_UNITS;
+        if s.units + cost > capacity {
+            return None;
         }
         s.tick();
         let quiet = s.pages_in_flight <= QUIET_PAGES;
@@ -858,6 +865,33 @@ mod tests {
             .await
             .finish(Outcome::Answered(Duration::from_millis(5)));
         assert_eq!(capped.limit(), 16);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_head_opens_a_full_window_and_wakes_its_waiters() {
+        let w = open_auto(AUTO_CEILING);
+        for _ in 0..AUTO_SAMPLES {
+            w.acquire(Kind::List)
+                .await
+                .finish(Outcome::Answered(Duration::from_millis(5)));
+        }
+        let held: Vec<_> = (0..AUTO_START)
+            .map(|_| w.try_acquire(Kind::List).expect("a free slot"))
+            .collect();
+        assert!(w.try_acquire(Kind::List).is_none(), "pages fill the window");
+        let started = tokio::time::Instant::now();
+        // Pages wait for a slot; the first HEAD then opens the window. It
+        // takes a slot at once, and wakes the pages, not after a recheck.
+        let waiting = futures::future::join_all((0..50).map(|_| w.acquire(Kind::List)));
+        let head = async {
+            tokio::task::yield_now().await;
+            w.try_acquire(Kind::Head)
+                .expect("the first HEAD opens a full window")
+        };
+        let (pages, head) = futures::join!(waiting, head);
+        assert_eq!(started.elapsed(), Duration::ZERO, "waiters were not woken");
+        assert_eq!(w.limit(), AUTO_CEILING);
+        drop((held, pages, head));
     }
 
     #[tokio::test]

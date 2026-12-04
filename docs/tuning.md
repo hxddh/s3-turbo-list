@@ -46,9 +46,10 @@ Segments come from, in order:
    would wait for a free worker and then list its whole range alone at the
    end of the run. Where the keys read as numbers (`obj-000000123…`, or an
    alphanumeric run), the cuts take two rounds instead: one round of probes
-   at growing distances along the number finds how far the run reaches, and
-   one round at evenly spread positions (two candidates per cut) returns the
-   cuts. Bisection is the fallback. The same bisection runs *inside*
+   at growing distances along the number finds how far the run reaches (up
+   to 4,096 pages; a run that reaches that far gets one more round, up to
+   about a million pages, since 1.10), and one round at evenly spread
+   positions (two candidates per cut) returns the cuts. Bisection is the fallback. The same bisection runs *inside*
    prefixes when discovery found large flat directories (`data/part-…`
    under a single `data/`) or files listed next to subdirectories: up to one
    segment per worker and at least one cut per run, shared by each run's
@@ -144,10 +145,10 @@ ahead of the merge, within a page budget:
 - a side may have at most 2,048 pages requested and not yet merged (about
   2M keys), the segment the merge reads aside. A segment takes a page of the
   budget before each request; the merge gives it back as it reads the rows;
-- pages go where the merge reads next: its own segment never waits, the 64
-  segments still listing after it share the whole budget, and the rest share
-  half of it, lowest key first. A finished segment only holds pages for the
-  merge and takes no place (since 1.9);
+- pages go where the merge reads next: its own segment never waits, the 256
+  segments still listing after it (64 before 1.10) share the whole budget,
+  and the rest share half of it, lowest key first. A finished segment only
+  holds pages for the merge and takes no place (since 1.9);
 - a segment waiting for a page, or for room in its buffer (64 pages), sends
   no requests and does not count against the side's concurrency; one whose
   buffer is full hands the rest of its range to a child;

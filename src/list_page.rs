@@ -259,6 +259,19 @@ pub(crate) fn epoch_millis_to_u64(ms: i64) -> u64 {
 
 /// ETag text (entity-unescaped) → its MD5, part count and verbatim other
 /// form, by the same rules as `ObjectProps::from(&Object)`.
+/// An ETag still escaped as `&quot;<md5>&quot;`, how every S3 endpoint
+/// sends it: read the inner text in place instead of unescaping. `None`
+/// for any other form (`parse_etag` on the unescaped text then).
+fn quoted_etag(raw: &str) -> Option<([u8; 16], u32, Option<String>)> {
+    let inner = raw
+        .strip_prefix("&quot;")
+        .and_then(|r| r.strip_suffix("&quot;"))
+        .filter(|inner| memchr(b'&', inner.as_bytes()).is_none())?;
+    let (md5, parts) = crate::core::parse_etag_inner(inner.as_bytes());
+    let other = (parts == 0 && md5 == [0u8; 16] && !inner.is_empty()).then(|| inner.to_string());
+    Some((md5, parts, other))
+}
+
 fn parse_etag(raw: &str) -> ([u8; 16], u32, Option<String>) {
     crate::core::parse_etag(raw)
 }
@@ -854,7 +867,10 @@ fn parse_version(
                 if etag.is_some() {
                     return None;
                 }
-                etag = Some(parse_etag(value!()));
+                etag = Some(match quoted_etag(raw) {
+                    Some(parsed) => parsed,
+                    None => parse_etag(value!()),
+                });
             }
             (_, Some(Field::Size)) => {
                 if size.is_some() {
@@ -1031,19 +1047,8 @@ fn parse_contents(
                 if etag.is_some() {
                     return None;
                 }
-                // `&quot;<md5>&quot;` is how every S3 endpoint sends it:
-                // read the inner text in place instead of unescaping.
-                let quoted = raw
-                    .strip_prefix("&quot;")
-                    .and_then(|r| r.strip_suffix("&quot;"))
-                    .filter(|inner| memchr(b'&', inner.as_bytes()).is_none());
-                etag = Some(match quoted {
-                    Some(inner) => {
-                        let (md5, parts) = crate::core::parse_etag_inner(inner.as_bytes());
-                        let other = (parts == 0 && md5 == [0u8; 16] && !inner.is_empty())
-                            .then(|| inner.to_string());
-                        (md5, parts, other)
-                    }
+                etag = Some(match quoted_etag(raw) {
+                    Some(parsed) => parsed,
                     None => parse_etag(value!()),
                 });
             }
