@@ -28,12 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starting. A 5M-key diff at 200 ms takes about 13 s instead of 17 s, with
   the same requests and memory.
 
+- `list --versions` parses ListObjectVersions pages with the fast path
+  ListObjectsV2 pages use (one pass over the response bytes, per-page
+  fallback to the SDK): 1M keys of 5 versions each list in 1.4 s instead of
+  6.2 s on the local mock, at a fifth of the client CPU. Rows are identical.
+- A listing's statistics fold compares prefix lengths before their bytes:
+  about 14% less client CPU on a flat 5M-key listing at 0 ms.
+
 ### Fixed
 - A diff segment whose task was dropped while waiting for a page stayed
   queued as the lowest waiter: pages given back went to it. Only an aborted
   task could do this (never seen in a run).
 
-See `docs/validation-results/checksum-cores-and-finished-segments-20261204.md`.
+See `docs/validation-results/checksum-cores-and-finished-segments-20261204.md`
+and `docs/validation-results/versions-parser-and-startup-20261204.md`.
 
 ## [1.8.0] - 2026-11-30
 

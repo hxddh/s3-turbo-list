@@ -314,6 +314,10 @@ elements. Rows are identical to the SDK's (a differential test checks), and
 anything outside a strict XML subset falls back to the SDK per page. Locally
 this cut listing CPU about 3x
 (`docs/validation-results/listobjectsv2-fast-contents-parser-20260929.md`).
+ListObjectVersions pages (`--versions`) take the same path since 1.9: their
+`<Version>` and `<DeleteMarker>` rows are built in one pass, with the same
+per-page fallback; 1M keys of 5 versions each took 4.3 CPU-s instead of 22
+(`docs/validation-results/versions-parser-and-startup-20261204.md`).
 
 ## Reading a trace
 
