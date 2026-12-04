@@ -157,8 +157,11 @@ counted, in the result's `diff.equal`. `--compare` decides when a key is
   equal counts as equal (and in `diff.verified_equal`); a pair the
   checksums cannot settle (no algorithm in common, or composite per-part
   checksums, or an object gone since it was listed) stays `changed` and
-  counts in `diff.unverified`. A throttled or failing HeadObject is retried
-  like a listing page (and counted in `stats.throttled` / `stats.timeouts`);
+  counts in `diff.unverified`. HeadObject requests run on every core, up to
+  the request window (without `-c`, up to 1,024 a side), and a slow one is
+  hedged like a listing page (`stats.hedged`). A throttled or failing
+  HeadObject is retried like a listing page (and counted in
+  `stats.throttled` / `stats.timeouts`);
   one that keeps failing fails the run with its error. A refused HeadObject
   (a bare 400/403: a HEAD has no error body) is checked with a one-key
   listing: credentials that can no longer list (expired, revoked) fail the
