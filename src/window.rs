@@ -412,6 +412,13 @@ impl Window {
     pub async fn acquire(&self, kind: Kind) -> Permit<'_> {
         loop {
             if let Some(permit) = self.try_acquire(kind) {
+                // One release can free room for several waiters (a page's
+                // units fit three probes): pass the wake-up on while room
+                // is left, rather than leave the rest to the next release
+                // or the recheck.
+                if self.has_room() {
+                    self.freed.notify_one();
+                }
                 return permit;
             }
             tokio::select! {
@@ -463,9 +470,16 @@ impl Window {
         })
     }
 
+    /// Whether the window has room for one more probe now.
+    fn has_room(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.units < (s.limit.floor() as usize).max(1) * PAGE_UNITS
+    }
+
     fn release(&self, kind: Kind, quiet: bool, outcome: Option<Outcome>) {
-        {
+        let grew = {
             let mut s = self.state.lock().unwrap();
+            let before = s.limit;
             s.tick();
             s.units = s.units.saturating_sub(kind.units());
             s.in_flight = s.in_flight.saturating_sub(1);
@@ -516,6 +530,12 @@ impl Window {
                 }
                 Some(Outcome::Abandoned) | None => {}
             }
+            s.limit > before
+        };
+        if grew {
+            // The window opened (the cap set from page latency, or one more
+            // slot): every waiter may now have room.
+            self.freed.notify_waiters();
         }
         self.freed.notify_one();
     }
@@ -892,6 +912,54 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO, "waiters were not woken");
         assert_eq!(w.limit(), AUTO_CEILING);
         drop((held, pages, head));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_opened_by_page_latency_wakes_every_waiter() {
+        let w = open_auto(AUTO_CEILING);
+        let held: Vec<_> = (0..AUTO_START)
+            .map(|_| w.try_acquire(Kind::List).expect("a free slot"))
+            .collect();
+        assert!(w.try_acquire(Kind::List).is_none(), "pages fill the window");
+        let started = tokio::time::Instant::now();
+        // Pages wait; the held pages answer at 1 s, which sets the cap (and
+        // opens the window past the waiters, on any core count) once enough
+        // have answered.
+        let waiting = futures::future::join_all((0..200).map(|_| w.acquire(Kind::List)));
+        let answer = async {
+            tokio::task::yield_now().await;
+            for permit in held {
+                permit.finish(Outcome::Answered(Duration::from_secs(1)));
+            }
+        };
+        let (pages, ()) = futures::join!(waiting, answer);
+        assert!(w.limit() >= AUTO_START + 200, "window {}", w.limit());
+        assert_eq!(started.elapsed(), Duration::ZERO, "waiters were not woken");
+        drop(pages);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_released_page_wakes_as_many_probes_as_fit() {
+        let w = Window::new(2);
+        let pages: Vec<_> = (0..2)
+            .map(|_| w.try_acquire(Kind::List).expect("a free slot"))
+            .collect();
+        let started = tokio::time::Instant::now();
+        // Three probes wait; one page's release frees room for all three.
+        let waiting = futures::future::join_all((0..3).map(|_| w.acquire(Kind::Probe)));
+        let release = async {
+            tokio::task::yield_now().await;
+            let mut pages = pages;
+            pages.pop().unwrap().finish(Outcome::Abandoned);
+            pages
+        };
+        let (probes, pages) = futures::join!(waiting, release);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "probes waited for a recheck"
+        );
+        drop((probes, pages));
     }
 
     #[tokio::test]
