@@ -6304,6 +6304,50 @@ fn local_mock_checksum_compare_heads_stay_within_the_concurrency_cap() {
 }
 
 #[test]
+fn local_mock_checksum_compare_hedges_a_stalled_head() {
+    // One HeadObject stalls for 6 s; its peers answer in 10 ms. It is sent
+    // once more past the side's HEAD latencies, the second answers, and the
+    // run does not wait for the first (1.8.0 waited out the stall).
+    let stalled = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let stalled = Arc::clone(&stalled);
+        checksum_diff_server_with(
+            40,
+            move |bucket, key| {
+                if bucket == "left"
+                    && key == "k00030"
+                    && stalled.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    thread::sleep(Duration::from_secs(6));
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                head_with_crc32()
+            },
+            |_| None,
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = checksum_diff_args(&server);
+    args.extend(strings(&["-c", "4"]));
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let elapsed = started.elapsed();
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["verified_equal"], 40, "{}", result);
+    assert!(
+        result["stats"]["hedged"].as_u64().unwrap() >= 1,
+        "{}",
+        result["stats"]
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "the stalled HEAD was waited for: {:?}",
+        elapsed
+    );
+}
+
+#[test]
 fn local_mock_versions_markers_alternating_within_a_key_fail_instead_of_looping() {
     // Two version markers of one key handed out in turn: each page passes
     // the "moved past the markers it was sent" check, so only noticing a

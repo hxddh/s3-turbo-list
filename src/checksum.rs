@@ -384,34 +384,61 @@ async fn head_checksums(
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        let permit = side.window.acquire(Kind::Head).await;
-        let sent = Instant::now();
-        let request = side
-            .client
-            .head_object()
-            .bucket(&side.bucket)
-            .key(key)
-            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
-            .send();
-        let error = match tokio::time::timeout(retry.timeout, request).await {
-            Ok(Ok(out)) => {
-                permit.finish(Outcome::Answered(sent.elapsed()));
+        // A HEAD the endpoint holds long past its peers' latencies is sent
+        // once more, like a listing page (`crate::hedge`): one slow answer
+        // otherwise holds a verification slot and the writing of its batch.
+        let make = || {
+            let request = side
+                .client
+                .head_object()
+                .bucket(&side.bucket)
+                .key(key)
+                .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
+                .send();
+            async move {
+                let answer = match request.await {
+                    Ok(out) => Ok(checksums_of(&out)),
+                    Err(err) => {
+                        if matches!(err, aws_sdk_s3::error::SdkError::ServiceError(_)) {
+                            g_state.mark_answered();
+                        }
+                        Err(classify(&err))
+                    }
+                };
+                (answer, ())
+            }
+        };
+        let sent = crate::hedge::send_page(
+            &side.window,
+            Kind::Head,
+            retry.timeout,
+            make,
+            |answer, latency| match answer {
+                Some(Ok(_)) => Outcome::Answered(latency),
+                Some(Err(error)) => window_outcome(Some(error), latency),
+                None => Outcome::TimedOut,
+            },
+            |answer| answer.is_ok(),
+            |answer| match answer {
+                Ok(_) => 0,
+                Err(HeadError::Transient(..)) => 1,
+                Err(HeadError::Refused(_) | HeadError::Inconclusive) => 2,
+                Err(HeadError::Setup(..)) => 3,
+            },
+        )
+        .await;
+        let error = match sent.answer {
+            Some((Ok(checksums), ())) => {
                 g_state.mark_answered();
                 state.allowed.store(true, Ordering::Relaxed);
-                return Ok(Some(checksums_of(&out)));
+                return Ok(Some(checksums));
             }
-            Ok(Err(err)) => {
-                if matches!(err, aws_sdk_s3::error::SdkError::ServiceError(_)) {
-                    g_state.mark_answered();
-                }
-                classify(&err)
-            }
-            Err(_) => HeadError::Transient(
+            Some((Err(error), ())) => error,
+            None => HeadError::Transient(
                 crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT,
                 "HeadObject timed out".to_string(),
             ),
         };
-        permit.finish(window_outcome(Some(&error), sent.elapsed()));
         let (errno, message) = match error {
             HeadError::Inconclusive => return Ok(None),
             HeadError::Setup(errno, message) => return Err(HeadFailure { errno, message }),
