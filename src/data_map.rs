@@ -1795,7 +1795,12 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
                     break;
                 }
             };
+            // The verification stage also ends on an abort: input that
+            // ends because the run is stopping is not a finished merge.
             let Some(started) = next else {
+                if writer_aborted() {
+                    write_error = Some("diff aborted".to_string());
+                }
                 break;
             };
             if writer_aborted() {
