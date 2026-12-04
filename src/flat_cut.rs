@@ -1010,6 +1010,12 @@ where
     Ok(Some((reached, next)))
 }
 
+/// Candidates `scale_cuts` probes for `target` cuts: two per cut, one round
+/// of probes, a fraction of the window's probe slots (three per slot).
+pub(crate) fn scale_candidates(target: usize) -> usize {
+    (target * 2).min(512)
+}
+
 /// Up to `target` cuts of a flat run in one round, read off its scale:
 /// `2 x target` candidates spread over the `upto` page spans past `first`
 /// the run may reach (sizing's upper bound, at most four times its lower
@@ -1037,9 +1043,7 @@ where
     if target == 0 {
         return Ok(Some(Vec::new()));
     }
-    // Two candidates per cut: one round of probes, a fraction of the
-    // window's probe slots (three per slot).
-    let n = (target * 2).min(512) as u128;
+    let n = scale_candidates(target) as u128;
     let mut candidates: Vec<String> = (1..=n)
         .filter_map(|j| scale.at_fraction(u128::from(upto.max(1)) * j, n + 1))
         .filter(|c| c.as_str() > first)
