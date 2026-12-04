@@ -246,6 +246,15 @@ impl SegmentControl {
         self.splitting.store(false, Ordering::Relaxed);
     }
 
+    /// The remaining range is too short to cut: look again only after
+    /// `SPLIT_MIN_PAGES` more pages.
+    fn record_too_short(&self) {
+        let pages = self.pages.load(Ordering::Relaxed);
+        self.next_probe_page
+            .store(pages.saturating_add(SPLIT_MIN_PAGES), Ordering::Relaxed);
+        self.splitting.store(false, Ordering::Relaxed);
+    }
+
     pub(super) fn current_end(&self) -> Option<String> {
         self.end_before.lock().unwrap().clone()
     }
@@ -940,7 +949,11 @@ pub(super) fn maybe_start_split_probes(
                     control.record_probe_failure();
                 }
                 SplitProbe::TooShort => {
-                    control.splitting.store(false, Ordering::Relaxed);
+                    // Its range only shrinks as it lists: not a candidate
+                    // again until it has listed more (it was picked first
+                    // every round, lowest in key order, holding a probe
+                    // place the segments after it needed).
+                    control.record_too_short();
                 }
                 SplitProbe::NoBoundary => {
                     debug!(
@@ -958,6 +971,25 @@ pub(super) fn maybe_start_split_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_segment_too_short_to_cut_waits_for_more_pages() {
+        // Lowest in key order, it was picked again every round while its
+        // range only shrank, holding a probe place the segments after it
+        // needed.
+        let control = SegmentControl::new_child(Some("k9".to_string())).starting_at("k0");
+        for i in 0..SPLIT_MIN_PAGES {
+            control.record_page(&format!("k1-{i}"));
+        }
+        assert!(control.is_split_candidate());
+        control.splitting.store(true, Ordering::Relaxed);
+        control.record_too_short();
+        assert!(!control.is_split_candidate());
+        for i in 0..SPLIT_MIN_PAGES {
+            control.record_page(&format!("k2-{i}"));
+        }
+        assert!(control.is_split_candidate());
+    }
 
     #[test]
     fn test_a_finished_segment_accepts_no_cut() {
