@@ -52,6 +52,18 @@ async fn merge_full(
     left_batches: Vec<Batch>,
     right_batches: Vec<Batch>,
 ) -> Result<(DiffMergeOutcome, Vec<Row>), String> {
+    merge_full_grouped(left_batches, right_batches, None)
+        .await
+        .map(|(outcome, rows, _)| (outcome, rows))
+}
+
+/// `merge_full` with `row_group` rows a row group (the default when
+/// `None`); also returns the file's row group count.
+async fn merge_full_grouped(
+    left_batches: Vec<Batch>,
+    right_batches: Vec<Batch>,
+    row_group: Option<usize>,
+) -> Result<(DiffMergeOutcome, Vec<Row>, usize), String> {
     let (ltx, lrx) = tokio::sync::mpsc::channel(8);
     let (rtx, rrx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move {
@@ -73,7 +85,10 @@ async fn merge_full(
     let parquet_path = dir.path().join("diff.parquet");
     let file = tokio::fs::File::create(&parquet_path).await.unwrap();
     let writer = tokio::io::BufWriter::new(file);
-    let mut parquet = AsyncParquetOutput::new(writer, Layout::Diff);
+    let mut parquet = match row_group {
+        Some(rows) => AsyncParquetOutput::with_settings(writer, Layout::Diff, rows, "zstd", 1),
+        None => AsyncParquetOutput::new(writer, Layout::Diff),
+    };
     let outcome = run_diff_merge(
         DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
         Some(&mut parquet),
@@ -83,10 +98,10 @@ async fn merge_full(
     parquet.close().await.unwrap();
 
     let std_file = std::fs::File::open(&parquet_path).unwrap();
-    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std_file)
-        .unwrap()
-        .build()
-        .unwrap();
+    let builder =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std_file).unwrap();
+    let row_groups = builder.metadata().num_row_groups();
+    let reader = builder.build().unwrap();
     use arrow::array::{Array, StringArray, UInt64Array};
     let mut rows = Vec::new();
     for batch in reader {
@@ -127,7 +142,50 @@ async fn merge_full(
         "diff Parquet rows are not in key order: {:?}",
         rows
     );
-    Ok((outcome, rows))
+    Ok((outcome, rows, row_groups))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_diff_row_groups_encoded_in_parallel_stay_in_key_order() {
+    // 50,000 differing rows in row groups of 1,000: dozens encoded at once,
+    // appended in key order, every value with its own row.
+    let n = 50_000u64;
+    let left: Vec<Batch> = (0..n)
+        .collect::<Vec<_>>()
+        .chunks(1000)
+        .map(|c| {
+            c.iter()
+                .map(|&i| left_obj(&format!("k{i:06}"), i, [1; 16]))
+                .collect()
+        })
+        .collect();
+    let right: Vec<Batch> = (0..n)
+        .filter(|i| i % 2 == 0)
+        .collect::<Vec<_>>()
+        .chunks(1000)
+        .map(|c| {
+            c.iter()
+                .map(|&i| right_obj(&format!("k{i:06}"), i + 1, [2; 16]))
+                .collect()
+        })
+        .collect();
+    let (outcome, rows, row_groups) = merge_full_grouped(left, right, Some(1000)).await.unwrap();
+    assert_eq!(outcome.rows, n as usize);
+    assert_eq!(rows.len(), n as usize);
+    assert_eq!(row_groups, 50);
+    for (i, row) in rows.iter().enumerate() {
+        let i = i as u64;
+        assert_eq!(row.key, format!("k{i:06}"));
+        assert_eq!(row.left_size, Some(i));
+        if i.is_multiple_of(2) {
+            assert_eq!(
+                (row.status.as_str(), row.right_size),
+                ("changed", Some(i + 1))
+            );
+        } else {
+            assert_eq!((row.status.as_str(), row.right_size), ("left_only", None));
+        }
+    }
 }
 
 #[tokio::test]

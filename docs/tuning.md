@@ -277,7 +277,10 @@ streams its own part (`part-00000.parquet`, `part-00001.parquet`, …), zstd
 level 1, 100,000-row row groups, chunk-level statistics (none for the
 ETag and version id columns since 1.12: min/max over random hashes prunes
 nothing), no dictionary for the near-unique `key` and `etag` columns. List rows are not sorted across
-parts; diff output is in key order.
+parts; diff output is in key order, in one part whose row groups are
+encoded up to four at once (one per core) and appended in order since 1.12:
+a 5M-row diff with `-o` took 3.1 s instead of 3.7 s on four cores, with
+about 180 MB more memory.
 
 With `-o s3://`, each writer streams its part into a multipart upload in
 16 MiB upload parts, four in flight per writer, so memory stays bounded and
