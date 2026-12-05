@@ -272,8 +272,9 @@ Parquet output starts with one writer and adds writers (up to the core
 count, at most 32) only while the writers are CPU-bound encoding and
 compressing; on a rate-limited store it stays at one part file. Each writer
 streams its own part (`part-00000.parquet`, `part-00001.parquet`, …), zstd
-level 1, 100,000-row row groups, chunk-level statistics, no dictionary for
-the near-unique `key` and `etag` columns. List rows are not sorted across
+level 1, 100,000-row row groups, chunk-level statistics (none for the
+ETag and version id columns since 1.12: min/max over random hashes prunes
+nothing), no dictionary for the near-unique `key` and `etag` columns. List rows are not sorted across
 parts; diff output is in key order.
 
 With `-o s3://`, each writer streams its part into a multipart upload in

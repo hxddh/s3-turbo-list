@@ -353,6 +353,12 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
         for column in ["key", "etag", "left_etag", "right_etag", "version_id"] {
             props = props.set_column_dictionary_enabled(ColumnPath::from(column), false);
         }
+        // Random hashes and version ids: min/max over them prunes nothing,
+        // and comparing every value cost 3% of a 0 ms listing's CPU.
+        for column in ["etag", "left_etag", "right_etag", "version_id"] {
+            props = props
+                .set_column_statistics_enabled(ColumnPath::from(column), EnabledStatistics::None);
+        }
         let writer =
             AsyncArrowWriter::try_new(buf_wr, Arc::clone(&schema_ref), Some(props.build()))
                 .expect("the output schema is valid");
