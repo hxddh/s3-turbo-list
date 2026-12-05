@@ -3605,6 +3605,152 @@ fn local_mock_resume_lists_only_the_checkpoint_ranges_into_the_same_dataset() {
     assert_eq!(server.requests().len(), 1);
 }
 
+/// A dataset that an interrupted run left: part-00000 holds `a.txt`, the
+/// checkpoint the range after "m/" (served by `server`: `z-last.txt`).
+fn interrupted_dataset(dir: &Path, server: &MockS3Server) -> PathBuf {
+    let seed = MockS3Server::start(|_request, _| {
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["a.txt"], &[], false, None))
+    });
+    let seed_out = dir.join("seed");
+    let args = cli(
+        &seed,
+        "list",
+        &["s3://mock-bucket", "-o", seed_out.to_str().unwrap()],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir);
+    ok_result(code, &stdout, &stderr);
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::copy(
+        seed_out.join("part-00000.parquet"),
+        out.join("part-00000.parquet"),
+    )
+    .unwrap();
+    write_checkpoint(
+        &out,
+        "mock-bucket",
+        "",
+        &server.endpoint(),
+        "",
+        &[("m/", None)],
+    );
+    out
+}
+
+fn last_range_server() -> MockS3Server {
+    MockS3Server::start(|request, _sequence| {
+        assert_eq!(query(&request, "start-after"), Some("m/"));
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["z-last.txt"], &[], false, None))
+    })
+}
+
+#[test]
+fn local_mock_resume_that_cannot_write_its_result_takes_its_parts_back() {
+    // The listing finishes but `_result.json` cannot be written. The
+    // dataset must stay what the checkpoint describes (1.12 committed the
+    // parts and removed the checkpoint first: complete, yet neither reading
+    // as complete nor resumable).
+    let server = last_range_server();
+    let dir = tempfile::tempdir().unwrap();
+    let out = interrupted_dataset(dir.path(), &server);
+    std::fs::create_dir(out.join("._result.json.tmp")).unwrap();
+    let before = std::fs::read_to_string(checkpoint_path(&out)).unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket", "-o", out.to_str().unwrap(), "--resume"],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = failed_result(code, &stdout, &stderr, 5, "output.write_failed");
+    assert!(
+        result["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--resume"),
+        "{}",
+        result
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkpoint_path(&out)).unwrap(),
+        before
+    );
+    assert_eq!(dataset_keys(&out), vec!["a.txt"]);
+
+    // Fixed, the same resume completes the dataset.
+    std::fs::remove_dir(out.join("._result.json.tmp")).unwrap();
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    ok_result(code, &stdout, &stderr);
+    assert_eq!(dataset_keys(&out), vec!["a.txt", "z-last.txt"]);
+    assert!(!checkpoint_path(&out).exists());
+}
+
+#[test]
+fn local_mock_resume_removes_a_part_its_checkpoint_does_not_account_for() {
+    // A resume renamed its part into place and was killed before it saved
+    // its checkpoint: the part's keys are still in the checkpoint's ranges.
+    // The next resume removes the part instead of listing its keys twice.
+    let server = last_range_server();
+    let dir = tempfile::tempdir().unwrap();
+    let out = interrupted_dataset(dir.path(), &server);
+    let mut checkpoint: Value =
+        serde_json::from_str(&std::fs::read_to_string(checkpoint_path(&out)).unwrap()).unwrap();
+    checkpoint["parts"] = json!(["part-00000.parquet"]);
+    std::fs::write(checkpoint_path(&out), checkpoint.to_string()).unwrap();
+    // The orphan (a copy of part 0 stands in for the crashed run's part).
+    std::fs::copy(
+        out.join("part-00000.parquet"),
+        out.join("part-00001.parquet"),
+    )
+    .unwrap();
+
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket", "-o", out.to_str().unwrap(), "--resume"],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(dataset_keys(&out), vec!["a.txt", "z-last.txt"]);
+    assert_eq!(result["output"]["files"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn local_mock_checkpoint_does_not_keep_endpoint_credentials() {
+    // An endpoint URL with userinfo: the result shows it redacted, and the
+    // checkpoint (a file in the dataset) must not keep it either.
+    let server = MockS3Server::start(|request, _sequence| {
+        if query(&request, "start-after").is_some()
+            || query(&request, "continuation-token").is_some()
+        {
+            return MockResponse::error(500, "InternalError", "keeps failing");
+        }
+        let keys: Vec<String> = (0..10).map(|i| format!("k{:02}", i)).collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        MockResponse::ok_xml(list_bucket_xml("", 10, &keys, &[], true, Some("k09")))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let endpoint = server.endpoint().replacen("://", "://user:s3cret@", 1);
+    let args: Vec<String> = [
+        "--endpoint-url",
+        endpoint.as_str(),
+        "list",
+        "s3://mock-bucket",
+        "--max-keys",
+        "10",
+        "-o",
+        out.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (code, stdout, stderr) = run_cli_with_env(&args, dir.path(), &[("S3TL_MAX_ATTEMPTS", "1")]);
+    let result = failed_result(code, &stdout, &stderr, 4, "net.unavailable");
+    assert!(result["resume"]["checkpoint"].is_string(), "{}", result);
+    let checkpoint = std::fs::read_to_string(checkpoint_path(&out)).unwrap();
+    assert!(!checkpoint.contains("s3cret"), "{}", checkpoint);
+}
+
 #[test]
 fn local_mock_failed_resume_keeps_the_checkpoint_and_earlier_parts() {
     let server = MockS3Server::start(|request, _sequence| {

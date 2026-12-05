@@ -157,7 +157,9 @@ fn identity_of(
     CheckpointIdentity {
         bucket: side.url.bucket.clone(),
         prefix: side.url.prefix.clone(),
-        endpoint_url: side.endpoint.clone(),
+        // Redacted: the checkpoint is a file in the dataset, and an endpoint
+        // URL may carry credentials (`http://user:secret@host`).
+        endpoint_url: side.endpoint.as_deref().map(s3tl::redact::redact_url),
         delimiter: delimiter.to_string(),
         max_keys,
         versions,
@@ -646,6 +648,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         })?;
         if !cli.global.dry_run {
             remove_stale_temp_parts(&dir);
+            checkpoint.remove_unaccounted_parts(&dir);
         }
         job.first_part = next_part_index(&dir);
         job.resume_from = Some(checkpoint);

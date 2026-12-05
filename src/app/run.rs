@@ -760,6 +760,7 @@ fn finish(
 
     // Commit (or discard) the dataset and the checkpoint.
     let mut checkpoint_saved: Option<(String, usize)> = None;
+    let mut finished_parts: Option<Vec<PathBuf>> = None;
     if let Some(dir) = job.output.dir() {
         // A list run that stops part-way keeps what it wrote and saves a
         // checkpoint, so `--resume` continues: interrupted, or failed on the
@@ -788,23 +789,11 @@ fn finish(
                 Ok(published) => {
                     result_dir = Some(dir.to_path_buf());
                     if failure.is_none() {
-                        if job.mode == RunMode::List
-                            && let Err(e) = Checkpoint::remove(dir)
-                        {
-                            // A checkpoint left behind would make a later
-                            // --resume list its ranges again: take this run's
-                            // parts back so the dataset still matches it.
-                            unpublish(dir, &published);
-                            failure = Some(
-                                Failure::output(format!(
-                                    "the listing finished but its checkpoint could not be \
-                                     removed ({}); this run's parts were removed so the \
-                                     dataset stays consistent",
-                                    e
-                                ))
-                                .hint("--resume continues from the checkpoint"),
-                            );
-                        }
+                        // Finished below, once the result is complete: its
+                        // `_result.json` is written before the checkpoint
+                        // goes, and a run that cannot write it takes its
+                        // parts back.
+                        finished_parts = Some(published);
                     } else {
                         let progress = listing
                             .resume_slot
@@ -814,6 +803,7 @@ fn finish(
                             Some(progress) => {
                                 let remaining = progress.remaining.len();
                                 Checkpoint::new(job.identity(), progress.remaining)
+                                    .with_parts_of(dir)
                                     .save(dir)
                                     .map(|()| remaining)
                             }
@@ -982,6 +972,68 @@ fn finish(
             };
         }
         result.fail(f);
+    }
+    // A local dataset that finished: `_result.json` first, then the
+    // checkpoint goes. Written after the checkpoint was removed, a result
+    // that could not be written left a complete dataset that neither read
+    // as complete nor could be resumed.
+    if let (Some(published), Some(dir)) = (finished_parts.take(), job.output.dir()) {
+        let resumed = job.resume_from.as_ref();
+        match super::write_result_file(dir, &result) {
+            Err(e) => {
+                unpublish(dir, &published);
+                if resumed.is_none() {
+                    cleanup_failed_output(&job, &[]);
+                }
+                if let Some(output) = result.output.as_mut() {
+                    output
+                        .files
+                        .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
+                }
+                result_dir = None;
+                result.fail(
+                    Failure::output(format!(
+                        "cannot write {}: {}; this run's parts were removed so the dataset \
+                         stays as it was",
+                        super::RESULT_FILE,
+                        e
+                    ))
+                    .hint(if resumed.is_some() {
+                        "fix the directory, then --resume continues from the checkpoint"
+                    } else {
+                        "fix the directory, then rerun"
+                    }),
+                );
+            }
+            Ok(()) => {
+                result_dir = None;
+                if job.mode == RunMode::List
+                    && let Err(e) = Checkpoint::remove(dir)
+                {
+                    // A checkpoint left behind would make a later --resume
+                    // list its ranges again: take this run's parts back so
+                    // the dataset still matches it, and say so in the result.
+                    unpublish(dir, &published);
+                    if let Some(cp) = resumed {
+                        result.resume = Some(ResumeInfo {
+                            resumed: true,
+                            checkpoint: Some(Checkpoint::path(dir).display().to_string()),
+                            remaining_ranges: cp.remaining.len(),
+                        });
+                    }
+                    result.fail(
+                        Failure::output(format!(
+                            "the listing finished but its checkpoint could not be removed \
+                             ({}); this run's parts were removed so the dataset stays \
+                             consistent",
+                            e
+                        ))
+                        .hint("--resume continues from the checkpoint"),
+                    );
+                    result_dir = Some(dir.to_path_buf());
+                }
+            }
+        }
     }
     // `_result.json` is the last object of a committed S3 dataset; without
     // it the dataset is taken back.
