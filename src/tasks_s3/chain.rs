@@ -32,13 +32,18 @@ pub(super) async fn flat_list_run_to_complete(
 ) -> bool {
     let mut start_after = start.to_string();
     let mut retry_attempt: u32 = 0;
+    // A version listing keeps its place inside a key across retries (see
+    // `VersionsCursor`); `flat_list` resumes from `start_after` alone.
+    let mut versions = VersionsCursor::at(start);
     loop {
+        let position = ctx.versions.then(|| versions.position());
         let attempt = if ctx.versions {
             versions_list(
                 ctx,
                 segment_index,
                 prefix,
                 &start_after,
+                &mut versions,
                 control,
                 split_tx,
                 retry_attempt,
@@ -82,7 +87,11 @@ pub(super) async fn flat_list_run_to_complete(
                 // granted for ground the segment will not cover again, so a
                 // segment that cannot advance still exhausts the budget instead
                 // of retrying forever.
-                let advanced = err.next_start() != start_after;
+                // Paging through the versions of one key also advances: the
+                // cursor's markers only move forward, and the retry resumes
+                // from them rather than from the start of the key.
+                let advanced = err.next_start() != start_after
+                    || position.is_some_and(|p| p != versions.position());
                 let next_retry_attempt = if advanced {
                     0
                 } else {
@@ -90,6 +99,9 @@ pub(super) async fn flat_list_run_to_complete(
                 };
                 if err.continue_on_error() && next_retry_attempt < ctx.max_attempts {
                     start_after = err.next_start_owned();
+                    if versions.next_start != start_after {
+                        versions = VersionsCursor::at(&start_after);
+                    }
                     retry_attempt = next_retry_attempt;
                     // Space consecutive failures. Re-issuing immediately is
                     // the wrong answer to `SlowDown` in particular: the
@@ -804,23 +816,64 @@ fn order_versions(rows: &mut [(ObjectKey, ObjectProps, i64)]) {
 /// the same versions each time. Such a page fails the attempt at the last
 /// key sent, as `flat_list` does with a repeated token, so the retry budget
 /// decides: refunded while the listing advances, exhausted if it is stuck.
+/// Where a version listing stands, kept across the retries of a segment.
+///
+/// One key can hold more versions than a page, so a listing can spend many
+/// pages inside it: the versions read so far wait in `held` (a key is sent
+/// whole, never split across batches) and the markers point into the key.
+/// A failed request leaves all of this consistent, so the retry resumes
+/// from the markers; restarting at `next_start` instead re-read the key from
+/// its first version, and a key with enough versions never finished under
+/// intermittent errors. Memory stays O(versions of one key), as within one
+/// attempt. Nothing here reaches a checkpoint: a resumed run re-lists the
+/// held key from its start.
+pub(super) struct VersionsCursor {
+    /// The last key sent on.
+    next_start: String,
+    key_marker: String,
+    version_marker: Option<String>,
+    /// Versions of the key under the markers, not yet sent.
+    held: Vec<(ObjectKey, ObjectProps)>,
+    /// Version markers handed out for the key of `key_marker`.
+    seen_versions: std::collections::HashSet<String>,
+}
+
+impl VersionsCursor {
+    fn at(start_after: &str) -> Self {
+        Self {
+            next_start: start_after.to_string(),
+            key_marker: start_after.to_string(),
+            version_marker: None,
+            held: Vec::new(),
+            seen_versions: std::collections::HashSet::new(),
+        }
+    }
+
+    /// The request position: markers only move forward.
+    fn position(&self) -> (String, Option<String>) {
+        (self.key_marker.clone(), self.version_marker.clone())
+    }
+}
+
 async fn versions_list(
     ctx: &S3TaskContext,
     segment_index: usize,
     prefix: &str,
     start_after: &str,
+    cursor: &mut VersionsCursor,
     control: &SegmentControl,
     split_tx: Option<&SplitSender>,
     retry_attempt: u32,
 ) -> Result<(), FlatRuntimeError> {
-    let mut next_start = start_after.to_string();
-    let mut key_marker = start_after.to_string();
-    let mut version_marker: Option<String> = None;
-    let mut held: Vec<(ObjectKey, ObjectProps)> = Vec::new();
+    let VersionsCursor {
+        next_start,
+        key_marker,
+        version_marker,
+        held,
+        seen_versions,
+    } = cursor;
     let (mut page_count, mut row_count) = (0u32, 0usize);
     let segment_start = Instant::now();
-    // Version markers handed out for the key of `key_marker`.
-    let mut seen_versions: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         let mut request = ctx
             .s3_client
@@ -829,7 +882,7 @@ async fn versions_list(
             .prefix(prefix)
             .encoding_type(aws_sdk_s3::types::EncodingType::Url);
         if !key_marker.is_empty() {
-            request = request.key_marker(&key_marker);
+            request = request.key_marker(key_marker.as_str());
         }
         if let Some(v) = &version_marker {
             request = request.version_id_marker(v);
@@ -867,7 +920,7 @@ async fn versions_list(
             latency_ms: sent.latency.as_millis() as u64,
             hedged: sent.hedged,
         };
-        record_discarded(ctx, sent.discarded, &next_start, traced);
+        record_discarded(ctx, sent.discarded, next_start, traced);
         let (page, parsed) = match sent.answer {
             Some((res, slot)) => (Some(res), slot.take()),
             None => (None, None),
@@ -888,11 +941,11 @@ async fn versions_list(
                 return Err(FlatRuntimeError::new(
                     ERROR_S3_NEXT_STREAM_TIMEOUT,
                     "ListObjectVersions stream timeout".into(),
-                    next_start,
+                    next_start.clone(),
                 ));
             }
             Some(Err(sdk_err)) => {
-                return handle_sdk_error(sdk_err, &next_start, ctx, traced);
+                return handle_sdk_error(sdk_err, next_start, ctx, traced);
             }
             Some(Ok(page)) => {
                 ctx.g_state.mark_answered();
@@ -978,18 +1031,18 @@ async fn versions_list(
                     "ListObjectVersions returned keys out of order ('{}' after '{}')",
                     first, floor
                 ),
-                next_start,
+                next_start.clone(),
             ));
         }
         if rows.windows(2).any(|w| w[1].0.as_str() < w[0].0.as_str()) {
             return Err(FlatRuntimeError::new(
                 ERROR_INCONSISTENT_LISTING,
                 "ListObjectVersions returned keys out of order within a page".into(),
-                next_start,
+                next_start.clone(),
             ));
         }
 
-        let mut batch = std::mem::take(&mut held);
+        let mut batch = std::mem::take(held);
         batch.append(&mut rows);
         // See `flat_list`: end, trim and cursor under `shaping`.
         let shaping = control.shaping();
@@ -1010,7 +1063,7 @@ async fn versions_list(
                 .iter()
                 .rposition(|(k, _)| k.as_str() != last)
                 .map_or(0, |i| i + 1);
-            held = batch.split_off(split_at);
+            *held = batch.split_off(split_at);
         }
         for (_, props) in batch.iter_mut() {
             props.set_dir(ctx.dir);
@@ -1024,7 +1077,7 @@ async fn versions_list(
             .or(batch.last())
             .map_or(next_start.clone(), |(k, _)| k.as_str().to_string());
         if let Some((key, _)) = batch.last() {
-            next_start = key.as_str().to_string();
+            *next_start = key.as_str().to_string();
         }
         control.record_page(&seen);
         control.record_sample(&batch);
@@ -1045,12 +1098,12 @@ async fn versions_list(
                 return Err(FlatRuntimeError::new(
                     ERROR_S3_CLIENT_GENERIC,
                     format!("Data map channel closed: {}", e),
-                    next_start,
+                    next_start.clone(),
                 ));
             }
         }
         if !next_start.is_empty() {
-            control.record_sent(&next_start);
+            control.record_sent(next_start);
         }
         page_count = page_count.saturating_add(1);
         if ended || !truncated {
@@ -1075,14 +1128,14 @@ async fn versions_list(
         // Version ids have no order: within one key, a marker handed out
         // twice is a cycle (two markers alternating would pass the
         // pairwise check forever).
-        if next_key != key_marker {
+        if next_key != *key_marker {
             seen_versions.clear();
         }
         let cycled = next_version
             .as_ref()
             .is_some_and(|v| !seen_versions.insert(v.clone()));
         let advance = markers_advance(
-            &key_marker,
+            key_marker,
             version_marker.as_deref(),
             &next_key,
             next_version.as_deref(),
@@ -1097,14 +1150,18 @@ async fn versions_list(
                 "Segment {}: ListObjectVersions {}; resuming after '{}'",
                 segment_index, reason, next_start
             );
+            // This page's rows are sent and its held key re-read from its
+            // start: replaying the old markers would send them twice.
+            let restart = next_start.clone();
+            *cursor = VersionsCursor::at(&restart);
             return Err(FlatRuntimeError::new(
                 ERROR_S3_CLIENT_GENERIC,
                 format!("truncated ListObjectVersions page: endpoint {}", reason),
-                next_start,
+                restart,
             ));
         }
-        key_marker = next_key;
-        version_marker = next_version;
+        *key_marker = next_key;
+        *version_marker = next_version;
     }
 }
 

@@ -6186,6 +6186,86 @@ fn local_mock_versions_page_repeating_its_markers_fails_instead_of_looping() {
 }
 
 #[test]
+fn local_mock_versions_of_a_hot_key_survive_intermittent_errors() {
+    // One key holds far more versions than a page, and every third request
+    // inside it fails. Restarting a failed attempt at the start of the key
+    // re-read the same pages and failed at the same distance, so the key
+    // never finished; the retry resumes from the markers instead, and the
+    // pages read inside the key count as progress for the retry budget.
+    let mut versions = vec![GenVersion {
+        key: "a".into(),
+        id: "a-1".into(),
+        latest: true,
+        delete_marker: false,
+    }];
+    for i in (0..40).rev() {
+        versions.push(GenVersion {
+            key: "hot".into(),
+            id: format!("hot-{:02}", i),
+            latest: i == 39,
+            delete_marker: false,
+        });
+    }
+    versions.push(GenVersion {
+        key: "z".into(),
+        id: "z-1".into(),
+        latest: true,
+        delete_marker: false,
+    });
+    let all = versions.clone();
+    let inside = Arc::new(AtomicUsize::new(0));
+    let server = MockS3Server::start(move |request, _| {
+        assert!(request.query.contains_key("versions"));
+        if query(&request, "key-marker") == Some("hot")
+            && request.query.contains_key("version-id-marker")
+            && inside.fetch_add(1, Ordering::SeqCst) % 3 == 2
+        {
+            return MockResponse::error(503, "SlowDown", "Please reduce your request rate.");
+        }
+        MockResponse::ok_xml(emulated_versions_of(&all, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket",
+            "--versions",
+            "--no-auto-hints",
+            "--max-keys",
+            "5",
+            "-o",
+            "-",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    assert_eq!(code, 0, "stdout: {}\nstderr: {}", stdout, stderr);
+    let got: Vec<(String, String)> = ndjson_rows(&stdout)
+        .iter()
+        .map(|r| {
+            (
+                r["key"].as_str().unwrap().to_string(),
+                r["version_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, String)> = versions
+        .iter()
+        .map(|v| (v.key.clone(), v.id.clone()))
+        .collect();
+    assert_eq!(got, want, "every version exactly once, in order");
+    // No page of the key was read twice: each marker request either failed
+    // or moved on.
+    let ok_inside: Vec<String> = server
+        .requests()
+        .iter()
+        .filter(|r| query(r, "key-marker") == Some("hot"))
+        .filter_map(|r| query(r, "version-id-marker").map(str::to_string))
+        .collect();
+    assert!(ok_inside.len() <= 12, "{:?}", ok_inside);
+}
+
+#[test]
 fn local_mock_diff_right_side_discovery_uses_its_own_addressing() {
     // The left side is an IP endpoint (path-style automatically); the right
     // is a named endpoint addressed virtual-host style. Its startup
