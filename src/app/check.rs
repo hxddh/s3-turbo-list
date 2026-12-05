@@ -145,6 +145,12 @@ pub fn run(cli: &Cli) -> Outcome {
                 side.endpoint.as_deref(),
                 side.path_style,
             );
+            // `check` prints one result on stdout, as every command does.
+            if let Some(path) = cli.global.trace.as_deref()
+                && let Err(failure) = super::job::check_trace_path(path)
+            {
+                return Err((failure, report["credentials"].clone()));
+            }
             let writer: Box<dyn s3tl::trace::S3TraceWriter> =
                 match s3tl::trace::trace_writer_for_target(cli.global.trace.as_deref()) {
                     Ok(Some(w)) => w,

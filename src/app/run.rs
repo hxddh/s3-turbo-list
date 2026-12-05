@@ -360,7 +360,13 @@ async fn open_s3_output(
             format!("output '{}' is not empty", out.root_url()),
         )
         .hint("write to a new prefix, or delete the objects under this one")),
-        Err(e) => Err(Failure::output(e)),
+        // The output bucket's setup (missing, refused, expired credentials)
+        // and a timeout read as they would for a listing; anything else is
+        // the output failing.
+        Err((errno, message)) if errno != s3tl::error::ERROR_UNKNOWN => {
+            Err(Failure::from_errno(errno, message))
+        }
+        Err((_, message)) => Err(Failure::output(message)),
     }
 }
 

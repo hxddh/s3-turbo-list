@@ -362,7 +362,7 @@ fn check_fresh_dir(dir: &Path) -> Result<bool, Failure> {
 /// A `--trace` path that cannot work, refused before anything runs (and in
 /// `--dry-run`): stdout carries the result document, and a file needs an
 /// existing directory.
-fn check_trace_path(path: &str) -> Result<(), Failure> {
+pub(super) fn check_trace_path(path: &str) -> Result<(), Failure> {
     if path == "-" {
         return Ok(());
     }

@@ -3084,6 +3084,22 @@ fn local_mock_custom_endpoint_signs_with_aws_region_else_us_east_1() {
 // ── check: the endpoint probe ───────────────────────────────
 
 #[test]
+fn local_mock_check_trace_cannot_write_to_stdout() {
+    // stdout carries the one result document for `check` too.
+    let server =
+        MockS3Server::start(|_request, _| panic!("no request: the trace is refused first"));
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "check",
+        &["s3://mock-bucket", "--trace", "/dev/stdout"],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    failed_result(code, &stdout, &stderr, 2, "usage.invalid_trace");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
 fn local_mock_check_probe_covers_head_list_and_pagination() {
     let server = MockS3Server::start(|request, _sequence| match request.method.as_str() {
         "HEAD" => MockResponse::empty_ok(),
@@ -3143,9 +3159,10 @@ fn local_mock_check_probe_reports_s3_error_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let args = cli(&server, "check", &["s3://mock-bucket"]);
     let (code, stdout, stderr) = run_cli(&args, dir.path());
-    // Every operation failed, and not on a setup error: an incompatible
-    // endpoint must not exit 0.
-    let result = failed_result(code, &stdout, &stderr, 4, "net.error");
+    // Every operation failed: an incompatible endpoint must not exit 0.
+    // NotImplemented is the endpoint's setup, not a transient (since 1.13;
+    // it was `net.error`, exit 4, which a retry could never pass).
+    let result = failed_result(code, &stdout, &stderr, 3, "endpoint.unsupported");
     let probe = &result["check"]["probe"];
     assert_eq!(probe["overall_status"], "incompatible");
     let tests = probe["tests"].as_array().unwrap();
@@ -3211,14 +3228,14 @@ fn local_mock_check_result_and_trace_carry_the_contract_fields() {
         ],
     );
     let (code, stdout, stderr) = run_cli(&args, dir.path());
-    let result = failed_result(code, &stdout, &stderr, 4, "net.error");
+    let result = failed_result(code, &stdout, &stderr, 3, "endpoint.unsupported");
     assert_eq!(result["schema"], "s3tl.result/1");
     assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(result["status"], "failed");
     assert_eq!(result["warnings"], json!([]));
     assert_eq!(stderr.lines().count(), 1, "{}", stderr);
     assert!(
-        stderr.starts_with("s3tl: failed (exit 4): net.error"),
+        stderr.starts_with("s3tl: failed (exit 3): endpoint.unsupported"),
         "{}",
         stderr
     );
@@ -5252,6 +5269,41 @@ fn local_mock_s3_output_refuses_a_non_empty_prefix() {
     let (code, stdout, stderr) = run_cli(&args, dir.path());
     failed_result(code, &stdout, &stderr, 2, "usage.output_not_empty");
     assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn local_mock_s3_output_bucket_errors_read_like_a_listing() {
+    // A missing output bucket on a custom endpoint is `config.no_such_bucket`
+    // (exit 3) as on AWS, and refused credentials `auth.access_denied`; 1.12
+    // reported both as `output.write_failed` (exit 5).
+    for (status, code, expected) in [
+        (404, "NoSuchBucket", "config.no_such_bucket"),
+        (403, "AccessDenied", "auth.access_denied"),
+    ] {
+        let server = MockS3Server::start(move |request, _| {
+            if request.path.starts_with("/out-bucket") {
+                MockResponse::error(status, code, "output bucket")
+            } else {
+                MockResponse::ok_xml(list_bucket_xml("", 1000, &["a.txt"], &[], false, None))
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let args = cli(
+            &server,
+            "list",
+            &["s3://mock-bucket/", "-o", "s3://out-bucket/inv/"],
+        );
+        let (exit, stdout, stderr) = run_cli(&args, dir.path());
+        let result = failed_result(exit, &stdout, &stderr, 3, expected);
+        assert!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("output"),
+            "{}",
+            result
+        );
+    }
 }
 
 #[test]

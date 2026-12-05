@@ -34,6 +34,12 @@ pub const ERROR_INCONSISTENT_LISTING: u8 = 0x1b;
 /// The endpoint could not be reached (connection refused, unknown host)
 /// before it ever answered: the run's setup, not a transient.
 pub const ERROR_ENDPOINT_UNREACHABLE: u8 = 0x1c;
+/// The endpoint does not implement the request (`NotImplemented`, HTTP
+/// 501/505): e.g. ListObjectVersions for `--versions`.
+pub const ERROR_NOT_IMPLEMENTED: u8 = 0x1d;
+/// The client's clock is too far from the endpoint's
+/// (`RequestTimeTooSkewed`): signatures are refused until it is fixed.
+pub const ERROR_CLOCK_SKEW: u8 = 0x1e;
 pub const ERROR_UNKNOWN: u8 = 0xff;
 
 /// Whether a segment should retry after this error rather than fail the run.
@@ -79,6 +85,8 @@ pub fn is_setup_error(errno: u8) -> bool {
             | ERROR_INVALID_ACCESS_KEY
             | ERROR_INCONSISTENT_LISTING
             | ERROR_ENDPOINT_UNREACHABLE
+            | ERROR_NOT_IMPLEMENTED
+            | ERROR_CLOCK_SKEW
     )
 }
 
@@ -330,6 +338,8 @@ pub fn errno_to_name(errno: u8) -> &'static str {
         ERROR_INVALID_ACCESS_KEY => "InvalidAccessKeyId",
         ERROR_INCONSISTENT_LISTING => "InconsistentListing",
         ERROR_ENDPOINT_UNREACHABLE => "EndpointUnreachable",
+        ERROR_NOT_IMPLEMENTED => "NotImplemented",
+        ERROR_CLOCK_SKEW => "RequestTimeTooSkewed",
         _ => "Unknown",
     }
 }
@@ -352,6 +362,8 @@ pub fn s3_error_code_to_errno(code: Option<&str>) -> u8 {
         Some(code) if THROTTLE_CODES.contains(&code) => ERROR_TOO_MANY_REQUESTS,
         Some("InternalError") | Some("InternalFailure") => ERROR_INTERNAL_ERROR,
         Some("ServiceUnavailable") | Some("RequestTimeout") => ERROR_SERVICE_UNAVAILABLE,
+        Some("NotImplemented") => ERROR_NOT_IMPLEMENTED,
+        Some("RequestTimeTooSkewed") => ERROR_CLOCK_SKEW,
         _ => ERROR_UNKNOWN,
     }
 }
@@ -370,11 +382,12 @@ pub fn service_error_errno(code: Option<&str>, http_status: u16) -> u8 {
             // in front of it and pass on retry.
             408 | 503 => ERROR_SERVICE_UNAVAILABLE,
             // 501/505 say the request itself is unsupported; retrying cannot
-            // help. Every other 5xx without an S3 code — 500/502/504, 507, and
+            // help (and it is the endpoint's setup, not a network fault).
+            // Every other 5xx without an S3 code — 500/502/504, 507, and
             // the CDN range 520-524 in front of R2 or MinIO — is a
             // server-side failure worth retrying, not a reason to end the run
             // on first sight.
-            501 | 505 => ERROR_UNKNOWN,
+            501 | 505 => ERROR_NOT_IMPLEMENTED,
             500..=599 => ERROR_INTERNAL_ERROR,
             // A refusal without an S3 code (a HEAD response, a proxy) is
             // still a refusal: setup, not a network failure.
@@ -410,6 +423,15 @@ mod tests {
 
     #[test]
     fn test_service_error_errno_falls_back_on_http_status() {
+        // Unsupported requests and a skewed clock are setup, not retried.
+        for (code, status) in [(Some("NotImplemented"), 501), (None, 501), (None, 505)] {
+            let errno = service_error_errno(code, status);
+            assert_eq!(errno, ERROR_NOT_IMPLEMENTED);
+            assert!(is_setup_error(errno) && !is_retryable(errno));
+        }
+        let skew = service_error_errno(Some("RequestTimeTooSkewed"), 403);
+        assert_eq!(skew, ERROR_CLOCK_SKEW);
+        assert!(is_setup_error(skew) && !is_retryable(skew));
         // A recognised S3 code wins over the status.
         assert_eq!(
             service_error_errno(Some("NoSuchBucket"), 503),

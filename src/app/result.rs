@@ -162,6 +162,18 @@ impl Failure {
                     "check --endpoint-url, DNS and any proxy (HTTPS_PROXY); `s3tl check s3://BUCKET` tests the connection",
                 ),
             ),
+            e::ERROR_NOT_IMPLEMENTED => (
+                ExitCode::Setup,
+                "endpoint.unsupported",
+                Some(
+                    "the endpoint does not implement this request (e.g. ListObjectVersions for --versions); `s3tl check` shows what it supports",
+                ),
+            ),
+            e::ERROR_CLOCK_SKEW => (
+                ExitCode::Setup,
+                "config.clock_skew",
+                Some("this machine's clock is too far from the endpoint's: synchronize it (NTP)"),
+            ),
             e::ERROR_SLOW_DOWN | e::ERROR_TOO_MANY_REQUESTS => (
                 ExitCode::Retryable,
                 "net.throttled",
@@ -409,6 +421,8 @@ mod tests {
             e::ERROR_S3_MISSING_REGION,
             e::ERROR_NO_BUCKET,
             e::ERROR_INCONSISTENT_LISTING,
+            e::ERROR_NOT_IMPLEMENTED,
+            e::ERROR_CLOCK_SKEW,
         ] {
             assert!(e::is_setup_error(errno), "errno {errno:#x}");
             assert_eq!(Failure::from_errno(errno, "x").exit, ExitCode::Setup);

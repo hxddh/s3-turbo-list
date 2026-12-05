@@ -822,6 +822,9 @@ fn stdout_stays_a_data_channel_with_dash_output_even_on_errors() {
     let dir = tempfile::tempdir().unwrap();
     for args in [
         &["list", "not-a-url", "-o", "-"][..],
+        // Rejected by the parser: the result still goes to stderr.
+        &["list", "s3://b/", "-o", "-", "--bogus"][..],
+        &["list", "s3://b/", "-o", "-", "-c", "0"][..],
         &[
             "list",
             "s3://b/",
