@@ -62,6 +62,9 @@ pub enum Command {
         /// differ (one HeadObject per side for each such pair)
         #[arg(long, value_enum, default_value_t = Compare::Etag)]
         compare: Compare,
+        /// Continue an interrupted run into the same output directory
+        #[arg(long)]
+        resume: bool,
     },
     /// Check credentials, endpoint and proxy; with S3_URL, probe the endpoint
     Check {
@@ -224,8 +227,10 @@ mod tests {
     }
 
     #[test]
-    fn diff_takes_no_resume_or_delimiter() {
-        assert!(Cli::try_parse_from(["s3tl", "diff", "s3://a", "s3://b", "--resume"]).is_err());
+    fn diff_takes_resume_but_no_delimiter() {
+        let cli = Cli::try_parse_from(["s3tl", "diff", "s3://a", "s3://b", "-o", "d", "--resume"])
+            .unwrap();
+        assert!(matches!(cli.cmd, Command::Diff { resume: true, .. }));
         assert!(
             Cli::try_parse_from(["s3tl", "diff", "s3://a", "s3://b", "--delimiter", "/"]).is_err()
         );

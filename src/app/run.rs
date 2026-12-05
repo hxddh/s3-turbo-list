@@ -10,7 +10,6 @@ use s3tl::checkpoint::{Checkpoint, ResumeProgress};
 use s3tl::config::EngineConfig;
 use s3tl::core::{self, ObjectKey, ObjectProps, RunMode};
 use s3tl::s3_output::{CommittedObject, PartSink, S3Output};
-use s3tl::segment_order::SegmentOrder;
 use s3tl::{data_map, mon, startup, tasks_s3, trace};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,7 +101,9 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
         }
     };
 
-    let tasks = if job.mode == RunMode::BiDir { 4 } else { 3 };
+    // A listing (a diff lists both sides in one task), the data map and the
+    // monitor meet before they start.
+    let tasks = 3;
     let g_state = core::GlobalState::new(Arc::new(AtomicBool::new(false)), tasks);
     let interrupted = match install_interrupt_handler(&g_state) {
         Ok(interrupted) => interrupted,
@@ -313,8 +314,10 @@ async fn run_listing(
     let mut refused_heads = None;
     let resume_slot = match (&job.target, &target_region) {
         (Some(target), Some(t_region)) => {
-            refused_heads = spawn_diff(&mut set, &contexts, &source_region, target, t_region).await;
-            None
+            let (refused, slot) =
+                spawn_diff(&mut set, &contexts, &source_region, target, t_region).await;
+            refused_heads = refused;
+            slot
         }
         _ => Some(spawn_list(&mut set, &contexts, &source_region).await),
     };
@@ -495,8 +498,24 @@ async fn spawn_diff(
     source_region: &str,
     target: &SideSpec,
     target_region: &str,
-) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+) -> (
+    Option<Arc<std::sync::atomic::AtomicUsize>>,
+    Option<ResumeSlot>,
+) {
     let job = contexts.job;
+    // A resume continues after its checkpoint's key (a diff checkpoint
+    // holds one range, to the end).
+    let start = job
+        .resume_from
+        .as_ref()
+        .and_then(|cp| cp.remaining.first())
+        .map(|range| range.start_after.clone())
+        .unwrap_or_default();
+    // A diff into a local dataset that stops part-way keeps what it wrote,
+    // for --resume.
+    let progress = matches!(job.output, Output::Dir(_))
+        .then(|| Arc::new(data_map::DiffProgress::new(&job.source.url.prefix, &start)));
+    let resume_slot: Option<ResumeSlot> = progress.as_ref().map(|_| Arc::default());
     // Each side lists from its first key at once, as one segment; its
     // startup discovery runs alongside and splits that segment when it
     // returns (the children are linked in key order, as runtime splits are).
@@ -536,14 +555,20 @@ async fn spawn_diff(
         };
     let left_discovery = side_discovery(&job.source, source_region, "left", &left_window);
     let right_discovery = side_discovery(target, target_region, "right", &right_window);
-    let side_order = || {
-        Arc::new(
-            SegmentOrder::new(1, tasks_s3::DIFF_SEGMENT_CHANNEL_CAP)
-                .with_page_budget(tasks_s3::DIFF_SIDE_PAGE_BUDGET),
-        )
-    };
-    let (left_order, right_order) = (side_order(), side_order());
-    // Each segment task takes its own sender from the order.
+    let (left_prefix, right_prefix) = (job.source.url.prefix.clone(), target.url.prefix.clone());
+    // Ranges are cut wherever either side has structure.
+    let discovery = tasks_s3::LateBoundaries::merged(
+        left_discovery,
+        right_discovery,
+        tasks_s3::KeyMap::new(&left_prefix, &right_prefix),
+    );
+    // A range's channel holds as much as the budget (see DIFF_OUTPUT_BUDGET).
+    let ranges = Arc::new(
+        data_map::RangeOrder::new(1, tasks_s3::DIFF_OUTPUT_BUDGET)
+            .with_page_budget(tasks_s3::DIFF_OUTPUT_BUDGET),
+    );
+    let tally = Arc::new(std::sync::Mutex::new(data_map::DiffTally::default()));
+    // Each range task takes its own channels.
     let (placeholder, _) = tokio::sync::mpsc::channel(1);
     let left_ctx = contexts.side(
         &job.source,
@@ -559,48 +584,37 @@ async fn spawn_diff(
         core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
         &right_window,
     );
-    let (left_head_tx, left_head_rx) = tokio::sync::watch::channel(0usize);
-    let (right_head_tx, right_head_rx) = tokio::sync::watch::channel(0usize);
+    let (head_tx, head_rx) = tokio::sync::watch::channel(0usize);
     let concurrency = concurrency_ceiling(job);
-    let (left_prefix, right_prefix) = (job.source.url.prefix.clone(), target.url.prefix.clone());
-    let order = left_order.clone();
+    let right = tasks_s3::DiffRight {
+        ctx: right_ctx,
+        prefix: right_prefix,
+        compare: job.compare,
+        ranges: data_map::DiffRanges {
+            order: Arc::clone(&ranges),
+            head: None,
+            tally: Arc::clone(&tally),
+            progress: progress.clone(),
+        },
+    };
     set.spawn(async move {
-        let hints = core::KeySpaceHints::new_from(&[]);
-        tasks_s3::diff_side_task(
+        tasks_s3::diff_ranges_task(
             &left_ctx,
             &left_prefix,
+            &start,
             concurrency,
-            hints,
-            order,
-            Some(left_head_rx),
-            Some(left_discovery),
+            right,
+            Some(head_rx),
+            Some(discovery),
         )
         .await
     });
-    let order = right_order.clone();
-    set.spawn(async move {
-        let hints = core::KeySpaceHints::new_from(&[]);
-        tasks_s3::diff_side_task(
-            &right_ctx,
-            &right_prefix,
-            concurrency,
-            hints,
-            order,
-            Some(right_head_rx),
-            Some(right_discovery),
-        )
-        .await
+    let input = data_map::DiffInput::Ranges(data_map::DiffRanges {
+        order: ranges,
+        head: Some(head_tx),
+        tally,
+        progress,
     });
-    let sides = data_map::DiffStreamSides {
-        left: left_order,
-        right: right_order,
-        left_prefix: job.source.url.prefix.clone(),
-        right_prefix: target.url.prefix.clone(),
-    };
-    let heads = data_map::DiffMergeHeads {
-        left: left_head_tx,
-        right: right_head_tx,
-    };
     let g_state = contexts.g_state.clone();
     let sink = contexts.sink.clone();
     let output = contexts.cfg.output.clone();
@@ -634,11 +648,12 @@ async fn spawn_diff(
         compare: job.compare,
         verifier,
     };
+    let (part, slot) = (job.first_part, resume_slot.clone());
     set.spawn(async move {
-        data_map::data_map_task_diff_streaming(g_state, sides, Some(heads), sink, output, options)
+        data_map::data_map_task_diff_streaming(g_state, input, sink, output, options, part, slot)
             .await
     });
-    refused
+    (refused, resume_slot)
 }
 
 /// Wait for every task. A panicking task is a fatal error (reported as an
@@ -774,13 +789,26 @@ fn finish(
         // after listing something (objects, or the folder rows of a
         // `--delimiter` listing). A run that failed before listing
         // anything, or on its output, leaves the directory as it was.
+        // A diff keeps its part when it got somewhere (`resume_slot` holds
+        // where it stopped, see `data_map::DiffProgress`).
         let keep = match &failure {
             None => true,
             Some(f) => {
-                job.mode == RunMode::List
-                    && (f.exit == ExitCode::Interrupted
-                        || (matches!(f.exit, ExitCode::Retryable | ExitCode::Setup)
-                            && data.objects + data.folders > 0))
+                let stoppable = f.exit == ExitCode::Interrupted
+                    || matches!(f.exit, ExitCode::Retryable | ExitCode::Setup);
+                match job.mode {
+                    RunMode::List => {
+                        f.exit == ExitCode::Interrupted
+                            || (stoppable && data.objects + data.folders > 0)
+                    }
+                    RunMode::BiDir => {
+                        stoppable
+                            && listing
+                                .resume_slot
+                                .as_ref()
+                                .is_some_and(|slot| slot.lock().unwrap().is_some())
+                    }
+                }
             }
         };
         if keep {
@@ -925,7 +953,7 @@ fn finish(
             refused
         ));
     }
-    if job.mode == RunMode::List && job.output.dir().is_some() {
+    if job.output.dir().is_some() {
         let resumed = job.resume_from.is_some();
         result.resume = Some(match &checkpoint_left {
             Some((path, remaining)) => ResumeInfo {
@@ -967,7 +995,7 @@ fn finish(
                     remaining
                 ))
                 .hint("rerun the same command with --resume"),
-                None if job.mode == RunMode::List && job.output.dir().is_some() => {
+                None if job.output.dir().is_some() => {
                     Failure::interrupted("interrupted; no checkpoint was saved")
                 }
                 None if matches!(job.output, Output::S3(_)) => {
@@ -1013,9 +1041,7 @@ fn finish(
             }
             Ok(()) => {
                 result_dir = None;
-                if job.mode == RunMode::List
-                    && let Err(e) = Checkpoint::remove(dir)
-                {
+                if let Err(e) = Checkpoint::remove(dir) {
                     // A checkpoint left behind would make a later --resume
                     // list its ranges again: take this run's parts back so
                     // the dataset still matches it, and say so in the result.

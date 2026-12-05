@@ -4553,6 +4553,271 @@ fn local_mock_diff_with_failing_side_writes_no_output() {
     );
 }
 
+/// Two prefixes that differ throughout: the left holds `a/k00000`..; the
+/// right `b/` lacks every 7th key and adds a key after every 11th.
+/// While `refuse_right` is set, the right side answers AccessDenied.
+fn diffing_sides_server(delay: Duration, refuse_right: Arc<AtomicBool>) -> MockS3Server {
+    let left: Vec<String> = (0..6000).map(|i| format!("a/k{:05}", i)).collect();
+    let mut right: Vec<String> = Vec::new();
+    for i in 0..6000 {
+        if i % 7 != 0 {
+            right.push(format!("b/k{:05}", i));
+        }
+        if i % 11 == 0 {
+            right.push(format!("b/k{:05}-r", i));
+        }
+    }
+    MockS3Server::start(move |request, _sequence| {
+        thread::sleep(delay);
+        if is_delimiter_probe(&request) {
+            return MockResponse::ok_xml(list_bucket_xml_stable(&[], &[], false, None));
+        }
+        let served = if request.path.starts_with("/left") {
+            &left
+        } else if refuse_right.load(Ordering::SeqCst) {
+            return MockResponse::error(403, "AccessDenied", "injected: permission revoked");
+        } else {
+            &right
+        };
+        let prefix = query(&request, "prefix").unwrap_or("").to_string();
+        let after = query(&request, "continuation-token")
+            .or_else(|| query(&request, "start-after"))
+            .unwrap_or("")
+            .to_string();
+        let max_keys: usize = query(&request, "max-keys")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000);
+        let page: Vec<&str> = served
+            .iter()
+            .filter(|k| k.starts_with(prefix.as_str()) && k.as_str() > after.as_str())
+            .take(max_keys + 1)
+            .map(String::as_str)
+            .collect();
+        let truncated = page.len() > max_keys;
+        let page = &page[..page.len().min(max_keys)];
+        let token = truncated.then(|| page.last().unwrap().to_string());
+        // Attributes by key: a resume pages from another key.
+        MockResponse::ok_xml(
+            PageXml {
+                prefix: &prefix,
+                max_keys: max_keys as i32,
+                objects: page.iter().map(|k| ObjectXml::stable(k)).collect(),
+                common_prefixes: &[],
+                truncated,
+                next_token: token.as_deref(),
+                key_count: true,
+                url_encoded: false,
+            }
+            .render(),
+        )
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn local_mock_interrupted_then_resumed_diff_writes_every_differing_key_once() {
+    let server = diffing_sides_server(Duration::from_millis(40), Arc::default());
+    let dir = tempfile::tempdir().unwrap();
+    let diff_args = |out: &Path| {
+        cli(
+            &server,
+            "diff",
+            &[
+                "s3://left/a/",
+                "s3://right/b/",
+                "--max-keys",
+                "50",
+                "-c",
+                "4",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        )
+    };
+    // The whole diff, in one run.
+    let whole = dir.path().join("whole");
+    let (code, stdout, stderr) = run_cli(&diff_args(&whole), dir.path());
+    let full = ok_result(code, &stdout, &stderr);
+    let expected = dataset_keys(&whole);
+    assert!(expected.len() > 1000, "{}", full);
+
+    // Interrupted part-way, then resumed into the same directory.
+    let out = dir.path().join("out");
+    let args = diff_args(&out);
+    // Interrupted once more than half of the left side's pages were
+    // served (pages, not probes: they follow a continuation token).
+    let left_pages = || {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.path.starts_with("/left") && r.query.contains_key("continuation-token"))
+            .count()
+    };
+    let before = left_pages();
+    let child = mock_command(dir.path(), &[])
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let waited = std::time::Instant::now();
+    while left_pages() < before + 70 && waited.elapsed() < Duration::from_secs(20) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    kill(&child, "-TERM");
+    let (code, stdout, stderr) = common::exit_and_output(child.wait_with_output().unwrap());
+    let result = failed_result(code, &stdout, &stderr, 130, "interrupted");
+    assert_eq!(
+        result["resume"]["checkpoint"],
+        checkpoint_path(&out).display().to_string(),
+        "{}",
+        result
+    );
+    let starts = checkpoint_remaining_starts(&out).unwrap();
+    assert_eq!(starts.len(), 1, "a diff resumes after one key");
+    assert!(
+        starts[0].is_empty() || starts[0].starts_with("a/"),
+        "{:?}",
+        starts
+    );
+    assert!(temp_parts(&out).is_empty());
+    let first_rows = result["output"]["rows"].as_u64().unwrap() as usize;
+    assert!(
+        first_rows < expected.len(),
+        "interrupted mid-diff: {}",
+        result
+    );
+    let checkpoint: Value =
+        serde_json::from_str(&std::fs::read_to_string(checkpoint_path(&out)).unwrap()).unwrap();
+    assert_eq!(checkpoint["identity"]["target"]["bucket"], "right");
+    assert_eq!(checkpoint["identity"]["target"]["prefix"], "b/");
+    assert_eq!(checkpoint["identity"]["compare"], "etag");
+
+    // Another target is not this checkpoint's run.
+    let mut other = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left/a/",
+            "s3://right/c/",
+            "-o",
+            out.to_str().unwrap(),
+            "--resume",
+        ],
+    );
+    other.extend(["--max-keys".to_string(), "50".to_string()]);
+    let (code, stdout, stderr) = run_cli(&other, dir.path());
+    failed_result(code, &stdout, &stderr, 2, "usage.checkpoint_mismatch");
+
+    let mut resume = args.clone();
+    resume.push("--resume".to_string());
+    let (code, stdout, stderr) = run_cli(&resume, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["resume"]["resumed"], true);
+    assert!(!checkpoint_path(&out).exists());
+    assert_eq!(
+        result["output"]["rows"].as_u64().unwrap() as usize,
+        expected.len() - first_rows,
+        "{}",
+        result
+    );
+    // Parts in index order hold every differing key once, in key order.
+    assert_eq!(dataset_keys(&out), expected);
+
+    // A retried --resume of the finished diff reports it again.
+    let (code, stdout, stderr) = run_cli(&resume, dir.path());
+    ok_result(code, &stdout, &stderr);
+    assert_eq!(dataset_keys(&out), expected);
+}
+
+#[test]
+fn local_mock_diff_whose_side_fails_part_way_keeps_its_progress_for_resume() {
+    // A permission revoked part-way: the run fails with its own error, and
+    // keeps what it compared, as a list run does.
+    let refuse = Arc::new(AtomicBool::new(false));
+    let server = diffing_sides_server(Duration::from_millis(20), Arc::clone(&refuse));
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("whole");
+    let args = |out: &Path| {
+        cli(
+            &server,
+            "diff",
+            &[
+                "s3://left/a/",
+                "s3://right/b/",
+                "--max-keys",
+                "50",
+                "-c",
+                "4",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+        )
+    };
+    let (code, stdout, stderr) = run_cli(&args(&whole), dir.path());
+    ok_result(code, &stdout, &stderr);
+    let expected = dataset_keys(&whole);
+
+    let out = dir.path().join("out");
+    let before = server
+        .requests()
+        .iter()
+        .filter(|r| r.path.starts_with("/right") && r.query.contains_key("continuation-token"))
+        .count();
+    let flip = {
+        let refuse = Arc::clone(&refuse);
+        let requests = server.requests.clone();
+        thread::spawn(move || {
+            let waited = std::time::Instant::now();
+            while waited.elapsed() < Duration::from_secs(20) {
+                let pages = requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| {
+                        r.path.starts_with("/right") && r.query.contains_key("continuation-token")
+                    })
+                    .count();
+                if pages >= before + 70 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            refuse.store(true, Ordering::SeqCst);
+        })
+    };
+    let (code, stdout, stderr) = run_cli(&args(&out), dir.path());
+    flip.join().unwrap();
+    let result = failed_result(code, &stdout, &stderr, 3, "auth.access_denied");
+    assert_eq!(
+        result["resume"]["checkpoint"],
+        checkpoint_path(&out).display().to_string(),
+        "{}",
+        result
+    );
+    assert!(
+        result["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--resume"),
+        "{}",
+        result
+    );
+    let first_rows = result["output"]["rows"].as_u64().unwrap() as usize;
+
+    refuse.store(false, Ordering::SeqCst);
+    let mut resume = args(&out);
+    resume.push("--resume".to_string());
+    let (code, stdout, stderr) = run_cli(&resume, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(
+        result["output"]["rows"].as_u64().unwrap() as usize,
+        expected.len() - first_rows
+    );
+    assert_eq!(dataset_keys(&out), expected);
+    assert!(!checkpoint_path(&out).exists());
+}
+
 #[test]
 fn local_mock_diff_side_out_of_order_fails_as_an_inconsistent_listing() {
     let server = MockS3Server::start(move |request, _sequence| {

@@ -1,27 +1,27 @@
-//! The key order of one diff side's segments, as they split at runtime.
+//! The key order of a diff's ranges, as they split at runtime.
 //!
-//! A diff merges each side as one ascending stream, reading the side's
-//! segments one after another. Segments are listed concurrently, each into
-//! its own bounded channel. A segment that splits at runtime keeps
-//! `(start, cut]` and hands `(cut, end]` to a new child, so the child's keys
-//! come right after the parent's and before anything the parent was followed
-//! by. The order is therefore a linked list: a new child is inserted directly
-//! after its parent (a parent that splits twice puts the second, lower child
-//! before the first).
+//! A range-aligned diff lists each key range of both sides at once and
+//! merges it locally; the writer reads the ranges' differing rows one
+//! range after another. Ranges run concurrently, each into its own bounded
+//! channel. A range that splits at runtime keeps `(start, cut]` and hands
+//! `(cut, end]` to a new child, so the child's rows come right after the
+//! parent's and before anything the parent was followed by. The order is
+//! therefore a linked list: a new child is inserted directly after its
+//! parent (a parent that splits twice puts the second, lower child before
+//! the first).
 //!
-//! The merge may only move past a segment once no more children can be
-//! linked after it. The listing seals a segment when its task has joined and
+//! The writer may only move past a range once no more children can be
+//! linked after it. The reactor seals a range when its task has joined and
 //! every split it sent has been linked; `successor` waits for that.
 //!
-//! A side's pages — requested and not yet read by the merge — come out of
-//! one budget (`with_page_budget`). A segment takes a page of it before each
-//! request (`acquire`) and the merge gives it back as it reads the batch
-//! (`release`). Pages go where the merge reads next: the segment it reads
-//! never waits, the `NEAR_SEGMENTS` after it share the whole budget, and the
-//! rest share half of it, lowest key first. A fixed buffer per segment
-//! instead let segments far ahead fill up and wait while the ones the merge
-//! needed next queued (a 5M-key diff at 200 ms: 2,400 pages buffered a side,
-//! 18 requests in flight, 35 s).
+//! Batches sent and not yet read by the writer come out of one budget
+//! (`with_page_budget`). A range takes a batch of it before each send
+//! (`acquire`) and the writer gives it back as it reads the batch
+//! (`release`). The budget goes where the writer reads next: the range it
+//! reads never waits, the `NEAR_SEGMENTS` after it share the whole budget,
+//! and the rest share half of it, lowest key first. (The order is generic
+//! over its batch type; the 1.7-1.12 per-side diff read listing batches
+//! through it.)
 
 use crate::core::{ObjectKey, ObjectProps};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -31,12 +31,11 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 pub type Batch = Vec<(ObjectKey, ObjectProps)>;
 
-#[derive(Default)]
-struct Inner {
+struct Inner<T> {
     first: Option<usize>,
     next: HashMap<usize, usize>,
-    senders: HashMap<usize, Sender<Batch>>,
-    receivers: HashMap<usize, Receiver<Batch>>,
+    senders: HashMap<usize, Sender<T>>,
+    receivers: HashMap<usize, Receiver<T>>,
     sealed: HashSet<usize>,
     /// The static segment each segment descends from (itself for static
     /// ones): the merge publishes it to gate how far the listing runs ahead.
@@ -72,7 +71,26 @@ pub const NEAR_SEGMENTS: usize = 256;
 /// finished segments pile up ahead of the merge.
 const WITHIN_STEPS: usize = 16;
 
-impl Inner {
+impl<T> Default for Inner<T> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            next: HashMap::new(),
+            senders: HashMap::new(),
+            receivers: HashMap::new(),
+            sealed: HashSet::new(),
+            root: HashMap::new(),
+            all_sealed: false,
+            reached: None,
+            pages: 0,
+            waiters: BTreeMap::new(),
+            waiting_keys: HashMap::new(),
+            closed: false,
+        }
+    }
+}
+
+impl<T> Inner<T> {
     /// Whether `id` is among the first `n` segments still listing from
     /// where the merge reads. A finished (sealed) segment only holds pages
     /// for the merge: it takes no place, or short segments that finished
@@ -110,24 +128,24 @@ impl Inner {
 /// A page of a side's budget, taken for one request. Given back when it is
 /// dropped, unless its rows were sent to the merge (`sent`), which gives it
 /// back when it reads them.
-pub struct PagePermit<'a> {
-    order: &'a SegmentOrder,
+pub struct PagePermit<'a, T = Batch> {
+    order: &'a SegmentOrder<T>,
     counted: bool,
 }
 
 /// A segment's place among the waiters, left when `acquire` ends or is
 /// dropped while waiting (its task aborted): a waiter left behind would be
 /// the lowest for good, and pages would go to nobody.
-struct Waiting<'a> {
-    order: &'a SegmentOrder,
+struct Waiting<'a, T> {
+    order: &'a SegmentOrder<T>,
     key: String,
     id: usize,
     notify: Arc<Notify>,
     queued: bool,
 }
 
-impl Waiting<'_> {
-    fn leave(&mut self, inner: &mut Inner) {
+impl<T> Waiting<'_, T> {
+    fn leave(&mut self, inner: &mut Inner<T>) {
         if self.queued {
             inner
                 .waiters
@@ -138,7 +156,7 @@ impl Waiting<'_> {
     }
 }
 
-impl Drop for Waiting<'_> {
+impl<T> Drop for Waiting<'_, T> {
     fn drop(&mut self) {
         if self.queued {
             let mut inner = self.order.inner.lock().unwrap();
@@ -149,14 +167,14 @@ impl Drop for Waiting<'_> {
     }
 }
 
-impl PagePermit<'_> {
+impl<T> PagePermit<'_, T> {
     /// The page's rows are in the segment's channel.
     pub fn sent(mut self) {
         self.counted = false;
     }
 }
 
-impl Drop for PagePermit<'_> {
+impl<T> Drop for PagePermit<'_, T> {
     fn drop(&mut self) {
         if self.counted {
             self.order.release();
@@ -165,15 +183,15 @@ impl Drop for PagePermit<'_> {
 }
 
 /// One side's segment order and channels.
-pub struct SegmentOrder {
-    inner: Mutex<Inner>,
+pub struct SegmentOrder<T = Batch> {
+    inner: Mutex<Inner<T>>,
     changed: Notify,
     capacity: usize,
     /// Pages the side may have requested or buffered (0: no budget).
     budget: usize,
 }
 
-impl SegmentOrder {
+impl<T> SegmentOrder<T> {
     /// `segments` static segments `0..segments`, in order, each with a
     /// channel of `capacity` batches.
     pub fn new(segments: usize, capacity: usize) -> Self {
@@ -207,7 +225,7 @@ impl SegmentOrder {
     }
 
     /// A fixed order over existing receivers, all sealed (no splitting).
-    pub fn from_receivers(receivers: Vec<Receiver<Batch>>) -> Self {
+    pub fn from_receivers(receivers: Vec<Receiver<T>>) -> Self {
         let order = Self::new(0, 1);
         {
             let mut inner = order.inner.lock().unwrap();
@@ -226,7 +244,7 @@ impl SegmentOrder {
     }
 
     /// The sender a segment task writes to (once).
-    pub fn take_sender(&self, id: usize) -> Option<Sender<Batch>> {
+    pub fn take_sender(&self, id: usize) -> Option<Sender<T>> {
         self.inner.lock().unwrap().senders.remove(&id)
     }
 
@@ -290,7 +308,7 @@ impl SegmentOrder {
     }
 
     /// The receiver of `id` (once).
-    pub fn take_receiver(&self, id: usize) -> Option<Receiver<Batch>> {
+    pub fn take_receiver(&self, id: usize) -> Option<Receiver<T>> {
         let mut inner = self.inner.lock().unwrap();
         inner.reached = Some(id);
         // The merge moved: its new segment never waits, and segments may
@@ -307,8 +325,8 @@ impl SegmentOrder {
     /// Take a page of the budget before segment `id` requests the page
     /// after `key`, waiting while the side is at its budget. `waiting` is
     /// told when the segment starts and stops waiting.
-    pub async fn acquire(&self, id: usize, key: &str, waiting: impl Fn(bool)) -> PagePermit<'_> {
-        let mut queued: Option<Waiting<'_>> = None;
+    pub async fn acquire(&self, id: usize, key: &str, waiting: impl Fn(bool)) -> PagePermit<'_, T> {
+        let mut queued: Option<Waiting<'_, T>> = None;
         loop {
             let notify = {
                 let mut inner = self.inner.lock().unwrap();
@@ -420,9 +438,9 @@ impl SegmentOrder {
 
 /// Seals everything when dropped, so a listing that ends any way (including
 /// a panic) never leaves the merge waiting.
-pub struct SealOnDrop<'a>(pub &'a SegmentOrder);
+pub struct SealOnDrop<'a, T = Batch>(pub &'a SegmentOrder<T>);
 
-impl Drop for SealOnDrop<'_> {
+impl<T> Drop for SealOnDrop<'_, T> {
     fn drop(&mut self) {
         self.0.seal_all();
     }
@@ -444,7 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn children_go_right_after_their_parent() {
-        let order = SegmentOrder::new(3, 4);
+        let order = SegmentOrder::<Batch>::new(3, 4);
         order.insert_after(0, 10); // 0 splits: (cut, end0] -> 10
         order.insert_after(0, 11); // 0 splits lower: 11 before 10
         order.insert_after(10, 12); // 10 splits: 12 after 10
@@ -458,7 +476,7 @@ mod tests {
 
     #[tokio::test]
     async fn successor_waits_for_the_seal() {
-        let order = std::sync::Arc::new(SegmentOrder::new(2, 4));
+        let order = std::sync::Arc::new(SegmentOrder::<Batch>::new(2, 4));
         let waiter = {
             let order = order.clone();
             tokio::spawn(async move { order.successor(0).await })
@@ -471,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn seal_all_releases_waiters_and_closes_unstarted_channels() {
-        let order = std::sync::Arc::new(SegmentOrder::new(2, 4));
+        let order = std::sync::Arc::new(SegmentOrder::<Batch>::new(2, 4));
         let mut rx1 = order.take_receiver(1).unwrap();
         {
             let _guard = SealOnDrop(&order);
@@ -485,7 +503,7 @@ mod tests {
 
     #[tokio::test]
     async fn reach_counts_from_where_the_merge_reads() {
-        let order = SegmentOrder::new(3, 4);
+        let order = SegmentOrder::<Batch>::new(3, 4);
         // 0 -> 5 -> 1 -> 2: a child cut from 0 comes right after it.
         order.insert_after(0, 5);
         assert!(order.within_reach(0, 1));
@@ -499,7 +517,7 @@ mod tests {
 
     #[tokio::test]
     async fn finished_segments_take_no_place_in_reach() {
-        let order = SegmentOrder::new(10, 4);
+        let order = SegmentOrder::<Batch>::new(10, 4);
         assert!(!order.within_reach(5, 3));
         // 1 to 4 finished (holding pages for the merge): 5 is the third
         // segment still listing.
@@ -509,7 +527,7 @@ mod tests {
         assert!(order.within_reach(5, 3));
         assert!(!order.within_reach(7, 3));
         // The walk is bounded: past WITHIN_STEPS per place, nothing is near.
-        let many = SegmentOrder::new(100, 4);
+        let many = SegmentOrder::<Batch>::new(100, 4);
         for id in 1..99 {
             many.seal(id);
         }
@@ -554,7 +572,7 @@ mod tests {
     }
 
     fn budgeted(segments: usize, pages: usize) -> Arc<SegmentOrder> {
-        Arc::new(SegmentOrder::new(segments, 4).with_page_budget(pages))
+        Arc::new(SegmentOrder::<Batch>::new(segments, 4).with_page_budget(pages))
     }
 
     #[tokio::test(start_paused = true)]
@@ -669,7 +687,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_order_without_a_budget_never_waits() {
-        let order = Arc::new(SegmentOrder::new(200, 4));
+        let order = Arc::new(SegmentOrder::<Batch>::new(200, 4));
         for i in 0..100 {
             assert!(take(&order, 150, &format!("k{i:03}")).await);
         }

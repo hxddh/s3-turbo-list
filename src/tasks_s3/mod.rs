@@ -1,26 +1,24 @@
-//! Listing tasks: the list-mode reactor and the diff sides, both built on
-//! one ListObjectsV2 continuation chain per key-range segment.
+//! Listing tasks: the list-mode reactor and the range-aligned diff, both
+//! built on one ListObjectsV2 continuation chain per key-range segment.
 //!
-//! - `reactor`: the concurrency controller of a list run or a diff side
-//!   (segments, runtime splits, resume ranges).
+//! - `reactor`: the concurrency controller of a list run or a diff
+//!   (segments or ranges, runtime splits, resume ranges).
 //! - `split`: adaptive long-tail splitting (segment control, split probes,
 //!   the fan-out governor).
 //! - `chain`: one segment run to completion, with retry.
 //! - `sdk_error`: SDK error classification and trace events.
-//! - `diff`: diff-side constants.
 
 mod chain;
-mod diff;
 mod reactor;
 mod sdk_error;
 mod split;
 
 pub(crate) use chain::{retry_backoff, throttle_backoff};
-pub use diff::DIFF_SEGMENT_CHANNEL_CAP;
 pub use reactor::{
-    DIFF_SIDE_PAGE_BUDGET, DIFF_STARTUP_SEGMENTS, EarlyBoundaries, LateBoundaries, diff_side_task,
+    DIFF_OUTPUT_BUDGET, DiffRight, EarlyBoundaries, LateBoundaries, diff_ranges_task,
     flat_list_main_task,
 };
+pub use split::KeyMap;
 
 /// What a segment task's `JoinError` means for the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

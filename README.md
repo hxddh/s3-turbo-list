@@ -50,7 +50,7 @@ Options:
 | `-o -` | `list`: stream NDJSON rows to stdout. |
 | *(no `-o`)* | Statistics only: object count, bytes, top prefixes (a diff: the counts). |
 | `--delimiter /` | `list`: one level only, with one row per folder. |
-| `--resume` | `list`: continue an interrupted run into the same `-o DIR`. |
+| `--resume` | Continue an interrupted `list` or `diff` into the same `-o DIR`. |
 | `--versions` | `list`: every version and delete marker (ListObjectVersions), newest first within a key. |
 | `--compare etag\|size\|checksum` | `diff`: how keys on both sides compare (default `etag`; see [Output](#output)). |
 | `--endpoint-url URL` | An S3-compatible endpoint (MinIO, R2, OSS, BOS, ...). |
@@ -70,7 +70,7 @@ apply:
 
 ```json
 {
-  "schema": "s3tl.result/1", "version": "1.7.1", "command": "list",
+  "schema": "s3tl.result/1", "version": "1.13.0", "command": "list",
   "ok": true, "status": "success", "exit_code": 0, "error": null,
   "source": {"url": "s3://my-bucket/logs/", "bucket": "my-bucket", "prefix": "logs/",
              "region": "us-east-2", "endpoint_url": null, "path_style": false, "delimiter": ""},
@@ -102,7 +102,7 @@ of stderr. A failed run sets `ok: false` and explains itself:
 | 3 | Credentials, bucket, region or endpoint are wrong | `auth.*`, `config.*`, `endpoint.*` |
 | 4 | Network, throttling or server fault: retrying may succeed (with `--resume` when the result has a checkpoint) | `net.*` |
 | 5 | Writing the output failed | `output.*` |
-| 130 | Interrupted; `list --resume` continues | `interrupted` |
+| 130 | Interrupted; `--resume` continues (a local `-o DIR`) | `interrupted` |
 
 The full contract — every field and error code — is in
 [docs/agent-usage.md](docs/agent-usage.md).
@@ -186,9 +186,9 @@ uploads covers a run that is killed outright.
 
 ## Interrupt and resume
 
-Ctrl-C or SIGTERM stops a `list -o DIR` run gracefully: the parts written so
-far are committed, the key ranges not yet written are saved in
-`DIR/_checkpoint.json`, and the run exits 130. A run that fails on the
+Ctrl-C or SIGTERM stops a `list -o DIR` or `diff -o DIR` run gracefully:
+the parts written so far are committed, the key ranges not yet written are
+saved in `DIR/_checkpoint.json`, and the run exits 130. A run that fails on the
 network or on its setup (exit 4 or 3: throttled until the retry budget ran
 out, an expired token) after listing something — objects, or the folder
 rows of a `--delimiter` listing — keeps its progress the same way; a
@@ -204,12 +204,18 @@ s3tl list s3://my-bucket/ -o out/            # interrupted: exit 130
 s3tl list s3://my-bucket/ -o out/ --resume   # out/ now holds every key once
 ```
 
+A diff checkpoints the key it compared up to (every key before it was
+listed on both sides and, if it differs, written); `--resume` compares the
+rest and writes it as the next part, so the parts in index order still hold
+the differing keys once, in key order. A stopped diff's `diff` counts cover
+what that run wrote (its `equal` is 0); each run counts only its own keys.
+
 A checkpoint is only accepted by the run it belongs to (same bucket, prefix,
-endpoint and options, `--versions` included). Any other failed run — before
-it listed anything, or on its output — leaves the directory as it was before
-it started. The dataset is complete when `_result.json` says `ok: true` and
-there is no `_checkpoint.json`. `diff` and outputs other than a local
-directory do not checkpoint.
+endpoint and options, `--versions` included; a diff's target and
+`--compare` too). Any other failed run — before it listed anything, or on
+its output — leaves the directory as it was before it started. The dataset
+is complete when `_result.json` says `ok: true` and there is no
+`_checkpoint.json`. Outputs other than a local directory do not checkpoint.
 
 ## Performance
 
@@ -225,11 +231,12 @@ come from, in order:
 3. **Runtime splitting**: a segment that turns out to hold most of the data
    is split while it runs — into as many pieces as there are idle workers —
    at prefix boundaries where the range has structure and spread over its
-   remaining keys where it is flat. `diff` splits each side the same way
-   while reading both sides in key order; each side lists ahead of the
-   merge within a fixed page budget (about 2M keys), spent first where the
-   merge reads next, so a high-latency diff stays fed and memory stays
-   bounded.
+   remaining keys where it is flat. `diff` lists range by range: each key
+   range is listed on both sides at once, cut on both sides at the same
+   key (where either side has structure, and at runtime), and compared as
+   soon as both halves arrive. Only the differing rows wait to be written
+   in key order, within a fixed budget (about 2M rows), so a high-latency
+   diff runs close to two parallel listings.
 
 One adaptive request window per side, capped at `-c`, paces every request:
 it backs off when the endpoint throttles or times out and grows back when it

@@ -48,8 +48,9 @@ Segments come from, in order:
    end of the run. Without `-c` (since 1.11), "one per worker" is the window
    the first pages' latency opens (see *The request window*), up to 1,023
    cuts: at 200 ms the default 99 cuts left most of the window idle until
-   runtime splitting caught up. A diff side keeps the default, since its
-   page budget, not the window, bounds it. Where the keys read as numbers (`obj-000000123…`, or an
+   runtime splitting caught up. A diff sizes both sides' discovery the same
+   way since 1.13 (until then a side kept the default: its page budget, not
+   the window, bounded it). Where the keys read as numbers (`obj-000000123…`, or an
    alphanumeric run), the cuts take two rounds instead: one round of probes
    at growing distances along the number finds how far the run reaches (up
    to 16,384 pages since 1.12, 4,096 before; a run that reaches that far
@@ -148,35 +149,44 @@ Segments beyond the window are cheap — they wait for a slot. The result
 reports `stats.avg_concurrency` and `stats.peak_concurrency` (a diff adds
 its sides').
 
-`diff` splits each side the same way, each side with its own window. A
-side's segments are read by the merge in key order: a split child is linked
-right after its parent, and the merge moves past a segment only once it can
-no longer gain children (see `src/segment_order.rs`). The side keeps listing
-ahead of the merge, within a page budget:
+`diff` lists range by range (since 1.13), each side with its own window. A
+range of the key space is listed on both sides at once — the left side's
+segment and its twin on the right, at the same keys relative to each
+prefix — and merged on its own as soon as both halves arrive
+(`data_map::merge_range`). Ranges are cut on both sides at once: startup
+discovery runs on both sides and a range is cut wherever either side has
+structure; runtime cuts come from the left side's probes and samples and
+apply to both halves under both halves' locks (`SegmentControl::with_twin`),
+never below either half's cursor. The listing itself is not held to the key
+order. Only the differing rows are put back in it, on their way to the one
+writer (see `src/segment_order.rs`):
 
-- a side may have at most 2,048 pages requested and not yet merged (about
-  2M keys), the segment the merge reads aside. A segment takes a page of the
-  budget before each request; the merge gives it back as it reads the rows;
-- pages go where the merge reads next: its own segment never waits, the 256
-  segments still listing after it (64 before 1.10) share the whole budget,
-  and the rest share half of it, lowest key first. A finished segment only
-  holds pages for the merge and takes no place (since 1.9);
-- a segment waiting for a page, or for room in its buffer (64 pages), sends
-  no requests and does not count against the side's concurrency; one whose
-  buffer is full hands the rest of its range to a child;
-- a side starts segments only within 256 still listing from where the merge
-  reads (finished ones not counted, at most 16 walked a place);
-- runtime cuts go to the segments lowest in key order (the ones the merge
-  reads next), checked every 50 ms.
+- a split child is linked right after its parent, and the writer moves past
+  a range only once it can no longer gain children;
+- differing rows wait for the writer within an output budget of 2,048
+  batches of up to 1,024 rows (about 2M rows), taken as a range sends a
+  batch and given back as the writer reads it; the range the writer reads
+  never waits. A range's channel holds as much as the budget: with a few
+  batches a range, budget stranded in blocked ranges ahead and a 5M-key
+  diff where every key differs took 49 s at 30 ms instead of 3.9 s;
+- each half buffers at most 2 pages for its merge;
+- ranges start within 1,024 still listing from where the writer reads;
+- runtime cuts go to the ranges lowest in key order, a quarter of the idle
+  slots' worth each check (every 50 ms).
 
-The budget is what keeps a high-latency diff fed: at 200 ms a side needs
-hundreds of pages in flight right where the merge reads. Until 1.8 each
-segment buffered up to 8 pages and a side started segments within 128 of the
-merge, at most 64 listing at once: segments far ahead filled their buffers
-and held the reach while those the merge needed next waited, and a 5M-key
-diff at 200 ms ran at 18-64 requests in flight (36 s, now about 14 s). Before
-1.6, segments with full buffers kept their slots and their unlisted ranges,
-and a large diff listed one page per round trip: 5M keys took 56 s at 30 ms.
+A range that waits for the output budget holds about 4 pages a side, so a
+diff where nearly every key differs uses more memory at high latency than a
+list (bounded by the ranges running, not by the bucket): 5M differing keys
+at 200 ms with `-o` peaked at about 1.7 GB against 1.2 GB in 1.12, in 5.0 s
+instead of 6.4 s. A diff with few differences holds little: at 30 ms, 5M
+keys peaked at 326 MB (784 MB in 1.12).
+
+Until 1.12 each side was listed in key order on its own, within a page budget
+of 2,048 pages, and merged as two streams: the merge waited on the slower
+side wherever it read, and the sides' budgets filled with pages the merge
+reached last. On the local mock (`docs/validation-results/range-aligned-diff-20261205.md`),
+5M keys at 200 ms took 5.9 s in 1.12 and 3.9 s now, against 3.8 s for two
+parallel lists; at 30 ms 4.25 s and 2.9 s.
 
 Partitioning probes (discovery, bisection, split probes) take their slots
 from the same window. A probe is optional work: it gives up after four
@@ -281,7 +291,8 @@ streams its own part (`part-00000.parquet`, `part-00001.parquet`, …), zstd
 level 1, 100,000-row row groups, chunk-level statistics (none for the
 ETag and version id columns since 1.12: min/max over random hashes prunes
 nothing), no dictionary for the near-unique `key` and `etag` columns. List rows are not sorted across
-parts; diff output is in key order, in one part whose row groups are
+parts; diff output is in key order, in one part per run (a resumed diff
+adds the next part after the key its checkpoint holds) whose row groups are
 encoded up to four at once (one per core) and appended in order since 1.12:
 a 5M-row diff with `-o` took 3.1 s instead of 3.7 s on four cores, with
 about 180 MB more memory.

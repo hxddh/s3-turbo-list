@@ -1,10 +1,12 @@
-//! Resume state of an interrupted `list -o DIR` run: `DIR/_checkpoint.json`.
+//! Resume state of an interrupted `list -o DIR` or `diff -o DIR` run:
+//! `DIR/_checkpoint.json`.
 //!
 //! The checkpoint lives in the dataset directory it describes, so it can
 //! only ever be resumed into the same output. It records exactly the key
 //! ranges whose rows were not yet committed, and the identity of the run
-//! (source, endpoint, delimiter, page size): a resume under a different
-//! identity is refused rather than splicing two listings together.
+//! (source, endpoint, delimiter, page size; a diff's target and compare
+//! mode): a resume under a different identity is refused rather than
+//! splicing two listings together.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -24,6 +26,21 @@ pub struct CheckpointIdentity {
     /// `list --versions` (absent in checkpoints written before 1.1).
     #[serde(default)]
     pub versions: bool,
+    /// A diff's right side (since 1.13; absent for a list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CheckpointTarget>,
+    /// A diff's `--compare` (since 1.13; absent for a list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<String>,
+}
+
+/// The right side of a diff checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTarget {
+    pub bucket: String,
+    pub prefix: String,
+    /// The endpoint the right side was listed against (`None`: AWS S3).
+    pub endpoint_url: Option<String>,
 }
 
 impl CheckpointIdentity {
@@ -78,6 +95,36 @@ impl CheckpointIdentity {
             self.versions == current.versions,
             show(&self.versions),
             show(&current.versions),
+        );
+        let target = |t: &Option<CheckpointTarget>| match t {
+            None => "none (a list)".to_string(),
+            Some(t) => format!(
+                "s3://{}/{} at {}",
+                t.bucket,
+                t.prefix,
+                endpoint(&t.endpoint_url)
+            ),
+        };
+        let same_target = match (&self.target, &current.target) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.bucket == b.bucket
+                    && a.prefix == b.prefix
+                    && normalized_endpoint(&a.endpoint_url) == normalized_endpoint(&b.endpoint_url)
+            }
+            _ => false,
+        };
+        differ(
+            "target",
+            same_target,
+            target(&self.target),
+            target(&current.target),
+        );
+        differ(
+            "compare",
+            self.compare == current.compare,
+            show(&self.compare),
+            show(&current.compare),
         );
         out
     }
@@ -307,6 +354,8 @@ mod tests {
             delimiter: String::new(),
             max_keys: None,
             versions: false,
+            target: None,
+            compare: None,
         }
     }
 
@@ -325,6 +374,59 @@ mod tests {
         assert!(!dir.path().join("_checkpoint.json.tmp").exists());
         let loaded = Checkpoint::load(dir.path(), &identity()).unwrap();
         assert_eq!(loaded, cp);
+    }
+
+    #[test]
+    fn a_diff_checkpoint_names_its_target_and_compare_mode() {
+        let diff = CheckpointIdentity {
+            target: Some(CheckpointTarget {
+                bucket: "r".into(),
+                prefix: "q/".into(),
+                endpoint_url: Some("HTTP://LOCALHOST:9000/".into()),
+            }),
+            compare: Some("etag".into()),
+            ..identity()
+        };
+        let same = CheckpointIdentity {
+            target: Some(CheckpointTarget {
+                endpoint_url: Some("http://localhost:9000".into()),
+                ..diff.target.clone().unwrap()
+            }),
+            ..diff.clone()
+        };
+        assert!(
+            diff.differences(&same).is_empty(),
+            "endpoints compare normalized"
+        );
+        let fields = |a: &CheckpointIdentity, b: &CheckpointIdentity| {
+            a.differences(b)
+                .into_iter()
+                .map(|(f, _)| f)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields(&identity(), &diff), ["target", "compare"]);
+        let other = CheckpointIdentity {
+            target: Some(CheckpointTarget {
+                prefix: "other/".into(),
+                ..diff.target.clone().unwrap()
+            }),
+            compare: Some("size".into()),
+            ..diff.clone()
+        };
+        assert_eq!(fields(&diff, &other), ["target", "compare"]);
+
+        // A list checkpoint carries neither field, as before 1.13.
+        let json = serde_json::to_string(&identity()).unwrap();
+        assert!(!json.contains("target") && !json.contains("compare"));
+        let dir = tempfile::tempdir().unwrap();
+        Checkpoint::new(diff.clone(), vec![range("p/k", None)])
+            .save(dir.path())
+            .unwrap();
+        assert!(Checkpoint::load(dir.path(), &diff).is_ok());
+        assert!(matches!(
+            Checkpoint::load(dir.path(), &identity()),
+            Err(CheckpointError::Mismatch(_))
+        ));
     }
 
     #[test]

@@ -10,7 +10,8 @@ meaning.
 - **stdout** carries exactly one JSON document, the *result*, for every
   invocation: success, failure, usage error, dry run, `check`.
 - With `list -o -`, stdout carries NDJSON rows instead, and the result is the
-  **last line of stderr** (compact JSON). Rows are in no particular order. A
+  **last line of stderr** (compact JSON) — also for a command line that
+  does not parse (since 1.13). Rows are in no particular order. A
   reader that closes the pipe early (`| head`) stops the run with exit 5
   (`output.write_failed`).
 - Everything else on stderr is for humans: a one-line summary of a failure
@@ -29,20 +30,24 @@ meaning.
 | 3 | setup | `auth.*`, `config.*`, `endpoint.*` | Fix credentials, bucket, region or endpoint. |
 | 4 | retryable | `net.*` | Retry later (with `--resume` when `resume.checkpoint` is set). |
 | 5 | output | `output.*` | Fix the output location (space, permissions, closed pipe). |
-| 130 | interrupted | `interrupted` | `list -o DIR`: rerun with `--resume` (an `-o s3://` run: rerun). |
+| 130 | interrupted | `interrupted` | `-o DIR`: rerun with `--resume` when `resume.checkpoint` is set (an `-o s3://` run: rerun). |
 
 `error.retryable` is `true` exactly for exit 4 and 130.
 
 **Continuing a run.** Whenever `resume.checkpoint` is a path, the same
 command plus `--resume` continues where the run stopped: after an interrupt,
 and (since 1.6) after a `list -o DIR` that failed with exit 3 or 4 once it had
-listed something (objects, or folder rows of a `--delimiter` listing). A
+listed something (objects, or folder rows of a `--delimiter` listing). Since
+1.13 a `diff -o DIR` does the same once it compared something: its
+checkpoint holds the key it compared up to, and `--resume` compares the keys
+after it into the next part (the parts in index order stay in key order). A
 `--resume` that fails again before listing anything keeps the checkpoint it
 started from, and `resume.checkpoint` names it (since 1.6.1). `--resume` of
 a dataset that already finished reports that dataset's `_result.json` again
 and exits 0, so retrying a resume is safe — when it finished as the same
-listing: bucket, prefix, endpoint, `--delimiter` and `--versions` (else
-`usage.no_checkpoint`, naming what differs). A result written before 1.6.1
+listing: bucket, prefix, endpoint, `--delimiter` and `--versions`; a diff:
+both sides' bucket, prefix and endpoint (else `usage.no_checkpoint`, naming
+what differs). A result written before 1.6.1
 does not record the delimiter: it is replayed only for a recursive resume of
 a dataset that was not resumed and holds no folder rows.
 
@@ -64,7 +69,7 @@ Every key below is always present; `null` means "does not apply".
 | `output` | object \| null | what was written |
 | `stats` | object \| null | what was listed |
 | `diff` | object \| null | diff counts |
-| `resume` | object \| null | checkpoint state (`list -o DIR`) |
+| `resume` | object \| null | checkpoint state (`-o DIR`; a diff since 1.13) |
 | `plan` | object \| null | `--dry-run` only |
 | `check` | object \| null | `check` only |
 | `warnings` | string[] | non-fatal issues |
@@ -126,7 +131,9 @@ objects.
 this run continued a checkpoint; `checkpoint` is the path of the checkpoint
 left for `--resume` (null when the listing is complete). After a resume,
 `stats` describe the last run; the dataset's rows are the sum of
-`output.files[].rows`.
+`output.files[].rows`. A diff that stopped part-way counts in `diff` the
+differing keys it wrote (`equal` is 0); a resumed diff counts the keys it
+compared.
 
 `plan` (dry run): `partitioning` (`startup_discovery`, `single_segment`,
 `checkpoint`), `partitioning_reason`, `concurrency` (what each side starts
@@ -161,8 +168,8 @@ answered); `source` describes the URL it checked.
 | `usage.output_not_empty` | 2 | `-o DIR` is not empty (the hint says whether it holds a resumable run), or `-o s3://…` already holds objects. |
 | `usage.resume_needs_output` | 2 | `--resume` without a local `-o DIR` (an S3 output is not resumable). |
 | `usage.no_checkpoint` | 2 | `--resume` into a directory without a checkpoint that did not finish either (a finished one is reported, exit 0), or that finished as another listing (bucket, prefix, endpoint, delimiter or `--versions`; the message names what differs). |
-| `usage.checkpoint_mismatch` | 2 | The checkpoint belongs to another run (bucket, prefix, endpoint or options); the message names both values. Endpoints compare without case, default port or trailing slash. |
-| `usage.invalid_trace` | 2 | `--trace` names stdout, which carries the result. |
+| `usage.checkpoint_mismatch` | 2 | The checkpoint belongs to another run (bucket, prefix, endpoint or options; a diff's target and `--compare`); the message names both values. Endpoints compare without case, default port or trailing slash. |
+| `usage.invalid_trace` | 2 | `--trace` names stdout, which carries the result (`check` too, since 1.13). |
 | `usage.checkpoint_unreadable` | 2 | The checkpoint cannot be read. |
 | `auth.missing_credentials` | 3 | No credentials in the SDK chain. |
 | `auth.expired_token` | 3 | Expired or invalid session token. |
@@ -171,14 +178,16 @@ answered); `source` describes the URL it checked.
 | `auth.signature_mismatch` | 3 | Wrong secret key, region or addressing style. |
 | `config.wrong_region` | 3 | The bucket is in another region. |
 | `config.missing_region` | 3 | No region could be resolved. |
-| `config.no_such_bucket` | 3 | The bucket does not exist on this endpoint. |
+| `config.no_such_bucket` | 3 | The bucket does not exist on this endpoint (also an `-o s3://` output bucket, since 1.13). |
+| `config.clock_skew` | 3 | The endpoint refused the request time (`RequestTimeTooSkewed`): fix the clock (since 1.13; was `auth.access_denied`). |
 | `endpoint.inconsistent_listing` | 3 | The endpoint returned keys out of order or repeated them. |
+| `endpoint.unsupported` | 3 | The endpoint does not implement the request (HTTP 501/505, `NotImplemented`; e.g. `--versions` without ListObjectVersions) (since 1.13; was `net.error`, exit 4). |
 | `endpoint.unreachable` | 3 | The connection was refused or the host did not resolve before the endpoint ever answered (wrong `--endpoint-url`, DNS or proxy). Reported at once. |
 | `net.throttled` | 4 | Rate limited until the retry budget ran out. |
 | `net.timeout` | 4 | Requests kept timing out. |
 | `net.unavailable` | 4 | The endpoint kept failing (5xx). |
 | `net.error` | 4 | Other transport or unclassified service errors. |
-| `output.write_failed` | 5 | Writing the dataset (a file or an S3 upload), stdout or the result file failed. |
+| `output.write_failed` | 5 | Writing the dataset (a file or an S3 upload), stdout or the result file failed. (Since 1.13 the emptiness check of an `-o s3://` output reports a missing bucket, refused credentials or a timeout with the listing codes.) |
 | `internal.error`, `internal.panic` | 1 | A bug. |
 | `interrupted` | 130 | SIGINT / SIGTERM. |
 
@@ -193,14 +202,17 @@ answered); `source` describes the URL it checked.
 | `_checkpoint.json` | present only when a stopped run can be resumed (`s3tl.checkpoint/1`) |
 | `.part-NNNNN.parquet.tmp` | parts being written; never read these |
 
-A `list` run that is interrupted, or that fails on the network or on its
-setup (exit 3 or 4) after listing something, commits what it listed and
-leaves `_checkpoint.json` for `--resume`. Any other failed run removes its
+A run that is interrupted, or that fails on the network or on its setup
+(exit 3 or 4) after listing something (a diff: comparing something),
+commits what it wrote and leaves `_checkpoint.json` for `--resume`. The
+checkpoint lists the parts it accounts for (since 1.13); a resume removes a
+part outside it (renamed into place by a run killed before it saved its
+checkpoint). Endpoints are stored redacted. Any other failed run removes its
 temporary parts and leaves the directory as it was (and removes it if it
 created it and it is empty). **The dataset is complete exactly when
 `_result.json` says `ok: true` and there is no `_checkpoint.json`.** List
 rows are in no particular order (segments are written as they finish); a
-diff dataset is in key order. The Parquet schemas
+diff dataset is in key order, across its parts in index order. The Parquet schemas
 are in the [README](../README.md#output); each file's key-value metadata has
 `s3tl.schema` = `s3tl.list/1`, `s3tl.list-versions/1` or `s3tl.diff/1`.
 

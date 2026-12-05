@@ -273,17 +273,6 @@ async fn flat_list(
 
     let window = &ctx.window;
     loop {
-        // A diff segment takes a page of its side's budget first (see
-        // `segment_order`), waiting meanwhile like a segment whose buffer
-        // is full.
-        let page = match &ctx.diff_order {
-            Some(order) => Some(
-                order
-                    .acquire(segment_index, &next_start, |w| control.set_waiting(w))
-                    .await,
-            ),
-            None => None,
-        };
         // One slot of the run's request window per request (see `window`);
         // a slow page is sent once more (`hedge`), with its own slot.
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
@@ -473,38 +462,11 @@ async fn flat_list(
                         let _ = tx.send(child);
                     }
                 }
-                // A diff segment about to wait for the merge (its buffer
-                // full) hands the rest of its range to a child and ends
-                // here: the child lists on while this one waits.
-                let mut handed_off = false;
-                if let (Some(tx), false) = (split_tx, is_ended || ctx.is_quit())
-                    && control.hands_off()
-                    && !batch.is_empty()
-                    && ctx.data_map_channel.capacity() == 0
-                    && let Some(mut child) = control.hand_off_rest()
-                {
-                    child.parent = segment_index;
-                    debug!(
-                        "Segment {} waits for the merge; handed '{}' onwards to a child",
-                        segment_index, child.start
-                    );
-                    handed_off = tx.send(child).is_ok();
-                }
                 drop(shaping);
 
-                // Send batch to data_map via bounded channel. Its page of
-                // the budget goes with it once it is in the channel (the
-                // merge gives it back); a send that fails or is cancelled
-                // gives the page back as the permit drops. (The budget is a
-                // count: the merge may give it back before `sent` runs.)
+                // Send batch to data_map via bounded channel.
                 if !batch.is_empty() {
-                    let delivered = send_batch(ctx, control, batch).await;
-                    if delivered.is_ok()
-                        && let Some(page) = page
-                    {
-                        page.sent();
-                    }
-                    if let Err(e) = delivered {
+                    if let Err(e) = send_batch(ctx, control, batch).await {
                         if !ctx.is_quit() {
                             error!("Failed to send data to data_map channel: {}", e);
                         }
@@ -521,7 +483,7 @@ async fn flat_list(
 
                 page_count = page_count.saturating_add(1);
 
-                if is_ended || handed_off {
+                if is_ended {
                     break;
                 }
 
@@ -702,7 +664,7 @@ async fn send_batch(
     control: &SegmentControl,
     batch: Vec<(ObjectKey, ObjectProps)>,
 ) -> Result<(), tokio::sync::mpsc::error::SendError<Vec<(ObjectKey, ObjectProps)>>> {
-    let full = ctx.data_map_channel.capacity() == 0;
+    let full = ctx.data_map_channel.capacity() == 0 && control.waits_on_channel();
     if full {
         control.set_waiting(true);
     }

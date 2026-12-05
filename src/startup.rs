@@ -58,12 +58,10 @@ pub async fn diff_side_boundaries(
 
     // The side's own addressing: the run's config carries the left side's.
     let client = core::build_s3_client(sdk_config, region, endpoint, force_path_style);
-    // A side starts from at most `DIFF_STARTUP_SEGMENTS` segments.
-    let (structural, flat) = startup_targets(
-        cfg.runtime
-            .max_concurrency
-            .clamp(1, crate::tasks_s3::DIFF_STARTUP_SEGMENTS),
-    );
+    // Sized as a listing is: a diff's ranges list and merge on their own,
+    // so a side is cut as finely as it would be listed (the ranges are cut
+    // at both sides' boundaries).
+    let (structural, flat) = startup_targets(cfg.runtime.max_concurrency);
     startup_boundaries(
         &client,
         bucket,
@@ -76,7 +74,7 @@ pub async fn diff_side_boundaries(
         structural,
         flat,
         false,
-        false,
+        true,
     )
     .await
     .unwrap_or_default()
