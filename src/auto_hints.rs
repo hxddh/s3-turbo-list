@@ -472,7 +472,7 @@ fn cap_boundaries(boundaries: Vec<String>, target: usize) -> Vec<String> {
 /// several per round.
 const FLAT_BISECT_MAX_IN_FLIGHT: usize = 64;
 /// Probes in flight at once while sizing flat runs: the whole sizing is one
-/// round of seven probes per run, and the runs number fewer than the flat
+/// round of eight probes per run, and the runs number fewer than the flat
 /// target (at most 64), so this lets twenty runs size in one round-trip
 /// while still bounding the burst.
 const FLAT_SIZING_MAX_IN_FLIGHT: usize = 512;
@@ -691,17 +691,23 @@ where
                     // (several rounds) when the keys have no numeric reading
                     // or the scale found too few.
                     if let Some((reached, upto)) = span {
-                        let scale_round = |upto: u64| {
+                        // A scale round returns at most about
+                        // `MAX_SCALE_CANDIDATES` cuts: a larger share is
+                        // judged against that.
+                        let enough = share.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
+                        let first_round = crate::flat_cut::scale_candidates(share);
+                        let scale_round = |upto: u64, candidates: usize| {
                             crate::flat_cut::scale_cuts(
                                 &run.first_key,
                                 &run.last_key,
                                 &run.prefix,
                                 upto,
                                 share,
+                                candidates,
                                 &scoped,
                             )
                         };
-                        let mut cuts = scale_round(upto).await;
+                        let mut cuts = scale_round(upto, first_round).await;
                         // Short of the share: the run ends before sizing's
                         // upper bound, and the candidates that found it say
                         // where. A second round spread over that extent
@@ -713,7 +719,7 @@ where
                             // The first candidate past the run (candidates
                             // are spread evenly over `upto`): the run ends
                             // before it.
-                            let n = crate::flat_cut::scale_candidates(share) as u64;
+                            let n = first_round as u64;
                             let extent = (upto * (found.len() as u64 + 1))
                                 .div_ceil(n + 1)
                                 .max(reached);
@@ -725,7 +731,11 @@ where
                                 emit(found);
                             }
                             if extent < upto
-                                && let Ok(Some(more)) = scale_round(extent).await
+                                && let Ok(Some(more)) = scale_round(
+                                    extent,
+                                    crate::flat_cut::second_round_candidates(share),
+                                )
+                                .await
                                 && more.len() > found.len()
                                 && more.last() >= found.iter().nth_back(1)
                             {
@@ -733,7 +743,7 @@ where
                             }
                         }
                         if let Ok(Some(cuts)) = cuts
-                            && cuts.len() * 2 >= share
+                            && cuts.len() * 2 >= enough
                         {
                             return cuts;
                         }
@@ -1745,5 +1755,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Cuts of `obj-{:09}` x `n` for `budget`, with every probe taking
+    /// 200 ms of a paused clock: (cuts, probes, round trips).
+    async fn timed_cuts(n: u64, budget: usize) -> (Vec<String>, usize, u128) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&probes);
+        let run = FlatRun {
+            prefix: String::new(),
+            first_key: "obj-000000000".into(),
+            last_key: "obj-000000999".into(),
+            keys: 1000,
+        };
+        let began = tokio::time::Instant::now();
+        let cuts = partition_flat_runs(&[run], budget, move |_p, sa| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let next = decimal_after(n, &sa.unwrap_or_default());
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Ok(next)
+            }
+        })
+        .await;
+        let rtts = began.elapsed().as_millis() / 200;
+        (cuts, probes.load(Ordering::Relaxed), rtts)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_wide_budget_is_cut_in_scale_rounds() {
+        // A share of 1,023 cuts (a window opened to 1,024: six cores at
+        // 200 ms) of runs of 5M and 20M keys: what a scale round returns
+        // (about 512), in a sizing round and at most two cut rounds, past
+        // 99% of the run, and no fallback to bisection (1.11: 26 round
+        // trips, the last cut at 80%).
+        for (n, most_rtts) in [(5_000_000u64, 3u128), (20_000_000, 4)] {
+            let (cuts, probes, rtts) = timed_cuts(n, 1023).await;
+            assert!(cuts.len() >= 500, "{n}: {} cuts", cuts.len());
+            let last: u64 = cuts.last().unwrap()[4..].parse().unwrap();
+            assert!(last * 100 >= n * 99, "{n}: last cut at {last}");
+            assert!(rtts <= most_rtts, "{n}: {rtts} round trips");
+            assert!(probes <= 512 + 512 + 16, "{n}: {probes} probes");
+        }
+        // A run of 4-16M keys is sized in one round: sizing, then the cuts.
+        let (_, _, rtts) = timed_cuts(5_000_000, 99).await;
+        assert!(rtts <= 3, "5M, 99 cuts: {rtts} round trips");
     }
 }

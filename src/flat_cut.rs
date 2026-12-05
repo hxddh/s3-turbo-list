@@ -148,8 +148,14 @@ fn hex_shaped(key: &str, d: usize) -> Option<bool> {
         return None;
     }
     let at = d - start;
-    let group_start = token[..at].iter().rposition(|c| *c == b'-').map_or(0, |i| i + 1);
-    let group_end = token[at..].iter().position(|c| *c == b'-').map_or(len, |i| at + i);
+    let group_start = token[..at]
+        .iter()
+        .rposition(|c| *c == b'-')
+        .map_or(0, |i| i + 1);
+    let group_end = token[at..]
+        .iter()
+        .position(|c| *c == b'-')
+        .map_or(len, |i| at + i);
     let lettered = |t: &[u8]| t.iter().any(u8::is_ascii_alphabetic);
     let uuid = len >= 36
         && (len == 36 || token[36] == b'-')
@@ -780,15 +786,17 @@ where
 // by orders of magnitude.
 
 /// Page spans past a run's first key probed when sizing it (one concurrent
-/// round): steps of 4 up to 4,096 pages, with 2 added so the common small run
-/// (a page or two) is told apart from one of several pages.
-const SIZE_POINTS: [u64; 7] = [2, 4, 16, 64, 256, 1024, 4096];
+/// round): steps of 4 up to 16,384 pages, with 2 added so the common small
+/// run (a page or two) is told apart from one of several pages.  Up to 1.11
+/// the round stopped at 4,096, and a run of 4-16M keys (5M is common) paid a
+/// second round only to learn it ends before 16,384.
+const SIZE_POINTS: [u64; 8] = [2, 4, 16, 64, 256, 1024, 4096, 16384];
 /// Further points, probed in a second round only for a run that reaches the
 /// last of `SIZE_POINTS`: up to about a million pages (a billion keys).
 /// Without them a run of 100M keys was sized as 16,384 pages, and startup cut
 /// only its first 16M keys (the rest left to runtime splitting).  Past the
 /// last point a run is sized as four times it.
-const SIZE_FAR_POINTS: [u64; 4] = [16384, 65536, 262_144, 1_048_576];
+const SIZE_FAR_POINTS: [u64; 3] = [65536, 262_144, 1_048_576];
 /// Positions a radix run is read over, past the first differing one.
 const SIZE_EXTRA_POSITIONS: usize = 4;
 /// Most positions a radix value spans (62^20 fits in a u128).
@@ -1033,13 +1041,29 @@ where
 }
 
 /// Candidates `scale_cuts` probes for `target` cuts: two per cut, one round
-/// of probes, a fraction of the window's probe slots (three per slot).
+/// of probes, at most `MAX_SCALE_CANDIDATES`.
 pub(crate) fn scale_candidates(target: usize) -> usize {
-    (target * 2).min(512)
+    (target * 2).min(MAX_SCALE_CANDIDATES)
 }
 
+/// Candidates of a second scale round, spread over the extent the first one
+/// found: nearly all land inside the run, on distinct keys, so a quarter
+/// more than the cuts wanted makes up for the few that do not.
+pub(crate) fn second_round_candidates(target: usize) -> usize {
+    (target + target.div_ceil(4)).min(MAX_SCALE_CANDIDATES)
+}
+
+/// Most candidates one scale round probes, and so about the most cuts it
+/// returns: a share past it (a window opened to 1,024 slots: six cores at
+/// 200 ms asks for 1,023) is judged by what a round can return.  Up to 1.11
+/// such a share voided the round and fell back to bisection (5M keys: 26
+/// round trips, the last cut at 80% of the run).  Asking more of a round
+/// measured no faster for 5M keys and cost a third more requests.
+pub(crate) const MAX_SCALE_CANDIDATES: usize = 512;
+
 /// Up to `target` cuts of a flat run in one round, read off its scale:
-/// `2 x target` candidates spread over the `upto` page spans past `first`
+/// `candidates` (`scale_candidates` for a first round)
+/// spread over the `upto` page spans past `first`
 /// the run may reach (sizing's upper bound, at most four times its lower
 /// one, so at least half of `target` fall inside the run; the caller makes
 /// up a shortfall with a second round over the extent the first one found),
@@ -1053,6 +1077,7 @@ pub(crate) async fn scale_cuts<F, Fut>(
     floor: &str,
     upto: u64,
     target: usize,
+    candidates: usize,
     probe: &F,
 ) -> Result<Option<Vec<String>>, String>
 where
@@ -1065,7 +1090,7 @@ where
     if target == 0 {
         return Ok(Some(Vec::new()));
     }
-    let n = scale_candidates(target) as u128;
+    let n = candidates.max(1) as u128;
     let mut candidates: Vec<String> = (1..=n)
         .filter_map(|j| scale.at_fraction(u128::from(upto.max(1)) * j, n + 1))
         .filter(|c| c.as_str() > first)
@@ -1087,8 +1112,10 @@ where
     cuts.dedup();
     let len = cuts.len();
     if len > target {
+        // Evenly, ending at the farthest: the last segment holds no more
+        // than the others.
         cuts = (1..=target)
-            .map(|i| cuts[i * len / (target + 1)].clone())
+            .map(|i| cuts[i * len / target - 1].clone())
             .collect();
     }
     Ok(Some(cuts))
@@ -1421,7 +1448,11 @@ mod tests {
             assert_eq!(scale.alphabet, b"0123456789abcdef", "{prefix}");
         }
         // Spark-style part names: the `-c000` after the number is not hex.
-        let scale = RunScale::new("part-000000000-c000.parquet", "part-000004999-c000.parquet", "");
+        let scale = RunScale::new(
+            "part-000000000-c000.parquet",
+            "part-000004999-c000.parquet",
+            "",
+        );
         assert_eq!(scale.unwrap().alphabet, b"0123456789");
         // A hash: letters in the group that varies.
         let scale = RunScale::new("x/00a3f1b2c4d5e6f7", "x/0148cd02e1f3a4b5", "x/").unwrap();
