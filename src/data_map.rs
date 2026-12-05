@@ -1157,12 +1157,17 @@ struct DiffSideStream {
     head: Option<tokio::sync::watch::Sender<usize>>,
     /// Time the merge spent waiting for this side's listing.
     waited: std::time::Duration,
+    /// One range of a diff (`merge_range`): no wait report per range.
+    quiet: bool,
 }
 
 impl Drop for DiffSideStream {
     fn drop(&mut self) {
         // Segments waiting for a page no longer wait for this merge.
         self.order.close();
+        if self.quiet {
+            return;
+        }
         log::info!(
             "Diff merge: waited {:.1}s for the {} listing ({} batches)",
             self.waited.as_secs_f64(),
@@ -1192,7 +1197,18 @@ impl DiffSideStream {
             received_objects: 0,
             head,
             waited: std::time::Duration::ZERO,
+            quiet: false,
         }
+    }
+
+    /// One side of one diff range: the batches of `rx`, in order.
+    fn of_range(
+        rx: tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
+        name: &'static str,
+    ) -> Self {
+        let mut stream = Self::new(Arc::new(SegmentOrder::from_receivers(vec![rx])), name, None);
+        stream.quiet = true;
+        stream
     }
 
     /// Receive the next batch, moving to the next segment in key order as
@@ -1277,16 +1293,64 @@ impl DiffSideStream {
 /// order and flush as Parquet batches, so the file stays in key order.
 struct DiffRowSink {
     buf: Vec<DiffRow>,
-    plus: usize,
-    minus: usize,
-    astrisk: usize,
-    equal: usize,
+    tally: DiffTally,
+    /// Rows a flushed batch holds.
+    flush_rows: usize,
+}
+
+/// What a merge classified (and received), summed over a diff's ranges.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DiffTally {
+    pub plus: usize,
+    pub minus: usize,
+    pub astrisk: usize,
+    pub equal: usize,
+    pub received_batches: usize,
+    pub received_objects: usize,
+}
+
+impl DiffTally {
+    pub fn add(&mut self, other: &DiffTally) {
+        self.plus += other.plus;
+        self.minus += other.minus;
+        self.astrisk += other.astrisk;
+        self.equal += other.equal;
+        self.received_batches += other.received_batches;
+        self.received_objects += other.received_objects;
+    }
+}
+
+/// Where a merge hands its flushed row batches, in key order.
+trait RowOut: Send {
+    fn send(
+        &mut self,
+        batch: DiffWriteBatch,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+    /// The consumer is gone (the writer stopped on an error).
+    fn is_closed(&self) -> bool;
+}
+
+impl RowOut for tokio::sync::mpsc::Sender<DiffWriteBatch> {
+    async fn send(&mut self, batch: DiffWriteBatch) -> Result<(), String> {
+        send_to_writer(self, batch).await
+    }
+
+    fn is_closed(&self) -> bool {
+        tokio::sync::mpsc::Sender::is_closed(self)
+    }
 }
 
 const DIFF_SINK_FLUSH_ROWS: usize = 8192;
 
+/// Rows a diff range's batch holds (the writer regroups them): a range
+/// fills its batch before it takes a batch of the output budget, so this
+/// bounds what each range holds outside the budget. With 8,192 a 5M-key
+/// diff where every key differs held up to 1.8 GB at 30 ms; with 1,024,
+/// 1.1 GB, and it was faster.
+const DIFF_RANGE_FLUSH_ROWS: usize = 1024;
+
 /// Marks a merge error caused by a side's keys arriving out of order.
-const DIFF_ORDER_VIOLATION: &str = "out of order";
+pub(crate) const DIFF_ORDER_VIOLATION: &str = "out of order";
 
 /// Batches queued between the merge task and the Parquet writer loop — the
 /// pipeline depth that lets classification run ahead of encode+compress.
@@ -1299,46 +1363,37 @@ impl DiffRowSink {
     fn new() -> Self {
         Self {
             buf: Vec::new(),
-            plus: 0,
-            minus: 0,
-            astrisk: 0,
-            equal: 0,
+            tally: DiffTally::default(),
+            flush_rows: DIFF_SINK_FLUSH_ROWS,
         }
     }
 
     /// Count an equal key; it is never written.
     fn push_equal(&mut self) {
-        self.equal += 1;
+        self.tally.equal += 1;
     }
 
     /// Count a differing key and queue its row.
-    async fn push(
-        &mut self,
-        writer_tx: &tokio::sync::mpsc::Sender<DiffWriteBatch>,
-        row: DiffRow,
-    ) -> Result<(), String> {
+    async fn push(&mut self, writer_tx: &mut impl RowOut, row: DiffRow) -> Result<(), String> {
         match row.status {
-            DiffStatus::LeftOnly => self.plus += 1,
-            DiffStatus::RightOnly => self.minus += 1,
-            DiffStatus::Changed => self.astrisk += 1,
+            DiffStatus::LeftOnly => self.tally.plus += 1,
+            DiffStatus::RightOnly => self.tally.minus += 1,
+            DiffStatus::Changed => self.tally.astrisk += 1,
         }
         // Rows always go on to the writer stage, which verifies checksums
         // (`--compare checksum`), keeps the statistics and writes them.
         self.buf.push(row);
-        if self.buf.len() >= DIFF_SINK_FLUSH_ROWS {
-            let batch = std::mem::replace(&mut self.buf, Vec::with_capacity(DIFF_SINK_FLUSH_ROWS));
-            send_to_writer(writer_tx, batch).await?;
+        if self.buf.len() >= self.flush_rows {
+            let batch = std::mem::replace(&mut self.buf, Vec::with_capacity(self.flush_rows));
+            writer_tx.send(batch).await?;
         }
         Ok(())
     }
 
-    async fn flush_all(
-        &mut self,
-        writer_tx: &tokio::sync::mpsc::Sender<DiffWriteBatch>,
-    ) -> Result<(), String> {
+    async fn flush_all(&mut self, writer_tx: &mut impl RowOut) -> Result<(), String> {
         if !self.buf.is_empty() {
             let batch = std::mem::take(&mut self.buf);
-            send_to_writer(writer_tx, batch).await?;
+            writer_tx.send(batch).await?;
         }
         Ok(())
     }
@@ -1379,7 +1434,7 @@ async fn merge_diff_streams(
     // Bytes of each side's listing prefix (keys are compared without it).
     strip: (usize, usize),
     compare: core::CompareMode,
-    writer_tx: &tokio::sync::mpsc::Sender<DiffWriteBatch>,
+    writer_tx: &mut impl RowOut,
     sink: &mut DiffRowSink,
     aborted: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
@@ -1548,6 +1603,9 @@ fn checksum_candidate(row: &DiffRow) -> bool {
         && matches!((&row.left, &row.right), (Some(l), Some(r)) if l.size() == r.size())
 }
 
+/// The writer stage's error when the run stopped it.
+const DIFF_ABORTED: &str = "diff aborted";
+
 /// Where the writer stage takes its batches from.
 enum WriterSource {
     /// The merge (no checksum verification).
@@ -1691,7 +1749,7 @@ impl VerifyingBatch {
 pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWriter>(
     sides: DiffStreamSides,
     heads: Option<DiffMergeHeads>,
-    mut parquet: Option<&mut crate::utils::AsyncParquetOutput<W>>,
+    parquet: Option<&mut crate::utils::AsyncParquetOutput<W>>,
     options: DiffOptions,
     aborted: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<DiffMergeOutcome, String> {
@@ -1699,29 +1757,52 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
         Some(heads) => (Some(heads.left), Some(heads.right)),
         None => (None, None),
     };
-    let (writer_tx, writer_rx) =
+    let (mut writer_tx, writer_rx) =
         tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
 
     let strip = (sides.left_prefix.len(), sides.right_prefix.len());
     let compare = options.compare;
     let aborted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
-    let writer_aborted = Arc::clone(&aborted);
+    let merge_aborted = Arc::clone(&aborted);
     let merge_task = tokio::spawn(async move {
         let mut left = DiffSideStream::new(sides.left, "left", left_head);
         let mut right = DiffSideStream::new(sides.right, "right", right_head);
         let mut sink = DiffRowSink::new();
 
         merge_diff_streams(
-            &mut left, &mut right, strip, compare, &writer_tx, &mut sink, &*aborted,
+            &mut left,
+            &mut right,
+            strip,
+            compare,
+            &mut writer_tx,
+            &mut sink,
+            &*merge_aborted,
         )
         .await?;
-        sink.flush_all(&writer_tx).await?;
-        Ok::<_, String>((
-            sink,
-            left.received_batches + right.received_batches,
-            left.received_objects + right.received_objects,
-        ))
+        sink.flush_all(&mut writer_tx).await?;
+        let mut tally = sink.tally;
+        tally.received_batches = left.received_batches + right.received_batches;
+        tally.received_objects = left.received_objects + right.received_objects;
+        Ok::<_, String>(tally)
     });
+    run_diff_pipeline(writer_rx, merge_task, parquet, options, aborted, None).await
+}
+
+/// The stages after the merge: checksum verification (`--compare
+/// checksum`), statistics and Parquet writes, in the order `producer` sent
+/// its batches to `writer_rx`; `producer` answers with what was classified.
+async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
+    writer_rx: tokio::sync::mpsc::Receiver<DiffWriteBatch>,
+    merge_task: tokio::task::JoinHandle<Result<DiffTally, String>>,
+    mut parquet: Option<&mut crate::utils::AsyncParquetOutput<W>>,
+    options: DiffOptions,
+    aborted: Arc<dyn Fn() -> bool + Send + Sync>,
+    progress: Option<Arc<DiffProgress>>,
+) -> Result<DiffMergeOutcome, String> {
+    let writer_aborted = Arc::clone(&aborted);
+    // A diff with progress keeps what it wrote when it stops: a write in
+    // progress is finished, not cancelled, so the part stays whole.
+    let keeps_writes = progress.is_some();
 
     // Verification stage: starts each batch's checksum verifications in key
     // order, up to CHECKSUM_VERIFY_AHEAD_BATCHES ahead of the writer. It
@@ -1791,6 +1872,8 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
     let mut prefix_stats = PrefixStats::default();
     let mut prefix_run = PrefixRunFolder::default();
     let (mut rows, mut verified_equal, mut unverified) = (0usize, 0usize, 0usize);
+    // The written rows by status, for a run that stops part-way.
+    let mut written = DiffTally::default();
     let verifying = options.verifier.is_some();
     let writer = async {
         loop {
@@ -1801,7 +1884,7 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
             let next = tokio::select! {
                 next = source.next() => next,
                 _ = aborted_signal(&*writer_aborted) => {
-                    write_error = Some("diff aborted".to_string());
+                    write_error = Some(DIFF_ABORTED.to_string());
                     break;
                 }
             };
@@ -1809,12 +1892,12 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
             // ends because the run is stopping is not a finished merge.
             let Some(started) = next else {
                 if writer_aborted() {
-                    write_error = Some("diff aborted".to_string());
+                    write_error = Some(DIFF_ABORTED.to_string());
                 }
                 break;
             };
             if writer_aborted() {
-                write_error = Some("diff aborted".to_string());
+                write_error = Some(DIFF_ABORTED.to_string());
                 break;
             }
             let settled = tokio::select! {
@@ -1822,7 +1905,7 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
                 _ = aborted_signal(&*writer_aborted), if verifying => None,
             };
             let Some((batch, proven, unsettled)) = settled else {
-                write_error = Some("diff aborted".to_string());
+                write_error = Some(DIFF_ABORTED.to_string());
                 break;
             };
             verified_equal += proven;
@@ -1834,18 +1917,30 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
                     .or(row.right.as_ref())
                     .map_or(0, |p| p.size());
                 prefix_run.add(&mut prefix_stats, row.key.prefix(), size);
+                match row.status {
+                    DiffStatus::LeftOnly => written.plus += 1,
+                    DiffStatus::RightOnly => written.minus += 1,
+                    DiffStatus::Changed => written.astrisk += 1,
+                }
             }
             rows += batch.len();
             let Some(parquet) = parquet.as_deref_mut() else {
                 continue;
             };
-            let written = tokio::select! {
-                written = parquet.write_diff_rows(batch) => written,
-                _ = aborted_signal(&*writer_aborted) => Err("diff aborted".to_string()),
+            let result = if keeps_writes {
+                parquet.write_diff_rows(batch).await
+            } else {
+                tokio::select! {
+                    written = parquet.write_diff_rows(batch) => written,
+                    _ = aborted_signal(&*writer_aborted) => Err(DIFF_ABORTED.to_string()),
+                }
             };
-            if let Err(e) = written {
+            if let Err(e) = result {
                 write_error = Some(e);
                 break;
+            }
+            if let Some(progress) = &progress {
+                progress.finished_batch();
             }
         }
         drop(source);
@@ -1854,6 +1949,26 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
     prefix_run.flush(&mut prefix_stats);
 
     if let Some(e) = write_error {
+        // Stopped by the run (not by a failed write): what was written
+        // stands, up to the last batch finished.
+        if let Some(progress) = progress.as_ref().filter(|_| e == DIFF_ABORTED) {
+            *progress.partial.lock().unwrap() = Some(DiffMergeOutcome {
+                rows,
+                plus: written.plus,
+                minus: written.minus,
+                astrisk: written.astrisk,
+                equal: 0,
+                verified_equal,
+                unverified,
+                received_batches: 0,
+                received_objects: 0,
+                bytes_total: prefix_stats
+                    .values()
+                    .map(|aggregate| aggregate.bytes)
+                    .fold(0u64, u64::saturating_add),
+                prefix_stats: std::mem::take(&mut prefix_stats),
+            });
+        }
         // The result is discarded: stop the merge now rather than wait for
         // it to notice (it may be waiting on a slow or retrying side), and
         // drop the sides' receivers with it. The write error is the root
@@ -1865,36 +1980,41 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
     let merged = merge_task
         .await
         .map_err(|e| format!("diff merge task failed: {}", e))?;
-    let (sink, received_batches, received_objects) = merged?;
+    let tally = merged?;
     let bytes_total = prefix_stats
         .values()
         .map(|aggregate| aggregate.bytes)
         .fold(0u64, u64::saturating_add);
     Ok(DiffMergeOutcome {
         rows,
-        plus: sink.plus,
-        minus: sink.minus,
-        astrisk: sink.astrisk - verified_equal,
-        equal: sink.equal + verified_equal,
+        plus: tally.plus,
+        minus: tally.minus,
+        astrisk: tally.astrisk - verified_equal,
+        equal: tally.equal + verified_equal,
         verified_equal,
         unverified,
-        received_batches,
-        received_objects,
+        received_batches: tally.received_batches,
+        received_objects: tally.received_objects,
         bytes_total,
         prefix_stats,
     })
 }
 
 /// The diff data map: merge both sides and write the differing keys to
-/// Parquet part 0 of `sink` (uncommitted until the run commits it), or only
-/// count them when `sink` is `None`.
+/// Parquet part `part` of `sink` (uncommitted until the run commits it), or
+/// only count them when `sink` is `None`.
+///
+/// With `resume` (a range-aligned diff into a local dataset), a run that
+/// stops part-way — interrupted, or a side failed — keeps the part up to
+/// the last batch it finished and publishes where a `--resume` continues.
 pub async fn data_map_task_diff_streaming(
     g_state: core::GlobalState,
-    sides: DiffStreamSides,
-    heads: Option<DiffMergeHeads>,
+    input: DiffInput,
     sink: Option<PartSink>,
     output_config: OutputConfig,
     options: DiffOptions,
+    part: usize,
+    resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
 ) {
     g_state.data_map_task_start();
     g_state.wait_to_start().await;
@@ -1903,7 +2023,7 @@ pub async fn data_map_task_diff_streaming(
 
     let mut parquet = match &sink {
         None => None,
-        Some(sink) => match sink.open(0).await {
+        Some(sink) => match sink.open(part).await {
             Ok(writer) => Some(crate::utils::AsyncParquetOutput::with_settings(
                 writer,
                 crate::utils::Layout::Diff,
@@ -1924,11 +2044,19 @@ pub async fn data_map_task_diff_streaming(
     let started_at = Instant::now();
     let mut output_ok = true;
     let abort_state = g_state.clone();
-    let outcome = match run_diff_merge_with(sides, heads, parquet.as_mut(), options, move || {
-        abort_state.is_quit()
-    })
-    .await
-    {
+    let aborted = move || abort_state.is_quit();
+    let mut progress = None;
+    let merged = match input {
+        DiffInput::Sides { sides, heads } => {
+            run_diff_merge_with(sides, heads, parquet.as_mut(), options, aborted).await
+        }
+        DiffInput::Ranges(ranges) => {
+            progress = ranges.progress.clone().filter(|_| resume.is_some());
+            run_diff_ranges(ranges, parquet.as_mut(), options, aborted).await
+        }
+    };
+    let mut stopped = None;
+    let outcome = match merged {
         Ok(outcome) => Some(outcome),
         Err(e) => {
             log::debug!("Diff merge failed: {}", e);
@@ -1942,10 +2070,82 @@ pub async fn data_map_task_diff_streaming(
             } else if !g_state.is_quit() {
                 g_state.note_output_error(format!("diff merge failed: {}", e));
                 output_ok = false;
+            } else if let Some(progress) = &progress {
+                // Stopped by the run: what it wrote stands.
+                stopped = progress
+                    .partial
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(|partial| (partial, progress.resume_after()));
             }
             None
         }
     };
+    // A stopped run that wrote nothing and got no further than where it
+    // started keeps nothing.
+    if let Some((partial, after)) = stopped.take() {
+        let start = progress
+            .as_ref()
+            .map(|p| p.started_after.clone())
+            .unwrap_or_default();
+        if partial.rows > 0 || after > start {
+            stopped = Some((partial, after));
+        }
+    }
+    if let Some((partial, after)) = stopped {
+        let rows = parquet.as_ref().map_or(0, |p| p.total_rows());
+        let closed = match parquet.take() {
+            Some(parquet) if rows > 0 => parquet.close().await.map(|_| true),
+            _ => Ok(false),
+        };
+        match closed {
+            Err(e) => {
+                g_state.note_output_error(format!("diff output: {}", e));
+                g_state.inc_output_error();
+                if let Some(sink) = &sink {
+                    sink.discard(part).await;
+                }
+            }
+            Ok(kept) => {
+                if !kept && let Some(sink) = &sink {
+                    sink.discard(part).await;
+                }
+                g_state.record_data(core::DataSummary {
+                    objects: partial.plus + partial.minus + partial.astrisk,
+                    folders: 0,
+                    bytes: partial.bytes_total,
+                    rows_written: rows,
+                    top_prefixes: top_prefixes(&partial.prefix_stats, TOP_PREFIXES),
+                    parts: if kept {
+                        vec![core::OutputPart { index: part, rows }]
+                    } else {
+                        Vec::new()
+                    },
+                    diff: Some(core::DiffCounts {
+                        left_only: partial.plus,
+                        right_only: partial.minus,
+                        changed: partial.astrisk,
+                        equal: 0,
+                        verified_equal: partial.verified_equal,
+                        unverified: partial.unverified,
+                    }),
+                });
+                if let Some(slot) = &resume {
+                    *slot.lock().unwrap() = Some(crate::checkpoint::ResumeProgress {
+                        remaining: vec![crate::checkpoint::ResumeRange {
+                            start_after: after,
+                            end: None,
+                        }],
+                        ranges_with_progress: 1,
+                    });
+                }
+            }
+        }
+        g_state.data_map_task_complete();
+        g_state.quit();
+        return;
+    }
 
     let parquet_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
     // A failed merge's part is discarded below: closing it first would only
@@ -1967,7 +2167,7 @@ pub async fn data_map_task_diff_streaming(
     {
         // A partial merge describes part of one side against an unfinished
         // other side; it parses, which is what makes it dangerous.
-        sink.discard(0).await;
+        sink.discard(part).await;
     }
 
     if let Some(outcome) = outcome {
@@ -1980,7 +2180,7 @@ pub async fn data_map_task_diff_streaming(
             top_prefixes: top_prefixes(&outcome.prefix_stats, TOP_PREFIXES),
             parts: if sink.is_some() {
                 vec![core::OutputPart {
-                    index: 0,
+                    index: part,
                     rows: parquet_rows,
                 }]
             } else {
@@ -2009,6 +2209,445 @@ pub async fn data_map_task_diff_streaming(
 
     g_state.data_map_task_complete();
     g_state.quit();
+}
+
+// ── Range-aligned diff ─────────────────────────────────────
+//
+// A diff lists both sides range by range: each range of the key space is
+// listed on both sides at once (cut on both sides at the same key, see
+// `SegmentControl::with_twin`) and merged on its own (`merge_range`), so a
+// range is classified as soon as both of its halves arrive, whatever the
+// other ranges are doing. Only the differing rows are put back in key order
+// (`emit_ranges`), on their way to the one writer: the listing itself is not
+// held to the key order, and what waits for it is the differing rows of
+// ranges that finished ahead of the one being written, within an output
+// budget.
+
+/// Diff-row batches of a diff's ranges, linked in key order as the ranges
+/// split (see `segment_order`).
+pub type RangeOrder = SegmentOrder<DiffWriteBatch>;
+
+/// What a range-aligned diff's writer reads: the ranges' rows in key order,
+/// where it reached (published for the listing's reach), and what the
+/// ranges classified (each adds its count when it finishes).
+pub struct DiffRanges {
+    pub order: Arc<RangeOrder>,
+    pub head: Option<tokio::sync::watch::Sender<usize>>,
+    pub tally: Arc<std::sync::Mutex<DiffTally>>,
+    /// How far the written rows account for the key space (a diff into a
+    /// local dataset, which an interrupted run commits for `--resume`).
+    pub progress: Option<Arc<DiffProgress>>,
+}
+
+/// How far a range-aligned diff's written rows account for the key space:
+/// every key up to `resume_after` was compared on both sides and its row,
+/// if it differs, written. The emitter marks each batch it sends with the
+/// last key it accounts for (a batch's last row, or the start of the range
+/// it moved to: everything before a range's start belongs to the ranges
+/// already read); the writer counts the batches it finished. Batches cut
+/// short by a stopping run are not counted, so a resume from there lists
+/// their keys again and writes each differing key once.
+pub struct DiffProgress {
+    left_prefix: String,
+    /// The left key the run started after (`""`: the first key).
+    started_after: String,
+    /// Where each range starts, as a left key (start-after).
+    starts: std::sync::Mutex<HashMap<usize, String>>,
+    /// Ranges merged to their end. A stopping run seals the ranges it
+    /// stopped, too: the writer must not count those as read.
+    completed: std::sync::Mutex<std::collections::HashSet<usize>>,
+    marks: std::sync::Mutex<ProgressMarks>,
+    /// What the writer wrote, kept when the run stops part-way.
+    partial: std::sync::Mutex<Option<DiffMergeOutcome>>,
+}
+
+#[derive(Default)]
+struct ProgressMarks {
+    /// Batches the emitter sent, and the writer finished.
+    sent: usize,
+    done: usize,
+    /// `(n, key)`: every key up to `key` (relative to the left prefix) is
+    /// accounted for once `n` batches are finished.
+    pending: std::collections::VecDeque<(usize, String)>,
+    /// `None`: nothing yet (a relative `""` is the key equal to the prefix).
+    covered: Option<String>,
+}
+
+impl ProgressMarks {
+    fn push(&mut self, n: usize, key: String) {
+        if n <= self.done {
+            self.cover(key);
+        } else {
+            self.pending.push_back((n, key));
+        }
+    }
+
+    fn cover(&mut self, key: String) {
+        if self.covered.as_ref().is_none_or(|c| key > *c) {
+            self.covered = Some(key);
+        }
+    }
+}
+
+impl DiffProgress {
+    /// Progress of a diff of `left_prefix` that starts after the left key
+    /// `start` (`""`: from the first key).
+    pub fn new(left_prefix: &str, start: &str) -> Self {
+        let covered =
+            (!start.is_empty()).then(|| start.strip_prefix(left_prefix).unwrap_or("").to_string());
+        Self {
+            left_prefix: left_prefix.to_string(),
+            started_after: start.to_string(),
+            starts: std::sync::Mutex::new(HashMap::new()),
+            completed: std::sync::Mutex::new(std::collections::HashSet::new()),
+            marks: std::sync::Mutex::new(ProgressMarks {
+                covered,
+                ..ProgressMarks::default()
+            }),
+            partial: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Range `id` starts after the left key `start`.
+    pub fn record_start(&self, id: usize, start: &str) {
+        self.starts.lock().unwrap().insert(id, start.to_string());
+    }
+
+    /// Range `id` was merged to its end.
+    pub fn completed(&self, id: usize) {
+        self.completed.lock().unwrap().insert(id);
+    }
+
+    fn is_completed(&self, id: usize) -> bool {
+        self.completed.lock().unwrap().contains(&id)
+    }
+
+    /// Where range `id` starts, relative to the left prefix (`None`: at
+    /// the first key).
+    fn range_start(&self, id: usize) -> Option<String> {
+        let starts = self.starts.lock().unwrap();
+        let start = starts.get(&id).filter(|s| !s.is_empty())?;
+        Some(
+            start
+                .strip_prefix(self.left_prefix.as_str())
+                .unwrap_or("")
+                .to_string(),
+        )
+    }
+
+    /// The emitter moved to a range starting at `key`; `buffered`: rows of
+    /// earlier ranges wait in its next batch.
+    fn moved_to(&self, key: String, buffered: bool) {
+        let mut marks = self.marks.lock().unwrap();
+        let n = marks.sent + usize::from(buffered);
+        marks.push(n, key);
+    }
+
+    /// The emitter is sending a batch whose last row is `key`.
+    fn sending(&self, key: Option<String>) {
+        let mut marks = self.marks.lock().unwrap();
+        marks.sent += 1;
+        if let Some(key) = key {
+            let n = marks.sent;
+            marks.push(n, key);
+        }
+    }
+
+    /// The writer finished a batch (wrote what remained of it).
+    fn finished_batch(&self) {
+        let mut marks = self.marks.lock().unwrap();
+        marks.done += 1;
+        while marks.pending.front().is_some_and(|(n, _)| *n <= marks.done) {
+            let (_, key) = marks.pending.pop_front().unwrap();
+            marks.cover(key);
+        }
+    }
+
+    /// The left key a resume continues after: every key up to it is
+    /// accounted for (`""`: none).
+    pub fn resume_after(&self) -> String {
+        match &self.marks.lock().unwrap().covered {
+            Some(covered) => format!("{}{}", self.left_prefix, covered),
+            None => String::new(),
+        }
+    }
+}
+
+/// The input of a diff's data map.
+pub enum DiffInput {
+    /// Each side as one key-ordered stream (tests, benchmarks).
+    Sides {
+        sides: DiffStreamSides,
+        heads: Option<DiffMergeHeads>,
+    },
+    /// Ranges listed and merged on their own.
+    Ranges(DiffRanges),
+}
+
+/// Where one range's merge sends its rows: its channel in the ranges' key
+/// order, after taking a batch of the output budget (the range being written
+/// never waits for one). `waiting` is told while it waits.
+pub struct RangeOut {
+    order: Arc<RangeOrder>,
+    id: usize,
+    tx: tokio::sync::mpsc::Sender<DiffWriteBatch>,
+    waiting: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
+impl RangeOut {
+    pub fn new(
+        order: Arc<RangeOrder>,
+        id: usize,
+        tx: tokio::sync::mpsc::Sender<DiffWriteBatch>,
+        waiting: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Self {
+        Self {
+            order,
+            id,
+            tx,
+            waiting,
+        }
+    }
+}
+
+impl RowOut for RangeOut {
+    async fn send(&mut self, batch: DiffWriteBatch) -> Result<(), String> {
+        let key = batch
+            .first()
+            .map_or_else(String::new, |row| row.key.as_str().to_string());
+        let waiting = Arc::clone(&self.waiting);
+        let permit = self.order.acquire(self.id, &key, move |w| waiting(w)).await;
+        self.tx
+            .send(batch)
+            .await
+            .map_err(|_| "diff output stopped".to_string())?;
+        // The writer gives it back as it reads the batch.
+        permit.sent();
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
+/// Merge one range of a diff: `left` and `right` are its two halves, each
+/// in key order; differing rows go to `out` in key order. `failed` is told
+/// a failure before the halves' receivers are dropped.
+pub async fn merge_range(
+    left: tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
+    right: tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
+    strip: (usize, usize),
+    compare: core::CompareMode,
+    out: &mut RangeOut,
+    aborted: &(dyn Fn() -> bool + Send + Sync),
+    failed: &(dyn Fn(&str) + Send + Sync),
+) -> Result<DiffTally, String> {
+    let mut left = DiffSideStream::of_range(left, "left");
+    let mut right = DiffSideStream::of_range(right, "right");
+    let mut sink = DiffRowSink::new();
+    sink.flush_rows = DIFF_RANGE_FLUSH_ROWS;
+    let merged = match merge_diff_streams(
+        &mut left, &mut right, strip, compare, out, &mut sink, aborted,
+    )
+    .await
+    {
+        Ok(()) => sink.flush_all(out).await,
+        Err(e) => Err(e),
+    };
+    // Told while the halves' channels are still open (see `failed`).
+    if let Err(e) = &merged {
+        failed(e);
+    }
+    merged?;
+    let mut tally = sink.tally;
+    tally.received_batches = left.received_batches + right.received_batches;
+    tally.received_objects = left.received_objects + right.received_objects;
+    Ok(tally)
+}
+
+/// Read the ranges' rows in key order into `writer_tx`, regrouped into
+/// batches of `DIFF_SINK_FLUSH_ROWS` (a range with few differing rows sends
+/// a short batch). Moving to a range gives its budget back and publishes
+/// the static range it descends from (`head`). Answers with what every
+/// range classified once all of them were read.
+async fn emit_ranges(
+    ranges: DiffRanges,
+    mut writer_tx: tokio::sync::mpsc::Sender<DiffWriteBatch>,
+    aborted: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<DiffTally, String> {
+    let DiffRanges {
+        order,
+        head,
+        tally,
+        progress,
+    } = ranges;
+    let progress = progress.as_deref();
+    // Send a batch, marked with the last key it accounts for.
+    async fn send(
+        tx: &mut tokio::sync::mpsc::Sender<DiffWriteBatch>,
+        progress: Option<&DiffProgress>,
+        batch: DiffWriteBatch,
+    ) -> Result<(), String> {
+        if let Some(progress) = progress {
+            progress.sending(batch.last().map(|row| row.key.as_str().to_string()));
+        }
+        RowOut::send(tx, batch).await
+    }
+    // The listing no longer waits for this writer, however it ends.
+    struct Close<'a>(&'a RangeOrder);
+    impl Drop for Close<'_> {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = Close(&order);
+    let mut current = order.first();
+    let mut rx = current.and_then(|id| order.take_receiver(id));
+    let mut buf: DiffWriteBatch = Vec::new();
+    let mut last: Option<String> = None;
+    while let Some(id) = current {
+        if aborted() {
+            return Err("run aborted before every range of the diff was merged".to_string());
+        }
+        if writer_tx.is_closed() {
+            return Err("diff Parquet writer stopped (write error)".to_string());
+        }
+        // With progress, what is buffered goes to the writer before the
+        // emitter waits, if the writer has nothing queued: the writer then
+        // accounts for the key space as far as the ranges were read (a diff
+        // with few differing rows would otherwise hold them all to the end,
+        // and a stopped run keep nothing). Batches stay full while ranges
+        // keep up or the writer is behind (short batches cost a busy writer
+        // about 9% more CPU where every key differs).
+        let batch = match rx.as_mut() {
+            Some(rx) => match rx.try_recv() {
+                Ok(batch) => Some(batch),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    let writer_idle = writer_tx.capacity() == writer_tx.max_capacity();
+                    if progress.is_some() && !buf.is_empty() && writer_idle {
+                        let held = std::mem::take(&mut buf);
+                        send(&mut writer_tx, progress, held).await?;
+                    }
+                    rx.recv().await
+                }
+            },
+            None => None,
+        };
+        let Some(batch) = batch else {
+            // A range that stopped short (the run is stopping) ends what
+            // the writer accounts for: the rows of every range after it
+            // would leave its unlisted keys behind.
+            if progress.is_some_and(|p| !p.is_completed(id)) {
+                return Err("a range of the diff stopped before its end".to_string());
+            }
+            current = order.successor(id).await;
+            rx = current.and_then(|next| order.take_receiver(next));
+            if let (Some(head), Some(next)) = (&head, current) {
+                head.send_replace(order.root(next));
+            }
+            if let (Some(progress), Some(next)) = (progress, current)
+                && let Some(start) = progress.range_start(next)
+            {
+                progress.moved_to(start, !buf.is_empty());
+            }
+            continue;
+        };
+        order.release();
+        if let (Some(prev), Some(first)) = (&last, batch.first())
+            && first.key.as_str() <= prev.as_str()
+        {
+            return Err(format!(
+                "diff ranges returned keys {} ('{}' after '{}')",
+                DIFF_ORDER_VIOLATION, first.key, prev
+            ));
+        }
+        if let Some(row) = batch.last() {
+            last = Some(row.key.as_str().to_string());
+        }
+        if buf.is_empty() && batch.len() >= DIFF_SINK_FLUSH_ROWS {
+            send(&mut writer_tx, progress, batch).await?;
+            continue;
+        }
+        buf.extend(batch);
+        if buf.len() >= DIFF_SINK_FLUSH_ROWS {
+            let full = std::mem::replace(&mut buf, Vec::with_capacity(DIFF_SINK_FLUSH_ROWS));
+            send(&mut writer_tx, progress, full).await?;
+        }
+    }
+    if !buf.is_empty() {
+        send(&mut writer_tx, progress, buf).await?;
+    }
+    // A listing that stopped seals every range: the end of the order is
+    // then no proof that every range was merged.
+    if aborted() {
+        return Err("run aborted before every range of the diff was merged".to_string());
+    }
+    Ok(*tally.lock().unwrap())
+}
+
+/// [`run_diff_merge_with`] over a range-aligned diff's ranges.
+pub async fn run_diff_ranges<W: parquet::arrow::async_writer::AsyncFileWriter>(
+    ranges: DiffRanges,
+    parquet: Option<&mut crate::utils::AsyncParquetOutput<W>>,
+    options: DiffOptions,
+    aborted: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<DiffMergeOutcome, String> {
+    let (writer_tx, writer_rx) =
+        tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
+    let aborted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
+    let progress = ranges.progress.clone();
+    let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted)));
+    run_diff_pipeline(writer_rx, emitter, parquet, options, aborted, progress).await
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn progress_counts_only_what_the_writer_finished() {
+        let p = DiffProgress::new("p/", "");
+        assert_eq!(p.resume_after(), "", "nothing yet");
+        // The writer reads range 1 (starting after p/m) with nothing
+        // buffered: everything before it is accounted for at once.
+        p.record_start(1, "p/m");
+        p.moved_to(p.range_start(1).unwrap(), false);
+        assert_eq!(p.resume_after(), "p/m");
+        // A batch ending at "q" is sent, then rows of range 1 wait in the
+        // emitter's buffer as it moves to range 2 (after "t").
+        p.sending(Some("q".to_string()));
+        p.record_start(2, "p/t");
+        p.moved_to(p.range_start(2).unwrap(), true);
+        assert_eq!(p.resume_after(), "p/m", "not written yet");
+        p.finished_batch();
+        assert_eq!(p.resume_after(), "p/q");
+        // The buffered rows go out in the next batch (ending past "t").
+        p.sending(Some("u".to_string()));
+        p.finished_batch();
+        assert_eq!(p.resume_after(), "p/u");
+    }
+
+    #[test]
+    fn progress_of_a_resume_starts_at_its_checkpoint() {
+        let p = DiffProgress::new("p/", "p/k");
+        assert_eq!(p.resume_after(), "p/k");
+        // A row for the key equal to the prefix is a key like any other.
+        let q = DiffProgress::new("p/", "");
+        q.sending(Some(String::new()));
+        q.finished_batch();
+        assert_eq!(q.resume_after(), "p/");
+    }
+
+    #[test]
+    fn progress_ignores_the_order_of_send_and_finish() {
+        // The writer may finish a batch before the emitter records its mark.
+        let p = DiffProgress::new("", "");
+        p.finished_batch();
+        p.sending(Some("b".to_string()));
+        assert_eq!(p.resume_after(), "b");
+    }
 }
 
 #[cfg(test)]

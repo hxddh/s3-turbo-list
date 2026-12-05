@@ -87,7 +87,8 @@ read the Parquet output with duckdb or pandas instead.
 ## Questions?
 
 Open an issue or start a discussion.  Before opening a bug report, check
-the [known limitations](README.md#known-limitations) in the README.
+the [Providers](README.md#providers) notes in the README and
+[docs/validation-results/](docs/validation-results/).
 
 ## License
 

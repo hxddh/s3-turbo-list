@@ -1,10 +1,12 @@
-//! Resume state of an interrupted `list -o DIR` run: `DIR/_checkpoint.json`.
+//! Resume state of an interrupted `list -o DIR` or `diff -o DIR` run:
+//! `DIR/_checkpoint.json`.
 //!
 //! The checkpoint lives in the dataset directory it describes, so it can
 //! only ever be resumed into the same output. It records exactly the key
 //! ranges whose rows were not yet committed, and the identity of the run
-//! (source, endpoint, delimiter, page size): a resume under a different
-//! identity is refused rather than splicing two listings together.
+//! (source, endpoint, delimiter, page size; a diff's target and compare
+//! mode): a resume under a different identity is refused rather than
+//! splicing two listings together.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -24,6 +26,21 @@ pub struct CheckpointIdentity {
     /// `list --versions` (absent in checkpoints written before 1.1).
     #[serde(default)]
     pub versions: bool,
+    /// A diff's right side (since 1.13; absent for a list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CheckpointTarget>,
+    /// A diff's `--compare` (since 1.13; absent for a list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare: Option<String>,
+}
+
+/// The right side of a diff checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTarget {
+    pub bucket: String,
+    pub prefix: String,
+    /// The endpoint the right side was listed against (`None`: AWS S3).
+    pub endpoint_url: Option<String>,
 }
 
 impl CheckpointIdentity {
@@ -79,14 +96,50 @@ impl CheckpointIdentity {
             show(&self.versions),
             show(&current.versions),
         );
+        let target = |t: &Option<CheckpointTarget>| match t {
+            None => "none (a list)".to_string(),
+            Some(t) => format!(
+                "s3://{}/{} at {}",
+                t.bucket,
+                t.prefix,
+                endpoint(&t.endpoint_url)
+            ),
+        };
+        let same_target = match (&self.target, &current.target) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.bucket == b.bucket
+                    && a.prefix == b.prefix
+                    && normalized_endpoint(&a.endpoint_url) == normalized_endpoint(&b.endpoint_url)
+            }
+            _ => false,
+        };
+        differ(
+            "target",
+            same_target,
+            target(&self.target),
+            target(&current.target),
+        );
+        differ(
+            "compare",
+            self.compare == current.compare,
+            show(&self.compare),
+            show(&current.compare),
+        );
         out
     }
 }
 
-/// An endpoint URL as compared for a resume: scheme and host lower-cased,
-/// the scheme's default port and a trailing slash dropped.
+/// An endpoint URL as compared for a resume: credentials and query
+/// removed (checkpoints before 1.13 stored them), scheme and host
+/// lower-cased, the scheme's default port and a trailing slash dropped.
 pub fn normalized_endpoint(endpoint: &Option<String>) -> Option<String> {
-    let url = endpoint.as_deref()?.trim().trim_end_matches('/');
+    let redacted = crate::redact::redact_url(endpoint.as_deref()?.trim());
+    let url = redacted
+        .replacen("<redacted>@", "", 1)
+        .trim_end_matches('/')
+        .to_string();
+    let url = url.as_str();
     let (scheme, rest) = url.split_once("://").unwrap_or(("https", url));
     let scheme = scheme.to_ascii_lowercase();
     let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
@@ -132,6 +185,13 @@ pub struct Checkpoint {
     /// Exactly the key ranges not yet written.
     pub remaining: Vec<ResumeRange>,
     pub updated_at: String,
+    /// The committed part files (`part-NNNNN.parquet`) the checkpoint
+    /// accounts for (since 1.13; absent before). A part outside it was
+    /// renamed into place by a run that stopped before saving its
+    /// checkpoint (killed outright): its keys are still in `remaining`, so
+    /// a resume removes it rather than list them twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<String>>,
 }
 
 pub const CHECKPOINT_SCHEMA: &str = "s3tl.checkpoint/1";
@@ -166,7 +226,33 @@ impl Checkpoint {
             identity,
             remaining,
             updated_at: chrono::Utc::now().to_rfc3339(),
+            parts: None,
         }
+    }
+
+    /// The checkpoint, accounting for the committed parts of `dir`.
+    pub fn with_parts_of(mut self, dir: &Path) -> Self {
+        self.parts = Some(part_files(dir).into_iter().map(|(_, name)| name).collect());
+        self
+    }
+
+    /// Remove the committed parts of `dir` this checkpoint does not account
+    /// for (see `parts`); returns how many. A checkpoint without the list
+    /// (written before 1.13) removes nothing.
+    pub fn remove_unaccounted_parts(&self, dir: &Path) -> usize {
+        let Some(parts) = &self.parts else {
+            return 0;
+        };
+        let mut removed = 0;
+        for (path, name) in part_files(dir) {
+            if !parts.contains(&name) && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let _ = crate::utils::sync_dir(dir);
+        }
+        removed
     }
 
     pub fn path(dir: &Path) -> std::path::PathBuf {
@@ -233,6 +319,29 @@ impl Checkpoint {
     }
 }
 
+/// The committed part files of `dir` (`part-NNNNN.parquet`), by index.
+fn part_files(dir: &Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut parts: Vec<(usize, std::path::PathBuf, String)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let index = name
+                .strip_prefix("part-")?
+                .strip_suffix(".parquet")?
+                .parse::<usize>()
+                .ok()?;
+            Some((index, entry.path(), name))
+        })
+        .collect();
+    parts.sort();
+    parts
+        .into_iter()
+        .map(|(_, path, name)| (path, name))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,6 +354,8 @@ mod tests {
             delimiter: String::new(),
             max_keys: None,
             versions: false,
+            target: None,
+            compare: None,
         }
     }
 
@@ -263,6 +374,59 @@ mod tests {
         assert!(!dir.path().join("_checkpoint.json.tmp").exists());
         let loaded = Checkpoint::load(dir.path(), &identity()).unwrap();
         assert_eq!(loaded, cp);
+    }
+
+    #[test]
+    fn a_diff_checkpoint_names_its_target_and_compare_mode() {
+        let diff = CheckpointIdentity {
+            target: Some(CheckpointTarget {
+                bucket: "r".into(),
+                prefix: "q/".into(),
+                endpoint_url: Some("HTTP://LOCALHOST:9000/".into()),
+            }),
+            compare: Some("etag".into()),
+            ..identity()
+        };
+        let same = CheckpointIdentity {
+            target: Some(CheckpointTarget {
+                endpoint_url: Some("http://localhost:9000".into()),
+                ..diff.target.clone().unwrap()
+            }),
+            ..diff.clone()
+        };
+        assert!(
+            diff.differences(&same).is_empty(),
+            "endpoints compare normalized"
+        );
+        let fields = |a: &CheckpointIdentity, b: &CheckpointIdentity| {
+            a.differences(b)
+                .into_iter()
+                .map(|(f, _)| f)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields(&identity(), &diff), ["target", "compare"]);
+        let other = CheckpointIdentity {
+            target: Some(CheckpointTarget {
+                prefix: "other/".into(),
+                ..diff.target.clone().unwrap()
+            }),
+            compare: Some("size".into()),
+            ..diff.clone()
+        };
+        assert_eq!(fields(&diff, &other), ["target", "compare"]);
+
+        // A list checkpoint carries neither field, as before 1.13.
+        let json = serde_json::to_string(&identity()).unwrap();
+        assert!(!json.contains("target") && !json.contains("compare"));
+        let dir = tempfile::tempdir().unwrap();
+        Checkpoint::new(diff.clone(), vec![range("p/k", None)])
+            .save(dir.path())
+            .unwrap();
+        assert!(Checkpoint::load(dir.path(), &diff).is_ok());
+        assert!(matches!(
+            Checkpoint::load(dir.path(), &identity()),
+            Err(CheckpointError::Mismatch(_))
+        ));
     }
 
     #[test]
@@ -289,6 +453,11 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        // A checkpoint written before 1.13 kept credentials in the URL; it
+        // still belongs to a run against the same host.
+        let mut with_creds = identity();
+        with_creds.endpoint_url = Some("http://user:secret@localhost:9000".into());
+        assert!(with_creds.differences(&identity()).is_empty());
         // The same endpoint written differently is the same endpoint.
         let mut same = identity();
         same.endpoint_url = same.endpoint_url.map(|e| format!("{}/", e.to_uppercase()));
@@ -314,6 +483,28 @@ mod tests {
             Checkpoint::load(dir.path(), &identity()),
             Err(CheckpointError::Unreadable(_))
         ));
+    }
+
+    #[test]
+    fn parts_outside_the_checkpoint_are_removed_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["part-00000.parquet", "part-00001.parquet"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let cp = Checkpoint::new(identity(), vec![range("m", None)]).with_parts_of(dir.path());
+        cp.save(dir.path()).unwrap();
+        // A resume renamed its part into place and was killed before it
+        // saved its checkpoint: the part's keys are still in `remaining`.
+        std::fs::write(dir.path().join("part-00002.parquet"), b"x").unwrap();
+        let loaded = Checkpoint::load(dir.path(), &identity()).unwrap();
+        assert_eq!(loaded.remove_unaccounted_parts(dir.path()), 1);
+        assert!(!dir.path().join("part-00002.parquet").exists());
+        assert!(dir.path().join("part-00001.parquet").exists());
+        // A checkpoint written before 1.13 has no list and removes nothing.
+        std::fs::write(dir.path().join("part-00002.parquet"), b"x").unwrap();
+        let old = Checkpoint::new(identity(), vec![]);
+        assert_eq!(old.remove_unaccounted_parts(dir.path()), 0);
+        assert!(!serde_json::to_string(&old).unwrap().contains("parts"));
     }
 
     #[test]

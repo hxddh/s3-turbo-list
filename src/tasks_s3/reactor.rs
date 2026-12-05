@@ -1,17 +1,17 @@
-//! The reactor: runs a side's segments under the concurrency limit, fans
+//! The reactor: runs a listing's segments under the concurrency limit, fans
 //! out with runtime splits, and (list mode) records the resume ranges on
-//! exit. A diff side runs the same reactor with an ordered output: every
-//! segment writes to its own channel, linked into the side's
-//! `SegmentOrder` so the merge reads the side in key order.
+//! exit. A diff runs the same reactor over ranges: each lists both sides
+//! and merges them, its differing rows linked into a `RangeOrder` so the
+//! writer reads them in key order.
 
 use super::chain::flat_list_run_to_complete;
 use super::split::{
-    FlatHigh, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitRange, maybe_start_split_probes,
+    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitRange, maybe_start_split_probes,
 };
 use super::{JoinFailure, classify_join_failure};
 use crate::core;
 use crate::core::{KeySpaceHints, S3TaskContext};
-use crate::segment_order::{SealOnDrop, SegmentOrder};
+use crate::segment_order::SealOnDrop;
 use log::{error, info};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -62,6 +62,44 @@ impl LateBoundaries {
         Discovered::Done((&mut self.done).await)
     }
 
+    /// The boundaries of both sides of a diff as left keys: a diff range is
+    /// cut wherever either side has structure (a prefix only one side holds
+    /// is cut all the same). The right side's boundaries outside its prefix
+    /// are dropped.
+    pub fn merged(mut left: LateBoundaries, mut right: LateBoundaries, keys: KeyMap) -> Self {
+        Self::new(move |early| async move {
+            let to_left = |bounds: Vec<String>| -> Vec<String> {
+                bounds
+                    .iter()
+                    .filter(|k| keys.holds_right(k))
+                    .map(|k| keys.to_left(k))
+                    .collect()
+            };
+            let (mut left_done, mut right_done) = (None, None);
+            while left_done.is_none() || right_done.is_none() {
+                tokio::select! {
+                    event = left.next(), if left_done.is_none() => match event {
+                        Discovered::Round(bounds) => {
+                            let _ = early.send(bounds);
+                        }
+                        Discovered::Done(bounds) => left_done = Some(bounds),
+                    },
+                    event = right.next(), if right_done.is_none() => match event {
+                        Discovered::Round(bounds) => {
+                            let _ = early.send(to_left(bounds));
+                        }
+                        Discovered::Done(bounds) => right_done = Some(to_left(bounds)),
+                    },
+                }
+            }
+            let mut all: Vec<String> = left_done.unwrap_or_default();
+            all.extend(right_done.unwrap_or_default());
+            all.sort();
+            all.dedup();
+            all
+        })
+    }
+
     /// A discovery that sends its batches to the sender it is given and
     /// resolves to every boundary.
     pub fn new<F, Fut>(discovery: F) -> Self
@@ -84,52 +122,99 @@ pub async fn flat_list_main_task(
     hints: KeySpaceHints,
     late: Option<LateBoundaries>,
 ) {
-    flat_reactor_task(ctx, start_prefix, flat_concurrency, hints, None, None, late).await
+    flat_reactor_task(ctx, start_prefix, flat_concurrency, hints, None, late, None).await
+}
+
+/// Channel capacity (pages) of each half of a diff range: the side ahead
+/// waits for the other once this many of its pages are unmerged. A range
+/// waiting for the writer holds this much of each side: with 16, a 5M-key
+/// diff where every key differs peaked at 1.8 GB (1.1 GB in 1.12); with 2,
+/// 1.05 GB, and diffs of equal keys were as fast (`docs/validation-results/
+/// range-aligned-diff-20261205.md`).
+pub const DIFF_RANGE_SIDE_CAP: usize = 2;
+
+/// Batches of differing rows (1,024 rows each) a range-aligned diff holds
+/// for the writer ahead of the range it writes: a range ahead of it takes a
+/// batch of this budget before it sends one, and the writer gives it back
+/// as it reads the batch. On a diff where most keys are equal it is never
+/// reached; where every key differs, it bounds the rows held ahead of the
+/// writer at about 2M. A range's channel holds as many: with a few batches,
+/// ranges far ahead filled their channels while holding batches of the
+/// budget, and the ranges next to the writer waited for one (a 5M-key diff
+/// where every key differs took 49 s at 30 ms instead of 3.9 s).
+pub const DIFF_OUTPUT_BUDGET: usize = 2048;
+
+/// How many ranges still listing, from the one the writer reads, a
+/// range-aligned diff runs: as many as a listing's widest request window, a
+/// request a side each. Only differing rows wait for the writer, within
+/// `DIFF_OUTPUT_BUDGET`.
+const DIFF_RANGES_AHEAD: usize = crate::window::AUTO_CEILING;
+
+/// The right side of a range-aligned diff (`diff_ranges_task`).
+pub struct DiffRight {
+    /// The right side's context: its client, window and bucket.
+    pub ctx: S3TaskContext,
+    pub prefix: String,
+    pub compare: core::CompareMode,
+    pub ranges: crate::data_map::DiffRanges,
+}
+
+/// What a range task needs besides the left side's context.
+struct Pairs {
+    right: S3TaskContext,
+    right_prefix: String,
+    keys: KeyMap,
+    strip: (usize, usize),
+    compare: core::CompareMode,
+    tally: Arc<Mutex<crate::data_map::DiffTally>>,
+    /// Where each range starts, for a resume (`DiffProgress`).
+    progress: Option<Arc<crate::data_map::DiffProgress>>,
+}
+
+/// List a diff range by range: each range of the key space is listed on
+/// both sides at once into its own merge (`data_map::merge_range`), and cut
+/// on both sides at the same key, at startup (either side's structure) and
+/// at runtime (split probes of the left side). The ranges' differing rows
+/// go to `right.ranges.order`, linked in key order. Any range failure fails
+/// the run. The diff starts after the left key `start` (`""`: the first key;
+/// a resume's checkpoint).
+pub async fn diff_ranges_task(
+    ctx: &S3TaskContext,
+    left_prefix: &str,
+    start: &str,
+    concurrency: usize,
+    right: DiffRight,
+    merge_head: Option<tokio::sync::watch::Receiver<usize>>,
+    late: Option<LateBoundaries>,
+) {
+    let pairs = Pairs {
+        keys: KeyMap::new(left_prefix, &right.prefix),
+        strip: (left_prefix.len(), right.prefix.len()),
+        right: right.ctx,
+        right_prefix: right.prefix,
+        compare: right.compare,
+        tally: right.ranges.tally,
+        progress: right.ranges.progress,
+    };
+    pairs.right.start();
+    let order = right.ranges.order;
+    flat_reactor_task(
+        ctx,
+        left_prefix,
+        concurrency.max(1),
+        core::KeySpaceHints::from_ranges(&[crate::checkpoint::ResumeRange {
+            start_after: start.to_string(),
+            end: None,
+        }]),
+        merge_head,
+        late,
+        Some((pairs, order)),
+    )
+    .await
 }
 
 /// Longest runtime splitting waits for startup discovery's boundaries.
 const DISCOVERY_SPLIT_GATE: Duration = Duration::from_secs(2);
-
-/// Segments startup discovery cuts a diff side into (at most; fewer with a
-/// lower `-c`). Runtime splits cut them further.
-pub const DIFF_STARTUP_SEGMENTS: usize = 64;
-/// Pages a diff side may have requested and not yet merged (its page
-/// budget, see `segment_order`), the segment the merge reads aside. At about
-/// 1,000 keys a page this bounds what a side buffers whatever the latency;
-/// it is also what lets it keep about 1,000 pages in flight at 200 ms. The
-/// 1.7 bound — 8 pages a segment, 128 segments ahead of the merge — counted
-/// only segments it started: 2,400 pages a side were buffered in a 5M-key
-/// diff at 200 ms, by segments far ahead, while 18 requests were in flight.
-pub const DIFF_SIDE_PAGE_BUDGET: usize = 2048;
-/// How far ahead of the merge, in segments of the side's key order, a diff
-/// side starts segments. Started ones wait for pages of the budget lowest
-/// key first; this keeps the budget off segments the merge reaches last
-/// (with no reach, a 5M-key diff at 200 ms took 15-18 s instead of 12).
-const DIFF_SIDE_AHEAD_SEGMENTS: usize = 256;
-
-/// List one diff side: its static segments (`hints`), split at runtime like
-/// list mode, each segment writing to its channel in `order`. Any segment
-/// failure fails the run.
-pub async fn diff_side_task(
-    ctx: &S3TaskContext,
-    start_prefix: &str,
-    concurrency: usize,
-    hints: KeySpaceHints,
-    order: Arc<SegmentOrder>,
-    merge_head: Option<tokio::sync::watch::Receiver<usize>>,
-    late: Option<LateBoundaries>,
-) {
-    flat_reactor_task(
-        ctx,
-        start_prefix,
-        concurrency.max(1),
-        hints,
-        Some(order),
-        merge_head,
-        late,
-    )
-    .await
-}
 
 // ── Reactor: controls concurrency via JoinSet ──────────────
 
@@ -138,14 +223,21 @@ async fn flat_reactor_task(
     start_prefix: &str,
     flat_concurrency: usize,
     mut hints: KeySpaceHints,
-    order: Option<Arc<SegmentOrder>>,
     mut merge_head: Option<tokio::sync::watch::Receiver<usize>>,
     mut late: Option<LateBoundaries>,
+    pairs: Option<(Pairs, Arc<crate::data_map::RangeOrder>)>,
 ) {
+    let (pairs, ranges) = pairs.map_or((None, None), |(p, o)| (Some(Arc::new(p)), Some(o)));
     // However the reactor ends, a merge waiting on this side is released.
     // Startup discovery still running (`late`) is dropped with the reactor:
     // a listing that finishes first does not wait for it.
-    let _seal = order.as_deref().map(SealOnDrop);
+    let _seal_ranges = ranges.as_deref().map(SealOnDrop);
+    // The reactor's segments are a range-aligned diff's ranges, linked in
+    // the key order the writer reads their rows in.
+    let linked = Linked::of(
+        ranges.as_ref(),
+        pairs.as_ref().and_then(|p| p.progress.as_deref()),
+    );
     ctx.start();
     ctx.g_state.wait_to_start().await;
 
@@ -177,9 +269,7 @@ async fn flat_reactor_task(
     let mut link_child = |range: SplitRange, pending: &mut Vec<(usize, SplitRange)>| {
         let index = next_child_index;
         next_child_index += 1;
-        if let Some(order) = &order {
-            order.insert_after(range.parent, index);
-        }
+        linked.insert_after(range.parent, index, &range.start);
         pending.push((index, range));
     };
     let mut split_count = 0usize;
@@ -200,10 +290,9 @@ async fn flat_reactor_task(
     // are aborted when the reactor exits.
     let mut probes = tokio::task::JoinSet::new();
     let mut remaining_held: Vec<core::KeySpacePair> = Vec::new();
-    // A diff side checks four times as often: the segment the merge waits on
-    // is cut as soon as it is reached, and its cuts are read off its own
-    // pages, without probes.
-    let check_every = if order.is_some() {
+    // A diff checks four times as often: the range the writer waits on is
+    // cut as soon as it is reached.
+    let check_every = if linked.is_some() {
         SPLIT_CHECK_INTERVAL_MS / 4
     } else {
         SPLIT_CHECK_INTERVAL_MS
@@ -219,7 +308,7 @@ async fn flat_reactor_task(
     // took 56 s at 30 ms.) A segment waiting for a page of its side's
     // budget does not count either. A diff side starts only segments within
     // `DIFF_SIDE_AHEAD_SEGMENTS` of where the merge reads.
-    let in_key_order = order.is_some();
+    let in_key_order = linked.is_some();
     let busy = |set_len: usize, controls: &HashMap<usize, Arc<SegmentControl>>| {
         if in_key_order {
             set_len
@@ -232,11 +321,7 @@ async fn flat_reactor_task(
             set_len
         }
     };
-    let admit = |index: usize| {
-        order
-            .as_ref()
-            .is_none_or(|order| order.within_reach(index, DIFF_SIDE_AHEAD_SEGMENTS))
-    };
+    let admit = |index: usize| linked.within_reach(index, DIFF_RANGES_AHEAD);
 
     loop {
         // Fill up to the concurrency limit: split children first, then hints.
@@ -257,35 +342,61 @@ async fn flat_reactor_task(
                 break;
             };
 
-            let mut task_ctx = ctx.clone();
-            if let Some(order) = &order {
-                match order.take_sender(index) {
-                    Some(sender) => {
-                        task_ctx.data_map_channel = sender;
-                        task_ctx.diff_order = Some(Arc::clone(order));
-                    }
-                    None => {
-                        error!("diff segment {} has no channel", index);
-                        ctx.g_state.inc_fatal_error();
-                        ctx.g_state.quit();
-                        break;
-                    }
-                }
-            }
-            let control = Arc::new(
+            let task_ctx = ctx.clone();
+            let fresh = |end: Option<String>| {
                 if from_hints {
                     SegmentControl::new(end)
                 } else {
                     SegmentControl::new_child(end)
                 }
-                .starting_at(&start)
-                .handing_off(in_key_order),
-            );
+            };
+            let mut range = None;
+            let mut control = fresh(end.clone()).starting_at(&start);
+            if let (Some(pairs), Some(ranges)) = (&pairs, &ranges) {
+                if let Some(progress) = &pairs.progress {
+                    progress.record_start(index, &start);
+                }
+                let Some(out) = ranges.take_sender(index) else {
+                    error!("diff range {} has no channel", index);
+                    ctx.g_state.inc_fatal_error();
+                    ctx.g_state.quit();
+                    break;
+                };
+                let right_start = pairs.keys.to_right(&start);
+                let twin = Arc::new(
+                    fresh(end.as_deref().map(|e| pairs.keys.to_right(e))).starting_at(&right_start),
+                );
+                control = control.with_twin(Arc::clone(&twin), pairs.keys.clone());
+                range = Some((out, twin, right_start));
+            }
+            let control = Arc::new(control);
             controls.insert(index, Arc::clone(&control));
             starts.insert(index, start.clone());
             ctx.g_state.inc_segments_started();
             let start_prefix = start_prefix.to_string();
             let task_split_tx = allow_split.then(|| split_tx.clone());
+
+            if let (Some((out, twin, right_start)), Some(pairs), Some(ranges)) =
+                (range, &pairs, &ranges)
+            {
+                set.spawn(run_range(
+                    task_ctx,
+                    Arc::clone(pairs),
+                    Arc::clone(ranges),
+                    RangeTask {
+                        index,
+                        from_hints,
+                        start,
+                        right_start,
+                        left_prefix: start_prefix,
+                        control,
+                        twin,
+                        out,
+                        split_tx: task_split_tx,
+                    },
+                ));
+                continue;
+            }
 
             set.spawn(async move {
                 let completed = flat_list_run_to_complete(
@@ -330,6 +441,9 @@ async fn flat_reactor_task(
             // only delayed that close: the listing was over, the data map was
             // parked, and the run paid the second at the very end.)
             ctx.complete();
+            if let Some(pairs) = &pairs {
+                pairs.right.complete();
+            }
             info!("Flat List S3 Task — {} — completed", ctx.s3_bucket_name);
             break;
         }
@@ -361,12 +475,12 @@ async fn flat_reactor_task(
                     }
                     // Every split this segment sent is queued by now: link
                     // them, then let the merge move past it.
-                    if let Some(order) = &order {
+                    if linked.is_some() {
                         while let Ok(range) = split_rx.try_recv() {
                             split_count += 1;
                             link_child(range, &mut pending_children);
                         }
-                        order.seal(outcome.index);
+                        linked.seal(outcome.index);
                     }
                 }
                 Some(Err(e)) => {
@@ -541,6 +655,159 @@ async fn flat_reactor_task(
         completed_pieces,
     ));
     info!("Flat List S3 Task — {} — quit", ctx.s3_bucket_name);
+}
+
+/// The key order a range-aligned diff links its ranges in (none in list
+/// mode).
+/// Each range's start is recorded as it is linked, for a resume.
+struct Linked<'a>(
+    Option<&'a crate::data_map::RangeOrder>,
+    Option<&'a crate::data_map::DiffProgress>,
+);
+
+impl<'a> Linked<'a> {
+    fn of(
+        ranges: Option<&'a Arc<crate::data_map::RangeOrder>>,
+        progress: Option<&'a crate::data_map::DiffProgress>,
+    ) -> Self {
+        Linked(ranges.map(|o| o.as_ref()), progress)
+    }
+
+    fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn insert_after(&self, parent: usize, child: usize, start: &str) {
+        if let Some(progress) = self.1 {
+            progress.record_start(child, start);
+        }
+        if let Some(order) = self.0 {
+            order.insert_after(parent, child);
+        }
+    }
+
+    fn seal(&self, index: usize) {
+        if let Some(order) = self.0 {
+            order.seal(index);
+        }
+    }
+
+    fn within_reach(&self, index: usize, n: usize) -> bool {
+        self.0.is_none_or(|order| order.within_reach(index, n))
+    }
+}
+
+/// One range of a range-aligned diff, as the reactor starts it.
+struct RangeTask {
+    index: usize,
+    from_hints: bool,
+    /// Where the range starts, as a left key and as a right key.
+    start: String,
+    right_start: String,
+    left_prefix: String,
+    /// The left side's control (the reactor's), cut with `twin`.
+    control: Arc<SegmentControl>,
+    twin: Arc<SegmentControl>,
+    /// The range's channel in the writer's key order.
+    out: tokio::sync::mpsc::Sender<Vec<crate::utils::DiffRow>>,
+    split_tx: Option<super::split::SplitSender>,
+}
+
+/// List one diff range on both sides and merge it. Each side's chain owns
+/// its context, so its half of the range reads as ended (its sender
+/// dropped) as soon as it finishes. A merge that fails stops the run before
+/// its halves' channels close, so their chains stop on the quit instead of
+/// retrying a closed channel.
+async fn run_range(
+    mut left_ctx: S3TaskContext,
+    pairs: Arc<Pairs>,
+    ranges: Arc<crate::data_map::RangeOrder>,
+    task: RangeTask,
+) -> SegmentOutcome {
+    let RangeTask {
+        index,
+        from_hints,
+        start,
+        right_start,
+        left_prefix,
+        control,
+        twin,
+        out,
+        split_tx,
+    } = task;
+    let (left_tx, left_rx) = tokio::sync::mpsc::channel(DIFF_RANGE_SIDE_CAP);
+    let (right_tx, right_rx) = tokio::sync::mpsc::channel(DIFF_RANGE_SIDE_CAP);
+    left_ctx.data_map_channel = left_tx;
+    let mut right_ctx = pairs.right.clone();
+    right_ctx.data_map_channel = right_tx;
+    let g_state = left_ctx.g_state.clone();
+    let waiting = {
+        let control = Arc::clone(&control);
+        Arc::new(move |w: bool| control.set_waiting(w)) as Arc<dyn Fn(bool) + Send + Sync>
+    };
+    let mut out = crate::data_map::RangeOut::new(ranges, index, out, waiting);
+    let left = async {
+        let ctx = left_ctx;
+        flat_list_run_to_complete(
+            &ctx,
+            index,
+            &left_prefix,
+            &start,
+            &control,
+            split_tx.as_ref(),
+        )
+        .await
+    };
+    let right = async {
+        let ctx = right_ctx;
+        flat_list_run_to_complete(&ctx, index, &pairs.right_prefix, &right_start, &twin, None).await
+    };
+    let aborted = {
+        let g_state = g_state.clone();
+        move || g_state.is_quit()
+    };
+    let failed = {
+        let g_state = g_state.clone();
+        move |e: &str| {
+            if g_state.is_quit() {
+                return;
+            }
+            if e.contains(crate::data_map::DIFF_ORDER_VIOLATION) {
+                g_state.record_fatal_error(crate::error::ERROR_INCONSISTENT_LISTING, e.to_string());
+            } else {
+                g_state.inc_fatal_error();
+            }
+            g_state.quit();
+        }
+    };
+    let merge = crate::data_map::merge_range(
+        left_rx,
+        right_rx,
+        pairs.strip,
+        pairs.compare,
+        &mut out,
+        &aborted,
+        &failed,
+    );
+    let (left_done, right_done, merged) = tokio::join!(left, right, merge);
+    let completed = match merged {
+        Ok(tally) if left_done && right_done => {
+            pairs.tally.lock().unwrap().add(&tally);
+            // Recorded while `out` is still open: the writer moves past the
+            // range only once it sees the channel closed.
+            if let Some(progress) = &pairs.progress {
+                progress.completed(index);
+            }
+            true
+        }
+        _ => false,
+    };
+    drop(out);
+    SegmentOutcome {
+        index,
+        completed,
+        from_hints,
+    }
 }
 
 /// Which events wake one turn of the reactor's `select!` (besides split

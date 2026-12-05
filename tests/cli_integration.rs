@@ -196,12 +196,18 @@ fn command_line_parse_errors_are_usage_errors_with_a_result() {
         &["frobnicate"],
         &["list", "s3://b", "-c", "0"],
         &["list", "s3://b", "--max-keys", "1001"],
-        &["diff", "s3://a", "s3://b", "--resume"],
         &["diff", "s3://a", "s3://b", "--delimiter", "/"],
     ] {
         let result = usage_error(args, dir.path(), "usage.invalid_argument");
         assert!(result["error"]["hint"].is_string(), "{}", result);
     }
+    // `diff --resume` parses since 1.13; it continues a local dataset.
+    let result = usage_error(
+        &["diff", "s3://a", "s3://b", "--resume"],
+        dir.path(),
+        "usage.resume_needs_output",
+    );
+    assert!(result["error"]["hint"].is_string(), "{}", result);
     let result = usage_error(
         &["list", "s3://b", "--bogus"],
         dir.path(),
@@ -822,6 +828,9 @@ fn stdout_stays_a_data_channel_with_dash_output_even_on_errors() {
     let dir = tempfile::tempdir().unwrap();
     for args in [
         &["list", "not-a-url", "-o", "-"][..],
+        // Rejected by the parser: the result still goes to stderr.
+        &["list", "s3://b/", "-o", "-", "--bogus"][..],
+        &["list", "s3://b/", "-o", "-", "-c", "0"][..],
         &[
             "list",
             "s3://b/",

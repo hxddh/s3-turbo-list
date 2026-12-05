@@ -137,8 +137,28 @@ fn usage_error(err: clap::Error) -> i32 {
         Failure::usage("usage.invalid_argument", message).hint("run `s3tl --help` for usage"),
     );
     eprint!("{}", rendered);
-    println!("{}", result.to_json());
+    if output_is_stdout(std::env::args().skip(1)) {
+        // `list -o -`: stdout carries rows only, the result is the last
+        // line of stderr — also when the rest of the command line is wrong.
+        eprintln!(
+            "{}",
+            serde_json::to_string(&result).unwrap_or_else(|_| result.to_json())
+        );
+    } else {
+        println!("{}", result.to_json());
+    }
     ExitCode::Usage.code()
+}
+
+/// The command line asks for `-o -` (NDJSON on stdout), read without clap
+/// (which rejected it).
+fn output_is_stdout(args: impl Iterator<Item = String>) -> bool {
+    let args: Vec<String> = args.collect();
+    args.iter().enumerate().any(|(i, a)| {
+        matches!(a.as_str(), "-o-" | "--output=-")
+            || (matches!(a.as_str(), "-o" | "--output")
+                && args.get(i + 1).is_some_and(|v| v == "-"))
+    })
 }
 
 /// Print the result, keep a copy in the dataset directory, and return the
@@ -250,4 +270,35 @@ fn init_logging(verbose: u8) {
         .format_timestamp_millis()
         .target(env_logger::Target::Stderr)
         .init();
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::output_is_stdout;
+
+    fn args(a: &[&str]) -> impl Iterator<Item = String> {
+        a.iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn a_rejected_command_line_with_dash_o_dash_still_streams_to_stdout() {
+        assert!(output_is_stdout(args(&[
+            "list", "s3://b/", "-o", "-", "--bogus"
+        ])));
+        assert!(output_is_stdout(args(&[
+            "list",
+            "s3://b/",
+            "--output=-",
+            "-c",
+            "0"
+        ])));
+        assert!(output_is_stdout(args(&["list", "-o-", "s3://b/"])));
+        assert!(!output_is_stdout(args(&[
+            "list", "s3://b/", "-o", "out", "--bogus"
+        ])));
+        assert!(!output_is_stdout(args(&["list", "s3://b/", "-"])));
+    }
 }

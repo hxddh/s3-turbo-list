@@ -5,6 +5,73 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0] - 2026-12-05
+
+### Added
+- `diff --resume`: a `diff -o DIR` that is interrupted, or fails on the
+  network or its setup (exit 4 or 3) after comparing something, commits
+  the rows it wrote and saves a checkpoint holding the key it compared up
+  to (every key before it was listed on both sides and, if it differs,
+  written). The same command with `--resume` compares the rest into the
+  next part: the parts in index order hold every differing key once, in key
+  order. A diff checkpoint also records the target (bucket, prefix,
+  endpoint) and `--compare`; resuming with another is
+  `usage.checkpoint_mismatch`. The result's `resume` is now set for a diff
+  into a local directory. A stopped diff's `diff` counts cover the rows it
+  wrote (`equal` is 0).
+
+### Changed
+- `diff` lists range by range: each key range is listed on both sides at
+  once, cut on both sides at the same key (where either side has
+  structure, and at runtime), and compared as soon as both halves arrive.
+  Only the differing rows wait for the writer in key order, within an
+  output budget of about 2M rows. Output (one key-ordered part per run) is
+  unchanged. On the local mock (medians, 1.12 to 1.13): 5M keys at 200 ms
+  6.5 s to 4.8 s; at 30 ms 5.0 s to 3.2 s and peak memory 793 MB to
+  320 MB; with `-o` 6.0 s to 3.3 s (799 MB to 318 MB); 1M keys at 200 ms
+  2.8 s to 2.3 s. A rate-limited right side, a slow tail and 1M keys under
+  20 directories are within noise, with 30-50% less memory.
+- Known trade-off: where nearly every key differs, the diff is bound by its
+  one writer, and ranges waiting for it hold about four pages a side. 5M
+  differing keys with `-o`: at 30 ms 6.1 s to 5.5 s (1.1 GB to 1.3 GB); at
+  200 ms 6.6 s to 7.0 s, peaking at 1.8 GB instead of 1.1 GB (bounded by the
+  ranges running, not by the bucket).
+- Both sides of a diff size startup discovery like a list run (the window
+  the first pages' latency opens), not the default 99 cuts.
+- New error codes: `endpoint.unsupported` (HTTP 501/505, `NotImplemented`,
+  e.g. `--versions` on an endpoint without ListObjectVersions), exit 3, was
+  `net.error` (exit 4, retryable); `config.clock_skew`
+  (`RequestTimeTooSkewed`), exit 3, was `auth.access_denied`.
+- The emptiness check of an `-o s3://` output classifies its error like a
+  listing: a missing output bucket is `config.no_such_bucket`, refused
+  credentials `auth.*`, a timeout `net.timeout` (all were
+  `output.write_failed`).
+
+### Fixed
+- A runtime split probe could shrink a segment's range and send its
+  children only after the segment had finished and been joined: the
+  reactor completed the listing and the keys past the cut were missing
+  from a successful run (a diff reported them as differences). The
+  children are now queued before the segment can finish.
+- `_result.json` of a finished local dataset is written before the
+  checkpoint is removed; a run that cannot write it takes its parts back.
+  The checkpoint lists the parts it accounts for, and a resume removes a
+  part outside it (renamed into place by a run killed before it saved its
+  checkpoint) instead of listing its keys twice. The checkpoint stores its
+  endpoint redacted (credentials in the URL were written to the dataset);
+  older checkpoints still resume.
+- A chain whose continuation tokens cycle over empty pages fails the run
+  instead of paging forever.
+- `--versions`: a failed request inside a key with many versions resumes
+  inside that key (key and version markers kept), so a hot key survives
+  intermittent errors instead of restarting it and failing.
+- `check --trace /dev/stdout` is refused with `usage.invalid_trace`, as for
+  `list` and `diff`; a command line the parser rejects with `-o -` writes
+  its result to the last line of stderr, keeping stdout rows only.
+
+Validated on the local mock only (no real endpoint). See
+`docs/validation-results/range-aligned-diff-20261205.md`.
+
 ## [1.12.0] - 2026-12-05
 
 ### Changed

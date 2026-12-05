@@ -88,7 +88,23 @@ pub struct Job {
 
 impl Job {
     pub fn identity(&self) -> CheckpointIdentity {
-        identity_of(&self.source, &self.delimiter, self.max_keys, self.versions)
+        let mut identity = identity_of(&self.source, &self.delimiter, self.max_keys, self.versions);
+        if let Some(target) = &self.target {
+            identity.target = Some(s3tl::checkpoint::CheckpointTarget {
+                bucket: target.url.bucket.clone(),
+                prefix: target.url.prefix.clone(),
+                endpoint_url: target.endpoint.as_deref().map(s3tl::redact::redact_url),
+            });
+            identity.compare = Some(
+                match self.compare {
+                    s3tl::core::CompareMode::Etag => "etag",
+                    s3tl::core::CompareMode::Size => "size",
+                    s3tl::core::CompareMode::Checksum => "checksum",
+                }
+                .to_string(),
+            );
+        }
+        identity
     }
 
     /// The result's `source`: the listed side, with the delimiter of a
@@ -157,10 +173,14 @@ fn identity_of(
     CheckpointIdentity {
         bucket: side.url.bucket.clone(),
         prefix: side.url.prefix.clone(),
-        endpoint_url: side.endpoint.clone(),
+        // Redacted: the checkpoint is a file in the dataset, and an endpoint
+        // URL may carry credentials (`http://user:secret@host`).
+        endpoint_url: side.endpoint.as_deref().map(s3tl::redact::redact_url),
         delimiter: delimiter.to_string(),
         max_keys,
         versions,
+        target: None,
+        compare: None,
     }
 }
 
@@ -360,7 +380,7 @@ fn check_fresh_dir(dir: &Path) -> Result<bool, Failure> {
 /// A `--trace` path that cannot work, refused before anything runs (and in
 /// `--dry-run`): stdout carries the result document, and a file needs an
 /// existing directory.
-fn check_trace_path(path: &str) -> Result<(), Failure> {
+pub(super) fn check_trace_path(path: &str) -> Result<(), Failure> {
     if path == "-" {
         return Ok(());
     }
@@ -418,10 +438,14 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Finished::No;
     };
-    if value["ok"] != true || value["command"] != "list" {
+    let command = if job.mode == RunMode::BiDir {
+        "diff"
+    } else {
+        "list"
+    };
+    if value["ok"] != true || value["command"] != command {
         return Finished::No;
     }
-    let source = &value["source"];
     let mut differ = Vec::new();
     let mut check = |field: &str, same: bool, was: String, now: String| {
         if !same {
@@ -429,28 +453,48 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
         }
     };
     let show = |v: &serde_json::Value| v.to_string();
-    check(
-        "bucket",
-        source["bucket"] == job.source.url.bucket.as_str(),
-        show(&source["bucket"]),
-        format!("{:?}", job.source.url.bucket),
-    );
-    check(
-        "prefix",
-        source["prefix"] == job.source.url.prefix.as_str(),
-        show(&source["prefix"]),
-        format!("{:?}", job.source.url.prefix),
-    );
-    let stored_endpoint = source["endpoint_url"].as_str().map(str::to_string);
-    let endpoint = job.source.endpoint.as_deref().map(s3tl::redact::redact_url);
     let name = |e: &Option<String>| e.clone().unwrap_or_else(|| "AWS S3".to_string());
-    check(
-        "endpoint_url",
-        s3tl::checkpoint::normalized_endpoint(&stored_endpoint)
-            == s3tl::checkpoint::normalized_endpoint(&endpoint),
-        name(&stored_endpoint),
-        name(&endpoint),
-    );
+    let sides = [("", &value["source"], Some(&job.source))]
+        .into_iter()
+        .chain(
+            (job.mode == RunMode::BiDir)
+                .then(|| ("target ", &value["target"], job.target.as_ref())),
+        );
+    for (side_name, stored, spec) in sides {
+        let Some(spec) = spec else { continue };
+        check(
+            &format!("{}bucket", side_name),
+            stored["bucket"] == spec.url.bucket.as_str(),
+            show(&stored["bucket"]),
+            format!("{:?}", spec.url.bucket),
+        );
+        check(
+            &format!("{}prefix", side_name),
+            stored["prefix"] == spec.url.prefix.as_str(),
+            show(&stored["prefix"]),
+            format!("{:?}", spec.url.prefix),
+        );
+        let stored_endpoint = stored["endpoint_url"].as_str().map(str::to_string);
+        let endpoint = spec.endpoint.as_deref().map(s3tl::redact::redact_url);
+        check(
+            &format!("{}endpoint_url", side_name),
+            s3tl::checkpoint::normalized_endpoint(&stored_endpoint)
+                == s3tl::checkpoint::normalized_endpoint(&endpoint),
+            name(&stored_endpoint),
+            name(&endpoint),
+        );
+    }
+    if job.mode == RunMode::BiDir {
+        // A diff's rows also depend on its compare mode, which only its
+        // checkpoint records: a finished diff is taken as this run's when
+        // both sides match.
+        return if differ.is_empty() {
+            Finished::Same(text.trim_end().to_string())
+        } else {
+            Finished::Other(differ)
+        };
+    }
+    let source = &value["source"];
     match source["delimiter"].as_str() {
         Some(stored) => check(
             "delimiter",
@@ -532,6 +576,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
             output,
             target_endpoint_url,
             compare,
+            resume,
         } => {
             compare_mode = (*compare).into();
             if output.as_deref() == Some("-") {
@@ -548,7 +593,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
                 Some(side(target, target_endpoint, cli)?),
                 output.as_deref(),
                 String::new(),
-                false,
+                *resume,
             )
         }
         Command::Check { .. } => unreachable!("check is not a listing job"),
@@ -646,6 +691,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         })?;
         if !cli.global.dry_run {
             remove_stale_temp_parts(&dir);
+            checkpoint.remove_unaccounted_parts(&dir);
         }
         job.first_part = next_part_index(&dir);
         job.resume_from = Some(checkpoint);

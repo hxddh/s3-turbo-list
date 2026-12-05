@@ -32,13 +32,18 @@ pub(super) async fn flat_list_run_to_complete(
 ) -> bool {
     let mut start_after = start.to_string();
     let mut retry_attempt: u32 = 0;
+    // A version listing keeps its place inside a key across retries (see
+    // `VersionsCursor`); `flat_list` resumes from `start_after` alone.
+    let mut versions = VersionsCursor::at(start);
     loop {
+        let position = ctx.versions.then(|| versions.position());
         let attempt = if ctx.versions {
             versions_list(
                 ctx,
                 segment_index,
                 prefix,
                 &start_after,
+                &mut versions,
                 control,
                 split_tx,
                 retry_attempt,
@@ -82,7 +87,11 @@ pub(super) async fn flat_list_run_to_complete(
                 // granted for ground the segment will not cover again, so a
                 // segment that cannot advance still exhausts the budget instead
                 // of retrying forever.
-                let advanced = err.next_start() != start_after;
+                // Paging through the versions of one key also advances: the
+                // cursor's markers only move forward, and the retry resumes
+                // from them rather than from the start of the key.
+                let advanced = err.next_start() != start_after
+                    || position.is_some_and(|p| p != versions.position());
                 let next_retry_attempt = if advanced {
                     0
                 } else {
@@ -90,6 +99,9 @@ pub(super) async fn flat_list_run_to_complete(
                 };
                 if err.continue_on_error() && next_retry_attempt < ctx.max_attempts {
                     start_after = err.next_start_owned();
+                    if versions.next_start != start_after {
+                        versions = VersionsCursor::at(&start_after);
+                    }
                     retry_attempt = next_retry_attempt;
                     // Space consecutive failures. Re-issuing immediately is
                     // the wrong answer to `SlowDown` in particular: the
@@ -246,6 +258,11 @@ async fn flat_list(
     // Later pages keep `start_after` alongside the token, as the paginator did.
     let mut page_token: Option<String> = None;
     let mut next_start = start_after.to_string();
+    // The tokens followed since the chain last moved past a key: a token
+    // handed back again over pages that list nothing is a cycle (A, B, A,
+    // ... on empty pages), which would page forever.
+    let mut cycle_start = next_start.clone();
+    let mut cycle_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     let emit_common_prefixes = ctx.dir & core::OBJECT_PROPS_FLAG_DIFF_MODE == 0
         && !ctx.delimiter.as_deref().unwrap_or("").is_empty();
     let mut is_ended;
@@ -256,17 +273,6 @@ async fn flat_list(
 
     let window = &ctx.window;
     loop {
-        // A diff segment takes a page of its side's budget first (see
-        // `segment_order`), waiting meanwhile like a segment whose buffer
-        // is full.
-        let page = match &ctx.diff_order {
-            Some(order) => Some(
-                order
-                    .acquire(segment_index, &next_start, |w| control.set_waiting(w))
-                    .await,
-            ),
-            None => None,
-        };
         // One slot of the run's request window per request (see `window`);
         // a slow page is sent once more (`hedge`), with its own slot.
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
@@ -456,38 +462,11 @@ async fn flat_list(
                         let _ = tx.send(child);
                     }
                 }
-                // A diff segment about to wait for the merge (its buffer
-                // full) hands the rest of its range to a child and ends
-                // here: the child lists on while this one waits.
-                let mut handed_off = false;
-                if let (Some(tx), false) = (split_tx, is_ended || ctx.is_quit())
-                    && control.hands_off()
-                    && !batch.is_empty()
-                    && ctx.data_map_channel.capacity() == 0
-                    && let Some(mut child) = control.hand_off_rest()
-                {
-                    child.parent = segment_index;
-                    debug!(
-                        "Segment {} waits for the merge; handed '{}' onwards to a child",
-                        segment_index, child.start
-                    );
-                    handed_off = tx.send(child).is_ok();
-                }
                 drop(shaping);
 
-                // Send batch to data_map via bounded channel. Its page of
-                // the budget goes with it once it is in the channel (the
-                // merge gives it back); a send that fails or is cancelled
-                // gives the page back as the permit drops. (The budget is a
-                // count: the merge may give it back before `sent` runs.)
+                // Send batch to data_map via bounded channel.
                 if !batch.is_empty() {
-                    let delivered = send_batch(ctx, control, batch).await;
-                    if delivered.is_ok()
-                        && let Some(page) = page
-                    {
-                        page.sent();
-                    }
-                    if let Err(e) = delivered {
+                    if let Err(e) = send_batch(ctx, control, batch).await {
                         if !ctx.is_quit() {
                             error!("Failed to send data to data_map channel: {}", e);
                         }
@@ -504,7 +483,7 @@ async fn flat_list(
 
                 page_count = page_count.saturating_add(1);
 
-                if is_ended || handed_off {
+                if is_ended {
                     break;
                 }
 
@@ -521,7 +500,16 @@ async fn flat_list(
                 // with start-after — refunding the budget while it advances,
                 // failing the run if the endpoint is stuck.
                 let next_token = next_token.filter(|token| !token.is_empty());
-                let repeated = next_token.is_some() && next_token == page_token;
+                if next_start != cycle_start {
+                    cycle_start.clone_from(&next_start);
+                    cycle_tokens.clear();
+                }
+                if let Some(token) = &page_token {
+                    cycle_tokens.insert(token.clone());
+                }
+                let repeated = next_token
+                    .as_ref()
+                    .is_some_and(|token| cycle_tokens.contains(token));
                 if !repeated && next_token.is_some() && is_truncated_reported != Some(false) {
                     page_token = next_token;
                     continue;
@@ -533,7 +521,8 @@ async fn flat_list(
                 };
                 if unfollowable {
                     let reason = if repeated {
-                        "repeated the continuation token it was sent"
+                        "handed back a continuation token it had already sent without \
+                         listing anything since"
                     } else {
                         "reported IsTruncated=true without a NextContinuationToken"
                     };
@@ -675,7 +664,7 @@ async fn send_batch(
     control: &SegmentControl,
     batch: Vec<(ObjectKey, ObjectProps)>,
 ) -> Result<(), tokio::sync::mpsc::error::SendError<Vec<(ObjectKey, ObjectProps)>>> {
-    let full = ctx.data_map_channel.capacity() == 0;
+    let full = ctx.data_map_channel.capacity() == 0 && control.waits_on_channel();
     if full {
         control.set_waiting(true);
     }
@@ -789,23 +778,64 @@ fn order_versions(rows: &mut [(ObjectKey, ObjectProps, i64)]) {
 /// the same versions each time. Such a page fails the attempt at the last
 /// key sent, as `flat_list` does with a repeated token, so the retry budget
 /// decides: refunded while the listing advances, exhausted if it is stuck.
+/// Where a version listing stands, kept across the retries of a segment.
+///
+/// One key can hold more versions than a page, so a listing can spend many
+/// pages inside it: the versions read so far wait in `held` (a key is sent
+/// whole, never split across batches) and the markers point into the key.
+/// A failed request leaves all of this consistent, so the retry resumes
+/// from the markers; restarting at `next_start` instead re-read the key from
+/// its first version, and a key with enough versions never finished under
+/// intermittent errors. Memory stays O(versions of one key), as within one
+/// attempt. Nothing here reaches a checkpoint: a resumed run re-lists the
+/// held key from its start.
+pub(super) struct VersionsCursor {
+    /// The last key sent on.
+    next_start: String,
+    key_marker: String,
+    version_marker: Option<String>,
+    /// Versions of the key under the markers, not yet sent.
+    held: Vec<(ObjectKey, ObjectProps)>,
+    /// Version markers handed out for the key of `key_marker`.
+    seen_versions: std::collections::HashSet<String>,
+}
+
+impl VersionsCursor {
+    fn at(start_after: &str) -> Self {
+        Self {
+            next_start: start_after.to_string(),
+            key_marker: start_after.to_string(),
+            version_marker: None,
+            held: Vec::new(),
+            seen_versions: std::collections::HashSet::new(),
+        }
+    }
+
+    /// The request position: markers only move forward.
+    fn position(&self) -> (String, Option<String>) {
+        (self.key_marker.clone(), self.version_marker.clone())
+    }
+}
+
 async fn versions_list(
     ctx: &S3TaskContext,
     segment_index: usize,
     prefix: &str,
     start_after: &str,
+    cursor: &mut VersionsCursor,
     control: &SegmentControl,
     split_tx: Option<&SplitSender>,
     retry_attempt: u32,
 ) -> Result<(), FlatRuntimeError> {
-    let mut next_start = start_after.to_string();
-    let mut key_marker = start_after.to_string();
-    let mut version_marker: Option<String> = None;
-    let mut held: Vec<(ObjectKey, ObjectProps)> = Vec::new();
+    let VersionsCursor {
+        next_start,
+        key_marker,
+        version_marker,
+        held,
+        seen_versions,
+    } = cursor;
     let (mut page_count, mut row_count) = (0u32, 0usize);
     let segment_start = Instant::now();
-    // Version markers handed out for the key of `key_marker`.
-    let mut seen_versions: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         let mut request = ctx
             .s3_client
@@ -814,7 +844,7 @@ async fn versions_list(
             .prefix(prefix)
             .encoding_type(aws_sdk_s3::types::EncodingType::Url);
         if !key_marker.is_empty() {
-            request = request.key_marker(&key_marker);
+            request = request.key_marker(key_marker.as_str());
         }
         if let Some(v) = &version_marker {
             request = request.version_id_marker(v);
@@ -852,7 +882,7 @@ async fn versions_list(
             latency_ms: sent.latency.as_millis() as u64,
             hedged: sent.hedged,
         };
-        record_discarded(ctx, sent.discarded, &next_start, traced);
+        record_discarded(ctx, sent.discarded, next_start, traced);
         let (page, parsed) = match sent.answer {
             Some((res, slot)) => (Some(res), slot.take()),
             None => (None, None),
@@ -873,11 +903,11 @@ async fn versions_list(
                 return Err(FlatRuntimeError::new(
                     ERROR_S3_NEXT_STREAM_TIMEOUT,
                     "ListObjectVersions stream timeout".into(),
-                    next_start,
+                    next_start.clone(),
                 ));
             }
             Some(Err(sdk_err)) => {
-                return handle_sdk_error(sdk_err, &next_start, ctx, traced);
+                return handle_sdk_error(sdk_err, next_start, ctx, traced);
             }
             Some(Ok(page)) => {
                 ctx.g_state.mark_answered();
@@ -963,18 +993,18 @@ async fn versions_list(
                     "ListObjectVersions returned keys out of order ('{}' after '{}')",
                     first, floor
                 ),
-                next_start,
+                next_start.clone(),
             ));
         }
         if rows.windows(2).any(|w| w[1].0.as_str() < w[0].0.as_str()) {
             return Err(FlatRuntimeError::new(
                 ERROR_INCONSISTENT_LISTING,
                 "ListObjectVersions returned keys out of order within a page".into(),
-                next_start,
+                next_start.clone(),
             ));
         }
 
-        let mut batch = std::mem::take(&mut held);
+        let mut batch = std::mem::take(held);
         batch.append(&mut rows);
         // See `flat_list`: end, trim and cursor under `shaping`.
         let shaping = control.shaping();
@@ -995,7 +1025,7 @@ async fn versions_list(
                 .iter()
                 .rposition(|(k, _)| k.as_str() != last)
                 .map_or(0, |i| i + 1);
-            held = batch.split_off(split_at);
+            *held = batch.split_off(split_at);
         }
         for (_, props) in batch.iter_mut() {
             props.set_dir(ctx.dir);
@@ -1009,7 +1039,7 @@ async fn versions_list(
             .or(batch.last())
             .map_or(next_start.clone(), |(k, _)| k.as_str().to_string());
         if let Some((key, _)) = batch.last() {
-            next_start = key.as_str().to_string();
+            *next_start = key.as_str().to_string();
         }
         control.record_page(&seen);
         control.record_sample(&batch);
@@ -1030,12 +1060,12 @@ async fn versions_list(
                 return Err(FlatRuntimeError::new(
                     ERROR_S3_CLIENT_GENERIC,
                     format!("Data map channel closed: {}", e),
-                    next_start,
+                    next_start.clone(),
                 ));
             }
         }
         if !next_start.is_empty() {
-            control.record_sent(&next_start);
+            control.record_sent(next_start);
         }
         page_count = page_count.saturating_add(1);
         if ended || !truncated {
@@ -1060,14 +1090,14 @@ async fn versions_list(
         // Version ids have no order: within one key, a marker handed out
         // twice is a cycle (two markers alternating would pass the
         // pairwise check forever).
-        if next_key != key_marker {
+        if next_key != *key_marker {
             seen_versions.clear();
         }
         let cycled = next_version
             .as_ref()
             .is_some_and(|v| !seen_versions.insert(v.clone()));
         let advance = markers_advance(
-            &key_marker,
+            key_marker,
             version_marker.as_deref(),
             &next_key,
             next_version.as_deref(),
@@ -1082,14 +1112,18 @@ async fn versions_list(
                 "Segment {}: ListObjectVersions {}; resuming after '{}'",
                 segment_index, reason, next_start
             );
+            // This page's rows are sent and its held key re-read from its
+            // start: replaying the old markers would send them twice.
+            let restart = next_start.clone();
+            *cursor = VersionsCursor::at(&restart);
             return Err(FlatRuntimeError::new(
                 ERROR_S3_CLIENT_GENERIC,
                 format!("truncated ListObjectVersions page: endpoint {}", reason),
-                next_start,
+                restart,
             ));
         }
-        key_marker = next_key;
-        version_marker = next_version;
+        *key_marker = next_key;
+        *version_marker = next_version;
     }
 }
 

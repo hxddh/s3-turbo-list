@@ -56,6 +56,55 @@ pub(super) struct SplitRange {
 
 pub(super) type SplitSender = tokio::sync::mpsc::UnboundedSender<SplitRange>;
 
+/// The same relative key on the two sides of a diff: each side lists under
+/// its own prefix, and a range of the diff is the same keys after either.
+#[derive(Debug, Clone, Default)]
+pub struct KeyMap {
+    left: String,
+    right: String,
+}
+
+impl KeyMap {
+    pub fn new(left_prefix: &str, right_prefix: &str) -> Self {
+        Self {
+            left: left_prefix.to_string(),
+            right: right_prefix.to_string(),
+        }
+    }
+
+    fn swap(from: &str, to: &str, key: &str) -> String {
+        if key.is_empty() {
+            return String::new();
+        }
+        let rel = key.strip_prefix(from).unwrap_or(key);
+        let mut out = String::with_capacity(to.len() + rel.len());
+        out.push_str(to);
+        out.push_str(rel);
+        out
+    }
+
+    /// A left key (or the empty start) as the right side's key.
+    pub(crate) fn to_right(&self, left_key: &str) -> String {
+        Self::swap(&self.left, &self.right, left_key)
+    }
+
+    /// Whether `key` lies under the right side's prefix.
+    pub(crate) fn holds_right(&self, key: &str) -> bool {
+        key.len() > self.right.len() && key.starts_with(&self.right)
+    }
+
+    /// A right key (or the empty start) as the left side's key.
+    pub(crate) fn to_left(&self, right_key: &str) -> String {
+        Self::swap(&self.right, &self.left, right_key)
+    }
+}
+
+/// The right side of a diff range, cut with the left (see `with_twin`).
+struct Twin {
+    control: Arc<SegmentControl>,
+    keys: KeyMap,
+}
+
 /// Shared state between the reactor and one running segment.
 pub(super) struct SegmentControl {
     /// Last fully processed key; written by the segment task once per page.
@@ -90,21 +139,23 @@ pub(super) struct SegmentControl {
     /// only ever covers rows the data map will write, so an interrupted run
     /// can checkpoint "resume after this key" without losing a page.
     pub(super) sent: Mutex<Option<String>>,
-    /// Waiting for room in its output channel: a diff segment ahead of the
-    /// merge, its buffer full. It sends no requests meanwhile, so it takes
-    /// no concurrency slot; it handed the rest of its range off before it
-    /// waited (`hand_off_rest`), so there is nothing left to cut.
+    /// Waiting for room in its output: a list segment whose channel is
+    /// full, or a diff range waiting for the output budget. It sends no
+    /// requests meanwhile, so it takes no concurrency slot.
     waiting: AtomicBool,
     /// The first and last key of the segment's latest page, and how many it
     /// held: where the keys run, read off for cuts without a probe.
     sample: Mutex<Option<(String, String, usize)>>,
-    /// A diff segment: about to wait for the merge, it hands the rest of its
-    /// range to a child (see `hand_off_rest`).
-    hands_off: bool,
     /// The segment listed its range to the end: no cut is accepted any
     /// more (a probe answering after that would add an empty child, and in
     /// a diff link it after a parent the merge already moved past).
     finished: AtomicBool,
+    /// A diff range: the right side's control, cut with this one.
+    twin: Option<Twin>,
+    /// Waiting for room in the output channel marks the segment waiting.
+    /// Not for a diff range's left side: its channel is full while the
+    /// right side catches up, which lists on.
+    waits_on_channel: bool,
 }
 
 impl SegmentControl {
@@ -131,6 +182,27 @@ impl SegmentControl {
         self.try_accept_split()
     }
 
+    /// `accept_split_now` for a split probe of segment `index`: the children
+    /// are sent before the shaping section is left. Sent after it, the
+    /// segment could trim its last page at the cut, finish and be joined
+    /// while the children were only in the probe, and the reactor — seeing
+    /// no child queued and no segment running — completed the listing
+    /// without them (their keys missing, the run successful).
+    pub(super) fn accept_split_now_into(&self, index: usize, split_tx: &SplitSender) -> usize {
+        let _shaping = self.shaping();
+        let children = self.try_accept_split();
+        let accepted = children.len();
+        for mut child in children {
+            child.parent = index;
+            info!(
+                "Segment {} accepted runtime split at '{}'",
+                index, child.start
+            );
+            let _ = split_tx.send(child);
+        }
+        accepted
+    }
+
     /// The control of a runtime-split child (see `SPLIT_CHILD_MIN_PAGES`).
     pub(super) fn new_child(end: Option<String>) -> Self {
         Self::with_min_pages(end, SPLIT_CHILD_MIN_PAGES)
@@ -151,9 +223,28 @@ impl SegmentControl {
             sent: Mutex::new(None),
             waiting: AtomicBool::new(false),
             sample: Mutex::new(None),
-            hands_off: false,
             finished: AtomicBool::new(false),
+            twin: None,
+            waits_on_channel: true,
         }
+    }
+
+    /// The left side of a diff range whose right side lists under `twin`:
+    /// every cut ends both sides at the same key (`keys`), and only past
+    /// what either has listed, so the two halves of a range stay the same
+    /// keys and each child range is listed whole on both sides.
+    pub(super) fn with_twin(mut self, twin: Arc<SegmentControl>, keys: KeyMap) -> Self {
+        self.twin = Some(Twin {
+            control: twin,
+            keys,
+        });
+        self.waits_on_channel = false;
+        self
+    }
+
+    /// Whether waiting for room in the output channel marks it waiting.
+    pub(super) fn waits_on_channel(&self) -> bool {
+        self.waits_on_channel
     }
 
     /// The segment listed its range to the end (taken under `shaping`, so a
@@ -161,36 +252,6 @@ impl SegmentControl {
     pub(super) fn mark_finished(&self) {
         let _shaping = self.shaping();
         self.finished.store(true, Ordering::Relaxed);
-    }
-
-    /// The segment of a diff side (see `hand_off_rest`).
-    pub(super) fn handing_off(mut self, hands_off: bool) -> Self {
-        self.hands_off = hands_off;
-        self
-    }
-
-    pub(super) fn hands_off(&self) -> bool {
-        self.hands_off
-    }
-
-    /// End the segment at its cursor and hand the rest of its range to a
-    /// child. A diff segment whose output buffer is full would otherwise wait
-    /// for the merge with part of its range unlisted, and list that part one
-    /// page per round trip once the merge reached it — every segment of a
-    /// side in turn. The child lists the rest at once, into its own buffer.
-    /// The caller holds `shaping`. `None` when nothing is left.
-    pub(super) fn hand_off_rest(&self) -> Option<SplitRange> {
-        let cursor = self.cursor.lock().unwrap();
-        let mut end = self.end_before.lock().unwrap();
-        if cursor.is_empty() || end.as_deref().is_some_and(|e| e <= cursor.as_str()) {
-            return None;
-        }
-        let old_end = end.replace(cursor.clone());
-        Some(SplitRange {
-            start: cursor.clone(),
-            end: old_end,
-            parent: 0,
-        })
     }
 
     /// Keep the segment's latest page (two keys or more) as its sample.
@@ -267,8 +328,18 @@ impl SegmentControl {
         self.pages.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Where the remaining range starts, and its end. A diff range's
+    /// remaining range starts past what either side has listed: cuts
+    /// behind the other side's cursor would be refused.
     fn snapshot(&self) -> (String, Option<String>) {
-        (self.cursor.lock().unwrap().clone(), self.current_end())
+        let mut cursor = self.cursor.lock().unwrap().clone();
+        if let Some(t) = &self.twin {
+            let other = t.keys.to_left(&t.control.cursor.lock().unwrap());
+            if other > cursor {
+                cursor = other;
+            }
+        }
+        (cursor, self.current_end())
     }
 
     fn is_split_candidate(&self) -> bool {
@@ -307,16 +378,26 @@ impl SegmentControl {
         let Some(proposed) = self.pending_split.lock().unwrap().take() else {
             return Vec::new();
         };
-        if self.finished.load(Ordering::Relaxed) {
+        // A diff range's right side is shaped under its own lock, taken
+        // after this side's (the right side never takes this one), and must
+        // still be listing: a side that finished has sent keys past any cut.
+        let twin = self.twin.as_ref();
+        let _twin_shaping = twin.map(|t| t.control.shaping());
+        if self.finished.load(Ordering::Relaxed)
+            || twin.is_some_and(|t| t.control.finished.load(Ordering::Relaxed))
+        {
             self.splitting.store(false, Ordering::Relaxed);
             return Vec::new();
         }
+        let twin_cursor = twin.map(|t| t.keys.to_left(&t.control.cursor.lock().unwrap()));
         let cursor = self.cursor.lock().unwrap();
         let mut end = self.end_before.lock().unwrap();
         let mut cuts: Vec<String> = proposed
             .into_iter()
             .filter(|c| {
-                c.as_str() > cursor.as_str() && end.as_deref().is_none_or(|e| c.as_str() < e)
+                c.as_str() > cursor.as_str()
+                    && twin_cursor.as_deref().is_none_or(|t| c.as_str() > t)
+                    && end.as_deref().is_none_or(|e| c.as_str() < e)
             })
             .collect();
         cuts.sort();
@@ -325,6 +406,9 @@ impl SegmentControl {
         let Some(first) = cuts.first().cloned() else {
             return Vec::new();
         };
+        if let Some(t) = twin {
+            *t.control.end_before.lock().unwrap() = Some(t.keys.to_right(&first));
+        }
         let old_end = end.replace(first);
         let mut children = Vec::with_capacity(cuts.len());
         for (i, start) in cuts.iter().enumerate() {
@@ -807,13 +891,17 @@ fn unreserved_slots(controls: &HashMap<usize, Arc<SegmentControl>>, idle_capacit
     idle_capacity.saturating_sub(reserved)
 }
 
+/// Cuts a diff range's probe aims at: the idle slots are shared between a
+/// quarter as many ranges.
+const RANGE_PROBE_CUTS: usize = 4;
+
 /// The segments to probe for cuts. A listing probes the busiest. A diff
-/// side (`in_key_order`) probes the lowest in key order, a few at a time so
-/// each gets up to `SPLIT_MAX_CUTS` cuts: the merge reads the side in key
-/// order, so the segment it waits on is the one to cut, and cuts far ahead
-/// of it only fill buffers that then wait. (Busiest first spent the probe
-/// budget in a diff's first seconds on segments about to wait, and the
-/// merge's segment listed one page per round trip for the rest of the run.)
+/// (`in_key_order`) probes its ranges lowest in key order, about
+/// `RANGE_PROBE_CUTS` cuts each: the writer reads the ranges' rows in key
+/// order, so the range it reads is cut first. (Busiest first was slower on
+/// a 5M-key diff at 200 ms: 4.14 s against 3.88. Sixteen cuts each, as a
+/// diff side read in key order took until 1.13, probed too few ranges at a
+/// time: a 1M-key diff at 200 ms took 2.5 s instead of 1.8.)
 fn select_split_targets(
     controls: &HashMap<usize, Arc<SegmentControl>>,
     idle_capacity: usize,
@@ -831,7 +919,7 @@ fn select_split_targets(
         lowest.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
         return lowest
             .into_iter()
-            .take(budget.div_ceil(SPLIT_MAX_CUTS))
+            .take(budget.div_ceil(RANGE_PROBE_CUTS))
             .map(|(index, _)| index)
             .collect();
     }
@@ -932,14 +1020,7 @@ pub(super) fn maybe_start_split_probes(
                     // trimmed at the new end when it arrives. (If the segment
                     // reaches a page boundary first, it takes the proposal
                     // itself and this finds nothing.)
-                    for mut child in control.accept_split_now() {
-                        child.parent = index;
-                        info!(
-                            "Segment {} accepted runtime split at '{}'",
-                            index, child.start
-                        );
-                        let _ = split_tx.send(child);
-                    }
+                    control.accept_split_now_into(index, &split_tx);
                 }
                 SplitProbe::Failed => {
                     debug!(
@@ -1000,28 +1081,6 @@ mod tests {
         assert!(control.propose_cuts(&["b/".to_string()]));
         assert!(control.accept_split_now().is_empty());
         assert_eq!(control.current_end().as_deref(), Some("b/x/"));
-    }
-
-    #[test]
-    fn test_a_waiting_diff_segment_hands_the_rest_of_its_range_off() {
-        let control = SegmentControl::new_child(Some("k9".to_string()))
-            .starting_at("k0")
-            .handing_off(true);
-        control.record_page("k4");
-        let child = control.hand_off_rest().unwrap();
-        assert_eq!(
-            (child.start.as_str(), child.end.as_deref()),
-            ("k4", Some("k9"))
-        );
-        assert_eq!(
-            control.current_end().as_deref(),
-            Some("k4"),
-            "ends at its cursor"
-        );
-        assert!(
-            control.hand_off_rest().is_none(),
-            "nothing left the second time"
-        );
     }
 
     #[test]
@@ -1125,6 +1184,34 @@ mod tests {
         drop(shaping);
         assert_eq!(accepter.join().unwrap(), 1);
         assert_eq!(control.current_end().as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn test_a_probe_split_is_queued_before_its_segment_can_finish() {
+        // A probe accepts a cut while the segment finishes on its own page.
+        // Whichever wins the shaping section, once `mark_finished` returns
+        // every child the probe accepted is already queued: the reactor,
+        // which completes when segments have joined and no child is queued,
+        // can never complete without it.
+        for _ in 0..20_000 {
+            let control = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
+            control.splitting.store(true, Ordering::Relaxed);
+            *control.pending_split.lock().unwrap() = Some(vec!["m".into()]);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let probe = {
+                let control = Arc::clone(&control);
+                std::thread::spawn(move || control.accept_split_now_into(0, &tx))
+            };
+            control.mark_finished();
+            let queued = std::iter::from_fn(|| rx.try_recv().ok()).count();
+            let accepted = probe.join().unwrap();
+            assert!(
+                queued == accepted,
+                "accepted {} queued {}",
+                accepted,
+                queued
+            );
+        }
     }
 
     #[test]

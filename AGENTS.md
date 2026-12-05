@@ -54,14 +54,17 @@ BOS. Consequences:
 
 ## Other Design Constraints
 
-- Diff partitions and splits each side like list mode and merges the sides
-  in key order (`src/segment_order.rs`); diff does not checkpoint, and any
-  segment failure or ordering violation fails the run.
+- Diff lists range by range: each key range is listed on both sides at once
+  (cut on both sides at the same key) and merged on its own; only the
+  differing rows are put back in key order for the writer
+  (`src/segment_order.rs`). Any range failure or ordering violation fails
+  the run; a `diff -o DIR` that stops part-way commits what it wrote with a
+  one-key checkpoint for `--resume` (since 1.13).
 - Output is a dataset directory committed atomically (temp parts renamed on
-  commit). A list run that is interrupted, or fails on the network or its
-  setup after listing something, commits what it listed with a checkpoint
-  for `--resume` (since 1.6); any other failed run leaves the directory as it
-  was.
+  commit). A list or diff run that is interrupted, or fails on the network
+  or its setup after listing something, commits what it wrote with a
+  checkpoint for `--resume` (list since 1.6, diff since 1.13); any other
+  failed run leaves the directory as it was.
 - `dist/` and `target/` are generated and ignored.
 
 ## Cloud Safety Rules

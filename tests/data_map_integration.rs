@@ -288,8 +288,7 @@ async fn test_merge_same_side_duplicate_keeps_latest() {
 /// regression fails loudly instead of hanging.
 #[tokio::test]
 async fn test_merge_many_parallel_segments_does_not_deadlock() {
-    // Smaller than production's (`DIFF_SEGMENT_CHANNEL_CAP`) so that
-    // producers block.
+    // Small, so that producers block.
     const CHANNEL_CAP: usize = 2;
     const SEGMENTS: usize = 40;
     const KEYS_PER_SEGMENT: usize = 12;

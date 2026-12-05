@@ -167,7 +167,11 @@ impl S3Output {
 
     /// Whether the prefix holds no object yet (a dataset is never written
     /// over another one).
-    pub async fn is_empty(&self) -> Result<bool, String> {
+    /// Whether the output prefix holds no objects. An error carries its
+    /// class (`crate::error` errno: a missing bucket, refused or expired
+    /// credentials, a timeout) so the run reports it like a listing would.
+    pub async fn is_empty(&self) -> Result<bool, (u8, String)> {
+        use crate::error as e;
         let request = self
             .client
             .list_objects_v2()
@@ -177,8 +181,29 @@ impl S3Output {
             .send();
         let out = tokio::time::timeout(self.timeout, request)
             .await
-            .map_err(|_| format!("listing {} timed out", self.root_url()))?
-            .map_err(|e| format!("cannot list {}: {}", self.root_url(), sdk_message(&e)))?;
+            .map_err(|_| {
+                (
+                    e::ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
+                    format!("listing the output {} timed out", self.root_url()),
+                )
+            })?
+            .map_err(|err| {
+                let message = format!(
+                    "cannot list the output {}: {}",
+                    self.root_url(),
+                    sdk_message(&err)
+                );
+                let errno = if e::is_missing_credentials(&err) {
+                    e::ERROR_S3_MISSING_CREDENTIALS
+                } else if let Some(service) = err.as_service_error() {
+                    use aws_sdk_s3::error::ProvideErrorMetadata;
+                    let status = err.raw_response().map_or(0, |r| r.status().as_u16());
+                    e::service_error_errno(service.code(), status)
+                } else {
+                    e::ERROR_UNKNOWN
+                };
+                (errno, message)
+            })?;
         Ok(out.contents().is_empty())
     }
 
