@@ -81,6 +81,11 @@ fn output_should_grow(busy_fraction: f64, batches: usize, workers: usize, cap: u
         && busy_fraction >= OUTPUT_GROW_BUSY_FRACTION
 }
 
+/// Writers a grow adds: as many as there are (doubling), up to the cap.
+fn output_grow_by(workers: usize, cap: usize) -> usize {
+    workers.max(1).min(cap.saturating_sub(workers))
+}
+
 /// Route one batch to a worker, round-robin. Prefers a worker with buffer space
 /// (non-blocking `try_send`); if all are full, blocks on the round-robin target.
 /// Returns `Err` only if a worker is gone.
@@ -344,17 +349,22 @@ pub async fn data_map_task_list_streaming(
                     let capacity_nanos = window.as_secs_f64() * senders.len() as f64 * 1e9;
                     let busy_fraction = busy_delta as f64 / capacity_nanos.max(1.0);
                     if output_should_grow(busy_fraction, batch_window, senders.len(), worker_cap) {
-                        let index = senders.len();
-                        let (w_tx, w_rx) = tokio::sync::mpsc::channel(LIST_WORKER_CHANNEL_CAPACITY);
-                        handles.push(tokio::spawn(list_output_worker(
-                            w_rx,
-                            first_index + index,
-                            sink.clone(),
-                            output_config.clone(),
-                            ctx.g_state.clone(),
-                            Arc::clone(&busy_nanos),
-                        )));
-                        senders.push(w_tx);
+                        // Double: writers busy now stay busy, and adding one
+                        // a window at a time took 7.75 s to fill 32 cores.
+                        for _ in 0..output_grow_by(senders.len(), worker_cap) {
+                            let index = senders.len();
+                            let (w_tx, w_rx) =
+                                tokio::sync::mpsc::channel(LIST_WORKER_CHANNEL_CAPACITY);
+                            handles.push(tokio::spawn(list_output_worker(
+                                w_rx,
+                                first_index + index,
+                                sink.clone(),
+                                output_config.clone(),
+                                ctx.g_state.clone(),
+                                Arc::clone(&busy_nanos),
+                            )));
+                            senders.push(w_tx);
+                        }
                         info!(
                             "Data Map Task — output scaled to {} Parquet writers (writers {:.0}% busy)",
                             senders.len(),
@@ -2094,7 +2104,10 @@ mod verify_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{OUTPUT_GROW_MIN_BATCHES, output_should_grow, part_file_name, render_text_row};
+    use super::{
+        OUTPUT_GROW_MIN_BATCHES, output_grow_by, output_should_grow, part_file_name,
+        render_text_row,
+    };
 
     const AWKWARD_KEYS: &[&str] = &[
         "a/plain",
@@ -2178,6 +2191,12 @@ mod tests {
         assert!(output_should_grow(0.85, batches, 3, cap));
         // At the cap: never grow, however busy.
         assert!(!output_should_grow(1.0, batches, cap, cap));
+        // A grow doubles the writers, up to the cap.
+        assert_eq!(output_grow_by(1, 32), 1);
+        assert_eq!(output_grow_by(4, 32), 4);
+        assert_eq!(output_grow_by(24, 32), 8);
+        assert_eq!(output_grow_by(32, 32), 0);
+        assert_eq!(output_grow_by(3, 4), 1);
         // Writers have idle time (input-bound, not writer-bound) -> hold.
         assert!(!output_should_grow(0.84, batches, 1, cap));
         assert!(!output_should_grow(0.1, batches, 1, cap));

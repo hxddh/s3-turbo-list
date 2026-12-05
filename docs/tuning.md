@@ -270,7 +270,9 @@ a rate-limited bucket, and a lower `-c` changes little.
 
 Parquet output starts with one writer and adds writers (up to the core
 count, at most 32) only while the writers are CPU-bound encoding and
-compressing; on a rate-limited store it stays at one part file. Each writer
+compressing; on a rate-limited store it stays at one part file. Since 1.12
+each 250 ms window the writers stay busy doubles them (one at a time took
+7.75 s to reach 32). Each writer
 streams its own part (`part-00000.parquet`, `part-00001.parquet`, …), zstd
 level 1, 100,000-row row groups, chunk-level statistics (none for the
 ETag and version id columns since 1.12: min/max over random hashes prunes
