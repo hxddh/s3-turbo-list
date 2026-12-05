@@ -2783,6 +2783,33 @@ fn local_mock_truncated_page_that_never_advances_fails_the_run() {
     assert!(checkpoint_path(&out).exists());
 }
 
+#[test]
+fn local_mock_continuation_tokens_cycling_over_empty_pages_fail_the_run() {
+    // After k1, k2 the endpoint answers empty truncated pages whose tokens
+    // cycle A, B, A, ...: no single token repeats the one just sent, so
+    // 1.12 paged forever. The cycle is a page that cannot be followed.
+    let requests_served = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&requests_served);
+    let server = MockS3Server::start(move |request, _sequence| {
+        let n = served.fetch_add(1, Ordering::SeqCst);
+        assert!(n < 1000, "the chain must not page forever");
+        let (page, token): (&[&str], &str) = match query(&request, "continuation-token") {
+            None if request.query.contains_key("start-after") => (&[], "A"),
+            None => (&["k1", "k2"], "A"),
+            Some("A") => (&[], "B"),
+            Some(_) => (&[], "A"),
+        };
+        MockResponse::ok_xml(list_bucket_xml("", 2, page, &[], true, Some(token)))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let (code, stdout, stderr) = run_cli(&guard_list_args(&server, &out), dir.path());
+    assert_ne!(code, 0, "stdout: {}\nstderr: {}", stdout, stderr);
+    assert_eq!(result_of(&stdout)["ok"], false);
+    assert_eq!(dataset_keys(&out), vec!["k1", "k2"]);
+    assert!(requests_served.load(Ordering::SeqCst) < 50);
+}
+
 // ── Throttling must be visible and must be backed off ──────
 
 /// Rate-limit the first `throttle_count` listing requests, then serve

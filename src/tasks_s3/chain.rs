@@ -246,6 +246,11 @@ async fn flat_list(
     // Later pages keep `start_after` alongside the token, as the paginator did.
     let mut page_token: Option<String> = None;
     let mut next_start = start_after.to_string();
+    // The tokens followed since the chain last moved past a key: a token
+    // handed back again over pages that list nothing is a cycle (A, B, A,
+    // ... on empty pages), which would page forever.
+    let mut cycle_start = next_start.clone();
+    let mut cycle_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
     let emit_common_prefixes = ctx.dir & core::OBJECT_PROPS_FLAG_DIFF_MODE == 0
         && !ctx.delimiter.as_deref().unwrap_or("").is_empty();
     let mut is_ended;
@@ -521,7 +526,16 @@ async fn flat_list(
                 // with start-after — refunding the budget while it advances,
                 // failing the run if the endpoint is stuck.
                 let next_token = next_token.filter(|token| !token.is_empty());
-                let repeated = next_token.is_some() && next_token == page_token;
+                if next_start != cycle_start {
+                    cycle_start.clone_from(&next_start);
+                    cycle_tokens.clear();
+                }
+                if let Some(token) = &page_token {
+                    cycle_tokens.insert(token.clone());
+                }
+                let repeated = next_token
+                    .as_ref()
+                    .is_some_and(|token| cycle_tokens.contains(token));
                 if !repeated && next_token.is_some() && is_truncated_reported != Some(false) {
                     page_token = next_token;
                     continue;
@@ -533,7 +547,8 @@ async fn flat_list(
                 };
                 if unfollowable {
                     let reason = if repeated {
-                        "repeated the continuation token it was sent"
+                        "handed back a continuation token it had already sent without \
+                         listing anything since"
                     } else {
                         "reported IsTruncated=true without a NextContinuationToken"
                     };
