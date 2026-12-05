@@ -1509,9 +1509,16 @@ mod tests {
 
     /// The first key of `obj-000000000 .. obj-{n-1}` after `after`.
     fn decimal_after(n: u64, after: &str) -> Option<String> {
+        decimal_after_in("obj-", n, after)
+    }
+
+    /// `decimal_after` for keys `{prefix}{:09}`.
+    fn decimal_after_in(prefix: &str, n: u64, after: &str) -> Option<String> {
+        if after < prefix {
+            return (n > 0).then(|| format!("{prefix}{:09}", 0));
+        }
         let digits: String = after
-            .get(4..)
-            .unwrap_or("")
+            .strip_prefix(prefix)?
             .chars()
             .take_while(char::is_ascii_digit)
             .collect();
@@ -1520,7 +1527,7 @@ mod tests {
             9.. => digits[..9].parse::<u64>().unwrap() + 1,
             _ => format!("{:0<9}", digits).parse::<u64>().unwrap(),
         };
-        (v < n).then(|| format!("obj-{:09}", v))
+        (v < n).then(|| format!("{prefix}{:09}", v))
     }
 
     #[tokio::test]
@@ -1562,6 +1569,7 @@ mod tests {
         n: u128,
         step: u128,
         seed: u64,
+        prefix: &'static str,
     }
 
     impl UuidSpace {
@@ -1570,7 +1578,13 @@ mod tests {
                 n,
                 step: u128::MAX / n,
                 seed,
+                prefix: "",
             }
+        }
+
+        fn with_prefix(mut self, prefix: &'static str) -> Self {
+            self.prefix = prefix;
+            self
         }
 
         fn key(&self, i: u128) -> String {
@@ -1584,7 +1598,8 @@ mod tests {
             let v = i * self.step + jitter % self.step;
             let hex = format!("{:032x}", v);
             format!(
-                "{}-{}-{}-{}-{}",
+                "{}{}-{}-{}-{}-{}",
+                self.prefix,
                 &hex[..8],
                 &hex[8..12],
                 &hex[12..16],
@@ -1595,7 +1610,11 @@ mod tests {
 
         /// The first key after `after`.
         fn after(&self, after: &str) -> Option<String> {
+            if after < self.prefix {
+                return Some(self.key(0));
+            }
             let hex: String = after
+                .strip_prefix(self.prefix)?
                 .chars()
                 .filter(|c| *c != '-')
                 .take(32)
@@ -1610,7 +1629,12 @@ mod tests {
 
         /// Fraction of the keys at or before `key`.
         fn fraction(&self, key: &str) -> f64 {
-            let hex: String = key.chars().filter(|c| *c != '-').collect();
+            let hex: String = key
+                .strip_prefix(self.prefix)
+                .unwrap()
+                .chars()
+                .filter(|c| *c != '-')
+                .collect();
             let v = u128::from_str_radix(&format!("{:0<32}", hex), 16).unwrap();
             v as f64 / u128::MAX as f64
         }
@@ -1647,6 +1671,77 @@ mod tests {
                     "{n} keys, seed {seed}: a segment holds {:.1}% of the keys (last cut at {:.1}%)",
                     widest * 100.0,
                     points[points.len() - 2] * 100.0
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn uuid_keys_after_a_prefix_are_cut_across_the_whole_key_space() {
+        // The prefix holds letters past `f`: the keys still read as hex.
+        for prefix in ["event-", "user-", "order-"] {
+            for seed in 1..=12u64 {
+                let space = UuidSpace::new(20_000_000, seed).with_prefix(prefix);
+                let run = FlatRun {
+                    prefix: String::new(),
+                    first_key: space.key(0),
+                    last_key: space.key(999),
+                    keys: 1000,
+                };
+                let cuts = partition_flat_runs(&[run], 99, |_prefix, start_after| {
+                    std::future::ready(Ok(space.after(&start_after.unwrap_or_default())))
+                })
+                .await;
+                assert!(
+                    cuts.len() >= 90,
+                    "{prefix}, seed {seed}: {} cuts",
+                    cuts.len()
+                );
+                let mut points: Vec<f64> = cuts.iter().map(|c| space.fraction(c)).collect();
+                points.push(1.0);
+                let widest = points
+                    .windows(2)
+                    .map(|w| w[1] - w[0])
+                    .fold(points[0], f64::max);
+                assert!(
+                    widest < 0.03,
+                    "{prefix}, seed {seed}: a segment holds {:.1}% of the keys",
+                    widest * 100.0
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn decimal_keys_after_a_hex_looking_prefix_stay_decimal() {
+        // `ca-`, `db-`, `feed-`: hex letters before the number, which is
+        // still decimal; read as hex, the cuts overshoot the run.
+        for prefix in ["ca-", "db-", "feed-"] {
+            for n in [1_000_000u64, 5_000_000] {
+                let run = FlatRun {
+                    prefix: String::new(),
+                    first_key: format!("{prefix}000000000"),
+                    last_key: format!("{prefix}000000999"),
+                    keys: 1000,
+                };
+                let cuts = partition_flat_runs(&[run], 99, |_p, sa| {
+                    std::future::ready(Ok(decimal_after_in(prefix, n, &sa.unwrap_or_default())))
+                })
+                .await;
+                assert!(cuts.len() >= 90, "{prefix} {n}: {} cuts", cuts.len());
+                let mut points: Vec<u64> = cuts
+                    .iter()
+                    .map(|c| c[prefix.len()..].parse().unwrap())
+                    .collect();
+                points.push(n);
+                let widest = points
+                    .windows(2)
+                    .map(|w| w[1] - w[0])
+                    .fold(points[0], u64::max);
+                assert!(
+                    widest * 100 < n * 3,
+                    "{prefix} {n}: a segment holds {widest} keys (last cut at {})",
+                    points[points.len() - 2]
                 );
             }
         }

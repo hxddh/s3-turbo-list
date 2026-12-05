@@ -124,11 +124,15 @@ fn infer_alphabet(lo_run: &str, hi_run: &str) -> Vec<u8> {
     alphabet
 }
 
-/// Whether `tail` reads as hex in one case, as UUIDs and hashes are written:
-/// hex digits and `-` only (within the first 36 characters), at least one of
+/// Whether `tail` — a key from the position where a run's page ends first
+/// differ — reads as hex in one case, as UUIDs and hashes are written: a
+/// token of hex digits and `-` (up to 36 characters, ending at the end of
+/// the key or at a character that is not alphanumeric), at least one of
 /// them a letter.  The letters may all lie past the alphanumeric run the
 /// number is read from (`00032917-c0de-...`), which alone would read as
-/// decimal and put no cut among the keys that start with a letter.
+/// decimal and put no cut among the keys that start with a letter.  The
+/// keys' shared text before `tail` does not count: `ca-0000000123` is
+/// decimal, `event-0c1d...` hex.
 fn hex_shaped(tail: &str) -> Option<bool> {
     let (mut lower, mut upper) = (false, false);
     for b in tail.bytes().take(36) {
@@ -136,7 +140,8 @@ fn hex_shaped(tail: &str) -> Option<bool> {
             b'0'..=b'9' | b'-' => {}
             b'a'..=b'f' => lower = true,
             b'A'..=b'F' => upper = true,
-            _ => return None,
+            b if b.is_ascii_alphanumeric() => return None,
+            _ => break,
         }
     }
     match (lower, upper) {
@@ -813,8 +818,7 @@ impl RunScale {
                 .count()
         };
         // Both keys hex in the same case (`None` otherwise).
-        let hex = hex_shaped(&first[floor.len()..])
-            .filter(|upper| hex_shaped(&last[floor.len()..]) == Some(*upper));
+        let hex = hex_shaped(&first[d..]).filter(|upper| hex_shaped(&last[d..]) == Some(*upper));
         if lo_b.is_ascii_digit()
             && hi_b.is_ascii_digit()
             && hex.is_none()
@@ -1384,6 +1388,23 @@ mod tests {
         assert_eq!(scale.alphabet, b"0123456789");
         let scale = RunScale::new("logs/2024-01-01-0001", "logs/2024-01-01-0999", "logs/");
         assert_eq!(scale.unwrap().alphabet, b"0123456789");
+        // Only the varying text counts: hex letters in the shared prefix do
+        // not make decimal keys hex, other letters there do not hide a UUID.
+        for prefix in ["ca-", "db-", "feed-", "deadbeef/"] {
+            let first = format!("{prefix}0000000000");
+            let last = format!("{prefix}0000004999");
+            let scale = RunScale::new(&first, &last, "").unwrap();
+            assert_eq!(scale.alphabet, b"0123456789", "{prefix}");
+        }
+        for prefix in ["event-", "user-", "order/"] {
+            let first = format!("{prefix}00000027-4410-4a3d-9c1e-0123456789ab.json");
+            let last = format!("{prefix}00032917-c0de-4f00-8b2a-ba9876543210.json");
+            let scale = RunScale::new(&first, &last, "").unwrap();
+            assert_eq!(scale.alphabet, b"0123456789abcdef", "{prefix}");
+        }
+        // A token that runs on into letters past `f` is not hex.
+        let scale = RunScale::new("k-00a1zz", "k-09b7zz", "").unwrap();
+        assert_ne!(scale.alphabet, b"0123456789abcdef");
     }
 
     #[tokio::test]
