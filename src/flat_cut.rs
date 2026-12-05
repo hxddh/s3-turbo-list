@@ -124,21 +124,50 @@ fn infer_alphabet(lo_run: &str, hi_run: &str) -> Vec<u8> {
     alphabet
 }
 
-/// Whether `tail` reads as hex in one case, as UUIDs and hashes are written:
-/// hex digits and `-` only (within the first 36 characters), at least one of
-/// them a letter.  The letters may all lie past the alphanumeric run the
-/// number is read from (`00032917-c0de-...`), which alone would read as
-/// decimal and put no cut among the keys that start with a letter.
-fn hex_shaped(tail: &str) -> Option<bool> {
-    let (mut lower, mut upper) = (false, false);
-    for b in tail.bytes().take(36) {
-        match b {
-            b'0'..=b'9' | b'-' => {}
-            b'a'..=b'f' => lower = true,
-            b'A'..=b'F' => upper = true,
-            _ => return None,
-        }
+/// Whether `key` reads as hex in one case at `d`, where a run's page ends
+/// first differ, as UUIDs and hashes are written.  The token around `d` —
+/// hex digits and `-`, ending at the end of the key or at a character that
+/// is not alphanumeric — is hex when the `-`-free group holding `d` has a
+/// letter (`00a3f1b2…`), or when the token is laid out as a UUID
+/// (8-4-4-4-12): its letters may all lie in later groups
+/// (`00032917-c0de-…`), and the leading group alone would read as decimal
+/// and put no cut among the keys that start with a letter.  The keys'
+/// other shared text does not count: `ca-0000000123` and
+/// `part-000000000-c000` are decimal, `event-0c1d…` is hex.  `Some(true)`
+/// for upper case.
+fn hex_shaped(key: &str, d: usize) -> Option<bool> {
+    let b = key.as_bytes();
+    let hexish = |c: u8| c.is_ascii_hexdigit() || c == b'-';
+    let mut start = d - b[..d].iter().rev().take_while(|c| hexish(**c)).count();
+    while start < d && b[start] == b'-' {
+        start += 1;
     }
+    let len = b[start..].iter().take_while(|c| hexish(**c)).count();
+    let token = &b[start..start + len];
+    if b.get(start + len).is_some_and(u8::is_ascii_alphanumeric) || d >= start + len {
+        return None;
+    }
+    let at = d - start;
+    let group_start = token[..at]
+        .iter()
+        .rposition(|c| *c == b'-')
+        .map_or(0, |i| i + 1);
+    let group_end = token[at..]
+        .iter()
+        .position(|c| *c == b'-')
+        .map_or(len, |i| at + i);
+    let lettered = |t: &[u8]| t.iter().any(u8::is_ascii_alphabetic);
+    let uuid = len >= 36
+        && (len == 36 || token[36] == b'-')
+        && token[..36]
+            .iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) == (*c == b'-'));
+    if !lettered(&token[group_start..group_end]) && !uuid {
+        return None;
+    }
+    let lower = token.iter().any(u8::is_ascii_lowercase);
+    let upper = token.iter().any(u8::is_ascii_uppercase);
     match (lower, upper) {
         (true, false) => Some(false),
         (false, true) => Some(true),
@@ -757,15 +786,17 @@ where
 // by orders of magnitude.
 
 /// Page spans past a run's first key probed when sizing it (one concurrent
-/// round): steps of 4 up to 4,096 pages, with 2 added so the common small run
-/// (a page or two) is told apart from one of several pages.
-const SIZE_POINTS: [u64; 7] = [2, 4, 16, 64, 256, 1024, 4096];
+/// round): steps of 4 up to 16,384 pages, with 2 added so the common small
+/// run (a page or two) is told apart from one of several pages.  Up to 1.11
+/// the round stopped at 4,096, and a run of 4-16M keys (5M is common) paid a
+/// second round only to learn it ends before 16,384.
+const SIZE_POINTS: [u64; 8] = [2, 4, 16, 64, 256, 1024, 4096, 16384];
 /// Further points, probed in a second round only for a run that reaches the
 /// last of `SIZE_POINTS`: up to about a million pages (a billion keys).
 /// Without them a run of 100M keys was sized as 16,384 pages, and startup cut
 /// only its first 16M keys (the rest left to runtime splitting).  Past the
 /// last point a run is sized as four times it.
-const SIZE_FAR_POINTS: [u64; 4] = [16384, 65536, 262_144, 1_048_576];
+const SIZE_FAR_POINTS: [u64; 3] = [65536, 262_144, 1_048_576];
 /// Positions a radix run is read over, past the first differing one.
 const SIZE_EXTRA_POSITIONS: usize = 4;
 /// Most positions a radix value spans (62^20 fits in a u128).
@@ -813,8 +844,7 @@ impl RunScale {
                 .count()
         };
         // Both keys hex in the same case (`None` otherwise).
-        let hex = hex_shaped(&first[floor.len()..])
-            .filter(|upper| hex_shaped(&last[floor.len()..]) == Some(*upper));
+        let hex = hex_shaped(first, d).filter(|upper| hex_shaped(last, d) == Some(*upper));
         if lo_b.is_ascii_digit()
             && hi_b.is_ascii_digit()
             && hex.is_none()
@@ -1011,13 +1041,29 @@ where
 }
 
 /// Candidates `scale_cuts` probes for `target` cuts: two per cut, one round
-/// of probes, a fraction of the window's probe slots (three per slot).
+/// of probes, at most `MAX_SCALE_CANDIDATES`.
 pub(crate) fn scale_candidates(target: usize) -> usize {
-    (target * 2).min(512)
+    (target * 2).min(MAX_SCALE_CANDIDATES)
 }
 
+/// Candidates of a second scale round, spread over the extent the first one
+/// found: nearly all land inside the run, on distinct keys, so a quarter
+/// more than the cuts wanted makes up for the few that do not.
+pub(crate) fn second_round_candidates(target: usize) -> usize {
+    (target + target.div_ceil(4)).min(MAX_SCALE_CANDIDATES)
+}
+
+/// Most candidates one scale round probes, and so about the most cuts it
+/// returns: a share past it (a window opened to 1,024 slots: six cores at
+/// 200 ms asks for 1,023) is judged by what a round can return.  Up to 1.11
+/// such a share voided the round and fell back to bisection (5M keys: 26
+/// round trips, the last cut at 80% of the run).  Asking more of a round
+/// measured no faster for 5M keys and cost a third more requests.
+pub(crate) const MAX_SCALE_CANDIDATES: usize = 512;
+
 /// Up to `target` cuts of a flat run in one round, read off its scale:
-/// `2 x target` candidates spread over the `upto` page spans past `first`
+/// `candidates` (`scale_candidates` for a first round)
+/// spread over the `upto` page spans past `first`
 /// the run may reach (sizing's upper bound, at most four times its lower
 /// one, so at least half of `target` fall inside the run; the caller makes
 /// up a shortfall with a second round over the extent the first one found),
@@ -1031,6 +1077,7 @@ pub(crate) async fn scale_cuts<F, Fut>(
     floor: &str,
     upto: u64,
     target: usize,
+    candidates: usize,
     probe: &F,
 ) -> Result<Option<Vec<String>>, String>
 where
@@ -1043,7 +1090,7 @@ where
     if target == 0 {
         return Ok(Some(Vec::new()));
     }
-    let n = scale_candidates(target) as u128;
+    let n = candidates.max(1) as u128;
     let mut candidates: Vec<String> = (1..=n)
         .filter_map(|j| scale.at_fraction(u128::from(upto.max(1)) * j, n + 1))
         .filter(|c| c.as_str() > first)
@@ -1065,8 +1112,10 @@ where
     cuts.dedup();
     let len = cuts.len();
     if len > target {
+        // Evenly, ending at the farthest: the last segment holds no more
+        // than the others.
         cuts = (1..=target)
-            .map(|i| cuts[i * len / (target + 1)].clone())
+            .map(|i| cuts[i * len / target - 1].clone())
             .collect();
     }
     Ok(Some(cuts))
@@ -1384,6 +1433,41 @@ mod tests {
         assert_eq!(scale.alphabet, b"0123456789");
         let scale = RunScale::new("logs/2024-01-01-0001", "logs/2024-01-01-0999", "logs/");
         assert_eq!(scale.unwrap().alphabet, b"0123456789");
+        // Only the varying text counts: hex letters in the shared prefix do
+        // not make decimal keys hex, other letters there do not hide a UUID.
+        for prefix in ["ca-", "db-", "feed-", "deadbeef/"] {
+            let first = format!("{prefix}0000000000");
+            let last = format!("{prefix}0000004999");
+            let scale = RunScale::new(&first, &last, "").unwrap();
+            assert_eq!(scale.alphabet, b"0123456789", "{prefix}");
+        }
+        for prefix in ["event-", "user-", "order/"] {
+            let first = format!("{prefix}00000027-4410-4a3d-9c1e-0123456789ab.json");
+            let last = format!("{prefix}00032917-c0de-4f00-8b2a-ba9876543210.json");
+            let scale = RunScale::new(&first, &last, "").unwrap();
+            assert_eq!(scale.alphabet, b"0123456789abcdef", "{prefix}");
+        }
+        // Spark-style part names: the `-c000` after the number is not hex.
+        let scale = RunScale::new(
+            "part-000000000-c000.parquet",
+            "part-000004999-c000.parquet",
+            "",
+        );
+        assert_eq!(scale.unwrap().alphabet, b"0123456789");
+        // A hash: letters in the group that varies.
+        let scale = RunScale::new("x/00a3f1b2c4d5e6f7", "x/0148cd02e1f3a4b5", "x/").unwrap();
+        assert_eq!(scale.alphabet, b"0123456789abcdef");
+        // UUIDs that first differ in a later group.
+        let scale = RunScale::new(
+            "0000a000-0000-4000-8000-000000000000",
+            "0000a000-0099-4fff-bfff-ffffffffffff",
+            "",
+        )
+        .unwrap();
+        assert_eq!(scale.alphabet, b"0123456789abcdef");
+        // A token that runs on into letters past `f` is not hex.
+        let scale = RunScale::new("k-00a1zz", "k-09b7zz", "").unwrap();
+        assert_ne!(scale.alphabet, b"0123456789abcdef");
     }
 
     #[tokio::test]

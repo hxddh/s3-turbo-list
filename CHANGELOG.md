@@ -5,6 +5,44 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0] - 2026-12-05
+
+### Changed
+- `diff -o`: the diff part's row groups are encoded up to four at once (one
+  per core) and appended in key order, instead of by one encoder. The part,
+  its order and the commit contract are unchanged. 5M differing rows on the
+  local mock: 3.7 s to 3.1 s at 0 ms, 5.8 s to 4.8 s at 30 ms; peak memory
+  about 180 MB higher.
+- Startup sizes a flat run up to 16,384 pages in its first probe round, so
+  a run of 4-16M keys no longer pays a second round trip to learn it ends
+  before that (one more probe per run). A 5M-key diff at 200 ms: 6.3 s to
+  5.9 s.
+- A second startup cut round probes a quarter more candidates than cuts
+  instead of twice as many: it already knows the run's extent.
+- Parquet output no longer writes min/max statistics for the ETag and
+  version id columns: random hashes give a reader nothing to prune by.
+  About 3% less CPU (5M keys at 0 ms with `-o`: 1.46 s to 1.39 s). Key
+  statistics stay.
+- List output writers that stay busy now double each 250 ms instead of
+  growing by one: 32 cores filled in 1.25 s instead of 7.75 s. (Neutral on
+  the four-core test host.)
+
+### Fixed
+- Without `-c`, a host whose window opens past 1,024 slots' worth of
+  latency (six cores at 200 ms) asked startup for 1,023 cuts. A probe round
+  returns at most about 512, so the round was voided and startup fell back
+  to bisection: 26 round trips for 5M keys, the last cut at 80% of the
+  run. The round is now judged by what it can return: 3 round trips, past
+  99%. 5M keys at 300 ms on four cores (the same case): 4.86 s to 4.21 s.
+- The hex reading of UUID-like keys (1.11) looked at the keys' whole text:
+  decimal keys after hex-looking text (`ca-0000000123`, `feed-...`) were
+  read as hex, and UUIDs after other text (`event-{uuid}`) were not. It now
+  reads the token where the keys differ: hex when that group has a letter
+  or the token is laid out as a UUID. `part-00000-c000`-style names stay
+  decimal.
+
+See `docs/validation-results/startup-hex-and-diff-output-20261205.md`.
+
 ## [1.11.0] - 2026-12-04
 
 ### Changed
