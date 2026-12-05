@@ -2,11 +2,14 @@
 //! map (Parquet dataset or NDJSON) or the diff merge, without contacting S3.
 //!
 //! ```text
-//! cargo run --release --example bench_local -- [parquet|ndjson|diff] [OBJECTS] [BATCH]
+//! cargo run --release --example bench_local -- [parquet|ndjson|diff|diff-heavy] [OBJECTS] [BATCH]
 //! ```
 //!
 //! Prints one JSON line: scenario, objects, elapsed seconds, objects/sec,
 //! output bytes. Compare medians of several runs before and after a change.
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use s3tl::config::OutputConfig;
 use s3tl::core::{self, ObjectKey, ObjectProps};
@@ -14,6 +17,9 @@ use s3tl::data_map;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
+
+/// Matches `LOCAL_WRITER_BUF_BYTES` in `src/s3_output.rs`.
+const WRITER_BUF_BYTES: usize = 8 * 1024 * 1024;
 
 type Batch = Vec<(ObjectKey, ObjectProps)>;
 
@@ -86,6 +92,11 @@ fn main() {
                 100,
             ),
         ),
+        "diff-heavy" => (
+            Vec::new(),
+            batches(objects, batch, core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, 0),
+            batches(objects, batch, core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE, 2),
+        ),
         _ => (
             batches(objects, batch, core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 0),
             Vec::new(),
@@ -108,7 +119,7 @@ fn main() {
                             .unwrap();
                         data_map::data_map_task_list_text_writer(
                             ctx,
-                            tokio::io::BufWriter::new(file),
+                            tokio::io::BufWriter::with_capacity(WRITER_BUF_BYTES, file),
                         )
                         .await;
                     } else {
@@ -148,7 +159,7 @@ fn main() {
                     .await
                     .unwrap();
                 let mut parquet = s3tl::utils::AsyncParquetOutput::new(
-                    tokio::io::BufWriter::new(file),
+                    tokio::io::BufWriter::with_capacity(WRITER_BUF_BYTES, file),
                     s3tl::utils::Layout::Diff,
                 );
                 let outcome = data_map::run_diff_merge(
@@ -162,7 +173,87 @@ fn main() {
                 assert_eq!(outcome.astrisk, objects.div_ceil(100));
                 dir_bytes(out.path())
             }
-            other => panic!("unknown scenario {other}: parquet, ndjson or diff"),
+            "diff-heavy" => {
+                // Production range-aligned diff path across 8 parallel ranges with 50%
+                // changed rows, exercising `RangeOrder`, `merge_range`, `run_diff_ranges`,
+                // and `ParallelRowGroups` when changed rows exceed one row group.
+                let n_ranges = left.len().clamp(1, 8);
+                let order = Arc::new(
+                    data_map::RangeOrder::new(n_ranges, 16)
+                        .with_page_budget(s3tl::tasks_s3::DIFF_OUTPUT_BUDGET),
+                );
+                let tally = Arc::new(std::sync::Mutex::new(data_map::DiffTally::default()));
+
+                let chunk_size = left.len().div_ceil(n_ranges).max(1);
+                let mut left_iter = left.into_iter();
+                let mut right_iter = right.into_iter();
+                let mut range_handles = Vec::with_capacity(n_ranges);
+                for id in 0..n_ranges {
+                    let l_chunk: Vec<Batch> = left_iter.by_ref().take(chunk_size).collect();
+                    let r_chunk: Vec<Batch> = right_iter.by_ref().take(chunk_size).collect();
+                    let tx = order.take_sender(id).unwrap();
+                    let range_order = Arc::clone(&order);
+                    let range_tally = Arc::clone(&tally);
+                    range_handles.push(tokio::spawn(async move {
+                        let (ltx, lrx) = tokio::sync::mpsc::channel::<Batch>(32);
+                        let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(32);
+                        tokio::spawn(async move {
+                            for b in l_chunk {
+                                ltx.send(b).await.unwrap();
+                            }
+                        });
+                        tokio::spawn(async move {
+                            for b in r_chunk {
+                                rtx.send(b).await.unwrap();
+                            }
+                        });
+                        let mut out =
+                            data_map::RangeOut::new(range_order, id, tx, Arc::new(|_| {}));
+                        let t = data_map::merge_range(
+                            lrx,
+                            rrx,
+                            (0, 0),
+                            core::CompareMode::Etag,
+                            &mut out,
+                            &|| false,
+                            &|_| {},
+                        )
+                        .await
+                        .unwrap();
+                        range_tally.lock().unwrap().add(&t);
+                    }));
+                }
+                order.seal_all();
+
+                let file = tokio::fs::File::create(out.path().join("diff-heavy.parquet"))
+                    .await
+                    .unwrap();
+                let mut parquet = s3tl::utils::AsyncParquetOutput::new(
+                    tokio::io::BufWriter::with_capacity(WRITER_BUF_BYTES, file),
+                    s3tl::utils::Layout::Diff,
+                );
+                let ranges = data_map::DiffRanges {
+                    order,
+                    head: None,
+                    tally,
+                    progress: None,
+                };
+                let outcome = data_map::run_diff_ranges(
+                    ranges,
+                    Some(&mut parquet),
+                    data_map::DiffOptions::default(),
+                    || false,
+                )
+                .await
+                .unwrap();
+                for h in range_handles {
+                    h.await.unwrap();
+                }
+                parquet.close().await.unwrap();
+                assert_eq!(outcome.astrisk, objects.div_ceil(2));
+                dir_bytes(out.path())
+            }
+            other => panic!("unknown scenario {other}: parquet, ndjson, diff or diff-heavy"),
         }
     });
     let elapsed = started.elapsed().as_secs_f64();

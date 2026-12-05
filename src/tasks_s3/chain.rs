@@ -738,7 +738,12 @@ where
             let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
             if crate::error::is_throttle_response(code, status) {
                 Outcome::Throttled
-            } else if matches!(err, aws_sdk_s3::error::SdkError::TimeoutError(_)) {
+            } else if matches!(err, aws_sdk_s3::error::SdkError::TimeoutError(_))
+                || matches!(
+                    err,
+                    aws_sdk_s3::error::SdkError::DispatchFailure(d) if d.is_timeout()
+                )
+            {
                 Outcome::TimedOut
             } else {
                 Outcome::Answered(latency)

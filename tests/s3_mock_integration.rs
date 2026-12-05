@@ -5373,6 +5373,8 @@ struct MockStore {
     /// How `PUT _result.json` behaves: 0 stores it, 1 fails without
     /// storing it, 2 stores it and still fails (a lost response).
     result_put: u8,
+    /// Number of initial `UploadPart` requests to reject with 503 SlowDown.
+    fail_upload_parts: usize,
 }
 
 fn store_server(
@@ -5416,6 +5418,10 @@ fn store_server(
                 ))
             }
             "PUT" if request.query.contains_key("partNumber") => {
+                if store.fail_upload_parts > 0 {
+                    store.fail_upload_parts -= 1;
+                    return MockResponse::error(503, "SlowDown", "please reduce your request rate");
+                }
                 let id = query(&request, "uploadId").unwrap().to_string();
                 let number: u32 = query(&request, "partNumber").unwrap().parse().unwrap();
                 let upload = store.uploads.get_mut(&id).expect("known upload");
@@ -5720,6 +5726,37 @@ fn local_mock_s3_output_stored_result_marker_with_a_lost_response_commits() {
     let store = store.lock().unwrap();
     assert!(store.objects.contains_key("out/_result.json"));
     assert!(store.objects.keys().any(|k| k.ends_with(".parquet")));
+}
+
+#[test]
+fn local_mock_s3_output_retries_transient_upload_part_503() {
+    let store = Arc::new(Mutex::new(MockStore {
+        fail_upload_parts: 2,
+        ..Default::default()
+    }));
+    let server = store_server(Arc::clone(&store), source_keys(), false);
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/src/",
+            "-o",
+            "s3://mock-bucket/out/",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    ok_result(code, &stdout, &stderr);
+    let store = store.lock().unwrap();
+    assert_eq!(store.fail_upload_parts, 0, "expected injected 503s to fire");
+    assert!(store.objects.contains_key("out/_result.json"));
+    let part = store
+        .objects
+        .iter()
+        .find(|(k, _)| k.ends_with(".parquet"))
+        .expect("committed parquet part");
+    assert_eq!(parquet_keys(part.1), source_keys());
 }
 
 // ── Wide namespaces: more top-level prefixes than a page ────

@@ -275,9 +275,7 @@ async fn run_listing(
         }
     };
     let s3_output = match &job.output {
-        Output::S3(spec) => {
-            Some(open_s3_output(&sdk, spec, timeout, cfg.output.upload_part_bytes).await?)
-        }
+        Output::S3(spec) => Some(open_s3_output(&sdk, spec, cfg).await?),
         _ => None,
     };
     let sink = match &job.output {
@@ -339,9 +337,9 @@ async fn run_listing(
 async fn open_s3_output(
     sdk: &aws_config::SdkConfig,
     spec: &SideSpec,
-    timeout: u64,
-    part_bytes: usize,
+    cfg: &EngineConfig,
 ) -> Result<Arc<S3Output>, Failure> {
+    let timeout = cfg.s3.operation_timeout_secs;
     let region = resolve_region(sdk, spec, timeout).await?;
     let client = core::build_s3_client(
         sdk,
@@ -349,12 +347,14 @@ async fn open_s3_output(
         spec.endpoint.as_deref(),
         spec.path_style,
     );
-    let out = S3Output::new(
+    let out = S3Output::new_with_retry(
         client,
         &spec.url.bucket,
         &spec.url.prefix,
         timeout,
-        part_bytes,
+        cfg.output.upload_part_bytes,
+        cfg.s3.max_attempts,
+        cfg.s3.initial_backoff_secs,
     );
     match out.is_empty().await {
         Ok(true) => Ok(out),

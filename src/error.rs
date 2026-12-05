@@ -229,9 +229,15 @@ impl FlatRuntimeError {
         is_retryable(self.errno)
     }
 
-    /// Returns `true` when the endpoint asked for a lower request rate.
+    /// Returns `true` when the endpoint asked for a lower request rate,
+    /// matching [`is_throttle_response`] (HTTP 429/503 or throttle code) so
+    /// retry pacing agrees with the request window and `stats.throttled`.
     pub fn is_throttle(&self) -> bool {
         is_throttle(self.errno)
+            || is_throttle_response(
+                self.s3_error_code.as_deref(),
+                (self.http_status_code != 0).then_some(self.http_status_code),
+            )
     }
 
     /// Attach an HTTP status code for diagnostics.
@@ -641,5 +647,21 @@ mod tests {
         assert!(display.contains("404"));
         assert!(display.contains("NoSuchBucket"));
         assert!(display.contains("rid-1"));
+    }
+
+    #[test]
+    fn test_flat_error_bare_503_uses_throttle_backoff() {
+        let bare_503 = FlatRuntimeError::new(
+            ERROR_SERVICE_UNAVAILABLE,
+            "Service Unavailable".into(),
+            "".into(),
+        )
+        .with_http_status_code(503);
+        assert!(bare_503.is_throttle());
+
+        let bare_500 =
+            FlatRuntimeError::new(ERROR_INTERNAL_ERROR, "Internal Error".into(), "".into())
+                .with_http_status_code(500);
+        assert!(!bare_500.is_throttle());
     }
 }

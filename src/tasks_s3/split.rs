@@ -616,9 +616,10 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
             truncated: Some(page.truncated),
         });
     }
-    let slot = ParsedPageSlot::default();
-    let response = crate::probe::send(&ctx.window, ctx.operation_timeout_secs, || {
-        ctx.s3_client
+    let (response, slot) = crate::probe::send_with(&ctx.window, ctx.operation_timeout_secs, || {
+        let slot = ParsedPageSlot::default();
+        let send = ctx
+            .s3_client
             .list_objects_v2()
             .encoding_type(aws_sdk_s3::types::EncodingType::Url)
             .bucket(&ctx.s3_bucket_name)
@@ -632,7 +633,8 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
             // cut at (see `probe_split_candidate`).
             .customize()
             .interceptor(FastContentsInterceptor::new(slot.clone()))
-            .send()
+            .send();
+        async move { (send.await, slot) }
     })
     .await?;
     let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);

@@ -118,6 +118,7 @@ pub async fn discover_startup_boundaries(
             let mut prefixes: Vec<String> = Vec::new();
             let mut total_keys = 0usize;
             let mut first: Option<String> = None;
+            let mut last: Option<String> = None;
             let mut token: Option<String> = None;
             let mut pages = 0usize;
             loop {
@@ -125,11 +126,10 @@ pub async fn discover_startup_boundaries(
                 // takes them, as it does for listing pages (through the SDK's
                 // deserializer, a level of such pages cost ~100 ms of CPU before
                 // the first object was listed).  Only the first and last key and
-                // the count are kept.
-                let slot = crate::list_page::ParsedPageSlot::default();
-                // Startup discovery runs before the first object is listed; the
-                // probe's watchdog keeps a stalled endpoint from hanging it.
-                let response = crate::probe::send(&window, timeout_secs, || {
+                // the count are kept. Each hedged/retried attempt gets its own
+                // slot so concurrent attempts never clear each other's rows.
+                let (response, slot) = crate::probe::send_with(&window, timeout_secs, || {
+                    let slot = crate::list_page::ParsedPageSlot::default();
                     let mut request = client
                         .list_objects_v2()
                         .encoding_type(aws_sdk_s3::types::EncodingType::Url)
@@ -139,10 +139,11 @@ pub async fn discover_startup_boundaries(
                     if let Some(token) = &token {
                         request = request.continuation_token(token);
                     }
-                    request
+                    let send = request
                         .customize()
                         .interceptor(crate::list_page::FastContentsInterceptor::new(slot.clone()))
-                        .send()
+                        .send();
+                    async move { (send.await, slot) }
                 })
                 .await?;
                 pages += 1;
@@ -167,6 +168,9 @@ pub async fn discover_startup_boundaries(
                 if first.is_none() {
                     first = first_key;
                 }
+                if last_key.is_some() {
+                    last = last_key;
+                }
                 let page_prefixes: Vec<String> = response
                     .common_prefixes()
                     .iter()
@@ -187,7 +191,7 @@ pub async fn discover_startup_boundaries(
                     truncated,
                     keys: total_keys,
                     first_key: first,
-                    last_key,
+                    last_key: last,
                 });
             }
         }
@@ -235,7 +239,9 @@ async fn versions_probe_page(
         if page.first_key.is_none() {
             page.first_key = got.keys.first().cloned();
         }
-        page.last_key = got.keys.last().cloned();
+        if let Some(last) = got.keys.last() {
+            page.last_key = Some(last.clone());
+        }
         page.truncated = got.truncated;
         let more = !got.prefixes.is_empty();
         page.prefixes.extend(got.prefixes);
