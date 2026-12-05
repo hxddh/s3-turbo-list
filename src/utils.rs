@@ -368,6 +368,12 @@ impl<W: AsyncFileWriter> ParallelRowGroups<W> {
     }
 
     async fn push(&mut self, mut rows: Vec<DiffRow>) -> Result<(), String> {
+        if self.next_index == 0 {
+            // The file header goes out with the first rows: an output that
+            // cannot be written fails here, not after a row group has
+            // encoded while the merge read on.
+            self.send().await?;
+        }
         if self.rows.is_empty() {
             self.rows = std::mem::take(&mut rows);
         } else {
@@ -438,6 +444,11 @@ impl<W: AsyncFileWriter> ParallelRowGroups<W> {
 
     /// Hand the bytes encoded so far to the output.
     async fn send(&mut self) -> Result<(), String> {
+        // The file writer buffers what it encodes; flushed, its bytes are
+        // all in the Vec (offsets are counted above the buffer).
+        self.file
+            .flush()
+            .map_err(|e| format!("Parquet write error: {}", e))?;
         let bytes = std::mem::take(self.file.inner_mut());
         if bytes.is_empty() {
             return Ok(());

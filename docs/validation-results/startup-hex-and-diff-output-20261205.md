@@ -65,6 +65,14 @@ and the commit contract are unchanged.
 Test: `test_diff_row_groups_encoded_in_parallel_stay_in_key_order` (50,000
 rows in 50 row groups, read back row by row).
 
+CI on macOS then failed the 1.8 test
+`test_merge_stops_consuming_input_after_writer_failure` (locally 6 runs of
+20, 9 of 10 on one core): the file writer's bytes stayed in its buffer, so
+an output that cannot be written failed only after a row group had encoded,
+while the merge read on (248 of 400 input batches). The header now goes out
+with the first rows and every hand-off flushes the buffer: 40 of 40 runs
+pass.
+
 Rotating diff output over several parts was considered first: a part's
 encoder only runs beside the next one if it holds the whole part's rows
 (hundreds of MB at useful part sizes), or the parts become a row group
