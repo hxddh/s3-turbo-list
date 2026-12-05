@@ -2514,16 +2514,19 @@ async fn emit_ranges(
             return Err("diff Parquet writer stopped (write error)".to_string());
         }
         // With progress, what is buffered goes to the writer before the
-        // emitter waits: the writer then accounts for the key space as far
-        // as the ranges were read (a diff with few differing rows would
-        // otherwise hold them all to the end, and a stopped run keep
-        // nothing). Batches stay full while ranges keep up.
+        // emitter waits, if the writer has nothing queued: the writer then
+        // accounts for the key space as far as the ranges were read (a diff
+        // with few differing rows would otherwise hold them all to the end,
+        // and a stopped run keep nothing). Batches stay full while ranges
+        // keep up or the writer is behind (short batches cost a busy writer
+        // about 9% more CPU where every key differs).
         let batch = match rx.as_mut() {
             Some(rx) => match rx.try_recv() {
                 Ok(batch) => Some(batch),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    if progress.is_some() && !buf.is_empty() {
+                    let writer_idle = writer_tx.capacity() == writer_tx.max_capacity();
+                    if progress.is_some() && !buf.is_empty() && writer_idle {
                         let held = std::mem::take(&mut buf);
                         send(&mut writer_tx, progress, held).await?;
                     }

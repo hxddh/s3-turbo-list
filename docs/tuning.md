@@ -175,18 +175,22 @@ writer (see `src/segment_order.rs`):
   slots' worth each check (every 50 ms).
 
 A range that waits for the output budget holds about 4 pages a side, so a
-diff where nearly every key differs uses more memory at high latency than a
-list (bounded by the ranges running, not by the bucket): 5M differing keys
-at 200 ms with `-o` peaked at about 1.7 GB against 1.2 GB in 1.12, in 5.0 s
-instead of 6.4 s. A diff with few differences holds little: at 30 ms, 5M
-keys peaked at 326 MB (784 MB in 1.12).
+diff where nearly every key differs — bound by its one writer — uses more
+memory at high latency than 1.12 did (bounded by the ranges running, not by
+the bucket): 5M differing keys at 200 ms with `-o` peaked at about 1.8 GB
+against 1.1 GB, in 7.0 s against 6.6 s on the four-core test host (5.5 s
+against 6.1 s at 30 ms). A diff with few differences holds little: at
+30 ms, 5M keys peaked at 320 MB (793 MB in 1.12). With a local `-o DIR`, the
+emitter hands its buffered rows to the writer before it waits whenever the
+writer has nothing queued, so the resume point keeps up with a diff that
+has few differing rows.
 
 Until 1.12 each side was listed in key order on its own, within a page budget
 of 2,048 pages, and merged as two streams: the merge waited on the slower
 side wherever it read, and the sides' budgets filled with pages the merge
 reached last. On the local mock (`docs/validation-results/range-aligned-diff-20261205.md`),
-5M keys at 200 ms took 5.9 s in 1.12 and 3.9 s now, against 3.8 s for two
-parallel lists; at 30 ms 4.25 s and 2.9 s.
+5M keys at 200 ms took 6.5 s in 1.12 and 4.8 s now; at 30 ms 5.0 s and
+3.2 s.
 
 Partitioning probes (discovery, bisection, split probes) take their slots
 from the same window. A probe is optional work: it gives up after four
