@@ -4364,7 +4364,12 @@ fn local_mock_diff_lists_sides_in_parallel_segments() {
     );
     assert_eq!(result["target"]["bucket"], "right");
     assert_eq!(result["output"]["rows"], 2);
-    assert_eq!(result["resume"], Value::Null, "diff is not resumable");
+    // A finished diff into a directory leaves no checkpoint (since 1.13 a
+    // diff reports its resume state like a list).
+    assert_eq!(
+        result["resume"],
+        json!({"resumed": false, "checkpoint": null, "remaining_ranges": 0})
+    );
     assert_eq!(dataset_keys(&out), vec!["left-only.txt", "right-only.txt"]);
     assert_eq!(
         dataset_strings(&out, "status"),
@@ -4893,7 +4898,8 @@ fn local_mock_diff_ctrl_c_during_retry_backoff_exits_promptly() {
         .unwrap();
     let result = result_of(&stdout);
     assert_eq!(result["status"], "interrupted");
-    assert_eq!(result["resume"], Value::Null);
+    // Interrupted before it compared anything: no checkpoint, no dataset.
+    assert_eq!(result["resume"]["checkpoint"], Value::Null);
     assert!(!dir.path().join("out").exists());
 }
 
