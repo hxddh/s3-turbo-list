@@ -52,16 +52,20 @@ Segments come from, in order:
    page budget, not the window, bounds it. Where the keys read as numbers (`obj-000000123…`, or an
    alphanumeric run), the cuts take two rounds instead: one round of probes
    at growing distances along the number finds how far the run reaches (up
-   to 4,096 pages; a run that reaches that far gets one more round, up to
-   about a million pages, since 1.10), and one round at evenly spread
-   positions (two candidates per cut, at most 512) returns the cuts. When
-   the run ends short of what sizing bounded, so that round finds too few
-   cuts, one more round spreads them over the run's reach; since 1.11 the
-   first round's cuts go to the listing before it starts. Bisection is the fallback. The same bisection runs *inside*
+   to 16,384 pages since 1.12, 4,096 before; a run that reaches that far
+   gets one more round, up to about a million pages, since 1.10), and one
+   round at evenly spread positions (two candidates per cut, at most 512)
+   returns the cuts. When the run ends short of what sizing bounded, so
+   that round finds too few cuts, one more round spreads them over the
+   run's reach (a quarter more candidates than cuts since 1.12); since 1.11
+   the first round's cuts go to the listing before it starts. A round
+   returns at most about 512 cuts, and a larger target (a window opened to
+   1,024) is judged by that: 1.11 discarded such a round and bisected
+   instead. Bisection is the fallback. The same bisection runs *inside*
    prefixes when discovery found large flat directories (`data/part-…`
    under a single `data/`) or files listed next to subdirectories: up to one
    segment per worker and at least one cut per run, shared by each run's
-   estimated size (one round of seven probes at growing distances along the
+   estimated size (one round of eight probes at growing distances along the
    keys' number), so a directory holding 90% of the keys gets most of the
    cuts. A sized run gets at least four pages per segment.
 3. **One segment** for listings that fit in one page (probing would cost
