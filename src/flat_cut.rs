@@ -124,26 +124,44 @@ fn infer_alphabet(lo_run: &str, hi_run: &str) -> Vec<u8> {
     alphabet
 }
 
-/// Whether `tail` — a key from the position where a run's page ends first
-/// differ — reads as hex in one case, as UUIDs and hashes are written: a
-/// token of hex digits and `-` (up to 36 characters, ending at the end of
-/// the key or at a character that is not alphanumeric), at least one of
-/// them a letter.  The letters may all lie past the alphanumeric run the
-/// number is read from (`00032917-c0de-...`), which alone would read as
-/// decimal and put no cut among the keys that start with a letter.  The
-/// keys' shared text before `tail` does not count: `ca-0000000123` is
-/// decimal, `event-0c1d...` hex.
-fn hex_shaped(tail: &str) -> Option<bool> {
-    let (mut lower, mut upper) = (false, false);
-    for b in tail.bytes().take(36) {
-        match b {
-            b'0'..=b'9' | b'-' => {}
-            b'a'..=b'f' => lower = true,
-            b'A'..=b'F' => upper = true,
-            b if b.is_ascii_alphanumeric() => return None,
-            _ => break,
-        }
+/// Whether `key` reads as hex in one case at `d`, where a run's page ends
+/// first differ, as UUIDs and hashes are written.  The token around `d` —
+/// hex digits and `-`, ending at the end of the key or at a character that
+/// is not alphanumeric — is hex when the `-`-free group holding `d` has a
+/// letter (`00a3f1b2…`), or when the token is laid out as a UUID
+/// (8-4-4-4-12): its letters may all lie in later groups
+/// (`00032917-c0de-…`), and the leading group alone would read as decimal
+/// and put no cut among the keys that start with a letter.  The keys'
+/// other shared text does not count: `ca-0000000123` and
+/// `part-000000000-c000` are decimal, `event-0c1d…` is hex.  `Some(true)`
+/// for upper case.
+fn hex_shaped(key: &str, d: usize) -> Option<bool> {
+    let b = key.as_bytes();
+    let hexish = |c: u8| c.is_ascii_hexdigit() || c == b'-';
+    let mut start = d - b[..d].iter().rev().take_while(|c| hexish(**c)).count();
+    while start < d && b[start] == b'-' {
+        start += 1;
     }
+    let len = b[start..].iter().take_while(|c| hexish(**c)).count();
+    let token = &b[start..start + len];
+    if b.get(start + len).is_some_and(u8::is_ascii_alphanumeric) || d >= start + len {
+        return None;
+    }
+    let at = d - start;
+    let group_start = token[..at].iter().rposition(|c| *c == b'-').map_or(0, |i| i + 1);
+    let group_end = token[at..].iter().position(|c| *c == b'-').map_or(len, |i| at + i);
+    let lettered = |t: &[u8]| t.iter().any(u8::is_ascii_alphabetic);
+    let uuid = len >= 36
+        && (len == 36 || token[36] == b'-')
+        && token[..36]
+            .iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) == (*c == b'-'));
+    if !lettered(&token[group_start..group_end]) && !uuid {
+        return None;
+    }
+    let lower = token.iter().any(u8::is_ascii_lowercase);
+    let upper = token.iter().any(u8::is_ascii_uppercase);
     match (lower, upper) {
         (true, false) => Some(false),
         (false, true) => Some(true),
@@ -818,7 +836,7 @@ impl RunScale {
                 .count()
         };
         // Both keys hex in the same case (`None` otherwise).
-        let hex = hex_shaped(&first[d..]).filter(|upper| hex_shaped(&last[d..]) == Some(*upper));
+        let hex = hex_shaped(first, d).filter(|upper| hex_shaped(last, d) == Some(*upper));
         if lo_b.is_ascii_digit()
             && hi_b.is_ascii_digit()
             && hex.is_none()
@@ -1402,6 +1420,20 @@ mod tests {
             let scale = RunScale::new(&first, &last, "").unwrap();
             assert_eq!(scale.alphabet, b"0123456789abcdef", "{prefix}");
         }
+        // Spark-style part names: the `-c000` after the number is not hex.
+        let scale = RunScale::new("part-000000000-c000.parquet", "part-000004999-c000.parquet", "");
+        assert_eq!(scale.unwrap().alphabet, b"0123456789");
+        // A hash: letters in the group that varies.
+        let scale = RunScale::new("x/00a3f1b2c4d5e6f7", "x/0148cd02e1f3a4b5", "x/").unwrap();
+        assert_eq!(scale.alphabet, b"0123456789abcdef");
+        // UUIDs that first differ in a later group.
+        let scale = RunScale::new(
+            "0000a000-0000-4000-8000-000000000000",
+            "0000a000-0099-4fff-bfff-ffffffffffff",
+            "",
+        )
+        .unwrap();
+        assert_eq!(scale.alphabet, b"0123456789abcdef");
         // A token that runs on into letters past `f` is not hex.
         let scale = RunScale::new("k-00a1zz", "k-09b7zz", "").unwrap();
         assert_ne!(scale.alphabet, b"0123456789abcdef");
