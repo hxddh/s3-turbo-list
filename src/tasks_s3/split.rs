@@ -131,6 +131,27 @@ impl SegmentControl {
         self.try_accept_split()
     }
 
+    /// `accept_split_now` for a split probe of segment `index`: the children
+    /// are sent before the shaping section is left. Sent after it, the
+    /// segment could trim its last page at the cut, finish and be joined
+    /// while the children were only in the probe, and the reactor — seeing
+    /// no child queued and no segment running — completed the listing
+    /// without them (their keys missing, the run successful).
+    pub(super) fn accept_split_now_into(&self, index: usize, split_tx: &SplitSender) -> usize {
+        let _shaping = self.shaping();
+        let children = self.try_accept_split();
+        let accepted = children.len();
+        for mut child in children {
+            child.parent = index;
+            info!(
+                "Segment {} accepted runtime split at '{}'",
+                index, child.start
+            );
+            let _ = split_tx.send(child);
+        }
+        accepted
+    }
+
     /// The control of a runtime-split child (see `SPLIT_CHILD_MIN_PAGES`).
     pub(super) fn new_child(end: Option<String>) -> Self {
         Self::with_min_pages(end, SPLIT_CHILD_MIN_PAGES)
@@ -932,14 +953,7 @@ pub(super) fn maybe_start_split_probes(
                     // trimmed at the new end when it arrives. (If the segment
                     // reaches a page boundary first, it takes the proposal
                     // itself and this finds nothing.)
-                    for mut child in control.accept_split_now() {
-                        child.parent = index;
-                        info!(
-                            "Segment {} accepted runtime split at '{}'",
-                            index, child.start
-                        );
-                        let _ = split_tx.send(child);
-                    }
+                    control.accept_split_now_into(index, &split_tx);
                 }
                 SplitProbe::Failed => {
                     debug!(
@@ -1125,6 +1139,34 @@ mod tests {
         drop(shaping);
         assert_eq!(accepter.join().unwrap(), 1);
         assert_eq!(control.current_end().as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn test_a_probe_split_is_queued_before_its_segment_can_finish() {
+        // A probe accepts a cut while the segment finishes on its own page.
+        // Whichever wins the shaping section, once `mark_finished` returns
+        // every child the probe accepted is already queued: the reactor,
+        // which completes when segments have joined and no child is queued,
+        // can never complete without it.
+        for _ in 0..20_000 {
+            let control = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
+            control.splitting.store(true, Ordering::Relaxed);
+            *control.pending_split.lock().unwrap() = Some(vec!["m".into()]);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let probe = {
+                let control = Arc::clone(&control);
+                std::thread::spawn(move || control.accept_split_now_into(0, &tx))
+            };
+            control.mark_finished();
+            let queued = std::iter::from_fn(|| rx.try_recv().ok()).count();
+            let accepted = probe.join().unwrap();
+            assert!(
+                queued == accepted,
+                "accepted {} queued {}",
+                accepted,
+                queued
+            );
+        }
     }
 
     #[test]
