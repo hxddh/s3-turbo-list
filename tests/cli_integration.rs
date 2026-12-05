@@ -196,12 +196,18 @@ fn command_line_parse_errors_are_usage_errors_with_a_result() {
         &["frobnicate"],
         &["list", "s3://b", "-c", "0"],
         &["list", "s3://b", "--max-keys", "1001"],
-        &["diff", "s3://a", "s3://b", "--resume"],
         &["diff", "s3://a", "s3://b", "--delimiter", "/"],
     ] {
         let result = usage_error(args, dir.path(), "usage.invalid_argument");
         assert!(result["error"]["hint"].is_string(), "{}", result);
     }
+    // `diff --resume` parses since 1.13; it continues a local dataset.
+    let result = usage_error(
+        &["diff", "s3://a", "s3://b", "--resume"],
+        dir.path(),
+        "usage.resume_needs_output",
+    );
+    assert!(result["error"]["hint"].is_string(), "{}", result);
     let result = usage_error(
         &["list", "s3://b", "--bogus"],
         dir.path(),
