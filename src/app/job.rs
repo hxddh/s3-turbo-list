@@ -202,17 +202,34 @@ fn resolve_endpoint(explicit: Option<&str>) -> Result<Option<String>, Failure> {
         Some(e) => Some(e.to_string()),
         None => env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL")),
     };
-    if let Some(e) = &endpoint
-        && !(e.starts_with("http://") || e.starts_with("https://"))
-    {
-        return Err(Failure::usage(
-            "usage.invalid_endpoint",
-            format!(
-                "endpoint '{}' must start with http:// or https://",
-                s3tl::redact::redact_url(e)
-            ),
-        )
-        .hint("e.g. --endpoint-url https://s3.example.com"));
+    if let Some(e) = &endpoint {
+        let trimmed = e.trim();
+        let has_http_scheme = trimmed.split_once("://").is_some_and(|(s, _)| {
+            s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")
+        });
+        if !has_http_scheme {
+            return Err(Failure::usage(
+                "usage.invalid_endpoint",
+                format!(
+                    "endpoint '{}' must start with http:// or https://",
+                    s3tl::redact::redact_url(e)
+                ),
+            )
+            .hint("e.g. --endpoint-url https://s3.example.com"));
+        }
+        if let Err(err) =
+            s3tl::s3::BucketEndpoint::resolve("validate", "us-east-1", Some(trimmed), false)
+        {
+            return Err(Failure::usage(
+                "usage.invalid_endpoint",
+                format!(
+                    "invalid endpoint '{}': {}",
+                    s3tl::redact::redact_url(e),
+                    err
+                ),
+            )
+            .hint("e.g. --endpoint-url https://s3.example.com"));
+        }
     }
     Ok(endpoint)
 }
@@ -546,7 +563,7 @@ fn dataset_lists_versions(dir: &Path) -> Option<bool> {
         .find(|kv| kv.key == s3tl::utils::SCHEMA_METADATA_KEY)?
         .value
         .clone()?;
-    Some(schema == s3tl::utils::LIST_VERSIONS_SCHEMA)
+    Some(schema == s3tl::utils::LIST_VERSIONS_SCHEMA || schema == "s3tl.list-versions/1")
 }
 
 pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
@@ -649,10 +666,10 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
             )
             .hint("add -o DIR, the directory of the run to continue"));
         };
-        // A dataset that finished (its result says so, and no checkpoint is
-        // left) has nothing to resume: report its result again, so a retry
-        // of `--resume` after a lost exit status succeeds.
-        if !Checkpoint::path(&dir).exists() {
+        // A dataset that finished (its result says so, and neither checkpoint
+        // nor WAL is left) has nothing to resume: report its result again, so
+        // a retry of `--resume` after a lost exit status succeeds.
+        if !Checkpoint::path(&dir).exists() && !s3tl::checkpoint::ManifestWal::path(&dir).exists() {
             match finished_dataset(&dir, &job) {
                 Finished::Same(stored) => {
                     job.already_complete = Some(stored);

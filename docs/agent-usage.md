@@ -183,6 +183,7 @@ answered); `source` describes the URL it checked.
 | `endpoint.inconsistent_listing` | 3 | The endpoint returned keys out of order or repeated them. |
 | `endpoint.unsupported` | 3 | The endpoint does not implement the request (HTTP 501/505, `NotImplemented`; e.g. `--versions` without ListObjectVersions) (since 1.13; was `net.error`, exit 4). |
 | `endpoint.unreachable` | 3 | The connection was refused or the host did not resolve before the endpoint ever answered (wrong `--endpoint-url`, DNS or proxy). Reported at once. |
+| `compat.pagination_broken` | 3 | `s3tl check` detected an endpoint that returned `IsTruncated=true` without a `NextContinuationToken` (since 2.1). |
 | `net.throttled` | 4 | Rate limited until the retry budget ran out. |
 | `net.timeout` | 4 | Requests kept timing out. |
 | `net.unavailable` | 4 | The endpoint kept failing (5xx). |
@@ -199,22 +200,27 @@ answered); `source` describes the URL it checked.
 |---|---|
 | `part-NNNNN.parquet` | committed parts (zero-padded index) |
 | `_result.json` | the result document |
-| `_checkpoint.json` | present only when a stopped run can be resumed (`s3tl.checkpoint/1`) |
+| `_checkpoint.json` | present only when a stopped run can be resumed (`s3tl.checkpoint/2`; v1 checkpoints `s3tl.checkpoint/1` are rejected to avoid mixing v1/v2 Parquet columns) |
+| `_manifest.jsonl` | append-only crash-recovery WAL (`s3tl.wal/2`) recording mid-run rotated part commits and final checkpoints; removed when the run finishes |
 | `.part-NNNNN.parquet.tmp` | parts being written; never read these |
 
-A run that is interrupted, or that fails on the network or on its setup
-(exit 3 or 4) after listing something (a diff: comparing something),
-commits what it wrote and leaves `_checkpoint.json` for `--resume`. The
-checkpoint lists the parts it accounts for (since 1.13); a resume removes a
-part outside it (renamed into place by a run killed before it saved its
-checkpoint). Endpoints are stored redacted. Any other failed run removes its
-temporary parts and leaves the directory as it was (and removes it if it
-created it and it is empty). **The dataset is complete exactly when
-`_result.json` says `ok: true` and there is no `_checkpoint.json`.** List
-rows are in no particular order (segments are written as they finish); a
-diff dataset is in key order, across its parts in index order. The Parquet schemas
-are in the [README](../README.md#output); each file's key-value metadata has
-`s3tl.schema` = `s3tl.list/1`, `s3tl.list-versions/1` or `s3tl.diff/1`.
+Long local runs also rotate closed Parquet parts incrementally during execution
+and durably append each commit to `_manifest.jsonl`, so even a hard `SIGKILL`
+or OOM keeps already-committed parts for `--resume`. A run that is interrupted,
+or that fails on the network or on its setup (exit 3 or 4) after listing
+something (a diff: comparing something), commits what it wrote and leaves
+`_checkpoint.json` + `_manifest.jsonl` for `--resume`. On resume, `s3tl`
+compares `_checkpoint.json` and `_manifest.jsonl` and recovers whichever commit
+is newer (and falls back to `_manifest.jsonl` if `_checkpoint.json` was missing
+or damaged), then removes any unaccounted parts and orphaned `.tmp` files. Endpoints are stored redacted. Any other failed run
+removes its temporary parts and leaves the directory as it was (and removes it
+if it created it and it is empty). **The dataset is complete exactly when
+`_result.json` says `ok: true` and neither `_checkpoint.json` nor
+`_manifest.jsonl` is present.** List rows are in no particular order (segments
+are written as they finish); a diff dataset is in key order, across its parts
+in index order. The Parquet schemas are in the [README](../README.md#output);
+each file's key-value metadata has `s3tl.schema` = `s3tl.list/2`,
+`s3tl.list-versions/2` or `s3tl.diff/2`.
 
 ## S3 output (`-o s3://bucket/prefix/`)
 

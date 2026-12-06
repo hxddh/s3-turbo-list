@@ -5,6 +5,48 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-06
+
+### Fixed
+- **Zero-`unsafe` Parquet dictionary encoding & `ObjectPage::append` hints (`src/core.rs`, `src/utils.rs`)**:
+  - `ObjectPage::append` now merges `other.page_hints` (and clears `other.page_hints`) plus `zero_md5_rows`, fixing silent corruption in `list --versions -o DIR` where custom storage classes (e.g. `COLDLINE`) and `<DeleteMarker>` NULL columns (`storage_class`, `etag_md5`, `last_modified`) could be corrupted into `""`, all-zero MD5, or epoch `1970-01-01T00:00:00Z`.
+  - Removed all `unsafe { DictionaryArray::new_unchecked(...) }` calls in favor of safe checked construction.
+- **All-zero 32-hex MD5 ETag sentinel collision (`src/core.rs`, `src/s3/xml.rs`, `src/utils.rs`)**:
+  - Tracked valid all-zero single-part MD5 ETags (`"00000000000000000000000000000000"`) via a zero-overhead `SparseRowSet` (`zero_md5_rows`) so they are preserved as non-null 16-byte `[0; 16]` in `etag_md5` instead of colliding with the absent-MD5 sentinel.
+- **CompleteMultipartUpload HTTP-200 XML error detection (`src/s3/xml.rs`, `src/s3/client.rs`, `src/s3_output.rs`)**:
+  - Replaced literal `b"<Error>"` substring matching with full streaming XML validation (`parse_complete_multipart_xml`), accurately catching namespaced (`<Error xmlns="...">`), prefixed (`<s3:Error>`), truncated, or whitespace-only HTTP 200 assembly responses.
+  - Hardened `S3Output` commit/abort: uses 60s `upload_timeout` for `CompleteMultipartUpload`, enforces the 10,000-part limit, drains in-flight part uploads before aborting, cleans up ambiguous commits (`Timeout`/`Transport`/`XmlParse`/`NoSuchUpload` after retry), and bounds `abort_all` to 10s on interrupt.
+- **Space-Saving `PrefixStats` heavy-hitter starvation (`src/data_map.rs`)**:
+  - Removed the `objects >= min_agg.objects` admission gate that permanently starved large prefixes arriving after 256 small prefixes accumulated `> 1,000` objects; implemented exact Space-Saving admission (`est_objects`) and Cafaro-Tempesta parallel sketch merging.
+- **Crash-safe `Checkpoint`, `ManifestWal` & true mid-run incremental WAL commits (`src/checkpoint.rs`, `src/tasks_s3/reactor.rs`, `src/data_map.rs`, `src/app/job.rs`, `src/app/run.rs`)**:
+  - Added `WalCommitter` and `ListWalTracker` for genuine mid-run incremental Parquet part rotation and `sync_data()` WAL commits (`_manifest.jsonl`) on long `list -o DIR` and `diff -o DIR` runs (rotating every 2,000,000 rows by default, configurable via `S3TL_WAL_PART_ROWS`), so a hard `SIGKILL` or OOM preserves already-committed parts and `--resume` recovers exact gap-free, duplicate-free remaining ranges.
+  - Added monotonic `seq` numbers, propagated WAL write errors instead of silently ignoring them, truncated torn trailing WAL lines before appending, and resolved WAL-vs-JSON precedence so a newer `_manifest.jsonl` commit beats a stale `_checkpoint.json` (never deleting already-committed parts) and a missing/corrupt/0-byte `_checkpoint.json` falls back cleanly to `_manifest.jsonl`.
+  - Cleaned up leftover `_checkpoint.json.tmp` in both `remove_unaccounted_parts` and `Checkpoint::remove`.
+  - Bumped `CHECKPOINT_SCHEMA` to `s3tl.checkpoint/2` so v2 runs refuse resuming incompatible v1 5-column directories, while keeping idempotent `--resume` compatible with finished v1 `--versions` (`s3tl.list-versions/1`) datasets.
+- **Custom endpoint DNS label validation (`src/s3/endpoint.rs`, `src/app/job.rs`)**:
+  - `is_virtual_host_compatible_custom` now rejects buckets starting or ending with `'-'` (e.g. `-bad`, `bad-`), falling back cleanly to path-style instead of triggering `rustls` `InvalidDnsNameError`.
+  - Validated `--endpoint-url` eagerly via `BucketEndpoint::resolve` returning exit 2 (`usage.invalid_endpoint`) with redacted credentials instead of panicking later; hardened `redact_url` for raw passwords containing `/` or `numeric?a=b@host:port/path`.
+- **Prefixed UUID hex detection in `flat_cut::hex_shaped` (`src/flat_cut.rs`)**:
+  - Detected exact `8-4-4-4-12` UUID substrings bounded by non-alphanumeric delimiters so date or hex prefixes (`2026-12-06-{uuid}`, `db-{uuid}`, `ca-{uuid}`, `DB-{uuid}`) are never absorbed into UUID length or case checks, preserving full `0..=f` hex splitting even when the first page's leading group is all digits.
+- **Direct S3 HTTP/2, HTTP/1.1, DNS, Proxy & XML hardening (`src/s3/`)**:
+  - Fixed HTTP/2 `h2_connecting` dial race (single-flight cold dial + RAII guard + per-origin protocol memory + closed-H2 pruning + idempotent-only retries); removed `.adaptive_window(true)` so 4 MiB / 32 MiB HTTP/2 flow-control windows take effect.
+  - Replaced H1 idle pool `Vec` with TTL-evicting `VecDeque`; added single-flight DNS with 15s refresh backoff and IPv4/IPv6 interleaving; added `https://` proxy TLS support, explicit `ProxyConfig` errors, and exact-byte `CONNECT` header parsing (no TLS over-read).
+  - Enforced strict XML closing-tag matching, fixed `]]>` CDATA validation and mid-page `<EncodingType>` double-decoding, and eliminated redundant UTF-8 validation.
+- **Diff splitting, `SegmentOrder`, `Window`, WAN startup scaling & `s3tl check` (`src/tasks_s3/`, `src/segment_order.rs`, `src/window.rs`, `src/startup.rs`, `src/auto_hints.rs`, `src/app/check.rs`)**:
+  - Enabled left-heavy `diff` splitting after the right side finishes, backed off `next_probe_page` when proposed cuts are discarded (preventing 20 ms probe storms), parallelized ancestor split rungs, and fixed `LateBoundaries::merged` dropping same-side Round-2 refinements.
+  - Eliminated `SegmentOrder` wake-lowest thrashing for ineligible far waiters, aligned `DIFF_RANGES_AHEAD` with `NEAR_SEGMENTS` (256), and respected `right_window` in `try_steal_work`.
+  - Upgraded `Window` to dual-queue `Notify` (`page_freed`/`probe_freed`), dual-epoch rolling `LatencyHist` (preventing P90 tail collapse), monotonic `fetch_max` occupancy tracking, unit-weighted `answered` growth, and uncapped concave post-throttle recovery; scaled startup discovery targets dynamically with `window.latency_target()` in auto mode (ceilings raised to 2048 structural / 1023 flat for high-RTT WAN endpoints).
+  - Hardened `s3tl check`: fails with `compat.pagination_broken` (exit 3) when `IsTruncated=true` omits `NextContinuationToken` or any `ListObjectsV2` probe fails, classifies codeless HTTP 301/307/308/404/501 setup errors accurately, validates `--trace` on `--dry-run`, and handles `SIGINT`/`SIGTERM` cleanly via `tokio::signal`.
+
+### Changed
+- **Zero-copy Parquet streaming & hot-path tuning (`src/utils.rs`, `src/config.rs`, `src/data_map.rs`, `src/s3/`)**:
+  - Eliminated row-group `ObjectPage` concatenation (streaming per-page `RecordBatch`es directly into `ArrowColumnWriter` sorted by first key), raised default row group size to 256,000 rows, disabled compression on random `etag_md5` columns, enabled page-level statistics and `SortingColumn` metadata for `diff`, and hoisted a tight synchronous merge loop inside `merge_diff_streams`.
+  - Switched `CredentialsCache` to `ArcSwapOption` with stale-while-revalidate refresh and redacted `Debug`; cached pre-initialized `HmacSha256` in `SigV4Signer`; offloaded `>= 256 KiB` SHA-256 hashing to `spawn_blocking`.
+- **Leaner release binary (`Cargo.toml`, `src/mon.rs`, `src/trace.rs`, `src/app/run.rs`)**:
+  - Trimmed unused Parquet codecs (`brotli`, `flate2`, `lz4_flex`, `snap`), `env_logger/humantime`, `ctrlc` (replaced with `tokio::signal`), and production `hex`; enabled full LTO for release builds; silenced idle 100 ms `mon_task` wakeups at default verbosity.
+- **Documentation (`README.md`, `docs/agent-usage.md`)**:
+  - Synchronized Parquet v2 column schemas (`s3tl.list/2`, `s3tl.list-versions/2`, `s3tl.diff/2`), `s3tl.checkpoint/2`, `_manifest.jsonl`, and `compat.pagination_broken`.
+
 ## [2.0.0] - 2026-12-06
 
 ### Changed

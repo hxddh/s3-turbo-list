@@ -449,6 +449,7 @@ pub fn service_error_errno(code: Option<&str>, http_status: u16) -> u8 {
             500..=599 => ERROR_INTERNAL_ERROR,
             // A refusal without an S3 code (a HEAD response, a proxy) is
             // still a refusal: setup, not a network failure.
+            301 | 307 | 308 => ERROR_PERMANENT_REDIRECT,
             401 | 403 => ERROR_ACCESS_DENIED,
             404 => ERROR_NO_BUCKET,
             _ => ERROR_UNKNOWN,

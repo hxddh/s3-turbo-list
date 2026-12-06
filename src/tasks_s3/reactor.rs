@@ -82,15 +82,33 @@ impl LateBoundaries {
                 mapped
             };
             let mut emitted: Vec<String> = Vec::new();
-            let mut absorb = |incoming: Vec<String>, send_early: bool| {
+            let mut left_seen: Vec<String> = Vec::new();
+            let mut right_seen: Vec<String> = Vec::new();
+            let mut absorb = |from_left: bool, incoming: Vec<String>, send_early: bool| {
                 let mut sorted = incoming;
                 sorted.sort();
                 sorted.dedup();
-                let added = filter_non_redundant_boundaries(&emitted, &sorted);
+                // Suppress redundant shifted flat cuts ONLY against the *other*
+                // side's boundaries — never against earlier discovery rounds of
+                // the same side (which refine their own Round-1 gaps).
+                let other_side = if from_left { &right_seen } else { &left_seen };
+                let filtered = filter_non_redundant_boundaries(other_side, &sorted);
+                let added: Vec<String> = filtered
+                    .into_iter()
+                    .filter(|k| emitted.binary_search(k).is_err())
+                    .collect();
                 if !added.is_empty() {
                     if send_early {
                         let _ = early.send(added.clone());
                     }
+                    let own_side = if from_left {
+                        &mut left_seen
+                    } else {
+                        &mut right_seen
+                    };
+                    own_side.extend(added.iter().cloned());
+                    own_side.sort();
+                    own_side.dedup();
                     emitted.extend(added);
                     emitted.sort();
                     emitted.dedup();
@@ -100,16 +118,16 @@ impl LateBoundaries {
             while !left_done || !right_done {
                 tokio::select! {
                     event = left.next(), if !left_done => match event {
-                        Discovered::Round(bounds) => absorb(bounds, true),
+                        Discovered::Round(bounds) => absorb(true, bounds, true),
                         Discovered::Done(bounds) => {
-                            absorb(bounds, !right_done);
+                            absorb(true, bounds, !right_done);
                             left_done = true;
                         }
                     },
                     event = right.next(), if !right_done => match event {
-                        Discovered::Round(bounds) => absorb(to_left(bounds), true),
+                        Discovered::Round(bounds) => absorb(false, to_left(bounds), true),
                         Discovered::Done(bounds) => {
-                            absorb(to_left(bounds), !left_done);
+                            absorb(false, to_left(bounds), !left_done);
                             right_done = true;
                         }
                     },
@@ -141,7 +159,38 @@ pub async fn flat_list_main_task(
     hints: KeySpaceHints,
     late: Option<LateBoundaries>,
 ) {
-    flat_reactor_task(ctx, start_prefix, flat_concurrency, hints, None, late, None).await
+    flat_reactor_task(
+        ctx,
+        start_prefix,
+        flat_concurrency,
+        hints,
+        None,
+        late,
+        None,
+        None,
+    )
+    .await
+}
+
+pub async fn flat_list_main_task_with_wal(
+    ctx: &S3TaskContext,
+    start_prefix: &str,
+    flat_concurrency: usize,
+    hints: KeySpaceHints,
+    late: Option<LateBoundaries>,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+) {
+    flat_reactor_task(
+        ctx,
+        start_prefix,
+        flat_concurrency,
+        hints,
+        None,
+        late,
+        None,
+        wal,
+    )
+    .await
 }
 
 /// Channel capacity (pages) of each half of a diff range: the side ahead
@@ -164,10 +213,10 @@ pub const DIFF_RANGE_SIDE_CAP: usize = 2;
 pub const DIFF_OUTPUT_BUDGET: usize = 2048;
 
 /// How many ranges still listing, from the one the writer reads, a
-/// range-aligned diff runs: as many as a listing's widest request window, a
-/// request a side each. Only differing rows wait for the writer, within
-/// `DIFF_OUTPUT_BUDGET`.
-const DIFF_RANGES_AHEAD: usize = crate::window::AUTO_CEILING;
+/// range-aligned diff runs: aligned with `SegmentOrder::NEAR_SEGMENTS` (256)
+/// so active ranges stay inside the writer's full-budget near zone and cannot
+/// accumulate unbounded far waiting tasks in memory.
+const DIFF_RANGES_AHEAD: usize = crate::segment_order::NEAR_SEGMENTS;
 
 /// The right side of a range-aligned diff (`diff_ranges_task`).
 pub struct DiffRight {
@@ -228,6 +277,7 @@ pub async fn diff_ranges_task(
         merge_head,
         late,
         Some((pairs, order)),
+        None,
     )
     .await
 }
@@ -237,6 +287,7 @@ const DISCOVERY_SPLIT_GATE: Duration = Duration::from_secs(1);
 
 // ── Reactor: controls concurrency via JoinSet ──────────────
 
+#[allow(clippy::too_many_arguments)]
 async fn flat_reactor_task(
     ctx: &S3TaskContext,
     start_prefix: &str,
@@ -245,6 +296,7 @@ async fn flat_reactor_task(
     mut merge_head: Option<tokio::sync::watch::Receiver<usize>>,
     mut late: Option<LateBoundaries>,
     pairs: Option<(Pairs, Arc<crate::data_map::RangeOrder>)>,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
 ) {
     let (pairs, ranges) = pairs.map_or((None, None), |(p, o)| (Some(Arc::new(p)), Some(o)));
     // However the reactor ends, a merge waiting on this side is released.
@@ -258,6 +310,14 @@ async fn flat_reactor_task(
         pairs.as_ref().and_then(|p| p.progress.as_deref()),
     );
     ctx.start();
+
+    if let Some(wal) = &wal {
+        wal.init_list_hints(
+            hints
+                .iter_remaining()
+                .map(|p| (p.index, p.start.clone(), p.end.clone())),
+        );
+    }
 
     info!("Flat List S3 Task — {} — started", ctx.s3_bucket_name);
     tokio::task::yield_now().await;
@@ -284,12 +344,29 @@ async fn flat_reactor_task(
     // namesake's in `controls` — then the split parent completes looking
     // unsplit and gets checkpointed while the child's range is still unlisted.
     let mut next_child_index = hints.index_end();
-    let mut link_child = |range: SplitRange, pending: &mut Vec<(usize, SplitRange)>| {
-        let index = next_child_index;
-        next_child_index += 1;
-        linked.insert_after(range.parent, index, &range.start);
-        pending.push((index, range));
-    };
+    let mut link_children_batch =
+        |ranges: Vec<SplitRange>, pending: &mut Vec<(usize, SplitRange)>| {
+            if ranges.is_empty() {
+                return;
+            }
+            let mut wal_batch = if wal.is_some() {
+                Vec::with_capacity(ranges.len())
+            } else {
+                Vec::new()
+            };
+            for range in ranges {
+                let index = next_child_index;
+                next_child_index += 1;
+                linked.insert_after(range.parent, index, &range.start);
+                if wal.is_some() {
+                    wal_batch.push((index, range.parent, range.start.clone(), range.end.clone()));
+                }
+                pending.push((index, range));
+            }
+            if let Some(wal) = &wal {
+                wal.link_list_children(&wal_batch);
+            }
+        };
     let mut split_count = 0usize;
     let flat_high: FlatHigh = Arc::new(Mutex::new(None));
     let right_flat_high: FlatHigh = Arc::new(Mutex::new(None));
@@ -342,11 +419,20 @@ async fn flat_reactor_task(
     };
     let admit = |index: usize| linked.within_reach(index, DIFF_RANGES_AHEAD);
 
+    let max_spawned = if in_key_order {
+        flat_concurrency.max(DIFF_RANGES_AHEAD)
+    } else {
+        flat_concurrency
+    };
+
     loop {
         // Fill up to the concurrency limit: split children first, then hints.
         // Nothing new starts once the run is asked to stop — an interrupt
         // during startup discovery used to be followed by a full first fill.
-        while busy(set.len(), &controls) < flat_concurrency && !ctx.is_quit() {
+        while busy(set.len(), &controls) < flat_concurrency
+            && set.len() < max_spawned
+            && !ctx.is_quit()
+        {
             let (index, start, end, from_hints) = if let Some((index, child)) =
                 next_child(&mut pending_children, in_key_order, admit)
             {
@@ -391,6 +477,9 @@ async fn flat_reactor_task(
             let control = Arc::new(control);
             controls.insert(index, Arc::clone(&control));
             starts.insert(index, start.clone());
+            if let Some(wal) = &wal {
+                wal.start_list_segment(index, from_hints, start.clone(), end.clone());
+            }
             ctx.g_state.inc_segments_started();
             let start_prefix = start_prefix.to_string();
             let task_split_tx = allow_split.then(|| split_tx.clone());
@@ -441,14 +530,17 @@ async fn flat_reactor_task(
         // finished; when `join_next` won the race below, that child is still
         // queued here. Leaving it there dropped its keys from the listing —
         // and from the resume ranges — while the run reported success.
-        let mut drained = false;
+        let mut drained_ranges = Vec::new();
         while let Ok(range) = split_rx.try_recv() {
             split_count += 1;
-            link_child(range, &mut pending_children);
-            drained = true;
+            drained_ranges.push(range);
         }
-        if drained && !ctx.is_quit() {
-            continue;
+        let drained = !drained_ranges.is_empty();
+        if drained {
+            link_children_batch(drained_ranges, &mut pending_children);
+            if !ctx.is_quit() {
+                continue;
+            }
         }
 
         if set.is_empty() && pending_children.is_empty() && held.is_none() {
@@ -481,7 +573,10 @@ async fn flat_reactor_task(
                               hints_empty: bool,
                               probes_at_start: &mut Option<u64>,
                               probes: &mut tokio::task::JoinSet<()>| {
-            let cap = window.limit().min(flat_concurrency);
+            let right_limit = pairs
+                .as_ref()
+                .map_or(usize::MAX, |p| p.right.window.limit());
+            let cap = window.limit().min(right_limit).min(flat_concurrency);
             let discovering = late_active && tokio::time::Instant::now() < discovery_gate;
             if !discovering && probes_at_start.is_none() {
                 *probes_at_start = Some(window.stats().probes);
@@ -495,10 +590,11 @@ async fn flat_reactor_task(
                 && !discovering
                 && within_budget
                 && active < cap
+                && set_len < max_spawned
                 && !children_to_start(pending_children, admit)
                 && (held_present || hints_empty)
             {
-                let idle = cap - active;
+                let idle = (cap - active).min(max_spawned - set_len);
                 maybe_start_split_probes(
                     ctx,
                     start_prefix,
@@ -527,6 +623,16 @@ async fn flat_reactor_task(
         tokio::select! {
             joined = set.join_next(), if wake.join => match joined {
                 Some(Ok(outcome)) => {
+                    // Drain any split children emitted by the finishing segment
+                    // BEFORE marking it finished in `wal` or sealing `linked`,
+                    // so the child ranges are registered atomically first.
+                    let mut joined_children = Vec::new();
+                    while let Ok(range) = split_rx.try_recv() {
+                        split_count += 1;
+                        joined_children.push(range);
+                    }
+                    link_children_batch(joined_children, &mut pending_children);
+
                     let control = controls.remove(&outcome.index);
                     if !outcome.completed {
                         if let Some(control) = control.clone() {
@@ -535,15 +641,15 @@ async fn flat_reactor_task(
                     } else {
                         completed_pieces += 1;
                         starts.remove(&outcome.index);
+                        if let Some(wal) = &wal {
+                            let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
+                            wal.finish_list_segment(outcome.index, sent);
+                        }
                     }
                     if outcome.completed && outcome.from_hints {
                         hints.finish(outcome.index);
                     }
                     if linked.is_some() {
-                        while let Ok(range) = split_rx.try_recv() {
-                            split_count += 1;
-                            link_child(range, &mut pending_children);
-                        }
                         linked.seal(outcome.index);
                     }
                     // Event-driven work stealing: a slot just freed up, so steal from
@@ -580,13 +686,19 @@ async fn flat_reactor_task(
             },
             child = split_rx.recv() => {
                 if let Some(range) = child {
-                    split_count += 1;
-                    info!(
-                        "Segment split: new child segment from '{}' to '{}'",
-                        range.start,
-                        range.end.as_deref().unwrap_or("<end>"),
-                    );
-                    link_child(range, &mut pending_children);
+                    let mut batch = vec![range];
+                    while let Ok(more) = split_rx.try_recv() {
+                        batch.push(more);
+                    }
+                    for r in &batch {
+                        split_count += 1;
+                        info!(
+                            "Segment split: new child segment from '{}' to '{}'",
+                            r.start,
+                            r.end.as_deref().unwrap_or("<end>"),
+                        );
+                    }
+                    link_children_batch(batch, &mut pending_children);
                 }
             },
             changed = async {
@@ -614,10 +726,9 @@ async fn flat_reactor_task(
                         bounds
                     }
                 };
-                for child in hand_over(&bounds, &controls, allow_split) {
-                    split_count += 1;
-                    link_child(child, &mut pending_children);
-                }
+                let handed = hand_over(&bounds, &controls, allow_split);
+                split_count += handed.len();
+                link_children_batch(handed, &mut pending_children);
                 // Discovery just finished: if slots are still idle, steal immediately.
                 if finished_discovery && !ctx.is_quit() {
                     try_steal_work(
@@ -669,9 +780,13 @@ async fn flat_reactor_task(
                 if let Ok(outcome) = joined
                     && outcome.completed
                 {
-                    controls.remove(&outcome.index);
+                    let control = controls.remove(&outcome.index);
                     starts.remove(&outcome.index);
                     completed_pieces += 1;
+                    if let Some(wal) = &wal {
+                        let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
+                        wal.finish_list_segment(outcome.index, sent);
+                    }
                 }
             }
             // A split probe answered on another thread may still be
@@ -681,9 +796,11 @@ async fn flat_reactor_task(
             probes.shutdown().await;
             // Children split off before or during the abort are unlisted
             // ranges: they belong in the resume ranges.
+            let mut abort_children = Vec::new();
             while let Ok(range) = split_rx.try_recv() {
-                link_child(range, &mut pending_children);
+                abort_children.push(range);
             }
+            link_children_batch(abort_children, &mut pending_children);
             if let Some(pair) = held.take() {
                 remaining_held.push(pair);
             }
@@ -1164,5 +1281,66 @@ mod tests {
             }
         );
         assert!(WakeOn::new(1, false, 2).merge);
+    }
+
+    #[tokio::test]
+    async fn late_boundaries_merged_keeps_same_side_round_two_and_drops_cross_side_slivers() {
+        use super::{KeyMap, LateBoundaries};
+        use std::sync::Arc;
+
+        let allow_right = Arc::new(tokio::sync::Notify::new());
+        let allow_left_r2 = Arc::new(tokio::sync::Notify::new());
+
+        let l_wait = Arc::clone(&allow_left_r2);
+        let left = LateBoundaries::new(move |early| async move {
+            let r1: Vec<String> = (1..=4).map(|i| format!("l/obj-{:06}", i * 1000)).collect();
+            let _ = early.send(r1.clone());
+            l_wait.notified().await;
+            // Round 2 adds 1 refinement midpoint inside each Round-1 gap.
+            let mut all = r1;
+            let r2: Vec<String> = (1..=3)
+                .map(|i| format!("l/obj-{:06}", i * 1000 + 500))
+                .collect();
+            let _ = early.send(r2.clone());
+            all.extend(r2);
+            all.sort();
+            all
+        });
+        let r_wait = Arc::clone(&allow_right);
+        let r_notify = Arc::clone(&allow_left_r2);
+        let right = LateBoundaries::new(move |_early| async move {
+            r_wait.notified().await;
+            let res = (1..=4)
+                .map(|i| format!("r/obj-{:06}", i * 1000 + 7))
+                .collect();
+            r_notify.notify_one();
+            res
+        });
+        let mut stream = LateBoundaries::merged(left, right, KeyMap::new("l/", "r/"));
+        let final_bounds = loop {
+            match stream.next().await {
+                super::Discovered::Round(b) => {
+                    if b.len() == 4 {
+                        // Left Round 1 was absorbed; now let right emit its shifted slivers.
+                        allow_right.notify_one();
+                    }
+                }
+                super::Discovered::Done(b) => break b,
+            }
+        };
+        // All 7 left cuts (Round 1 + Round 2 refinements) must be preserved,
+        // while shifted right-side slivers are dropped.
+        assert_eq!(
+            final_bounds,
+            vec![
+                "l/obj-001000",
+                "l/obj-001500",
+                "l/obj-002000",
+                "l/obj-002500",
+                "l/obj-003000",
+                "l/obj-003500",
+                "l/obj-004000",
+            ]
+        );
     }
 }

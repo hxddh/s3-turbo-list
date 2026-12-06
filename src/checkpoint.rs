@@ -28,6 +28,8 @@ pub enum WalRecord {
         started_at: String,
     },
     Commit {
+        #[serde(default)]
+        seq: u64,
         parts: Vec<String>,
         remaining: Vec<ResumeRange>,
         committed_at: String,
@@ -47,21 +49,53 @@ impl ManifestWal {
     }
 
     /// Append a `Commit` record (writing the `Header` first if the WAL does
-    /// not yet exist) and sync the file to disk.
+    /// not yet exist or is empty, and truncating any torn trailing partial
+    /// line left by a hard crash before appending) and sync the file to disk.
     pub fn append_commit(
         dir: &Path,
         identity: &CheckpointIdentity,
         parts: &[String],
         remaining: &[ResumeRange],
     ) -> std::io::Result<()> {
-        use std::io::Write;
+        Self::append_commit_with_seq(dir, identity, 0, parts, remaining)
+    }
+
+    /// Like [`Self::append_commit`], recording a monotonic `seq` number so
+    /// recovery can strictly order WAL commits against `_checkpoint.json`.
+    pub fn append_commit_with_seq(
+        dir: &Path,
+        identity: &CheckpointIdentity,
+        seq: u64,
+        parts: &[String],
+        remaining: &[ResumeRange],
+    ) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
         let path = Self::path(dir);
         let existed = path.exists();
         let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
             .create(true)
-            .append(true)
+            .truncate(false)
             .open(&path)?;
-        if !existed {
+
+        let mut existing = Vec::new();
+        file.read_to_end(&mut existing)?;
+
+        // Truncate any torn non-newline-terminated trailing bytes from a prior
+        // SIGKILL/power-loss so the new record never fuses onto a partial line.
+        let mut valid_len = existing.len();
+        if valid_len > 0 && !existing.ends_with(b"\n") {
+            valid_len = existing
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |idx| idx + 1);
+            file.set_len(valid_len as u64)?;
+        }
+        file.seek(SeekFrom::Start(valid_len as u64))?;
+
+        let needs_header = valid_len == 0;
+        if needs_header {
             let header = WalRecord::Header {
                 schema: MANIFEST_WAL_SCHEMA.to_string(),
                 identity: identity.clone(),
@@ -72,6 +106,7 @@ impl ManifestWal {
             file.write_all(&line)?;
         }
         let commit = WalRecord::Commit {
+            seq,
             parts: parts.to_vec(),
             remaining: remaining.to_vec(),
             committed_at: chrono::Utc::now().to_rfc3339(),
@@ -101,7 +136,7 @@ impl ManifestWal {
             Err(e) => return Err(CheckpointError::Unreadable(e.to_string())),
         };
         let mut header_identity: Option<CheckpointIdentity> = None;
-        let mut latest_commit: Option<(Vec<String>, Vec<ResumeRange>, String)> = None;
+        let mut latest_commit: Option<(u64, Vec<String>, Vec<ResumeRange>, String)> = None;
         let lines: Vec<&str> = raw.split_inclusive('\n').collect();
         let last_idx = lines.len().saturating_sub(1);
 
@@ -134,6 +169,7 @@ impl ManifestWal {
                     header_identity = Some(identity);
                 }
                 Ok(WalRecord::Commit {
+                    seq,
                     parts,
                     remaining,
                     committed_at,
@@ -143,7 +179,7 @@ impl ManifestWal {
                             "WAL commit record appeared before header".to_string(),
                         ));
                     }
-                    latest_commit = Some((parts, remaining, committed_at));
+                    latest_commit = Some((seq, parts, remaining, committed_at));
                 }
                 Err(_) if idx == last_idx && (!is_complete_line || latest_commit.is_some()) => {
                     // Torn trailing write from SIGKILL/OOM: ignore and stop at
@@ -163,7 +199,7 @@ impl ManifestWal {
         let Some(identity) = header_identity else {
             return Err(CheckpointError::Missing);
         };
-        let Some((parts, remaining, updated_at)) = latest_commit else {
+        let Some((seq, parts, remaining, updated_at)) = latest_commit else {
             return Err(CheckpointError::Missing);
         };
         Ok(Checkpoint {
@@ -172,6 +208,7 @@ impl ManifestWal {
             remaining,
             updated_at,
             parts: Some(parts),
+            seq,
         })
     }
 
@@ -363,9 +400,22 @@ pub struct Checkpoint {
     /// a resume removes it rather than list them twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<Vec<String>>,
+    /// Monotonic checkpoint generation sequence number (since 2.1).
+    /// Used to order `_manifest.jsonl` WAL records against `_checkpoint.json`
+    /// if a crash occurs between WAL sync and atomic JSON rename.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: u64,
 }
 
-pub const CHECKPOINT_SCHEMA: &str = "s3tl.checkpoint/1";
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Checkpoint schema version. Bumped to `s3tl.checkpoint/2` in v2.1 to match
+/// the v2 Parquet schemas (`s3tl.list/2`, `s3tl.list-versions/2`, `s3tl.diff/2`)
+/// and prevent resuming incompatible v1.x 5-column directories into mixed-schema
+/// datasets.
+pub const CHECKPOINT_SCHEMA: &str = "s3tl.checkpoint/2";
 
 /// Why a checkpoint cannot be resumed.
 #[derive(Debug, PartialEq, Eq)]
@@ -398,6 +448,7 @@ impl Checkpoint {
             remaining,
             updated_at: chrono::Utc::now().to_rfc3339(),
             parts: None,
+            seq: 0,
         }
     }
 
@@ -407,12 +458,28 @@ impl Checkpoint {
         self
     }
 
+    /// Set the monotonic generation sequence number (e.g. `prev.seq + 1`).
+    pub fn with_seq(mut self, seq: u64) -> Self {
+        self.seq = seq;
+        self
+    }
+
+    /// Path to the temporary checkpoint staging file (`_checkpoint.json.tmp`).
+    pub fn tmp_path(dir: &Path) -> std::path::PathBuf {
+        dir.join(format!("{}.tmp", CHECKPOINT_FILE))
+    }
+
     /// Remove the committed parts of `dir` this checkpoint does not account
-    /// for (see `parts`) and any orphaned `.part-*.parquet.tmp` files left
-    /// behind by a hard crash; returns how many committed parts were removed.
+    /// for (see `parts`), any orphaned `.part-*.parquet.tmp` files, and any
+    /// leftover `_checkpoint.json.tmp` file left behind by a hard crash;
+    /// returns how many committed parts were removed.
     /// A checkpoint without the list (written before 1.13) removes no committed parts.
     pub fn remove_unaccounted_parts(&self, dir: &Path) -> usize {
         let mut touched = false;
+        // Clean up any leftover `_checkpoint.json.tmp` from a crash mid-save.
+        if std::fs::remove_file(Self::tmp_path(dir)).is_ok() {
+            touched = true;
+        }
         // Clean up any torn `.part-*.parquet.tmp` files left by SIGKILL/OOM.
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             if let Ok(name) = entry.file_name().into_string()
@@ -446,15 +513,13 @@ impl Checkpoint {
         dir.join(CHECKPOINT_FILE)
     }
 
-    /// Load the checkpoint of `dir` and check it belongs to `identity`.
-    /// Falls back to replaying `_manifest.jsonl` (`ManifestWal`) if
-    /// `_checkpoint.json` is missing after an abrupt crash (`SIGKILL`/OOM).
-    pub fn load(dir: &Path, identity: &CheckpointIdentity) -> Result<Self, CheckpointError> {
+    /// Load `_checkpoint.json` alone (without WAL fallback or precedence).
+    fn load_json(dir: &Path, identity: &CheckpointIdentity) -> Result<Self, CheckpointError> {
         let path = Self::path(dir);
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return ManifestWal::recover(dir, identity);
+                return Err(CheckpointError::Missing);
             }
             Err(e) => return Err(CheckpointError::Unreadable(e.to_string())),
         };
@@ -462,8 +527,8 @@ impl Checkpoint {
             .map_err(|e| CheckpointError::Unreadable(e.to_string()))?;
         if cp.schema != CHECKPOINT_SCHEMA {
             return Err(CheckpointError::Unreadable(format!(
-                "unsupported schema '{}'",
-                cp.schema
+                "unsupported schema '{}' (expected '{}'; v1 checkpoints cannot be resumed into v2 datasets)",
+                cp.schema, CHECKPOINT_SCHEMA
             )));
         }
         let mismatch = cp.identity.differences(identity);
@@ -478,15 +543,79 @@ impl Checkpoint {
         Ok(cp)
     }
 
-    /// Write atomically and durably: append commit to `_manifest.jsonl` WAL,
-    /// then write `_checkpoint.json` via temp file + fsync + rename + dir sync.
-    /// A crash at any point leaves either the previous checkpoint or the WAL intact.
+    /// Returns `true` when `wal` represents a strictly newer commit than `json`.
+    fn wal_is_newer(json: &Checkpoint, wal: &Checkpoint) -> bool {
+        if wal.seq != json.seq {
+            return wal.seq > json.seq;
+        }
+        let wal_parts = wal.parts.as_ref().map_or(0, Vec::len);
+        let json_parts = json.parts.as_ref().map_or(0, Vec::len);
+        if wal_parts != json_parts {
+            return wal_parts > json_parts;
+        }
+        wal.updated_at > json.updated_at
+    }
+
+    /// Load the checkpoint of `dir` and check it belongs to `identity`.
+    ///
+    /// Inspects both `_checkpoint.json` and `_manifest.jsonl` (`ManifestWal`):
+    /// - If both are valid, returns whichever commit is newer (so a crash
+    ///   between WAL fsync and `_checkpoint.json` atomic rename never reverts
+    ///   to stale JSON or deletes already-committed parts).
+    /// - If `_checkpoint.json` is missing or damaged/0-byte (e.g. power loss
+    ///   or full disk), falls back cleanly to `_manifest.jsonl`.
+    /// - Identity mismatches are always surfaced rather than hidden.
+    pub fn load(dir: &Path, identity: &CheckpointIdentity) -> Result<Self, CheckpointError> {
+        let json_res = Self::load_json(dir, identity);
+        let wal_res = ManifestWal::recover(dir, identity);
+
+        match (json_res, wal_res) {
+            (Ok(json_cp), Ok(wal_cp)) => {
+                if Self::wal_is_newer(&json_cp, &wal_cp) {
+                    Ok(wal_cp)
+                } else {
+                    Ok(json_cp)
+                }
+            }
+            (Ok(json_cp), Err(CheckpointError::Missing)) => Ok(json_cp),
+            (Ok(_), Err(CheckpointError::Mismatch(m))) => Err(CheckpointError::Mismatch(m)),
+            // Valid JSON snapshot still works if WAL was corrupt/truncated before first commit.
+            (Ok(json_cp), Err(CheckpointError::Unreadable(_))) => Ok(json_cp),
+            // Missing or damaged/0-byte `_checkpoint.json` falls back cleanly to valid WAL.
+            (Err(CheckpointError::Missing | CheckpointError::Unreadable(_)), Ok(wal_cp)) => {
+                Ok(wal_cp)
+            }
+            (Err(CheckpointError::Mismatch(m)), _) | (_, Err(CheckpointError::Mismatch(m))) => {
+                Err(CheckpointError::Mismatch(m))
+            }
+            (Err(CheckpointError::Unreadable(e)), _) => Err(CheckpointError::Unreadable(e)),
+            (Err(CheckpointError::Missing), Err(e)) => Err(e),
+        }
+    }
+
+    /// Write atomically and durably: append commit to `_manifest.jsonl` WAL
+    /// (propagating any I/O error), then write `_checkpoint.json` via temp file,
+    /// fsync, rename, and dir sync. A crash at any point leaves either the
+    /// previous checkpoint or a newer WAL record intact.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         if let Some(parts) = &self.parts {
-            let _ = ManifestWal::append_commit(dir, &self.identity, parts, &self.remaining);
+            ManifestWal::append_commit_with_seq(
+                dir,
+                &self.identity,
+                self.seq,
+                parts,
+                &self.remaining,
+            )
+            .map_err(|e| {
+                format!(
+                    "could not write checkpoint WAL {}: {}",
+                    ManifestWal::path(dir).display(),
+                    e
+                )
+            })?;
         }
         let path = Self::path(dir);
-        let tmp = dir.join(format!("{}.tmp", CHECKPOINT_FILE));
+        let tmp = Self::tmp_path(dir);
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         let result = (|| -> std::io::Result<()> {
             use std::io::Write;
@@ -502,13 +631,16 @@ impl Checkpoint {
         })
     }
 
-    /// Remove the checkpoint and WAL of `dir` (a finished run). Missing is fine.
+    /// Remove the checkpoint, any leftover `.tmp` file, and WAL of `dir`
+    /// (a finished run). Missing is fine.
     pub fn remove(dir: &Path) -> Result<(), String> {
         let mut removed_any = false;
-        match std::fs::remove_file(Self::path(dir)) {
-            Ok(()) => removed_any = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+        for path in [Self::path(dir), Self::tmp_path(dir)] {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed_any = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
         }
         if ManifestWal::path(dir).exists() {
             ManifestWal::remove(dir).map_err(|e| e.to_string())?;
@@ -542,6 +674,386 @@ fn part_files(dir: &Path) -> Vec<(std::path::PathBuf, String)> {
         .into_iter()
         .map(|(_, path, name)| (path, name))
         .collect()
+}
+
+/// Default row threshold per Parquet part before mid-run WAL rotation and
+/// durable commit on local `-o DIR` runs (~2M rows). Overridable via
+/// `S3TL_WAL_PART_ROWS` for tuning or deterministic crash-recovery tests.
+pub const DEFAULT_WAL_PART_ROWS: usize = 2_000_000;
+
+/// Read `S3TL_WAL_PART_ROWS` from the environment, falling back to
+/// [`DEFAULT_WAL_PART_ROWS`].
+pub fn wal_part_rows_from_env() -> usize {
+    std::env::var("S3TL_WAL_PART_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_WAL_PART_ROWS)
+}
+
+#[derive(Debug, Clone)]
+struct TrackedSegment {
+    start: String,
+    end: Option<String>,
+    /// Highest key durably flushed to a committed Parquet part on disk.
+    durable_cursor: Option<String>,
+    /// Last key actually emitted by this segment past `start`, recorded once
+    /// the segment finishes listing (`None` if it emitted zero rows).
+    final_last_key: Option<String>,
+    finished: bool,
+}
+
+/// Exact key-space partition tracker for mid-run incremental WAL commits in
+/// `list -o DIR` mode.
+///
+/// Maintains the invariant that every key in the listing scope is accounted
+/// for either by a durably committed Parquet part (`<= durable_cursor` or a
+/// pruned completed segment) OR by exactly one range in `remaining`
+/// (`unstarted_hints` + `pending_children` + active/unflushed `segments`).
+#[derive(Debug, Default)]
+pub struct ListWalTracker {
+    unstarted_hints: std::collections::BTreeMap<usize, ResumeRange>,
+    pending_children: std::collections::HashMap<usize, ResumeRange>,
+    segments: std::collections::HashMap<usize, TrackedSegment>,
+}
+
+impl ListWalTracker {
+    pub fn init_hints(&mut self, pairs: impl IntoIterator<Item = (usize, String, Option<String>)>) {
+        self.unstarted_hints.clear();
+        self.pending_children.clear();
+        self.segments.clear();
+        for (index, start_after, end) in pairs {
+            self.unstarted_hints
+                .insert(index, ResumeRange { start_after, end });
+        }
+    }
+
+    pub fn start_segment(
+        &mut self,
+        index: usize,
+        from_hints: bool,
+        start: String,
+        end: Option<String>,
+    ) {
+        if from_hints {
+            self.unstarted_hints.remove(&index);
+        } else {
+            self.pending_children.remove(&index);
+        }
+        self.segments.insert(
+            index,
+            TrackedSegment {
+                start,
+                end,
+                durable_cursor: None,
+                final_last_key: None,
+                finished: false,
+            },
+        );
+    }
+
+    /// Atomically shrink split parents and register all child ranges produced
+    /// by a single split/handover batch so no WAL commit can observe a gap.
+    pub fn link_children(&mut self, children: &[(usize, usize, String, Option<String>)]) {
+        for (child_index, parent_index, start, end) in children {
+            if let Some(parent) = self.segments.get_mut(parent_index)
+                && parent.end.as_deref().is_none_or(|cur| start.as_str() < cur)
+            {
+                parent.end = Some(start.clone());
+            }
+            self.pending_children.insert(
+                *child_index,
+                ResumeRange {
+                    start_after: start.clone(),
+                    end: end.clone(),
+                },
+            );
+        }
+    }
+
+    /// Mark segment `index` as finished listing; its range stays in
+    /// `remaining` until every emitted key up to `sent_cursor` has been
+    /// durably flushed by its assigned output worker.
+    pub fn finish_segment(&mut self, index: usize, sent_cursor: Option<String>) {
+        if let Some(seg) = self.segments.get_mut(&index) {
+            seg.finished = true;
+            seg.final_last_key = sent_cursor.filter(|k| k.as_str() > seg.start.as_str());
+        }
+    }
+
+    /// Advance per-segment durable cursors for keys just flushed into a
+    /// committed part, prune finished segments whose rows are all durable,
+    /// and return the exact sorted remaining key ranges.
+    pub fn advance_durable_and_remaining(
+        &mut self,
+        seg_max_keys: &std::collections::HashMap<u32, String>,
+    ) -> Vec<ResumeRange> {
+        for (&seg_id, max_key) in seg_max_keys {
+            if let Some(seg) = self.segments.get_mut(&(seg_id as usize))
+                && seg
+                    .durable_cursor
+                    .as_deref()
+                    .is_none_or(|cur| max_key.as_str() > cur)
+            {
+                seg.durable_cursor = Some(max_key.clone());
+            }
+        }
+        self.segments.retain(|_, seg| {
+            if !seg.finished {
+                return true;
+            }
+            match (&seg.final_last_key, &seg.durable_cursor) {
+                (None, _) => false,
+                (Some(final_key), Some(durable)) if durable.as_str() >= final_key.as_str() => false,
+                _ => true,
+            }
+        });
+        let mut remaining = Vec::with_capacity(
+            self.unstarted_hints.len() + self.pending_children.len() + self.segments.len(),
+        );
+        for range in self.unstarted_hints.values() {
+            remaining.push(range.clone());
+        }
+        for range in self.pending_children.values() {
+            remaining.push(range.clone());
+        }
+        for seg in self.segments.values() {
+            let start_after = seg
+                .durable_cursor
+                .clone()
+                .unwrap_or_else(|| seg.start.clone());
+            if seg
+                .end
+                .as_deref()
+                .is_some_and(|end| start_after.as_str() >= end)
+            {
+                continue;
+            }
+            remaining.push(ResumeRange {
+                start_after,
+                end: seg.end.clone(),
+            });
+        }
+        remaining.sort_by(|a, b| a.start_after.cmp(&b.start_after));
+        remaining
+    }
+}
+
+struct WalState {
+    seq: u64,
+    committed_parts: Vec<String>,
+    published_this_run: Vec<std::path::PathBuf>,
+    list_tracker: ListWalTracker,
+}
+
+/// Coordinates crash-safe mid-run Parquet part rotation and incremental
+/// `_manifest.jsonl` WAL commits for local `-o DIR` runs.
+pub struct WalCommitter {
+    dir: std::path::PathBuf,
+    identity: CheckpointIdentity,
+    rotate_rows: usize,
+    next_part_index: std::sync::atomic::AtomicUsize,
+    /// Valid newline-terminated length of `_manifest.jsonl` before this run
+    /// started (`None` if no WAL existed). Used to cleanly roll back mid-run
+    /// appends on non-resumable failures without corrupting a prior run's WAL.
+    initial_wal_len: Option<u64>,
+    state: std::sync::Mutex<WalState>,
+}
+
+impl WalCommitter {
+    pub fn new(
+        dir: std::path::PathBuf,
+        identity: CheckpointIdentity,
+        first_part: usize,
+        initial_seq: u64,
+        existing_parts: Vec<String>,
+        rotate_rows: usize,
+    ) -> Self {
+        let wal_path = ManifestWal::path(&dir);
+        let initial_wal_len = std::fs::read(&wal_path).ok().map(|bytes| {
+            if bytes.ends_with(b"\n") {
+                bytes.len() as u64
+            } else {
+                bytes
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |idx| (idx + 1) as u64)
+            }
+        });
+        Self {
+            dir,
+            identity,
+            rotate_rows: rotate_rows.max(1),
+            next_part_index: std::sync::atomic::AtomicUsize::new(first_part),
+            initial_wal_len,
+            state: std::sync::Mutex::new(WalState {
+                seq: initial_seq,
+                committed_parts: existing_parts,
+                published_this_run: Vec::new(),
+                list_tracker: ListWalTracker::default(),
+            }),
+        }
+    }
+
+    pub fn rotate_rows(&self) -> usize {
+        self.rotate_rows
+    }
+
+    /// Allocate the next globally unique part file index for this run.
+    pub fn alloc_part_index(&self) -> usize {
+        self.next_part_index
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Allocate the next monotonic checkpoint sequence number (strictly higher
+    /// than any mid-run WAL commit issued by this run).
+    pub fn next_seq(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        state.seq = state.seq.saturating_add(1);
+        state.seq
+    }
+
+    pub fn init_list_hints(
+        &self,
+        pairs: impl IntoIterator<Item = (usize, String, Option<String>)>,
+    ) {
+        self.state.lock().unwrap().list_tracker.init_hints(pairs);
+    }
+
+    pub fn start_list_segment(
+        &self,
+        index: usize,
+        from_hints: bool,
+        start: String,
+        end: Option<String>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .list_tracker
+            .start_segment(index, from_hints, start, end);
+    }
+
+    pub fn link_list_children(&self, children: &[(usize, usize, String, Option<String>)]) {
+        if !children.is_empty() {
+            self.state
+                .lock()
+                .unwrap()
+                .list_tracker
+                .link_children(children);
+        }
+    }
+
+    pub fn finish_list_segment(&self, index: usize, sent_cursor: Option<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .list_tracker
+            .finish_segment(index, sent_cursor);
+    }
+
+    /// Publish a closed `list -o DIR` part file (`.part-NNNNN.parquet.tmp` ->
+    /// `part-NNNNN.parquet`), advance durable per-segment cursors, and fsync a
+    /// `WalRecord::Commit` into `_manifest.jsonl`.
+    pub fn publish_list_part_and_commit(
+        &self,
+        part_index: usize,
+        seg_max_keys: &std::collections::HashMap<u32, String>,
+    ) -> Result<(), String> {
+        let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
+        std::fs::File::open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
+        let mut state = self.state.lock().unwrap();
+        let remaining = state
+            .list_tracker
+            .advance_durable_and_remaining(seg_max_keys);
+        self.publish_renamed_and_append_locked(part_index, &mut state, remaining)
+    }
+
+    /// Publish a closed `diff -o DIR` part file and fsync a `WalRecord::Commit`
+    /// covering all keys up to `resume_after`.
+    pub fn publish_diff_part_and_commit(
+        &self,
+        part_index: usize,
+        resume_after: &str,
+    ) -> Result<(), String> {
+        let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
+        std::fs::File::open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
+        let mut state = self.state.lock().unwrap();
+        let remaining = vec![ResumeRange {
+            start_after: resume_after.to_string(),
+            end: None,
+        }];
+        self.publish_renamed_and_append_locked(part_index, &mut state, remaining)
+    }
+
+    fn publish_renamed_and_append_locked(
+        &self,
+        part_index: usize,
+        state: &mut WalState,
+        remaining: Vec<ResumeRange>,
+    ) -> Result<(), String> {
+        let name = crate::data_map::part_file_name(part_index);
+        let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
+        let target = self.dir.join(&name);
+        std::fs::rename(&tmp, &target)
+            .and_then(|()| crate::utils::sync_dir(&self.dir))
+            .map_err(|e| format!("cannot commit {}: {}", tmp.display(), e))?;
+
+        let next_seq = state.seq.saturating_add(1);
+        let mut next_parts = state.committed_parts.clone();
+        if !next_parts.contains(&name) {
+            next_parts.push(name);
+        }
+        if let Err(e) = ManifestWal::append_commit_with_seq(
+            &self.dir,
+            &self.identity,
+            next_seq,
+            &next_parts,
+            &remaining,
+        ) {
+            let _ = std::fs::remove_file(&target);
+            let _ = crate::utils::sync_dir(&self.dir);
+            return Err(format!(
+                "cannot append WAL commit {}: {}",
+                ManifestWal::path(&self.dir).display(),
+                e
+            ));
+        }
+        state.seq = next_seq;
+        state.committed_parts = next_parts;
+        state.published_this_run.push(target);
+        Ok(())
+    }
+
+    /// Undo all parts and WAL records published mid-run by this run (called on
+    /// non-resumable failures or failed final commits so the directory returns
+    /// cleanly to its pre-run state).
+    pub fn rollback(&self) {
+        let mut state = self.state.lock().unwrap();
+        let had_commits = !state.published_this_run.is_empty();
+        for path in state.published_this_run.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+        if had_commits {
+            let wal_path = ManifestWal::path(&self.dir);
+            match self.initial_wal_len {
+                None => {
+                    let _ = std::fs::remove_file(&wal_path);
+                }
+                Some(len) => {
+                    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&wal_path) {
+                        let _ = file.set_len(len);
+                        let _ = file.sync_data();
+                    }
+                }
+            }
+            let _ = crate::utils::sync_dir(&self.dir);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -781,5 +1293,203 @@ mod tests {
             Checkpoint::load(dir.path(), &wrong),
             Err(CheckpointError::Mismatch(_))
         ));
+    }
+
+    #[test]
+    fn newer_wal_beats_stale_checkpoint_json_and_preserves_committed_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("part-00000.parquet"), b"p0").unwrap();
+        // Generation 1 saved both WAL and `_checkpoint.json`.
+        Checkpoint::new(identity(), vec![range("m", None)])
+            .with_parts_of(dir.path())
+            .with_seq(1)
+            .save(dir.path())
+            .unwrap();
+
+        // Generation 2 commits part-00001 and appends to WAL, then crashes
+        // before `_checkpoint.json.tmp` is renamed over `_checkpoint.json`.
+        std::fs::write(dir.path().join("part-00001.parquet"), b"p1").unwrap();
+        std::fs::write(Checkpoint::tmp_path(dir.path()), b"{partial").unwrap();
+        ManifestWal::append_commit_with_seq(
+            dir.path(),
+            &identity(),
+            2,
+            &["part-00000.parquet".into(), "part-00001.parquet".into()],
+            &[range("q", None)],
+        )
+        .unwrap();
+
+        let loaded = Checkpoint::load(dir.path(), &identity()).unwrap();
+        assert_eq!(loaded.seq, 2);
+        assert_eq!(loaded.remaining, vec![range("q", None)]);
+        assert_eq!(
+            loaded.parts,
+            Some(vec![
+                "part-00000.parquet".into(),
+                "part-00001.parquet".into(),
+            ])
+        );
+
+        // `remove_unaccounted_parts` MUST NOT delete `part-00001.parquet` and
+        // MUST clean up leftover `_checkpoint.json.tmp`.
+        assert_eq!(loaded.remove_unaccounted_parts(dir.path()), 0);
+        assert!(dir.path().join("part-00001.parquet").exists());
+        assert!(!Checkpoint::tmp_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn corrupt_or_empty_checkpoint_json_falls_back_to_wal_and_repairs_torn_wal_on_next_save() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("part-00000.parquet"), b"p0").unwrap();
+        Checkpoint::new(identity(), vec![range("m", None)])
+            .with_parts_of(dir.path())
+            .with_seq(1)
+            .save(dir.path())
+            .unwrap();
+
+        // Simulate power loss leaving a 0-byte `_checkpoint.json` and a torn
+        // trailing line in `_manifest.jsonl`.
+        std::fs::write(Checkpoint::path(dir.path()), b"").unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(ManifestWal::path(dir.path()))
+            .unwrap();
+        f.write_all(b"{\"type\":\"commit\",\"parts\":[\"torn")
+            .unwrap();
+        drop(f);
+
+        let recovered = Checkpoint::load(dir.path(), &identity()).unwrap();
+        assert_eq!(recovered.seq, 1);
+        assert_eq!(recovered.remaining, vec![range("m", None)]);
+
+        // Subsequent save truncates the torn tail before appending, so WAL
+        // stays completely valid and does not fuse records.
+        std::fs::write(dir.path().join("part-00001.parquet"), b"p1").unwrap();
+        Checkpoint::new(identity(), vec![range("z", None)])
+            .with_parts_of(dir.path())
+            .with_seq(2)
+            .save(dir.path())
+            .unwrap();
+        let wal_recovered = ManifestWal::recover(dir.path(), &identity()).unwrap();
+        assert_eq!(wal_recovered.seq, 2);
+        assert_eq!(wal_recovered.remaining, vec![range("z", None)]);
+
+        // `Checkpoint::remove` also removes leftover `_checkpoint.json.tmp`.
+        std::fs::write(Checkpoint::tmp_path(dir.path()), b"leftover").unwrap();
+        Checkpoint::remove(dir.path()).unwrap();
+        assert!(!Checkpoint::tmp_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn load_rejects_v1_checkpoint_schema_to_prevent_mixed_parquet_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cp = Checkpoint::new(identity(), vec![range("m", None)]);
+        cp.schema = "s3tl.checkpoint/1".into();
+        std::fs::write(
+            Checkpoint::path(dir.path()),
+            serde_json::to_string(&cp).unwrap(),
+        )
+        .unwrap();
+        match Checkpoint::load(dir.path(), &identity()) {
+            Err(CheckpointError::Unreadable(msg)) => {
+                assert!(msg.contains("s3tl.checkpoint/1"), "{msg}");
+            }
+            other => panic!("expected Unreadable for v1 checkpoint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_wal_tracker_preserves_exact_partition_across_splits_and_flushes() {
+        let mut tracker = ListWalTracker::default();
+        tracker.init_hints([(0, String::new(), None)]);
+
+        // Start root segment 0 over ("", None).
+        tracker.start_segment(0, true, String::new(), None);
+        let empty_flush = std::collections::HashMap::new();
+        assert_eq!(
+            tracker.advance_durable_and_remaining(&empty_flush),
+            vec![range("", None)]
+        );
+
+        // Multi-way split: 0 -> ("", Some("m")], child 1 -> ("m", Some("t")], child 2 -> ("t", None).
+        tracker.link_children(&[
+            (1, 0, "m".into(), Some("t".into())),
+            (2, 0, "t".into(), None),
+        ]);
+        assert_eq!(
+            tracker.advance_durable_and_remaining(&empty_flush),
+            vec![
+                range("", Some("m")),
+                range("m", Some("t")),
+                range("t", None),
+            ]
+        );
+
+        // Start child 1 and flush keys up to "e" in segment 0.
+        tracker.start_segment(1, false, "m".into(), Some("t".into()));
+        let mut flushed = std::collections::HashMap::new();
+        flushed.insert(0u32, "e".to_string());
+        assert_eq!(
+            tracker.advance_durable_and_remaining(&flushed),
+            vec![
+                range("e", Some("m")),
+                range("m", Some("t")),
+                range("t", None),
+            ]
+        );
+
+        // Segment 0 finishes listing up to "k", BEFORE Worker 0 flushes "k".
+        // Worker 1 commits "p" from segment 1; segment 0 MUST stay in remaining as ("e", Some("m")].
+        tracker.finish_segment(0, Some("k".into()));
+        let mut w1_flush = std::collections::HashMap::new();
+        w1_flush.insert(1u32, "p".to_string());
+        assert_eq!(
+            tracker.advance_durable_and_remaining(&w1_flush),
+            vec![
+                range("e", Some("m")),
+                range("p", Some("t")),
+                range("t", None),
+            ]
+        );
+
+        // Now Worker 0 flushes "k": segment 0 is completely durable and pruned!
+        let mut w0_flush = std::collections::HashMap::new();
+        w0_flush.insert(0u32, "k".to_string());
+        assert_eq!(
+            tracker.advance_durable_and_remaining(&w0_flush),
+            vec![range("p", Some("t")), range("t", None)]
+        );
+
+        // Segment 2 starts and finishes with ZERO rows (sent_cursor = Some("t") == start):
+        // pruned immediately on next commit.
+        tracker.start_segment(2, false, "t".into(), None);
+        tracker.finish_segment(2, Some("t".into()));
+        assert_eq!(
+            tracker.advance_durable_and_remaining(&empty_flush),
+            vec![range("p", Some("t"))]
+        );
+    }
+
+    #[test]
+    fn wal_committer_publishes_incrementally_and_rolls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalCommitter::new(dir.path().to_path_buf(), identity(), 0, 0, Vec::new(), 10);
+        let p0 = wal.alloc_part_index();
+        assert_eq!(p0, 0);
+        std::fs::write(crate::data_map::tmp_part_path(dir.path(), p0), b"parquet0").unwrap();
+        wal.publish_diff_part_and_commit(p0, "k0010").unwrap();
+
+        assert!(dir.path().join("part-00000.parquet").exists());
+        assert!(!crate::data_map::tmp_part_path(dir.path(), p0).exists());
+        let recovered = Checkpoint::load(dir.path(), &identity()).unwrap();
+        assert_eq!(recovered.seq, 1);
+        assert_eq!(recovered.parts, Some(vec!["part-00000.parquet".into()]));
+        assert_eq!(recovered.remaining, vec![range("k0010", None)]);
+
+        // Rollback removes mid-run parts and WAL on a fresh run.
+        wal.rollback();
+        assert!(!dir.path().join("part-00000.parquet").exists());
+        assert!(!ManifestWal::path(dir.path()).exists());
     }
 }

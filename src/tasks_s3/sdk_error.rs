@@ -182,7 +182,43 @@ pub(super) fn handle_sdk_error(
             );
             Err(FlatRuntimeError::new(errno, msg, next_start.into()))
         }
-        S3Error::Credentials(msg) | S3Error::Transport(msg) | S3Error::XmlParse(msg) => {
+        S3Error::ProxyConfig(msg) => {
+            debug!("Proxy configuration/auth error: {msg}");
+            write_trace(
+                ctx,
+                traced.failure(
+                    ctx,
+                    0,
+                    Some("ProxyConfigError".into()),
+                    Some(msg.clone()),
+                    false,
+                ),
+            );
+            Err(FlatRuntimeError::new(
+                ERROR_ENDPOINT_UNREACHABLE,
+                msg,
+                next_start.into(),
+            ))
+        }
+        S3Error::Credentials(msg) => {
+            debug!("Credential provider error: {msg}");
+            write_trace(
+                ctx,
+                traced.failure(
+                    ctx,
+                    0,
+                    Some("CredentialsProviderError".into()),
+                    Some(msg.clone()),
+                    false,
+                ),
+            );
+            Err(FlatRuntimeError::new(
+                ERROR_ACCESS_DENIED,
+                msg,
+                next_start.into(),
+            ))
+        }
+        S3Error::Transport(msg) | S3Error::XmlParse(msg) => {
             debug!("Transport/XML error: {msg}");
             ctx.g_state.inc_s3_client_generic_error();
             write_trace(

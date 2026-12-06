@@ -191,7 +191,9 @@ fn output_error_retryable(err: &S3Error) -> (bool, bool) {
                 e::is_throttle(errno) || e::is_throttle_response(code.as_deref(), Some(*status));
             (e::is_retryable(errno), throttled)
         }
-        S3Error::MissingCredentials(_) | S3Error::Credentials(_) => (false, false),
+        S3Error::MissingCredentials(_) | S3Error::Credentials(_) | S3Error::ProxyConfig(_) => {
+            (false, false)
+        }
         S3Error::Timeout(_)
         | S3Error::Connect(_)
         | S3Error::Transport(_)
@@ -199,9 +201,26 @@ fn output_error_retryable(err: &S3Error) -> (bool, bool) {
     }
 }
 
+/// Whether an `S3Error` from `PutObject` or `CompleteMultipartUpload` leaves
+/// the server-side commit state ambiguous (so rollback MUST unpublish).
+fn commit_error_may_have_committed(err: &S3Error, retried: bool) -> bool {
+    match err {
+        S3Error::Timeout(_) | S3Error::Transport(_) | S3Error::XmlParse(_) => true,
+        S3Error::Service { code, status, .. } => {
+            // If an earlier attempt timed out or lost its response right after
+            // S3 assembled the object, a retry returns 404 NoSuchUpload.
+            retried && (code.as_deref() == Some("NoSuchUpload") || *status == 404)
+        }
+        S3Error::MissingCredentials(_)
+        | S3Error::Credentials(_)
+        | S3Error::ProxyConfig(_)
+        | S3Error::Connect(_) => false,
+    }
+}
+
 /// Outcome of one retried S3 output call.
 enum OutputCallError {
-    S3(S3Error),
+    S3 { err: S3Error, attempts: u32 },
     TimedOut,
 }
 
@@ -273,7 +292,14 @@ impl S3Output {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(e)) => {
                     let (r, t) = output_error_retryable(&e);
-                    (r, t, OutputCallError::S3(e))
+                    (
+                        r,
+                        t,
+                        OutputCallError::S3 {
+                            err: e,
+                            attempts: attempt,
+                        },
+                    )
                 }
                 Err(_) => (true, false, OutputCallError::TimedOut),
             };
@@ -324,10 +350,14 @@ impl S3Output {
                     e::ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
                     format!("listing the output {} timed out", self.root_url()),
                 ),
-                OutputCallError::S3(err) => {
+                OutputCallError::S3 { err, .. } => {
                     let message = format!("cannot list the output {}: {}", self.root_url(), err);
                     let errno = match &err {
                         S3Error::MissingCredentials(_) => e::ERROR_S3_MISSING_CREDENTIALS,
+                        S3Error::Credentials(_) => e::ERROR_ACCESS_DENIED,
+                        S3Error::Connect(_) | S3Error::ProxyConfig(_) => {
+                            e::ERROR_ENDPOINT_UNREACHABLE
+                        }
                         S3Error::Service { status, code, .. } => {
                             e::service_error_errno(code.as_deref(), *status)
                         }
@@ -369,8 +399,8 @@ impl S3Output {
                 OutputCallError::TimedOut => {
                     format!("starting the upload of {} timed out", self.url(key))
                 }
-                OutputCallError::S3(e) => {
-                    format!("cannot upload {}: {}", self.url(key), e)
+                OutputCallError::S3 { err, .. } => {
+                    format!("cannot upload {}: {}", self.url(key), err)
                 }
             })?;
         self.uploads.lock().unwrap().insert(
@@ -410,16 +440,32 @@ impl S3Output {
         }
     }
 
-    /// Abort every upload of a run that does not commit, concurrently.
+    /// Abort every upload of a run that does not commit, concurrently, within
+    /// a bounded deadline so Ctrl-C against a stalled endpoint exits promptly.
     pub async fn abort_all(&self) {
+        const ABORT_ALL_DEADLINE: Duration = Duration::from_secs(10);
         let uploads: Vec<Upload> = std::mem::take(&mut *self.uploads.lock().unwrap())
             .into_values()
             .collect();
-        futures::stream::iter(uploads)
-            .for_each_concurrent(CONTROL_CONCURRENCY, |upload| async move {
+        if uploads.is_empty() {
+            return;
+        }
+        let work = futures::stream::iter(uploads).for_each_concurrent(
+            CONTROL_CONCURRENCY,
+            |upload| async move {
                 self.abort_upload(&upload).await;
-            })
-            .await;
+            },
+        );
+        if tokio::time::timeout(ABORT_ALL_DEADLINE, work)
+            .await
+            .is_err()
+        {
+            log::warn!(
+                "aborting incomplete multipart uploads timed out after {}s; \
+                 a bucket lifecycle rule for incomplete multipart uploads removes any remainder",
+                ABORT_ALL_DEADLINE.as_secs()
+            );
+        }
     }
 
     async fn delete(&self, key: &str) {
@@ -493,12 +539,14 @@ impl S3Output {
                 match upload {
                     Upload::Small { key, body } => {
                         let bytes = body.len() as u64;
+                        let sha = S3Client::compute_payload_sha256(&body).await;
                         let res = self
                             .retry_call(self.upload_timeout, || {
-                                self.client.put_object(
+                                self.client.put_object_with_sha256(
                                     &key,
                                     "application/vnd.apache.parquet",
                                     body.clone(),
+                                    &sha,
                                 )
                             })
                             .await;
@@ -511,10 +559,13 @@ impl S3Output {
                                     bytes,
                                 },
                             ),
-                            Err(OutputCallError::S3(e)) => CommitOutcome::Err {
-                                message: format!("cannot commit {}: {}", self.url(&key), e),
+                            Err(OutputCallError::S3 { err, attempts }) => CommitOutcome::Err {
+                                message: format!("cannot commit {}: {}", self.url(&key), err),
                                 upload: Upload::Small { key, body },
-                                maybe_committed: false,
+                                maybe_committed: commit_error_may_have_committed(
+                                    &err,
+                                    attempts > 1,
+                                ),
                             },
                             Err(OutputCallError::TimedOut) => CommitOutcome::Err {
                                 message: format!("committing {} timed out", self.url(&key)),
@@ -529,8 +580,10 @@ impl S3Output {
                         parts: mp_parts,
                         bytes,
                     } => {
+                        // Use upload_timeout (60s default) because server-side
+                        // CompleteMultipartUpload assembly can take >10s on large parts.
                         let res = self
-                            .retry_call(self.timeout, || {
+                            .retry_call(self.upload_timeout, || {
                                 self.client
                                     .complete_multipart_upload(&key, &upload_id, &mp_parts)
                             })
@@ -544,15 +597,18 @@ impl S3Output {
                                     bytes,
                                 },
                             ),
-                            Err(OutputCallError::S3(e)) => CommitOutcome::Err {
-                                message: format!("cannot commit {}: {}", self.url(&key), e),
+                            Err(OutputCallError::S3 { err, attempts }) => CommitOutcome::Err {
+                                message: format!("cannot commit {}: {}", self.url(&key), err),
                                 upload: Upload::Multipart {
                                     key,
                                     upload_id,
                                     parts: mp_parts,
                                     bytes,
                                 },
-                                maybe_committed: false,
+                                maybe_committed: commit_error_may_have_committed(
+                                    &err,
+                                    attempts > 1,
+                                ),
                             },
                             Err(OutputCallError::TimedOut) => CommitOutcome::Err {
                                 message: format!("committing {} timed out", self.url(&key)),
@@ -640,14 +696,15 @@ impl S3Output {
     pub async fn put_result(&self, body: Vec<u8>) -> Result<(), String> {
         let key = self.result_key();
         let body = Bytes::from(body);
+        let sha = S3Client::compute_payload_sha256(&body).await;
         self.retry_call(self.timeout, || {
             self.client
-                .put_object(&key, "application/json", body.clone())
+                .put_object_with_sha256(&key, "application/json", body.clone(), &sha)
         })
         .await
         .map_err(|e| match e {
             OutputCallError::TimedOut => format!("writing {} timed out", self.url(&key)),
-            OutputCallError::S3(e) => format!("cannot write {}: {}", self.url(&key), e),
+            OutputCallError::S3 { err, .. } => format!("cannot write {}: {}", self.url(&key), err),
         })?;
         Ok(())
     }
@@ -671,6 +728,8 @@ fn external(message: String) -> ParquetError {
     ParquetError::External(message.into())
 }
 
+const MAX_S3_MULTIPART_PARTS: i32 = 10_000;
+
 impl S3PartWriter {
     async fn ensure_multipart(&mut self) -> Result<String, String> {
         if let Some(id) = &self.upload_id {
@@ -682,9 +741,22 @@ impl S3PartWriter {
     }
 
     async fn upload(&mut self, body: Bytes) -> Result<(), String> {
+        if self.next_part > MAX_S3_MULTIPART_PARTS {
+            self.in_flight.shutdown().await;
+            return Err(format!(
+                "uploading {} exceeded S3's {}-part multipart upload limit",
+                self.out.url(&self.key),
+                MAX_S3_MULTIPART_PARTS
+            ));
+        }
         let upload_id = self.ensure_multipart().await?;
         while self.in_flight.len() >= UPLOADS_IN_FLIGHT {
-            self.join_one().await?;
+            if let Err(e) = self.join_one().await {
+                // Cancel and wait for in-flight UploadPart tasks so they don't
+                // race with AbortMultipartUpload on S3.
+                self.in_flight.shutdown().await;
+                return Err(e);
+            }
         }
         let permit = Arc::clone(&self.out.upload_slots)
             .acquire_owned()
@@ -697,18 +769,19 @@ impl S3PartWriter {
         let key = self.key.clone();
         self.in_flight.spawn(async move {
             let _permit = permit;
+            let sha = S3Client::compute_payload_sha256(&body).await;
             let etag = out
                 .retry_call(out.upload_timeout, || {
                     out.client
-                        .upload_part(&key, &upload_id, number, body.clone())
+                        .upload_part_with_sha256(&key, &upload_id, number, body.clone(), &sha)
                 })
                 .await
                 .map_err(|e| match e {
                     OutputCallError::TimedOut => {
                         format!("uploading part {} of {} timed out", number, out.url(&key))
                     }
-                    OutputCallError::S3(e) => {
-                        format!("cannot upload {}: {}", out.url(&key), e)
+                    OutputCallError::S3 { err, .. } => {
+                        format!("cannot upload {}: {}", out.url(&key), err)
                     }
                 })?;
             Ok(CompletedPart {
@@ -764,7 +837,10 @@ impl AsyncFileWriter for S3PartWriter {
                 self.upload(body).await.map_err(external)?;
             }
             while !self.in_flight.is_empty() {
-                self.join_one().await.map_err(external)?;
+                if let Err(e) = self.join_one().await {
+                    self.in_flight.shutdown().await;
+                    return Err(external(e));
+                }
             }
             let mut parts = std::mem::take(&mut self.done);
             parts.sort_by_key(|p| p.part_number);

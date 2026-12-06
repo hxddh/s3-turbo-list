@@ -140,7 +140,7 @@ fn write_checkpoint(dir: &Path, prefix: &str, ranges: &[(&str, Option<&str>)]) {
         .map(|(start_after, end)| json!({"start_after": start_after, "end": end}))
         .collect();
     let checkpoint = json!({
-        "schema": "s3tl.checkpoint/1",
+        "schema": "s3tl.checkpoint/2",
         "identity": {
             "bucket": "b",
             "prefix": prefix,
@@ -881,5 +881,83 @@ fn diff_compare_mode_is_planned_and_validated() {
         &["list", "s3://a/", "--compare", "size"],
         dir.path(),
         "usage.invalid_argument",
+    );
+}
+
+#[test]
+fn invalid_endpoint_url_is_usage_error_and_redacts_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = "https://alice:supersecret@:badport/path?token=leaked";
+    for args in [
+        &["list", "s3://b/", "--endpoint-url", bad, "--dry-run"][..],
+        &["check", "s3://b/", "--endpoint-url", bad, "--dry-run"][..],
+    ] {
+        let (code, stdout, stderr) = run_in(dir.path(), args, &[]);
+        assert_eq!(code, 2, "stderr={stderr}");
+        let result: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            result["error"]["code"], "usage.invalid_endpoint",
+            "{result}"
+        );
+        assert!(
+            !stdout.contains("supersecret") && !stderr.contains("supersecret"),
+            "password leaked: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            !stdout.contains("leaked") && !stderr.contains("leaked"),
+            "query token leaked: stdout={stdout} stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn check_validates_trace_path_even_on_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    usage_error(
+        &[
+            "check",
+            "s3://b/",
+            "--endpoint-url",
+            ENDPOINT,
+            "--dry-run",
+            "--trace",
+            "/dev/stdout",
+        ],
+        dir.path(),
+        "usage.invalid_trace",
+    );
+}
+
+#[test]
+fn resume_rejects_v1_checkpoint_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("v1-run");
+    std::fs::create_dir_all(&out).unwrap();
+    let cp = json!({
+        "schema": "s3tl.checkpoint/1",
+        "identity": {
+            "bucket": "b",
+            "prefix": "",
+            "endpoint_url": ENDPOINT,
+            "delimiter": "",
+            "max_keys": null,
+        },
+        "remaining": [{"start_after": "k1", "end": null}],
+        "updated_at": "2026-05-17T00:00:00Z",
+    });
+    std::fs::write(out.join("_checkpoint.json"), cp.to_string()).unwrap();
+    usage_error(
+        &[
+            "list",
+            "s3://b/",
+            "--endpoint-url",
+            ENDPOINT,
+            "-o",
+            out.to_str().unwrap(),
+            "--resume",
+            "--dry-run",
+        ],
+        dir.path(),
+        "usage.checkpoint_unreadable",
     );
 }

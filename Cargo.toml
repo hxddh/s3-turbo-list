@@ -1,7 +1,7 @@
 # Releases are driven by this version field: see docs/releasing.md.
 [package]
 name = "s3tl"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 authors = ["S3 Turbo List Contributors"]
 repository = "https://github.com/hxddh/s3-turbo-list"
@@ -14,9 +14,9 @@ license = "Apache-2.0"
 # Global allocator: the listing allocates per key and per request.
 mimalloc = { version = "0.1", default-features = false }
 log = "0.4"
-env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net", "signal"] }
 # AWS credential chain and region discovery only (no S3 SDK on the hot path).
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-credential-types = "1"
@@ -37,11 +37,9 @@ memchr = "2"
 arrow-array = "60"
 arrow-buffer = "60"
 arrow-schema = "60"
-parquet = { version = "60", features = ["async"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "async", "zstd"] }
 futures = "0.3"
-ctrlc = { version = "3", features = ["termination"] }
 chrono = "0.4"
-hex = "0.4"
 sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -57,6 +55,7 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio"] 
 aws-sigv4 = "1.6"
 aws-smithy-runtime-api = "1"
 aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
+hex = "0.4"
 tempfile = "3"
 # A paused clock for timing tests (`#[tokio::test(start_paused = true)]`).
 tokio = { version = "1", features = ["test-util"] }
@@ -64,13 +63,12 @@ tokio = { version = "1", features = ["test-util"] }
 
 # Release artifacts ship from `cargo build --release` (see the release workflow),
 # so optimize that profile for a lean, fast binary: strip symbols, enable
-# cross-crate inlining (helps the CPU-bound Parquet encode/compress path on
-# fast, non-rate-limited stores), and use a single codegen unit for best code
-# generation. `panic` is left as the default (unwind) so Ctrl-C handling and
-# tests are unaffected.
+# full cross-crate LTO (smaller binary and faster CPU-bound Parquet/XML paths),
+# and use a single codegen unit for best code generation. `panic` is left as
+# the default (unwind) so Ctrl-C handling and tests are unaffected.
 [profile.release]
 strip = true
-lto = "thin"
+lto = true
 codegen-units = 1
 
 # The output-pipeline benchmark (docs/development.md); its tests run with

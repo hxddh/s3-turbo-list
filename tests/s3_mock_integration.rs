@@ -998,7 +998,7 @@ fn write_checkpoint(
         .map(|(start_after, end)| json!({"start_after": start_after, "end": end}))
         .collect();
     let checkpoint = json!({
-        "schema": "s3tl.checkpoint/1",
+        "schema": "s3tl.checkpoint/2",
         "identity": {
             "bucket": bucket,
             "prefix": prefix,
@@ -1020,7 +1020,7 @@ fn write_checkpoint(
 fn checkpoint_remaining_starts(dir: &Path) -> Option<Vec<String>> {
     let content = std::fs::read_to_string(checkpoint_path(dir)).ok()?;
     let value: Value = serde_json::from_str(&content).ok()?;
-    assert_eq!(value["schema"], "s3tl.checkpoint/1");
+    assert_eq!(value["schema"], "s3tl.checkpoint/2");
     value["remaining"].as_array().map(|items| {
         items
             .iter()
@@ -5493,7 +5493,7 @@ fn store_server(
                 let number: u32 = query(&request, "partNumber").unwrap().parse().unwrap();
                 let upload = store.uploads.get_mut(&id).expect("known upload");
                 upload.1.insert(number, request.body.clone());
-                MockResponse::empty_ok()
+                MockResponse::empty_ok().with_header("ETag", &format!("\"part-{}\"", number))
             }
             "POST" if request.query.contains_key("uploadId") => {
                 if fail_complete {
@@ -7530,4 +7530,581 @@ fn local_mock_checksum_compare_skips_heads_for_disjoint_list_algorithms() {
     assert_eq!(result["diff"]["changed"], 5, "{}", result["diff"]);
     assert_eq!(result["diff"]["unverified"], 5, "{}", result["diff"]);
     assert_eq!(result["stats"]["head_requests"], 0, "{}", result["stats"]);
+}
+
+#[test]
+fn local_mock_list_versions_parquet_matches_ndjson_for_custom_storage_class_delete_markers_and_zero_md5()
+ {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>v-bucket</Name>
+  <Prefix></Prefix>
+  <MaxKeys>1000</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+  <Version>
+    <Key>a/custom</Key>
+    <VersionId>v-custom</VersionId>
+    <IsLatest>true</IsLatest>
+    <LastModified>2026-05-01T00:00:00.000Z</LastModified>
+    <ETag>&quot;00000000000000000000000000000000&quot;</ETag>
+    <Size>123</Size>
+    <StorageClass>COLDLINE</StorageClass>
+  </Version>
+  <DeleteMarker>
+    <Key>b/deleted</Key>
+    <VersionId>v-del</VersionId>
+    <IsLatest>true</IsLatest>
+    <LastModified>2026-05-02T00:00:00.000Z</LastModified>
+  </DeleteMarker>
+</ListVersionsResult>"#;
+
+    let server = MockS3Server::start(move |_request, _| MockResponse::ok_xml(xml.to_string()));
+    let dir = tempfile::tempdir().unwrap();
+    let parquet_dir = dir.path().join("pq");
+
+    // 1. Write Parquet dataset via `-o DIR`.
+    let pq_args = cli(
+        &server,
+        "list",
+        &[
+            "s3://v-bucket/",
+            "--versions",
+            "--no-auto-hints",
+            "-o",
+            parquet_dir.to_str().unwrap(),
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&pq_args, dir.path());
+    ok_result(code, &stdout, &stderr);
+
+    // 2. Write NDJSON via `-o -`.
+    let nd_args = cli(
+        &server,
+        "list",
+        &["s3://v-bucket/", "--versions", "--no-auto-hints", "-o", "-"],
+    );
+    let (code, stdout, stderr) = run_cli(&nd_args, dir.path());
+    let result_line = stderr.lines().last().unwrap_or_default();
+    let nd_res: Value = serde_json::from_str(result_line).unwrap();
+    assert_eq!(code, 0, "{nd_res}");
+    let nd_rows = ndjson_rows(&stdout);
+    assert_eq!(nd_rows.len(), 2, "{nd_rows:?}");
+
+    // Read Parquet back and verify exact parity with NDJSON.
+    let pq_keys = dataset_strings(&parquet_dir, "key");
+    let pq_etags = dataset_etags(&parquet_dir, "");
+    let pq_sc = dataset_strings(&parquet_dir, "storage_class");
+    let pq_dm: Vec<bool> = dataset_batches(&parquet_dir)
+        .iter()
+        .flat_map(|b| {
+            let arr = b
+                .column_by_name("is_delete_marker")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::BooleanArray>()
+                .unwrap();
+            (0..arr.len()).map(|i| arr.value(i)).collect::<Vec<_>>()
+        })
+        .collect();
+
+    let custom_idx = pq_keys
+        .iter()
+        .position(|k| k.as_deref() == Some("a/custom"))
+        .unwrap();
+    let del_idx = pq_keys
+        .iter()
+        .position(|k| k.as_deref() == Some("b/deleted"))
+        .unwrap();
+
+    assert_eq!(
+        pq_etags[custom_idx].as_deref(),
+        Some("00000000000000000000000000000000"),
+        "all-zero MD5 ETag must survive Parquet roundtrip"
+    );
+    assert_eq!(
+        pq_sc[custom_idx].as_deref(),
+        Some("COLDLINE"),
+        "custom storage class must not be corrupted into empty string"
+    );
+    assert!(!pq_dm[custom_idx]);
+
+    assert_eq!(pq_etags[del_idx], None, "DeleteMarker etag must be NULL");
+    assert_eq!(
+        pq_sc[del_idx], None,
+        "DeleteMarker storage_class must be NULL"
+    );
+    assert!(pq_dm[del_idx]);
+
+    // Compare against NDJSON rows.
+    let nd_custom = nd_rows.iter().find(|r| r["key"] == "a/custom").unwrap();
+    let nd_del = nd_rows.iter().find(|r| r["key"] == "b/deleted").unwrap();
+    assert_eq!(nd_custom["etag"], "00000000000000000000000000000000");
+    assert_eq!(nd_custom["storage_class"], "COLDLINE");
+    assert!(nd_del["etag"].is_null());
+    assert!(nd_del["storage_class"].is_null());
+}
+
+#[test]
+fn local_mock_check_fails_when_pagination_token_is_missing() {
+    // HeadBucket and max-keys=1 succeed, but pagination check returns
+    // IsTruncated=true without NextContinuationToken. `check` must fail
+    // with `compat.pagination_broken` (exit 3) instead of exiting 0.
+    let server = MockS3Server::start(|request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        if query(&request, "max-keys") == Some("3") {
+            let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>b</Name><KeyCount>3</KeyCount><MaxKeys>3</MaxKeys><IsTruncated>true</IsTruncated>
+  <Contents><Key>k1</Key><LastModified>2026-05-01T00:00:00.000Z</LastModified><ETag>"11111111111111111111111111111111"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
+  <Contents><Key>k2</Key><LastModified>2026-05-01T00:00:00.000Z</LastModified><ETag>"22222222222222222222222222222222"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
+  <Contents><Key>k3</Key><LastModified>2026-05-01T00:00:00.000Z</LastModified><ETag>"33333333333333333333333333333333"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
+</ListBucketResult>"#;
+            return MockResponse::ok_xml(xml.to_string());
+        }
+        MockResponse::ok_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>b</Name><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>
+  <Contents><Key>k1</Key><LastModified>2026-05-01T00:00:00.000Z</LastModified><ETag>"11111111111111111111111111111111"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>
+</ListBucketResult>"#
+                .to_string(),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&server, "check", &["s3://b"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = failed_result(code, &stdout, &stderr, 3, "compat.pagination_broken");
+    assert_eq!(result["check"]["probe"]["overall_status"], "partial");
+}
+
+#[test]
+fn local_mock_s3_output_fails_on_http_200_namespaced_complete_multipart_error() {
+    // End-to-end `-o s3://` test: CompleteMultipartUpload returns HTTP 200 OK
+    // with a namespaced `<Error xmlns="...">` XML body. `s3tl` must detect it,
+    // fail with exit 5 (`output.write_failed`), and NOT write `_result.json`.
+    let keys: Vec<String> = (0..2_000).map(|i| format!("src/k{:05}", i)).collect();
+    let wrote_result = Arc::new(AtomicBool::new(false));
+    let wrote_result_srv = Arc::clone(&wrote_result);
+    let server = MockS3Server::start(move |request, _| {
+        match request.method.as_str() {
+        "GET" => {
+            let prefix = query(&request, "prefix").unwrap_or("");
+            if prefix.starts_with("src/") {
+                MockResponse::ok_xml(emulated_list(&keys, &request.query))
+            } else {
+                MockResponse::ok_xml(emulated_list(&[], &request.query))
+            }
+        }
+        "POST" if request.query.contains_key("uploads") => MockResponse::ok_xml(
+            "<InitiateMultipartUploadResult><Bucket>mock-bucket</Bucket><Key>out/part-00000.parquet</Key>\
+             <UploadId>upload-200-err</UploadId></InitiateMultipartUploadResult>"
+                .to_string(),
+        ),
+        "PUT" if request.query.contains_key("partNumber") => {
+            let n = query(&request, "partNumber").unwrap_or("1");
+            MockResponse::empty_ok().with_header("ETag", &format!("\"p-{n}\""))
+        }
+        "POST" if request.query.contains_key("uploadId") => MockResponse::ok_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Code>InternalError</Code><Message>assembly failed</Message><RequestId>req-200-err</RequestId></Error>"#
+                .to_string(),
+        ),
+        "PUT" => {
+            if request.path.ends_with("_result.json") {
+                wrote_result_srv.store(true, Ordering::SeqCst);
+            }
+            MockResponse::empty_ok()
+        }
+        "DELETE" => MockResponse::empty_ok(),
+        _ => MockResponse::error(400, "BadRequest", "unexpected"),
+    }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/src/",
+            "-o",
+            "s3://mock-bucket/out/",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli_with_env(
+        &args,
+        dir.path(),
+        &[
+            ("S3TL_UPLOAD_PART_BYTES", "1024"),
+            ("S3TL_MAX_ATTEMPTS", "2"),
+        ],
+    );
+    let result = failed_result(code, &stdout, &stderr, 5, "output.write_failed");
+    assert!(
+        result["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("InternalError"),
+        "{result}"
+    );
+    assert!(
+        !wrote_result.load(Ordering::SeqCst),
+        "_result.json must never be written when CompleteMultipartUpload returns HTTP-200 <Error>"
+    );
+}
+
+#[test]
+fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
+    // True mid-run incremental WAL test for `list -o DIR`:
+    // 1. Spawn a real `s3tl list` process with `S3TL_WAL_PART_ROWS=300` over 3,000 keys
+    //    across 6 prefixes (exercising multi-segment concurrency + splits).
+    // 2. Hold late-prefix pages (`e/`, `f/`) on a gate until the test observes
+    //    `_manifest.jsonl` + committed `part-*.parquet` mid-run, then send an actual
+    //    `SIGKILL` (`child.kill()`) while the run is in flight!
+    // 3. Append a torn JSON tail to `_manifest.jsonl` + drop an orphaned `.part-99999.parquet.tmp`
+    //    file, release the gate, run `s3tl list ... --resume`, and verify every key is listed
+    //    EXACTLY ONCE.
+    let mut keys = Vec::with_capacity(3_000);
+    for p in ["a", "b", "c", "d", "e", "f"] {
+        for i in 0..500 {
+            keys.push(format!("{p}/obj-{i:05}"));
+        }
+    }
+    let expected = sorted(keys.clone());
+    let release_tail = Arc::new(AtomicBool::new(false));
+    let release_tail_srv = Arc::clone(&release_tail);
+    let keys_srv = keys.clone();
+    let server = MockS3Server::start(move |request, _| {
+        let sa = query(&request, "start-after").unwrap_or("");
+        let ct = query(&request, "continuation-token").unwrap_or("");
+        if (sa >= "e/" || ct >= "e/") && !release_tail_srv.load(Ordering::Relaxed) {
+            for _ in 0..200 {
+                if release_tail_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "4",
+            "--max-keys",
+            "100",
+        ],
+    );
+    let mut child = mock_command(dir.path(), &[("S3TL_WAL_PART_ROWS", "300")])
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn s3tl list");
+
+    let wal_path = out.join("_manifest.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut saw_midrun_wal = false;
+    while std::time::Instant::now() < deadline {
+        if wal_path.exists()
+            && std::fs::read_to_string(&wal_path)
+                .map(|s| s.lines().count() >= 2)
+                .unwrap_or(false)
+        {
+            saw_midrun_wal = true;
+            break;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Simulate hard crash (SIGKILL) mid-flight — no graceful finish(), no `_checkpoint.json`.
+    let _ = child.kill();
+    let _ = child.wait();
+    release_tail.store(true, Ordering::Relaxed);
+    assert!(
+        saw_midrun_wal,
+        "expected mid-run `_manifest.jsonl` commit before listing completed"
+    );
+
+    assert!(
+        wal_path.exists(),
+        "_manifest.jsonl must exist after SIGKILL"
+    );
+    assert!(
+        !out.join("_checkpoint.json").exists(),
+        "_checkpoint.json must not exist after SIGKILL"
+    );
+    assert!(
+        !out.join("_result.json").exists(),
+        "_result.json must not exist after SIGKILL"
+    );
+    let pre_resume_parts = part_files(&out);
+    assert!(
+        !pre_resume_parts.is_empty(),
+        "at least one Parquet part must already be durably committed mid-run"
+    );
+
+    // Inject power-loss artifacts: torn WAL tail + orphaned `.tmp` part.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap();
+        f.write_all(b"{\"type\":\"commit\",\"seq\":999,\"parts\":[\"torn")
+            .unwrap();
+    }
+    std::fs::write(out.join(".part-99999.parquet.tmp"), b"torn-tmp").unwrap();
+
+    // Resume from the mid-run WAL to completion.
+    let mut resume_args = args.clone();
+    resume_args.push("--resume".to_string());
+    let (code, stdout, stderr) =
+        run_cli_with_env(&resume_args, dir.path(), &[("S3TL_WAL_PART_ROWS", "300")]);
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["resume"]["resumed"], true);
+    assert!(
+        !wal_path.exists(),
+        "_manifest.jsonl must be removed on success"
+    );
+    assert!(
+        temp_parts(&out).is_empty(),
+        "orphaned .tmp parts must be cleaned up on resume"
+    );
+
+    let got = dataset_keys(&out);
+    assert_eq!(
+        got.len(),
+        expected.len(),
+        "resumed dataset must have exact row count (no duplicates, no holes)"
+    );
+    assert_eq!(sorted(got), expected);
+}
+
+#[test]
+fn local_mock_diff_midrun_wal_sigkill_resume_is_exact() {
+    // True mid-run incremental WAL test for `diff -o DIR`:
+    // Compare two buckets where 1,500 keys differ, rotate every 300 rows, hold
+    // the final tail (`>= k/01500`) until `_manifest.jsonl` commits mid-run,
+    // `SIGKILL` mid-flight, inject a torn WAL tail, resume with `--resume`, and
+    // assert every differing key is written EXACTLY ONCE in sorted key order.
+    let left_keys: Vec<String> = (0..2_000).map(|i| format!("k/{i:05}")).collect();
+    let mut right_keys: Vec<String> = (0..2_000)
+        .filter(|i| i % 4 == 0)
+        .map(|i| format!("k/{i:05}"))
+        .collect();
+    // Also add right-only keys interleaved after `k/` so left_only, right_only,
+    // changed, and equal rows are all exercised across the SIGKILL boundary.
+    right_keys.extend((0..200).map(|i| format!("k/{i:05}.right")));
+    right_keys.sort();
+
+    let render_stable_page = |keys: &[String], q: &BTreeMap<String, String>, is_right: bool| {
+        let prefix = q.get("prefix").cloned().unwrap_or_default();
+        let delim = q.get("delimiter").cloned().unwrap_or_default();
+        let max: usize = q
+            .get("max-keys")
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(1000);
+        let after = q
+            .get("continuation-token")
+            .cloned()
+            .or_else(|| q.get("start-after").cloned())
+            .unwrap_or_default();
+        let mut entries: Vec<(String, bool)> = Vec::new();
+        for k in keys
+            .iter()
+            .filter(|k| k.starts_with(&prefix) && k.as_str() > after.as_str())
+        {
+            let rest = &k[prefix.len()..];
+            let entry = match (!delim.is_empty()).then(|| rest.find(&delim)).flatten() {
+                Some(i) => (format!("{}{}", prefix, &rest[..i + delim.len()]), true),
+                None => (k.clone(), false),
+            };
+            if entries.last() != Some(&entry) {
+                entries.push(entry);
+                if entries.len() > max {
+                    break;
+                }
+            }
+        }
+        let truncated = entries.len() > max;
+        entries.truncate(max);
+        let contents: Vec<&str> = entries
+            .iter()
+            .filter(|e| !e.1)
+            .map(|e| e.0.as_str())
+            .collect();
+        let prefixes: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.1)
+            .map(|e| e.0.as_str())
+            .collect();
+        let token = truncated.then(|| entries.last().unwrap().0.clone());
+        let objects: Vec<ObjectXml> = contents
+            .iter()
+            .map(|&k| {
+                // Stable per-key metadata: keys divisible by 8 are equal across
+                // sides; keys with (n % 8 == 4) have a different ETag on right.
+                let num: usize = k
+                    .strip_prefix("k/")
+                    .and_then(|s| s.split('.').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let tag_salt = if is_right && num % 8 == 4 {
+                    999_999
+                } else {
+                    num
+                };
+                ObjectXml {
+                    key: k,
+                    size: 100 + (num as u64 % 50),
+                    etag: format!("{:032x}", tag_salt),
+                    last_modified: "2026-01-01T00:00:00.000Z".to_string(),
+                }
+            })
+            .collect();
+        PageXml {
+            prefix: &prefix,
+            max_keys: max as i32,
+            objects,
+            common_prefixes: &prefixes,
+            truncated,
+            next_token: token.as_deref(),
+            key_count: true,
+            url_encoded: false,
+        }
+        .render()
+    };
+
+    let release_tail = Arc::new(AtomicBool::new(false));
+    let release_tail_srv = Arc::clone(&release_tail);
+    let server = MockS3Server::start(move |request, _| {
+        let sa = query(&request, "start-after").unwrap_or("");
+        let ct = query(&request, "continuation-token").unwrap_or("");
+        if (sa >= "k/01500" || ct >= "k/01500") && !release_tail_srv.load(Ordering::Relaxed) {
+            for _ in 0..200 {
+                if release_tail_srv.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let is_right = !request.path.starts_with("/left-bkt");
+        let keys = if is_right { &right_keys } else { &left_keys };
+        MockResponse::ok_xml(render_stable_page(keys, &request.query, is_right))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left-bkt",
+            "s3://right-bkt",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "4",
+            "--max-keys",
+            "100",
+        ],
+    );
+    let mut child = mock_command(dir.path(), &[("S3TL_WAL_PART_ROWS", "300")])
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn s3tl diff");
+
+    let wal_path = out.join("_manifest.jsonl");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut saw_midrun_wal = false;
+    while std::time::Instant::now() < deadline {
+        if wal_path.exists()
+            && std::fs::read_to_string(&wal_path)
+                .map(|s| s.lines().count() >= 2)
+                .unwrap_or(false)
+        {
+            saw_midrun_wal = true;
+            break;
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    release_tail.store(true, Ordering::Relaxed);
+    assert!(
+        saw_midrun_wal,
+        "expected mid-run `_manifest.jsonl` commit during diff before completion"
+    );
+
+    assert!(wal_path.exists());
+    assert!(!out.join("_checkpoint.json").exists());
+    assert!(!part_files(&out).is_empty());
+
+    // Append torn WAL tail to simulate power loss mid-append.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap();
+        f.write_all(b"{\"type\":\"commit\",\"seq\":999,\"truncated")
+            .unwrap();
+    }
+
+    let mut resume_args = args.clone();
+    resume_args.push("--resume".to_string());
+    let (code, stdout, stderr) =
+        run_cli_with_env(&resume_args, dir.path(), &[("S3TL_WAL_PART_ROWS", "300")]);
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["resume"]["resumed"], true);
+    assert!(!wal_path.exists());
+    assert!(temp_parts(&out).is_empty());
+
+    // Compare row-for-row against a clean uninterrupted diff over the same mock buckets.
+    let ref_out = dir.path().join("ref_out");
+    let ref_args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left-bkt",
+            "s3://right-bkt",
+            "-o",
+            ref_out.to_str().unwrap(),
+            "-c",
+            "4",
+            "--max-keys",
+            "100",
+        ],
+    );
+    let (rc, rs, re) = run_cli(&ref_args, dir.path());
+    ok_result(rc, &rs, &re);
+
+    assert_eq!(
+        dataset_keys(&out),
+        dataset_keys(&ref_out),
+        "resumed diff dataset must match uninterrupted diff key-for-key in sorted order"
+    );
+    assert_eq!(
+        dataset_strings(&out, "status"),
+        dataset_strings(&ref_out, "status"),
+        "resumed diff dataset must match uninterrupted diff status-for-status"
+    );
 }

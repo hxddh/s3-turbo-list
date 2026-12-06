@@ -49,26 +49,56 @@ pub fn plan(job: &Job, result: &mut RunResult) {
     if let Some(cp) = &job.resume_from {
         result.resume = Some(ResumeInfo {
             resumed: true,
-            checkpoint: job
-                .output
-                .dir()
-                .map(|d| Checkpoint::path(d).display().to_string()),
+            checkpoint: job.output.dir().map(|d| {
+                let cp_path = Checkpoint::path(d);
+                if cp_path.exists() {
+                    cp_path.display().to_string()
+                } else {
+                    s3tl::checkpoint::ManifestWal::path(d).display().to_string()
+                }
+            }),
             remaining_ranges: cp.remaining.len(),
         });
     }
 }
 
+/// Wait for SIGINT (Ctrl-C) or SIGTERM (on Unix).
+pub(super) async fn wait_for_interrupt() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// Ctrl-C / SIGTERM: stop the listing gracefully. Quitting through the
 /// global state wakes every task waiting on it at once.
-fn install_interrupt_handler(g_state: &core::GlobalState) -> Result<Arc<AtomicBool>, Failure> {
+fn install_interrupt_handler(
+    rt: &tokio::runtime::Runtime,
+    g_state: &core::GlobalState,
+) -> Arc<AtomicBool> {
     let interrupted = Arc::new(AtomicBool::new(false));
     let (g, i) = (g_state.clone(), interrupted.clone());
-    ctrlc::set_handler(move || {
+    rt.spawn(async move {
+        wait_for_interrupt().await;
         i.store(true, Ordering::SeqCst);
         g.quit();
-    })
-    .map_err(|e| Failure::internal(format!("cannot install the signal handler: {}", e)))?;
-    Ok(interrupted)
+    });
+    interrupted
 }
 
 /// What the listing reports back for the commit step.
@@ -81,6 +111,8 @@ struct Listing {
     resume_slot: Option<ResumeSlot>,
     /// The S3 prefix of `-o s3://` (its uploads await commit or abort).
     s3_output: Option<Arc<S3Output>>,
+    /// Incremental WAL committer for local `-o DIR` runs.
+    wal: Option<Arc<s3tl::checkpoint::WalCommitter>>,
     /// This run's request windows (one for `list`, two for `diff`).
     windows: Vec<Arc<s3tl::window::Window>>,
     /// The run's runtime, for the S3 commit.
@@ -104,10 +136,6 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
     };
 
     let g_state = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
-    let interrupted = match install_interrupt_handler(&g_state) {
-        Ok(interrupted) => interrupted,
-        Err(f) => return fail(result, f),
-    };
     let mut cfg = EngineConfig::from_env();
     cfg.runtime.max_concurrency = job.concurrency;
     cfg.s3.force_path_style = job.source.path_style;
@@ -134,6 +162,7 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
         Ok(rt) => rt,
         Err(e) => return fail(result, Failure::internal(format!("tokio runtime: {}", e))),
     };
+    let interrupted = install_interrupt_handler(&rt, &g_state);
     let listing = match rt.block_on(run_listing(&job, &cfg, &g_state)) {
         Ok(listing) => listing,
         Err(f) => {
@@ -231,6 +260,8 @@ struct Contexts<'a> {
     g_state: &'a core::GlobalState,
     /// Where Parquet parts go (`None`: no Parquet output).
     sink: Option<PartSink>,
+    /// Incremental WAL committer for local `-o DIR` runs.
+    wal: Option<Arc<s3tl::checkpoint::WalCommitter>>,
 }
 
 impl Contexts<'_> {
@@ -293,6 +324,35 @@ async fn run_listing(
         Output::S3(_) => s3_output.clone().map(PartSink::S3),
         _ => None,
     };
+    let wal = match &job.output {
+        Output::Dir(dir) => {
+            let initial_seq = job.resume_from.as_ref().map_or(0, |cp| cp.seq);
+            let existing_parts = job
+                .resume_from
+                .as_ref()
+                .and_then(|cp| cp.parts.clone())
+                .unwrap_or_else(|| {
+                    super::job::committed_parts(dir)
+                        .into_iter()
+                        .filter_map(|f| {
+                            Path::new(&f.path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                        })
+                        .collect()
+                });
+            Some(Arc::new(s3tl::checkpoint::WalCommitter::new(
+                dir.clone(),
+                job.identity(),
+                job.first_part,
+                initial_seq,
+                existing_parts,
+                s3tl::checkpoint::wal_part_rows_from_env(),
+            )))
+        }
+        _ => None,
+    };
     let trace = open_trace(job)?;
     let contexts = Contexts {
         job,
@@ -301,6 +361,7 @@ async fn run_listing(
         trace,
         g_state,
         sink,
+        wal: wal.clone(),
     };
     info!(
         "s3tl v{}: {} {} (region {}), concurrency {}",
@@ -338,6 +399,7 @@ async fn run_listing(
         refused_heads,
         resume_slot,
         s3_output,
+        wal,
         windows,
         rt: tokio::runtime::Handle::current(),
     })
@@ -488,8 +550,17 @@ async fn spawn_list(
     task_ctx.start();
     let data_ctx = core::DataMapContext::new(rx, contexts.g_state.clone());
     data_ctx.start();
+    let wal_reactor = contexts.wal.clone();
     set.spawn(async move {
-        tasks_s3::flat_list_main_task(&task_ctx, &prefix, concurrency, hints, late).await
+        tasks_s3::flat_list_main_task_with_wal(
+            &task_ctx,
+            &prefix,
+            concurrency,
+            hints,
+            late,
+            wal_reactor,
+        )
+        .await
     });
 
     match &job.output {
@@ -504,8 +575,12 @@ async fn spawn_list(
             let first = job.first_part;
             let mut output = contexts.cfg.output.clone();
             output.versions = job.versions;
+            let wal_writer = contexts.wal.clone();
             set.spawn(async move {
-                data_map::data_map_task_list_streaming(data_ctx, sink, first, output).await
+                data_map::data_map_task_list_streaming_with_wal(
+                    data_ctx, sink, first, output, wal_writer,
+                )
+                .await
             });
         }
     }
@@ -680,9 +755,12 @@ async fn spawn_diff(
         verifier,
     };
     let (part, slot) = (job.first_part, resume_slot.clone());
+    let wal_diff = contexts.wal.clone();
     set.spawn(async move {
-        data_map::data_map_task_diff_streaming(g_state, input, sink, output, options, part, slot)
-            .await
+        data_map::data_map_task_diff_streaming_with_wal(
+            g_state, input, sink, output, options, part, slot, wal_diff,
+        )
+        .await
     });
     (refused, resume_slot, vec![left_window, right_window])
 }
@@ -704,19 +782,24 @@ async fn join_all(set: &mut tokio::task::JoinSet<()>, g_state: &core::GlobalStat
 /// Make the temp parts of this run visible: fsync each, rename it to its
 /// final name, fsync the directory. Empty parts are dropped, unless the
 /// dataset would otherwise have no file at all (readers need one to see the
-/// schema).
+/// schema). Parts already published mid-run by `WalCommitter` are included
+/// as-is without re-renaming.
 fn commit_parts(dir: &Path, parts: &[core::OutputPart]) -> Result<Vec<PathBuf>, String> {
     let has_committed = !super::job::committed_parts(dir).is_empty();
     let total: usize = parts.iter().map(|p| p.rows).sum();
     let mut published: Vec<PathBuf> = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let tmp = data_map::tmp_part_path(dir, part.index);
+        let target = dir.join(data_map::part_file_name(part.index));
+        if !tmp.exists() && target.exists() {
+            published.push(target);
+            continue;
+        }
         let keep = part.rows > 0 || (total == 0 && !has_committed && i == 0);
         if !keep {
             let _ = std::fs::remove_file(&tmp);
             continue;
         }
-        let target = dir.join(data_map::part_file_name(part.index));
         let commit = || -> std::io::Result<()> {
             std::fs::File::open(&tmp)?.sync_all()?;
             std::fs::rename(&tmp, &target)
@@ -846,6 +929,9 @@ fn finish(
             match commit_parts(dir, &data.parts) {
                 Err(e) => {
                     failure = Some(Failure::output(e));
+                    if let Some(wal) = &listing.wal {
+                        wal.rollback();
+                    }
                     cleanup_failed_output(&job, &data.parts);
                     if job.resume_from.is_some() {
                         result_dir = Some(dir.to_path_buf());
@@ -867,8 +953,17 @@ fn finish(
                         let saved = match progress {
                             Some(progress) => {
                                 let remaining = progress.remaining.len();
+                                let next_seq = listing.wal.as_ref().map_or_else(
+                                    || {
+                                        job.resume_from
+                                            .as_ref()
+                                            .map_or(1, |prev| prev.seq.saturating_add(1))
+                                    },
+                                    |w| w.next_seq(),
+                                );
                                 Checkpoint::new(job.identity(), progress.remaining)
                                     .with_parts_of(dir)
+                                    .with_seq(next_seq)
                                     .save(dir)
                                     .map(|()| remaining)
                             }
@@ -885,6 +980,9 @@ fn finish(
                                 // the dataset goes back to what that checkpoint
                                 // describes.
                                 unpublish(dir, &published);
+                                if let Some(wal) = &listing.wal {
+                                    wal.rollback();
+                                }
                                 let resumable = job.resume_from.is_some();
                                 if !resumable {
                                     result_dir = None;
@@ -906,6 +1004,9 @@ fn finish(
                 }
             }
         } else {
+            if let Some(wal) = &listing.wal {
+                wal.rollback();
+            }
             cleanup_failed_output(&job, &data.parts);
             // A failed resume leaves the earlier runs' parts and checkpoint.
             if job.resume_from.is_some() {
@@ -921,9 +1022,16 @@ fn finish(
     // recipe drop `--resume` and hit `usage.output_not_empty`.
     let checkpoint_left = checkpoint_saved.clone().or_else(|| {
         let (dir, cp) = (job.output.dir()?, job.resume_from.as_ref()?);
-        let path = Checkpoint::path(dir);
-        (failure.is_some() && path.exists())
-            .then(|| (path.display().to_string(), cp.remaining.len()))
+        failure.as_ref()?;
+        let cp_path = Checkpoint::path(dir);
+        if cp_path.exists() {
+            Some((cp_path.display().to_string(), cp.remaining.len()))
+        } else {
+            let wal_path = s3tl::checkpoint::ManifestWal::path(dir);
+            wal_path
+                .exists()
+                .then(|| (wal_path.display().to_string(), cp.remaining.len()))
+        }
     });
 
     // An S3 dataset commits only a fully successful run.
@@ -1047,6 +1155,9 @@ fn finish(
         match super::write_result_file(dir, &result) {
             Err(e) => {
                 unpublish(dir, &published);
+                if let Some(wal) = &listing.wal {
+                    wal.rollback();
+                }
                 if resumed.is_none() {
                     cleanup_failed_output(&job, &[]);
                 }
@@ -1077,6 +1188,9 @@ fn finish(
                     // list its ranges again: take this run's parts back so
                     // the dataset still matches it, and say so in the result.
                     unpublish(dir, &published);
+                    if let Some(wal) = &listing.wal {
+                        wal.rollback();
+                    }
                     if let Some(output) = result.output.as_mut() {
                         output
                             .files

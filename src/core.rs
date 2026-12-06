@@ -22,6 +22,9 @@ const OBJECT_PROPS_FLAG_DIR_BOTH: u8 = 0b1100_0000;
 pub(crate) const OBJECT_PROPS_FLAG_DIFF_MODE: u8 = 0b0010_0000;
 /// A `--delimiter` run's CommonPrefix, emitted as a row: not an object.
 const OBJECT_PROPS_FLAG_COMMON_PREFIX: u8 = 0b0000_0010;
+/// Valid single-part all-zero 32-hex MD5 ETag (`00000000000000000000000000000000`),
+/// distinguishing it from the `([0; 16], 0)` absent-ETag representation.
+const OBJECT_PROPS_FLAG_ZERO_MD5: u8 = 0b0000_0100;
 
 const OBJECT_PROPS_STATUS_OPEN: u8 = 0xFF;
 #[cfg(test)]
@@ -221,6 +224,62 @@ impl SparseStringArena {
     }
 }
 
+/// Sparse sorted set of row indices for ultra-rare per-row flags (e.g. a valid
+/// single-part all-zero MD5 ETag `00000000000000000000000000000000`) with zero
+/// heap allocation on ordinary pages.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SparseRowSet {
+    rows: Vec<u32>,
+}
+
+impl SparseRowSet {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[inline]
+    pub fn push(&mut self, row: usize) {
+        self.rows
+            .push(u32::try_from(row).expect("page row index fits u32"));
+    }
+
+    #[inline]
+    pub fn contains(&self, row: usize) -> bool {
+        u32::try_from(row)
+            .ok()
+            .is_some_and(|r| self.rows.binary_search(&r).is_ok())
+    }
+
+    pub fn truncate(&mut self, new_len: usize) {
+        let cut = self.rows.partition_point(|&r| (r as usize) < new_len);
+        self.rows.truncate(cut);
+    }
+
+    pub fn append(&mut self, other: &SparseRowSet, row_offset: usize) {
+        let row_base = u32::try_from(row_offset).expect("row offset fits u32");
+        self.rows.reserve(other.rows.len());
+        for &r in &other.rows {
+            self.rows.push(row_base + r);
+        }
+    }
+
+    pub fn split_off(&mut self, at: usize) -> Option<SparseRowSet> {
+        let split = self.rows.partition_point(|&r| (r as usize) < at);
+        if split == self.rows.len() {
+            return None;
+        }
+        let at_u32 = at as u32;
+        let tail = self
+            .rows
+            .split_off(split)
+            .into_iter()
+            .map(|r| r - at_u32)
+            .collect();
+        Some(SparseRowSet { rows: tail })
+    }
+}
+
 // ── Row flag bits for columnar ObjectPage ──────────────────
 
 /// `ObjectPage::row_flags`: CommonPrefix ("folder") row from `--delimiter`.
@@ -243,20 +302,12 @@ pub(crate) const PAGE_HINT_ZERO_SC: u8 = 0b0100;
 pub(crate) const PAGE_HINT_NON_STANDARD_SC: u8 = 0b1000;
 
 #[inline]
-fn row_page_hints(
-    last_modified: i64,
-    etag_md5: &[u8; 16],
-    etag_parts: u16,
-    storage_class: u8,
-    row_flags: u8,
-) -> u8 {
+fn row_page_hints(last_modified: i64, has_md5: bool, storage_class: u8, row_flags: u8) -> u8 {
     let mut h = 0u8;
     if last_modified <= 0 {
         h |= PAGE_HINT_ZERO_LM;
     }
-    if (row_flags & ROW_FLAG_COMMON_PREFIX != 0)
-        || (etag_parts == 0 && u128::from_ne_bytes(*etag_md5) == 0)
-    {
+    if (row_flags & ROW_FLAG_COMMON_PREFIX != 0) || !has_md5 {
         h |= PAGE_HINT_NULL_ETAG;
     }
     if storage_class == 0 {
@@ -281,7 +332,7 @@ pub struct ObjectPage {
     pub(crate) sizes: Vec<u64>,
     /// Milliseconds since Unix epoch (`0` = absent / null).
     pub(crate) last_modified: Vec<i64>,
-    /// Contiguous `16 * len()` bytes (`[0; 16]` = absent or non-MD5).
+    /// Contiguous `16 * len()` bytes (`[0; 16]` = absent or non-MD5, unless row is in `zero_md5_rows`).
     pub(crate) etag_md5: Vec<u8>,
     /// Multipart part count (`0` = single-part or absent; `1..=u16::MAX` = multipart).
     pub(crate) etag_parts: Vec<u16>,
@@ -293,6 +344,8 @@ pub struct ObjectPage {
     pub(crate) etag_other: Option<SparseStringArena>,
     /// Version IDs for `--versions` (allocated only when present).
     pub(crate) version_id: Option<SparseStringArena>,
+    /// Row indices whose single-part MD5 ETag is genuinely all-zero (`0000...0000`).
+    pub(crate) zero_md5_rows: Option<SparseRowSet>,
     /// True when rows came from `ListObjectVersions` (`--versions`).
     pub(crate) versioned: bool,
     /// Conservative superset of `PAGE_HINT_*` bits for rows in this page.
@@ -320,6 +373,7 @@ impl ObjectPage {
             row_flags: Vec::new(),
             etag_other: None,
             version_id: None,
+            zero_md5_rows: None,
             versioned: false,
             page_hints: 0,
             segment_id: 0,
@@ -340,6 +394,7 @@ impl ObjectPage {
             row_flags: Vec::with_capacity(rows),
             etag_other: None,
             version_id: None,
+            zero_md5_rows: None,
             versioned: false,
             page_hints: 0,
             segment_id: 0,
@@ -433,10 +488,23 @@ impl ObjectPage {
     }
 
     #[inline]
+    pub(crate) fn is_zero_md5_at(&self, idx: usize) -> bool {
+        self.zero_md5_rows
+            .as_ref()
+            .is_some_and(|rows| rows.contains(idx))
+    }
+
+    #[inline]
+    pub(crate) fn has_etag_md5_at(&self, idx: usize) -> bool {
+        !self.is_common_prefix_at(idx)
+            && (self.etag_parts[idx] != 0
+                || u128::from_ne_bytes(*self.etag_md5_at(idx)) != 0
+                || self.is_zero_md5_at(idx))
+    }
+
+    #[inline]
     pub fn is_etag_not_avail_at(&self, idx: usize) -> bool {
-        u128::from_ne_bytes(*self.etag_md5_at(idx)) == 0
-            && self.etag_parts[idx] == 0
-            && self.etag_other_at(idx).is_none()
+        !self.has_etag_md5_at(idx) && self.etag_other_at(idx).is_none()
     }
 
     /// Format the ETag of row `idx` as text (used for NDJSON and tests).
@@ -448,11 +516,11 @@ impl ObjectPage {
         if let Some(other) = self.etag_other_at(idx) {
             return Some(other);
         }
-        let md5 = self.etag_md5_at(idx);
-        let parts = self.etag_parts[idx];
-        if u128::from_ne_bytes(*md5) == 0 && parts == 0 {
+        if !self.has_etag_md5_at(idx) {
             return None;
         }
+        let md5 = self.etag_md5_at(idx);
+        let parts = self.etag_parts[idx];
         Some(format_md5_etag(md5, parts as u32, buf))
     }
 
@@ -466,6 +534,9 @@ impl ObjectPage {
         };
         if rf & ROW_FLAG_COMMON_PREFIX != 0 {
             flags |= OBJECT_PROPS_FLAG_COMMON_PREFIX;
+        }
+        if self.is_zero_md5_at(idx) {
+            flags |= OBJECT_PROPS_FLAG_ZERO_MD5;
         }
         let mut vflags = rf & ROW_FLAG_CHECKSUM_MASK;
         if self.versioned {
@@ -569,6 +640,40 @@ impl ObjectPage {
         etag_other: Option<&str>,
         version_id: Option<&str>,
     ) {
+        let has_md5 = (row_flags & ROW_FLAG_COMMON_PREFIX == 0)
+            && (etag_parts != 0 || u128::from_ne_bytes(etag_md5) != 0);
+        self.push_columns_with_md5(
+            key,
+            size,
+            last_modified,
+            etag_md5,
+            etag_parts,
+            has_md5,
+            storage_class,
+            row_flags,
+            etag_other,
+            version_id,
+        );
+    }
+
+    /// Zero-allocation push directly into columnar buffers with explicit `has_md5`
+    /// flag so valid all-zero single-part MD5 ETags (`0000...0000`) never collide
+    /// with absent ETags.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn push_columns_with_md5(
+        &mut self,
+        key: &str,
+        size: u64,
+        last_modified: i64,
+        etag_md5: [u8; 16],
+        etag_parts: u16,
+        has_md5: bool,
+        storage_class: u8,
+        row_flags: u8,
+        etag_other: Option<&str>,
+        version_id: Option<&str>,
+    ) {
         let idx = self.sizes.len();
         let lm = last_modified.max(0);
         self.key_data.extend_from_slice(key.as_bytes());
@@ -580,7 +685,12 @@ impl ObjectPage {
         self.etag_parts.push(etag_parts);
         self.storage_class.push(storage_class);
         self.row_flags.push(row_flags);
-        self.page_hints |= row_page_hints(lm, &etag_md5, etag_parts, storage_class, row_flags);
+        if has_md5 && etag_parts == 0 && u128::from_ne_bytes(etag_md5) == 0 {
+            self.zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
+                .push(idx);
+        }
+        self.page_hints |= row_page_hints(lm, has_md5, storage_class, row_flags);
         if let Some(other) = etag_other {
             self.etag_other
                 .get_or_insert_with(SparseStringArena::default)
@@ -596,12 +706,13 @@ impl ObjectPage {
     /// Push a CommonPrefix ("folder") row.
     #[inline]
     pub fn push_common_prefix(&mut self, prefix: &str) {
-        self.push_columns(
+        self.push_columns_with_md5(
             prefix,
             0,
             0,
             [0; 16],
             0,
+            false,
             0,
             ROW_FLAG_COMMON_PREFIX,
             None,
@@ -624,24 +735,30 @@ impl ObjectPage {
         let mut md5 = props.etag_md5;
         let mut parts_u16 = 0u16;
         let mut overflow_etag: Option<String> = None;
+        let mut has_md5 = !props.is_common_prefix()
+            && (props.etag_parts != 0
+                || u128::from_ne_bytes(md5) != 0
+                || (props.flags & OBJECT_PROPS_FLAG_ZERO_MD5 != 0));
         if let Ok(p) = u16::try_from(props.etag_parts) {
             parts_u16 = p;
         } else {
             let mut buf = [0u8; 43];
             overflow_etag = Some(format_md5_etag(&md5, props.etag_parts, &mut buf).to_string());
             md5 = [0; 16];
+            has_md5 = false;
         }
         let etag_other = overflow_etag.as_deref().or_else(|| props.etag_other());
         let version_id = props.version_id();
         if props.is_versioned() {
             self.versioned = true;
         }
-        self.push_columns(
+        self.push_columns_with_md5(
             key,
             props.size,
             props.last_modified as i64,
             md5,
             parts_u16,
+            has_md5,
             props.storage_class,
             rf,
             etag_other,
@@ -665,6 +782,7 @@ impl ObjectPage {
         last_modified: i64,
         etag_md5: [u8; 16],
         etag_parts: u16,
+        has_md5: bool,
         storage_class: u8,
         row_flags: u8,
         etag_other: Option<&str>,
@@ -680,7 +798,12 @@ impl ObjectPage {
         self.etag_parts.push(etag_parts);
         self.storage_class.push(storage_class);
         self.row_flags.push(row_flags);
-        self.page_hints |= row_page_hints(lm, &etag_md5, etag_parts, storage_class, row_flags);
+        if has_md5 && etag_parts == 0 && u128::from_ne_bytes(etag_md5) == 0 {
+            self.zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
+                .push(idx);
+        }
+        self.page_hints |= row_page_hints(lm, has_md5, storage_class, row_flags);
         if let Some(other) = etag_other {
             self.etag_other
                 .get_or_insert_with(SparseStringArena::default)
@@ -697,12 +820,13 @@ impl ObjectPage {
     #[inline]
     pub fn copy_row_from(&mut self, src: &ObjectPage, idx: usize) {
         self.versioned |= src.versioned;
-        self.push_columns(
+        self.push_columns_with_md5(
             src.key(idx),
             src.sizes[idx],
             src.last_modified[idx],
             *src.etag_md5_at(idx),
             src.etag_parts[idx],
+            src.has_etag_md5_at(idx),
             src.storage_class[idx],
             src.row_flags[idx],
             src.etag_other_at(idx),
@@ -728,16 +852,11 @@ impl ObjectPage {
         }
         match (left.etag_other_at(li), right.etag_other_at(ri)) {
             (None, None) => {
-                let lm = left.etag_md5_at(li);
-                let rm = right.etag_md5_at(ri);
-                let lp = left.etag_parts[li];
-                let rp = right.etag_parts[ri];
-                if (u128::from_ne_bytes(*lm) == 0 && lp == 0)
-                    || (u128::from_ne_bytes(*rm) == 0 && rp == 0)
-                {
+                if !left.has_etag_md5_at(li) || !right.has_etag_md5_at(ri) {
                     return false;
                 }
-                lm == rm && lp == rp
+                left.etag_md5_at(li) == right.etag_md5_at(ri)
+                    && left.etag_parts[li] == right.etag_parts[ri]
             }
             (Some(a), Some(b)) => a == b,
             _ => false,
@@ -769,6 +888,12 @@ impl ObjectPage {
                 self.version_id = None;
             }
         }
+        if let Some(rows) = &mut self.zero_md5_rows {
+            rows.truncate(new_len);
+            if rows.is_empty() {
+                self.zero_md5_rows = None;
+            }
+        }
     }
 
     pub fn append(&mut self, other: &mut ObjectPage) {
@@ -776,6 +901,7 @@ impl ObjectPage {
             return;
         }
         self.versioned |= other.versioned;
+        self.page_hints |= other.page_hints;
         let row_offset = self.sizes.len();
         let base = i32::try_from(self.key_data.len()).expect("page key arena fits i32");
         self.key_data.extend_from_slice(&other.key_data);
@@ -799,6 +925,11 @@ impl ObjectPage {
                 .get_or_insert_with(SparseStringArena::default)
                 .append(&src, row_offset);
         }
+        if let Some(src) = other.zero_md5_rows.take() {
+            self.zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
+                .append(&src, row_offset);
+        }
         other.key_data.clear();
         other.key_offsets.truncate(1);
         other.sizes.clear();
@@ -807,6 +938,7 @@ impl ObjectPage {
         other.etag_parts.clear();
         other.storage_class.clear();
         other.row_flags.clear();
+        other.page_hints = 0;
     }
 
     pub fn split_off(&mut self, at: usize) -> ObjectPage {
@@ -844,6 +976,14 @@ impl ObjectPage {
         {
             self.version_id = None;
         }
+        let tail_zero_md5 = self.zero_md5_rows.as_mut().and_then(|r| r.split_off(at));
+        if self
+            .zero_md5_rows
+            .as_ref()
+            .is_some_and(SparseRowSet::is_empty)
+        {
+            self.zero_md5_rows = None;
+        }
         ObjectPage {
             key_data: tail_data,
             key_offsets: tail_offsets,
@@ -855,6 +995,7 @@ impl ObjectPage {
             row_flags: tail_rf,
             etag_other: tail_etag_other,
             version_id: tail_version_id,
+            zero_md5_rows: tail_zero_md5,
             versioned: self.versioned,
             page_hints: self.page_hints,
             segment_id: self.segment_id,
@@ -866,6 +1007,7 @@ impl ObjectPage {
         let n = self.len();
         let mut out = ObjectPage::with_capacity(n, self.key_data.len());
         out.versioned = self.versioned;
+        out.segment_id = self.segment_id;
         for i in 0..n {
             if keep(i) {
                 out.copy_row_from(self, i);
@@ -878,6 +1020,7 @@ impl ObjectPage {
     pub fn reorder_by(&self, order: &[usize]) -> ObjectPage {
         let mut out = ObjectPage::with_capacity(order.len(), self.key_data.len());
         out.versioned = self.versioned;
+        out.segment_id = self.segment_id;
         for &i in order {
             out.copy_row_from(self, i);
         }
@@ -1008,12 +1151,14 @@ pub struct DiffColumnBatch {
     pub(crate) left_etag_md5: Vec<u8>,
     pub(crate) left_etag_parts: Vec<u16>,
     pub(crate) left_etag_other: Option<SparseStringArena>,
+    pub(crate) left_zero_md5_rows: Option<SparseRowSet>,
     pub(crate) left_checksum_mask: Vec<u8>,
     pub(crate) right_size: Vec<u64>,
     pub(crate) right_last_modified: Vec<i64>,
     pub(crate) right_etag_md5: Vec<u8>,
     pub(crate) right_etag_parts: Vec<u16>,
     pub(crate) right_etag_other: Option<SparseStringArena>,
+    pub(crate) right_zero_md5_rows: Option<SparseRowSet>,
     pub(crate) right_checksum_mask: Vec<u8>,
 }
 
@@ -1035,12 +1180,14 @@ impl DiffColumnBatch {
             left_etag_md5: Vec::new(),
             left_etag_parts: Vec::new(),
             left_etag_other: None,
+            left_zero_md5_rows: None,
             left_checksum_mask: Vec::new(),
             right_size: Vec::new(),
             right_last_modified: Vec::new(),
             right_etag_md5: Vec::new(),
             right_etag_parts: Vec::new(),
             right_etag_other: None,
+            right_zero_md5_rows: None,
             right_checksum_mask: Vec::new(),
         }
     }
@@ -1058,12 +1205,14 @@ impl DiffColumnBatch {
             left_etag_md5: Vec::with_capacity(rows.saturating_mul(16)),
             left_etag_parts: Vec::with_capacity(rows),
             left_etag_other: None,
+            left_zero_md5_rows: None,
             left_checksum_mask: Vec::with_capacity(rows),
             right_size: Vec::with_capacity(rows),
             right_last_modified: Vec::with_capacity(rows),
             right_etag_md5: Vec::with_capacity(rows.saturating_mul(16)),
             right_etag_parts: Vec::with_capacity(rows),
             right_etag_other: None,
+            right_zero_md5_rows: None,
             right_checksum_mask: Vec::with_capacity(rows),
         }
     }
@@ -1140,6 +1289,11 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseStringArena::default)
                 .push(idx, other);
         }
+        if left.is_zero_md5_at(li) {
+            self.left_zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
+                .push(idx);
+        }
         self.left_checksum_mask.push(left.checksum_alg_mask_at(li));
         self.right_size.push(0);
         self.right_last_modified.push(0);
@@ -1170,6 +1324,11 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseStringArena::default)
                 .push(idx, other);
         }
+        if right.is_zero_md5_at(ri) {
+            self.right_zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
+                .push(idx);
+        }
         self.right_checksum_mask
             .push(right.checksum_alg_mask_at(ri));
     }
@@ -1198,6 +1357,11 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseStringArena::default)
                 .push(idx, other);
         }
+        if left.is_zero_md5_at(li) {
+            self.left_zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
+                .push(idx);
+        }
         self.left_checksum_mask.push(left.checksum_alg_mask_at(li));
         self.right_size.push(right.sizes[ri]);
         self.right_last_modified.push(right.last_modified[ri]);
@@ -1207,6 +1371,11 @@ impl DiffColumnBatch {
             self.right_etag_other
                 .get_or_insert_with(SparseStringArena::default)
                 .push(idx, other);
+        }
+        if right.is_zero_md5_at(ri) {
+            self.right_zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
+                .push(idx);
         }
         self.right_checksum_mask
             .push(right.checksum_alg_mask_at(ri));
@@ -1236,6 +1405,11 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseStringArena::default)
                 .append(src, row_offset);
         }
+        if let Some(src) = &other.left_zero_md5_rows {
+            self.left_zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
+                .append(src, row_offset);
+        }
         self.left_checksum_mask
             .extend_from_slice(&other.left_checksum_mask);
         self.right_size.extend_from_slice(&other.right_size);
@@ -1247,6 +1421,11 @@ impl DiffColumnBatch {
         if let Some(src) = &other.right_etag_other {
             self.right_etag_other
                 .get_or_insert_with(SparseStringArena::default)
+                .append(src, row_offset);
+        }
+        if let Some(src) = &other.right_zero_md5_rows {
+            self.right_zero_md5_rows
+                .get_or_insert_with(SparseRowSet::default)
                 .append(src, row_offset);
         }
         self.right_checksum_mask
@@ -1279,6 +1458,15 @@ impl DiffColumnBatch {
                     .get_or_insert_with(SparseStringArena::default)
                     .push(dst_idx, other);
             }
+            if self
+                .left_zero_md5_rows
+                .as_ref()
+                .is_some_and(|r| r.contains(i))
+            {
+                out.left_zero_md5_rows
+                    .get_or_insert_with(SparseRowSet::default)
+                    .push(dst_idx);
+            }
             out.left_checksum_mask.push(self.left_checksum_mask[i]);
             out.right_size.push(self.right_size[i]);
             out.right_last_modified.push(self.right_last_modified[i]);
@@ -1289,6 +1477,15 @@ impl DiffColumnBatch {
                 out.right_etag_other
                     .get_or_insert_with(SparseStringArena::default)
                     .push(dst_idx, other);
+            }
+            if self
+                .right_zero_md5_rows
+                .as_ref()
+                .is_some_and(|r| r.contains(i))
+            {
+                out.right_zero_md5_rows
+                    .get_or_insert_with(SparseRowSet::default)
+                    .push(dst_idx);
             }
             out.right_checksum_mask.push(self.right_checksum_mask[i]);
         }
@@ -1313,6 +1510,17 @@ impl DiffColumnBatch {
         {
             self.left_etag_other = None;
         }
+        let tail_lz = self
+            .left_zero_md5_rows
+            .as_mut()
+            .and_then(|r| r.split_off(at));
+        if self
+            .left_zero_md5_rows
+            .as_ref()
+            .is_some_and(SparseRowSet::is_empty)
+        {
+            self.left_zero_md5_rows = None;
+        }
         let tail_lc = self.left_checksum_mask.split_off(at);
 
         let tail_rs = self.right_size.split_off(at);
@@ -1326,6 +1534,17 @@ impl DiffColumnBatch {
             .is_some_and(SparseStringArena::is_empty)
         {
             self.right_etag_other = None;
+        }
+        let tail_rz = self
+            .right_zero_md5_rows
+            .as_mut()
+            .and_then(|r| r.split_off(at));
+        if self
+            .right_zero_md5_rows
+            .as_ref()
+            .is_some_and(SparseRowSet::is_empty)
+        {
+            self.right_zero_md5_rows = None;
         }
         let tail_rc = self.right_checksum_mask.split_off(at);
 
@@ -1349,12 +1568,14 @@ impl DiffColumnBatch {
             left_etag_md5: tail_lmd5,
             left_etag_parts: tail_lp,
             left_etag_other: tail_lo,
+            left_zero_md5_rows: tail_lz,
             left_checksum_mask: tail_lc,
             right_size: tail_rs,
             right_last_modified: tail_rlm,
             right_etag_md5: tail_rmd5,
             right_etag_parts: tail_rp,
             right_etag_other: tail_ro,
+            right_zero_md5_rows: tail_rz,
             right_checksum_mask: tail_rc,
         }
     }
@@ -1502,14 +1723,21 @@ impl ObjectProps {
     pub fn is_etag_not_avail(&self) -> bool {
         u128::from_ne_bytes(self.etag_md5) == 0
             && self.etag_parts == 0
+            && (self.flags & OBJECT_PROPS_FLAG_ZERO_MD5 == 0)
             && self.etag_other().is_none()
     }
 
     /// Set the ETag from its text as the endpoint sent it.
     pub fn set_etag(&mut self, text: &str) {
-        let other;
-        (self.etag_md5, self.etag_parts, other) = parse_etag(text);
-        self.set_etag_other(other);
+        let parsed = parse_etag(text);
+        self.etag_md5 = parsed.md5;
+        self.etag_parts = parsed.parts;
+        if parsed.has_md5 && parsed.parts == 0 && u128::from_ne_bytes(parsed.md5) == 0 {
+            self.flags |= OBJECT_PROPS_FLAG_ZERO_MD5;
+        } else {
+            self.flags &= !OBJECT_PROPS_FLAG_ZERO_MD5;
+        }
+        self.set_etag_other(parsed.other);
     }
 
     /// A non-MD5 ETag, verbatim.
@@ -1583,11 +1811,8 @@ impl ObjectProps {
 
     #[cfg(test)]
     pub fn etag_string(&self) -> String {
-        if self.etag_parts == 0 {
-            hex::encode(self.etag_md5)
-        } else {
-            format!("{}-{}", hex::encode(self.etag_md5), self.etag_parts)
-        }
+        let mut buf = [0u8; 43];
+        format_md5_etag(&self.etag_md5, self.etag_parts, &mut buf).to_string()
     }
 
     #[cfg(test)]
@@ -1734,7 +1959,10 @@ static EXTRA_STORAGE_CLASSES: std::sync::RwLock<Vec<&'static str>> =
 
 /// Snapshot of extra vendor storage classes (codes starting at `KNOWN_STORAGE_CLASSES.len() + 1`).
 pub(crate) fn extra_storage_classes_snapshot() -> Vec<&'static str> {
-    EXTRA_STORAGE_CLASSES.read().unwrap().clone()
+    EXTRA_STORAGE_CLASSES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// The one-byte code of a StorageClass name (0: none).
@@ -1748,13 +1976,15 @@ pub fn storage_class_code(name: &str) -> u8 {
     let base = KNOWN_STORAGE_CLASSES.len() + 1;
     if let Some(i) = EXTRA_STORAGE_CLASSES
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .position(|k| *k == name)
     {
         return (base + i) as u8;
     }
-    let mut extra = EXTRA_STORAGE_CLASSES.write().unwrap();
+    let mut extra = EXTRA_STORAGE_CLASSES
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(i) = extra.iter().position(|k| *k == name) {
         return (base + i) as u8;
     }
@@ -1775,7 +2005,7 @@ pub fn storage_class_name(code: u8) -> Option<&'static str> {
         }
         c => EXTRA_STORAGE_CLASSES
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(c as usize - KNOWN_STORAGE_CLASSES.len() - 1)
             .copied(),
     }
@@ -1790,43 +2020,67 @@ pub(crate) fn epoch_secs() -> u64 {
         .as_secs()
 }
 
+/// Parsed S3 ETag separating valid MD5 digests (including an all-zero 32-hex
+/// digest `00000000000000000000000000000000`) from absent or non-MD5 ETags.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedEtag {
+    pub md5: [u8; 16],
+    pub parts: u32,
+    pub has_md5: bool,
+    pub other: Option<String>,
+}
+
 /// Parse an ETag as an endpoint sends it. Surrounding quotes are optional.
 /// `<32 hex>` or `<32 hex>-<parts>` decodes into MD5 bytes and a part count;
 /// anything else non-empty is kept verbatim (another vendor's format, which
 /// diff compares as text); empty is "not available". Decoding goes through a
 /// scratch buffer: decoding in place left a partial digest that two
 /// different malformed ETags could share — and diff then called them equal.
-pub(crate) fn parse_etag(text: &str) -> ([u8; 16], u32, Option<String>) {
+pub(crate) fn parse_etag(text: &str) -> ParsedEtag {
     let inner = text
         .strip_prefix('"')
         .and_then(|t| t.strip_suffix('"'))
         .unwrap_or(text);
-    let (md5, parts) = parse_etag_inner(inner.as_bytes());
-    let decoded = parts != 0 || md5 != [0u8; 16];
-    let other = (!decoded && !inner.is_empty()).then(|| inner.to_string());
-    (md5, parts, other)
+    if let Some((md5, parts)) = parse_etag_inner(inner.as_bytes()) {
+        return ParsedEtag {
+            md5,
+            parts,
+            has_md5: true,
+            other: None,
+        };
+    }
+    ParsedEtag {
+        md5: [0u8; 16],
+        parts: 0,
+        has_md5: false,
+        other: (!inner.is_empty()).then(|| inner.to_string()),
+    }
 }
 
-/// The MD5 reading of an unquoted ETag: `<32 hex>` or `<32 hex>-<parts>`,
-/// else all zeros and 0 parts.
-pub(crate) fn parse_etag_inner(inner: &[u8]) -> ([u8; 16], u32) {
-    const UNAVAILABLE: ([u8; 16], u32) = ([0u8; 16], 0);
+/// The MD5 reading of an unquoted ETag: `<32 hex>` or `<32 hex>-<parts>`
+/// (with `parts >= 1`), else `None`.
+pub(crate) fn parse_etag_inner(inner: &[u8]) -> Option<([u8; 16], u32)> {
     let mut md5 = [0u8; 16];
     if inner.len() == 32 {
         if decode_hex16(inner, &mut md5) {
-            return (md5, 0);
+            return Some((md5, 0));
         }
     } else if inner.len() >= 34 && inner[32] == b'-' {
-        let parts = std::str::from_utf8(&inner[33..])
-            .ok()
-            .and_then(|p| p.parse::<u32>().ok());
+        let part_bytes = &inner[33..];
+        let parts = part_bytes
+            .iter()
+            .all(u8::is_ascii_digit)
+            .then(|| std::str::from_utf8(part_bytes).ok())
+            .flatten()
+            .and_then(|p| p.parse::<u32>().ok())
+            .filter(|&p| p > 0);
         if let Some(parts) = parts
             && decode_hex16(&inner[..32], &mut md5)
         {
-            return (md5, parts);
+            return Some((md5, parts));
         }
     }
-    UNAVAILABLE
+    None
 }
 
 /// Hex digit value, or 0xFF for anything `hex::decode_to_slice` rejects
@@ -1871,9 +2125,8 @@ impl From<&aws_sdk_s3::types::Object> for ObjectProps {
     fn from(item: &aws_sdk_s3::types::Object) -> Self {
         // The value is whatever the endpoint sent: `parse_etag` only ever
         // slices it as bytes, so a multi-byte character cannot panic it.
-        let (etag_md5, etag_parts, etag_other) =
-            item.e_tag().map_or(([0u8; 16], 0, None), parse_etag);
-        let extra = etag_other.map(|etag_other| {
+        let parsed = item.e_tag().map_or_else(ParsedEtag::default, parse_etag);
+        let extra = parsed.other.map(|etag_other| {
             Box::new(ObjectExtra {
                 etag_other: Some(etag_other),
                 version_id: None,
@@ -1888,20 +2141,24 @@ impl From<&aws_sdk_s3::types::Object> for ObjectProps {
             }
             checksum_mask |= bit;
         }
+        let mut flags = OBJECT_PROPS_FLAG_S3_GP_BUCKET;
+        if parsed.has_md5 && parsed.parts == 0 && u128::from_ne_bytes(parsed.md5) == 0 {
+            flags |= OBJECT_PROPS_FLAG_ZERO_MD5;
+        }
         Self {
-            flags: OBJECT_PROPS_FLAG_S3_GP_BUCKET,
+            flags,
             status: OBJECT_PROPS_STATUS_OPEN,
             storage_class: item
                 .storage_class()
                 .map_or(0, |c| storage_class_code(c.as_str())),
             vflags: checksum_mask,
-            etag_parts,
+            etag_parts: parsed.parts,
             last_modified: item
                 .last_modified()
                 .and_then(|x| x.to_millis().ok())
                 .map_or(0, epoch_millis_u64),
             size: item.size().map_or(0, |x| x.max(0) as u64),
-            etag_md5,
+            etag_md5: parsed.md5,
             extra,
         }
     }
@@ -2534,6 +2791,11 @@ impl KeySpaceHints {
             .chain(self.done.iter().map(|p| p.index))
             .max()
             .map_or(0, |max| max + 1)
+    }
+
+    /// Iterate over all not-yet-started hint ranges in queue order.
+    pub fn iter_remaining(&self) -> impl Iterator<Item = &KeySpacePair> {
+        self.inner.iter()
     }
 }
 

@@ -124,50 +124,92 @@ fn infer_alphabet(lo_run: &str, hi_run: &str) -> Vec<u8> {
     alphabet
 }
 
+/// Locate a standard 36-byte `8-4-4-4-12` UUID slice in `b` containing `d`,
+/// bounded on both ends by string boundaries or non-alphanumeric bytes (so
+/// preceding prefixes like `2026-12-06-`, `db-`, `ca-`, or `DB-` are excluded).
+fn uuid_containing(b: &[u8], d: usize) -> Option<&[u8]> {
+    if !b.get(d).is_some_and(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let g_start = d - b[..d]
+        .iter()
+        .rev()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .count();
+    let g_end = d + b[d..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+    let g_len = g_end - g_start;
+    let offsets: &[usize] = match g_len {
+        8 => &[0],
+        4 => &[9, 14, 19],
+        12 => &[24],
+        _ => return None,
+    };
+    for &off in offsets {
+        let Some(u_start) = g_start.checked_sub(off) else {
+            continue;
+        };
+        let u_end = u_start + 36;
+        if u_end > b.len() {
+            continue;
+        }
+        // Must not be fused directly to adjacent alphanumeric characters.
+        if u_start > 0 && b[u_start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        if b.get(u_end).is_some_and(u8::is_ascii_alphanumeric) {
+            continue;
+        }
+        let candidate = &b[u_start..u_end];
+        let valid = candidate.iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+        if valid {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Whether `key` reads as hex in one case at `d`, where a run's page ends
 /// first differ, as UUIDs and hashes are written.  The token around `d` —
-/// hex digits and `-`, ending at the end of the key or at a character that
-/// is not alphanumeric — is hex when the `-`-free group holding `d` has a
-/// letter (`00a3f1b2…`), or when the token is laid out as a UUID
-/// (8-4-4-4-12): its letters may all lie in later groups
-/// (`00032917-c0de-…`), and the leading group alone would read as decimal
-/// and put no cut among the keys that start with a letter.  The keys'
-/// other shared text does not count: `ca-0000000123` and
-/// `part-000000000-c000` are decimal, `event-0c1d…` is hex.  `Some(true)`
-/// for upper case.
+/// either a `-`-free hex group holding `d` that contains a letter
+/// (`00a3f1b2…`), or a 36-byte UUID (`8-4-4-4-12`) containing `d` whose
+/// letters may all lie in later groups (`00032917-c0de-…`) — must be bounded
+/// by non-alphanumeric characters and use a single letter case.  Unrelated
+/// hyphen-separated prefixes (such as `2026-12-06-{uuid}`, `db-{uuid}`,
+/// `DB-{uuid}`, `ca-0000000123`, `part-000000000-c000`) do not affect either
+/// the UUID layout check or the letter-case check.  `Some(true)` for upper case.
 fn hex_shaped(key: &str, d: usize) -> Option<bool> {
     let b = key.as_bytes();
-    let hexish = |c: u8| c.is_ascii_hexdigit() || c == b'-';
-    let mut start = d - b[..d].iter().rev().take_while(|c| hexish(**c)).count();
-    while start < d && b[start] == b'-' {
-        start += 1;
-    }
-    let len = b[start..].iter().take_while(|c| hexish(**c)).count();
-    let token = &b[start..start + len];
-    if b.get(start + len).is_some_and(u8::is_ascii_alphanumeric) || d >= start + len {
+    if !b.get(d).is_some_and(u8::is_ascii_hexdigit) {
         return None;
     }
-    let at = d - start;
-    let group_start = token[..at]
-        .iter()
-        .rposition(|c| *c == b'-')
-        .map_or(0, |i| i + 1);
-    let group_end = token[at..]
-        .iter()
-        .position(|c| *c == b'-')
-        .map_or(len, |i| at + i);
-    let lettered = |t: &[u8]| t.iter().any(u8::is_ascii_alphabetic);
-    let uuid = len >= 36
-        && (len == 36 || token[36] == b'-')
-        && token[..36]
+    let slice = if let Some(uuid) = uuid_containing(b, d) {
+        uuid
+    } else {
+        let g_start = d - b[..d]
             .iter()
-            .enumerate()
-            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) == (*c == b'-'));
-    if !lettered(&token[group_start..group_end]) && !uuid {
-        return None;
-    }
-    let lower = token.iter().any(u8::is_ascii_lowercase);
-    let upper = token.iter().any(u8::is_ascii_uppercase);
+            .rev()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .count();
+        let g_end = d + b[d..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        if (g_start > 0 && b[g_start - 1].is_ascii_alphanumeric())
+            || b.get(g_end).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return None;
+        }
+        let group = &b[g_start..g_end];
+        if !group.iter().any(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        group
+    };
+    let lower = slice.iter().any(u8::is_ascii_lowercase);
+    let upper = slice.iter().any(u8::is_ascii_uppercase);
     match (lower, upper) {
         (true, false) => Some(false),
         (false, true) => Some(true),
@@ -1664,6 +1706,46 @@ mod tests {
         let cand_b62 = scale_b62.at_fraction(500 * 512, 513).unwrap();
         assert!(cand_b62.starts_with("k/"), "{cand_b62}");
         assert!(cand_b62.as_str() > last_b62, "{cand_b62} <= {last_b62}");
+    }
+
+    #[test]
+    fn test_hex_shaped_ignores_date_and_hex_hyphen_prefixes_before_uuid() {
+        // Pure-digit first UUID group (`00032917`) with preceding date or hex
+        // hyphen prefixes must still recognize the 8-4-4-4-12 UUID and use the
+        // full hex alphabet (`0..=f`) without absorbing the prefix into case checks.
+        let lower_cases = [
+            "2026-12-06-00032917-c0de-4f1a-8b2c-1234567890ab",
+            "db-00032917-c0de-4f1a-8b2c-1234567890ab",
+            "ca-00032917-c0de-4f1a-8b2c-1234567890ab",
+            "DB-00032917-c0de-4f1a-8b2c-1234567890ab",
+            "2026-12-06-00032917-c0de-4f1a-8b2c-1234567890ab.json",
+        ];
+        for key in lower_cases {
+            let d = key.find("00032917").unwrap() + 3;
+            assert_eq!(
+                super::hex_shaped(key, d),
+                Some(false),
+                "expected lowercase hex for {key}"
+            );
+            // Also verify RunScale uses full hex alphabet (`a..f` covered).
+            let last = key.replacen("00032917", "00999999", 1);
+            let scale = RunScale::new(key, &last, "").unwrap();
+            assert_eq!(
+                scale.alphabet.len(),
+                16,
+                "expected 16-char hex alphabet for {key}"
+            );
+            assert_eq!(scale.alphabet.last(), Some(&b'f'));
+        }
+
+        // Uppercase UUID with lowercase hex prefix `db-` still detects uppercase.
+        let upper_key = "db-00032917-C0DE-4F1A-8B2C-1234567890AB";
+        let d = upper_key.find("00032917").unwrap() + 2;
+        assert_eq!(super::hex_shaped(upper_key, d), Some(true));
+
+        // Decimal runs adjacent to hex labels remain decimal (None).
+        assert_eq!(super::hex_shaped("ca-0000000123", 5), None);
+        assert_eq!(super::hex_shaped("part-000000000-c000", 8), None);
     }
 }
 

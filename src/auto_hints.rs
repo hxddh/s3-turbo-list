@@ -135,11 +135,52 @@ pub async fn discover_startup_boundaries_from(
     emit: &(dyn Fn(&[String]) + Sync),
     versions: bool,
 ) -> StartupDiscovery {
+    discover_startup_boundaries_sized(
+        client,
+        bucket,
+        prefix,
+        start_after,
+        target_boundaries,
+        false,
+        timeout_secs,
+        window,
+        emit,
+        versions,
+    )
+    .await
+}
+
+/// Like [`discover_startup_boundaries_from`], scaling the structural boundary
+/// cap dynamically with `window.latency_target()` when `latency_sized` is true
+/// (auto-concurrency mode on high-latency WAN endpoints) once Page 1 reveals
+/// the endpoint's real RTT.
+#[allow(clippy::too_many_arguments)]
+pub async fn discover_startup_boundaries_sized(
+    client: &crate::s3::S3Client,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    target_boundaries: usize,
+    latency_sized: bool,
+    timeout_secs: u64,
+    window: &std::sync::Arc<crate::window::Window>,
+    emit: &(dyn Fn(&[String]) + Sync),
+    versions: bool,
+) -> StartupDiscovery {
     let root_prefix = prefix.to_string();
     let root_start_after = start_after.filter(|s| !s.is_empty()).map(str::to_string);
-    discover_with_paged_probe(prefix, target_boundaries, emit, |p, max_pages| {
+    let target_window = std::sync::Arc::clone(window);
+    let dynamic_target = move || -> usize {
+        if latency_sized && let Some(cap) = target_window.latency_target() {
+            return target_boundaries.max(cap.saturating_mul(2).min(2048));
+        }
+        target_boundaries
+    };
+    let early_target_window = std::sync::Arc::clone(window);
+    discover_with_paged_probe(prefix, &dynamic_target, emit, |p, max_pages| {
         let client = client.clone();
         let window = std::sync::Arc::clone(window);
+        let early_window = std::sync::Arc::clone(&early_target_window);
         let bucket = bucket.to_string();
         let page_start_after = (p == root_prefix)
             .then(|| root_start_after.clone())
@@ -194,7 +235,16 @@ pub async fn discover_startup_boundaries_from(
                     let mut early_bounds = page_prefixes.clone();
                     early_bounds.sort();
                     early_bounds.dedup();
-                    emit(&cap_boundaries(early_bounds, target_boundaries));
+                    let cap = if latency_sized {
+                        early_window
+                            .latency_target()
+                            .map_or(target_boundaries, |c| {
+                                target_boundaries.max(c.saturating_mul(2).min(2048))
+                            })
+                    } else {
+                        target_boundaries
+                    };
+                    emit(&cap_boundaries(early_bounds, cap));
                 }
                 prefixes.extend(page_prefixes);
                 if will_continue {
@@ -328,7 +378,10 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<ProbePage, String>>,
 {
-    discover_with_paged_probe(prefix, target_boundaries, &|_| {}, |p, _pages| probe(p)).await
+    discover_with_paged_probe(prefix, &move || target_boundaries, &|_| {}, |p, _pages| {
+        probe(p)
+    })
+    .await
 }
 
 /// [`discover_with_probe`] with a page budget per probe: the root probe may
@@ -337,7 +390,7 @@ where
 /// listing can fan out a round trip in instead of after the whole discovery.
 async fn discover_with_paged_probe<F, Fut>(
     prefix: &str,
-    target_boundaries: usize,
+    target_fn: &(dyn Fn() -> usize + Sync),
     emit: &(dyn Fn(&[String]) + Sync),
     probe: F,
 ) -> StartupDiscovery
@@ -358,6 +411,7 @@ where
     let mut emitted = 0usize;
 
     for depth in 0..STARTUP_DISCOVERY_MAX_DEPTH {
+        let target_boundaries = target_fn();
         if frontier.is_empty() || boundaries.len() >= target_boundaries {
             break;
         }
@@ -421,6 +475,7 @@ where
                 }
             }
         }
+        let target_boundaries = target_fn();
         if boundaries.len() > emitted {
             emitted = boundaries.len();
             emit(&cap_boundaries(
@@ -430,8 +485,9 @@ where
         }
     }
 
+    let final_target = target_fn();
     StartupDiscovery {
-        boundaries: cap_boundaries(boundaries.into_iter().collect(), target_boundaries),
+        boundaries: cap_boundaries(boundaries.into_iter().collect(), final_target),
         root_page_truncated,
         root_page_keys,
         flat_runs,
@@ -1165,7 +1221,7 @@ mod tests {
         // The root follows pages; a truncated page with prefixes is a tail
         // after its last entry; deeper probes get one page.
         let asked = std::sync::Mutex::new(Vec::new());
-        let discovery = discover_with_paged_probe("", 4, &|_| {}, |p: String, pages: usize| {
+        let discovery = discover_with_paged_probe("", &|| 4, &|_| {}, |p: String, pages: usize| {
             asked.lock().unwrap().push((p.clone(), pages));
             async move {
                 Ok(ProbePage {

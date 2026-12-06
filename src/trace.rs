@@ -155,32 +155,34 @@ pub trait S3TraceWriter: Send + Sync {
 
 // ── JsonlTraceWriter ───────────────────────────────────────
 
-/// Writes one JSON line per event to a file.  Thread-safe via internal
-/// `Mutex<BufWriter<File>>`.  Flushes after every line so no events are
-/// lost on crash.
+/// Writes one JSON line per event to a file. Thread-safe via internal
+/// `Mutex<File>`. Serializes each line outside the lock and writes it in a
+/// single `write_all` call so no events are lost on crash and lock hold time
+/// stays minimal.
 pub struct JsonlTraceWriter {
-    inner: Mutex<std::io::BufWriter<std::fs::File>>,
+    inner: Mutex<std::fs::File>,
 }
 
 impl JsonlTraceWriter {
     pub fn new(path: &str) -> Result<Self, std::io::Error> {
         let file = std::fs::File::create(path)?;
         Ok(Self {
-            inner: Mutex::new(std::io::BufWriter::new(file)),
+            inner: Mutex::new(file),
         })
     }
 }
 
 impl S3TraceWriter for JsonlTraceWriter {
     fn write_event(&self, event: S3CompatEvent) {
-        let json = serde_json::to_string(&event).unwrap_or_default();
+        let Ok(mut buf) = serde_json::to_vec(&event) else {
+            return;
+        };
+        buf.push(b'\n');
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return, // poisoned — best effort
         };
-        let _ = guard.write_all(json.as_bytes());
-        let _ = guard.write_all(b"\n");
-        let _ = guard.flush();
+        let _ = guard.write_all(&buf);
     }
 }
 

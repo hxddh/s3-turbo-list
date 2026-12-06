@@ -28,7 +28,12 @@ struct ListStreamingStats {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct PrefixAggregate {
+    /// Space-Saving upper bound used for eviction & parallel merge ordering
+    /// (true count <= `est_objects`, guaranteeing heavy hitters > N/k survive).
+    est_objects: usize,
+    /// Exact observed object count while tracked in the sketch.
     objects: usize,
+    /// Exact observed byte total while tracked in the sketch.
     bytes: u64,
 }
 
@@ -52,40 +57,62 @@ impl PrefixStats {
     }
 
     #[inline]
+    fn min_est(&self) -> usize {
+        if self.entries.len() < PREFIX_SKETCH_CAPACITY {
+            return 0;
+        }
+        self.entries
+            .values()
+            .map(|a| a.est_objects)
+            .min()
+            .unwrap_or(0)
+    }
+
+    #[inline]
     fn add_run(&mut self, prefix: &str, objects: usize, bytes: u64) {
         self.total_objects += objects;
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         if let Some(entry) = self.entries.get_mut(prefix) {
+            entry.est_objects = entry.est_objects.saturating_add(objects);
             entry.objects += objects;
             entry.bytes = entry.bytes.saturating_add(bytes);
             return;
         }
         if self.entries.len() < PREFIX_SKETCH_CAPACITY {
-            self.entries
-                .insert(prefix.to_owned(), PrefixAggregate { objects, bytes });
+            self.entries.insert(
+                prefix.to_owned(),
+                PrefixAggregate {
+                    est_objects: objects,
+                    objects,
+                    bytes,
+                },
+            );
             return;
         }
-        // Space-Saving eviction: replace the minimum-object entry so heavy
-        // hitters are never evicted while memory stays strictly bounded.
-        if let Some((min_key, min_agg)) = self
+        // Classic Space-Saving (Metwally et al.): unconditionally replace the
+        // minimum-estimate slot with `min_est + objects` so a large prefix
+        // arriving in 1,000-key pages after 256 small prefixes (>1,000 keys
+        // each) always enters the sketch and accumulates all subsequent pages.
+        if let Some((min_key, min_est)) = self
             .entries
             .iter()
-            .min_by_key(|(_, a)| (a.objects, a.bytes))
-            .map(|(k, a)| (k.clone(), *a))
+            .min_by_key(|(_, a)| (a.est_objects, a.objects, a.bytes))
+            .map(|(k, a)| (k.clone(), a.est_objects))
         {
-            if objects >= min_agg.objects {
-                self.entries.remove(&min_key);
-                self.entries.insert(
-                    prefix.to_owned(),
-                    PrefixAggregate {
-                        objects: min_agg.objects.saturating_add(objects),
-                        bytes: min_agg.bytes.saturating_add(bytes),
-                    },
-                );
-            }
+            self.entries.remove(&min_key);
+            self.entries.insert(
+                prefix.to_owned(),
+                PrefixAggregate {
+                    est_objects: min_est.saturating_add(objects),
+                    objects,
+                    bytes,
+                },
+            );
         }
     }
 
+    /// Parallel Space-Saving merge (Cafaro et al.): preserves the upper-bound
+    /// heavy-hitter guarantee across independent worker sketches.
     fn merge(&mut self, other: PrefixStats) {
         self.total_objects += other.total_objects;
         self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
@@ -93,22 +120,57 @@ impl PrefixStats {
             self.entries = other.entries;
             return;
         }
+        if other.entries.is_empty() {
+            return;
+        }
+        let min_self = self.min_est();
+        let min_other = other.min_est();
+
+        // Keys only in `self` receive `min_other` as their conservative upper
+        // bound from `other`; keys present in both sum both estimates and exact counts.
+        let mut merged: HashMap<String, PrefixAggregate, foldhash::fast::RandomState> =
+            HashMap::with_capacity_and_hasher(
+                self.entries.len() + other.entries.len(),
+                foldhash::fast::RandomState::default(),
+            );
+        for (prefix, mut agg) in self.entries.drain() {
+            agg.est_objects = agg.est_objects.saturating_add(min_other);
+            merged.insert(prefix, agg);
+        }
         for (prefix, agg) in other.entries {
-            if let Some(entry) = self.entries.get_mut(&prefix) {
+            if let Some(entry) = merged.get_mut(&prefix) {
+                // Subtract the placeholder `min_other` before adding the exact `agg.est_objects`.
+                entry.est_objects = entry
+                    .est_objects
+                    .saturating_sub(min_other)
+                    .saturating_add(agg.est_objects);
                 entry.objects += agg.objects;
                 entry.bytes = entry.bytes.saturating_add(agg.bytes);
-            } else if self.entries.len() < PREFIX_SKETCH_CAPACITY {
-                self.entries.insert(prefix, agg);
-            } else if let Some((min_key, min_agg)) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, a)| (a.objects, a.bytes))
-                .map(|(k, a)| (k.clone(), *a))
-                && agg.objects > min_agg.objects
-            {
-                self.entries.remove(&min_key);
-                self.entries.insert(prefix, agg);
+            } else {
+                merged.insert(
+                    prefix,
+                    PrefixAggregate {
+                        est_objects: agg.est_objects.saturating_add(min_self),
+                        objects: agg.objects,
+                        bytes: agg.bytes,
+                    },
+                );
             }
+        }
+        if merged.len() > PREFIX_SKETCH_CAPACITY {
+            let mut ranked: Vec<(String, PrefixAggregate)> = merged.into_iter().collect();
+            let cmp = |a: &(String, PrefixAggregate), b: &(String, PrefixAggregate)| {
+                b.1.est_objects
+                    .cmp(&a.1.est_objects)
+                    .then_with(|| b.1.objects.cmp(&a.1.objects))
+                    .then_with(|| b.1.bytes.cmp(&a.1.bytes))
+                    .then_with(|| a.0.cmp(&b.0))
+            };
+            ranked.select_nth_unstable_by(PREFIX_SKETCH_CAPACITY, cmp);
+            ranked.truncate(PREFIX_SKETCH_CAPACITY);
+            self.entries = ranked.into_iter().collect();
+        } else {
+            self.entries = merged;
         }
     }
 }
@@ -123,8 +185,8 @@ const LIST_WORKER_CHANNEL_CAPACITY: usize = 64;
 const INITIAL_LIST_WORKERS: usize = 1;
 
 /// Hard cap on output workers regardless of core count (bounds part-file count
-/// on very large machines).
-pub const MAX_LIST_OUTPUT_WORKERS: usize = 32;
+/// and concurrent Parquet encoder memory on very large machines).
+pub const MAX_LIST_OUTPUT_WORKERS: usize = 16;
 
 /// Window over which the coordinator judges output saturation before adding a
 /// writer. Short enough to ramp to full core utilization rapidly on fast
@@ -166,17 +228,41 @@ fn output_grow_by(workers: usize, cap: usize) -> usize {
     workers.max(1).min(cap.saturating_sub(workers))
 }
 
-/// Route one batch to a worker, preferring the batch's segment-affinity worker
-/// (`segment_id % k`) so contiguous sorted keys from each listing segment land
-/// in the same Parquet part and row group (tighter `DELTA_BYTE_ARRAY`
-/// compression and min/max pruning). Falls back to round-robin if the affinity
-/// worker's channel is full.
+/// Route one batch to a worker.
+///
+/// When `segment_worker` is `Some` (local `-o DIR` with mid-run WAL commits),
+/// each `segment_id` is pinned to a single worker for its entire lifetime so
+/// batches from that segment are written and durably committed strictly in
+/// ascending key order; newly seen segments still balance across all active
+/// (including newly grown) workers.
+///
+/// When `segment_worker` is `None` (`-o s3://` or tests without WAL), prefers
+/// `segment_id % k` for locality and spills round-robin if that worker is full.
 async fn route_batch(
     senders: &[tokio::sync::mpsc::Sender<ObjectPage>],
     rr: &mut usize,
+    segment_worker: Option<&mut HashMap<u32, usize>>,
     mut batch: ObjectPage,
 ) -> Result<(), ()> {
     let k = senders.len();
+    if let Some(map) = segment_worker {
+        let target = if let Some(&w) = map.get(&batch.segment_id) {
+            w
+        } else {
+            let mut chosen = *rr % k;
+            for off in 0..k {
+                let i = (*rr + off) % k;
+                if senders[i].capacity() > 0 {
+                    chosen = i;
+                    break;
+                }
+            }
+            *rr = (chosen + 1) % k;
+            map.insert(batch.segment_id, chosen);
+            chosen
+        };
+        return senders[target].send(batch).await.map_err(|_| ());
+    }
     if k == 1 {
         return senders[0].send(batch).await.map_err(|_| ());
     }
@@ -217,10 +303,14 @@ async fn drain_buffered_batches(
     rx: &mut tokio::sync::mpsc::Receiver<ObjectPage>,
     senders: &[tokio::sync::mpsc::Sender<ObjectPage>],
     rr: &mut usize,
+    mut segment_worker: Option<&mut HashMap<u32, usize>>,
 ) -> bool {
     close_and_drain_start(rx);
     while let Some(batch) = rx.recv().await {
-        if route_batch(senders, rr, batch).await.is_err() {
+        if route_batch(senders, rr, segment_worker.as_deref_mut(), batch)
+            .await
+            .is_err()
+        {
             return false;
         }
     }
@@ -241,50 +331,19 @@ pub fn tmp_part_path(dir: &Path, index: usize) -> PathBuf {
 
 /// Result returned by a single Parquet output worker.
 struct ListWorkerResult {
-    index: usize,
+    parts: Vec<core::OutputPart>,
     stats: ListStreamingStats,
     prefix_stats: PrefixStats,
     parquet_rows: usize,
     output_ok: bool,
 }
 
-/// A single Parquet output worker: owns one output file and its
-/// `AsyncParquetOutput`, ingests batches forwarded by the coordinator, and on
-/// channel close finalizes (closes) its own Parquet writer.
-async fn list_output_worker(
-    mut rx: tokio::sync::mpsc::Receiver<ObjectPage>,
+fn open_list_parquet(
+    writer: crate::s3_output::PartWriter,
     worker_idx: usize,
-    index: usize,
-    sink: PartSink,
-    output_config: OutputConfig,
-    g_state: core::GlobalState,
-    busy_nanos: Arc<AtomicU64>,
-) -> ListWorkerResult {
-    let mut stats = ListStreamingStats {
-        received_batches: 0,
-        received_objects: 0,
-        streamed_rows: 0,
-        bytes_total: 0,
-    };
-    let mut prefix_stats = PrefixStats::default();
-    let mut output_ok = true;
-    let part_path = sink.describe(index);
-
-    let writer = match sink.open(index).await {
-        Ok(w) => w,
-        Err(e) => {
-            g_state.note_output_error(e);
-            g_state.inc_output_error();
-            return ListWorkerResult {
-                index,
-                stats,
-                prefix_stats,
-                parquet_rows: 0,
-                output_ok: false,
-            };
-        }
-    };
-    let mut parquet = crate::utils::AsyncParquetOutput::with_settings(
+    output_config: &OutputConfig,
+) -> crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter> {
+    crate::utils::AsyncParquetOutput::with_settings(
         writer,
         if output_config.versions {
             crate::utils::Layout::ListVersions
@@ -300,15 +359,71 @@ async fn list_output_worker(
             .map_or(2, |n| n.get())
             .clamp(2, 4)
     } else {
-        2
-    });
+        1
+    })
+}
+
+/// A single Parquet output worker: owns its current output file and
+/// `AsyncParquetOutput`, ingests batches forwarded by the coordinator,
+/// optionally rotates and durably WAL-commits closed parts mid-run, and on
+/// channel close finalizes its remaining Parquet writer.
+#[allow(clippy::too_many_arguments)]
+async fn list_output_worker(
+    mut rx: tokio::sync::mpsc::Receiver<ObjectPage>,
+    worker_idx: usize,
+    mut current_index: usize,
+    sink: PartSink,
+    output_config: OutputConfig,
+    g_state: core::GlobalState,
+    busy_nanos: Arc<AtomicU64>,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+) -> ListWorkerResult {
+    let mut stats = ListStreamingStats {
+        received_batches: 0,
+        received_objects: 0,
+        streamed_rows: 0,
+        bytes_total: 0,
+    };
+    let mut prefix_stats = PrefixStats::default();
+    let mut output_ok = true;
+    let mut parts: Vec<core::OutputPart> = Vec::new();
+    let mut total_parquet_rows: usize = 0;
+    let mut part_path = sink.describe(current_index);
+
+    let writer = match sink.open(current_index).await {
+        Ok(w) => w,
+        Err(e) => {
+            g_state.note_output_error(e);
+            g_state.inc_output_error();
+            return ListWorkerResult {
+                parts: vec![core::OutputPart {
+                    index: current_index,
+                    rows: 0,
+                }],
+                stats,
+                prefix_stats,
+                parquet_rows: 0,
+                output_ok: false,
+            };
+        }
+    };
+    let mut parquet = Some(open_list_parquet(writer, worker_idx, &output_config));
+    let mut seg_max_keys: HashMap<u32, String> = HashMap::new();
 
     while let Some(batch) = rx.recv().await {
+        let seg_cursor = wal
+            .as_ref()
+            .and_then(|_| batch.last_key().map(|k| (batch.segment_id, k.to_string())));
         // Time the encode+compress so the coordinator can see when writers are
         // the bottleneck and add another.
         let work_start = Instant::now();
-        let result =
-            ingest_list_streaming_batch(&mut parquet, &mut prefix_stats, &mut stats, batch).await;
+        let result = ingest_list_streaming_batch(
+            parquet.as_mut().expect("open parquet writer"),
+            &mut prefix_stats,
+            &mut stats,
+            batch,
+        )
+        .await;
         busy_nanos.fetch_add(work_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if let Err(e) = result {
             g_state.note_output_error(format!("{}: {}", part_path, e));
@@ -316,21 +431,83 @@ async fn list_output_worker(
             g_state.inc_output_error();
             break;
         }
+        if let (Some(wal_ref), Some((seg_id, last_key))) = (&wal, seg_cursor) {
+            match seg_max_keys.get_mut(&seg_id) {
+                Some(existing) => {
+                    if last_key.as_str() > existing.as_str() {
+                        *existing = last_key;
+                    }
+                }
+                None => {
+                    seg_max_keys.insert(seg_id, last_key);
+                }
+            }
+            let open_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
+            if open_rows >= wal_ref.rotate_rows() && !seg_max_keys.is_empty() {
+                let closing = parquet.take().expect("open parquet writer");
+                if let Err(e) = closing.close().await {
+                    g_state.note_output_error(format!("{}: {}", part_path, e));
+                    output_ok = false;
+                    g_state.inc_output_error();
+                    break;
+                }
+                let wal_clone = Arc::clone(wal_ref);
+                let flushed_cursors = std::mem::take(&mut seg_max_keys);
+                let finished_idx = current_index;
+                let commit_res = tokio::task::spawn_blocking(move || {
+                    wal_clone.publish_list_part_and_commit(finished_idx, &flushed_cursors)
+                })
+                .await
+                .map_err(|e| format!("WAL commit task failed: {}", e))
+                .and_then(|r| r);
+                if let Err(e) = commit_res {
+                    g_state.note_output_error(e);
+                    output_ok = false;
+                    g_state.inc_output_error();
+                    break;
+                }
+                parts.push(core::OutputPart {
+                    index: finished_idx,
+                    rows: open_rows,
+                });
+                total_parquet_rows += open_rows;
+
+                current_index = wal_ref.alloc_part_index();
+                part_path = sink.describe(current_index);
+                match sink.open(current_index).await {
+                    Ok(w) => {
+                        parquet = Some(open_list_parquet(w, worker_idx, &output_config));
+                    }
+                    Err(e) => {
+                        g_state.note_output_error(e);
+                        output_ok = false;
+                        g_state.inc_output_error();
+                        break;
+                    }
+                }
+            }
+        }
     }
 
-    // Capture the row count before close() consumes the writer.
-    let parquet_rows = parquet.total_rows();
-    if let Err(e) = parquet.close().await {
-        g_state.note_output_error(format!("{}: {}", part_path, e));
-        output_ok = false;
-        g_state.inc_output_error();
+    if let Some(closing) = parquet.take() {
+        let final_rows = closing.total_rows();
+        if let Err(e) = closing.close().await {
+            g_state.note_output_error(format!("{}: {}", part_path, e));
+            output_ok = false;
+            g_state.inc_output_error();
+        }
+        parts.push(core::OutputPart {
+            index: current_index,
+            rows: final_rows,
+        });
+        total_parquet_rows += final_rows;
     }
 
     ListWorkerResult {
-        index,
+        parts,
         stats,
         prefix_stats,
-        parquet_rows,
+        parquet_rows: total_parquet_rows,
         output_ok,
     }
 }
@@ -338,10 +515,22 @@ async fn list_output_worker(
 /// Stream a list run into Parquet parts `first_index..` of `sink`
 /// (uncommitted until the run commits them).
 pub async fn data_map_task_list_streaming(
+    ctx: DataMapContext,
+    sink: PartSink,
+    first_index: usize,
+    output_config: OutputConfig,
+) {
+    data_map_task_list_streaming_with_wal(ctx, sink, first_index, output_config, None).await
+}
+
+/// Like [`data_map_task_list_streaming`], optionally rotating and durably
+/// WAL-committing parts mid-run via `wal` on local `-o DIR` runs.
+pub async fn data_map_task_list_streaming_with_wal(
     mut ctx: DataMapContext,
     sink: PartSink,
     first_index: usize,
     output_config: OutputConfig,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
 ) {
     ctx.start();
 
@@ -354,16 +543,28 @@ pub async fn data_map_task_list_streaming(
     let mut senders: Vec<tokio::sync::mpsc::Sender<ObjectPage>> = Vec::with_capacity(worker_cap);
     let mut handles: Vec<tokio::task::JoinHandle<ListWorkerResult>> =
         Vec::with_capacity(worker_cap);
-    for index in 0..INITIAL_LIST_WORKERS {
+    let mut next_plain_index = first_index;
+    let mut alloc_part = |wal: &Option<Arc<crate::checkpoint::WalCommitter>>| -> usize {
+        if let Some(w) = wal {
+            w.alloc_part_index()
+        } else {
+            let idx = next_plain_index;
+            next_plain_index += 1;
+            idx
+        }
+    };
+    for worker_idx in 0..INITIAL_LIST_WORKERS {
+        let part_index = alloc_part(&wal);
         let (w_tx, w_rx) = tokio::sync::mpsc::channel(LIST_WORKER_CHANNEL_CAPACITY);
         let handle = tokio::spawn(list_output_worker(
             w_rx,
-            index,
-            first_index + index,
+            worker_idx,
+            part_index,
             sink.clone(),
             output_config.clone(),
             ctx.g_state.clone(),
             Arc::clone(&busy_nanos),
+            wal.clone(),
         ));
         senders.push(w_tx);
         handles.push(handle);
@@ -379,6 +580,7 @@ pub async fn data_map_task_list_streaming(
     // Output governor state: round-robin cursor, per-window batch count, and the
     // writers' cumulative busy-nanos at the last evaluation.
     let mut rr: usize = 0;
+    let mut segment_worker: Option<HashMap<u32, usize>> = wal.as_ref().map(|_| HashMap::new());
     let mut batch_window: usize = 0;
     let mut last_busy_nanos: u64 = 0;
     let mut last_grow_eval = Instant::now();
@@ -390,7 +592,10 @@ pub async fn data_map_task_list_streaming(
             Some(batch) => {
                 routed_batches += 1;
                 routed_objects += batch.len();
-                if route_batch(&senders, &mut rr, batch).await.is_err() {
+                if route_batch(&senders, &mut rr, segment_worker.as_mut(), batch)
+                    .await
+                    .is_err()
+                {
                     log::error!("Data Map Task — list streaming worker gone, finalizing output");
                     ctx.g_state.inc_output_error();
                     coordinator_finalize(
@@ -422,17 +627,19 @@ pub async fn data_map_task_list_streaming(
                         // Double: writers busy now stay busy, and adding one
                         // a window at a time took 7.75 s to fill 32 cores.
                         for _ in 0..output_grow_by(senders.len(), worker_cap) {
-                            let index = senders.len();
+                            let worker_idx = senders.len();
+                            let part_index = alloc_part(&wal);
                             let (w_tx, w_rx) =
                                 tokio::sync::mpsc::channel(LIST_WORKER_CHANNEL_CAPACITY);
                             handles.push(tokio::spawn(list_output_worker(
                                 w_rx,
-                                index,
-                                first_index + index,
+                                worker_idx,
+                                part_index,
                                 sink.clone(),
                                 output_config.clone(),
                                 ctx.g_state.clone(),
                                 Arc::clone(&busy_nanos),
+                                wal.clone(),
                             )));
                             senders.push(w_tx);
                         }
@@ -461,7 +668,14 @@ pub async fn data_map_task_list_streaming(
             // interrupt drops in-channel batches from segments the final
             // checkpoint save records as completed, and a later --resume
             // skips those segments — a silent hole in the combined output.
-            if !drain_buffered_batches(&mut ctx.data_map_channel, &senders, &mut rr).await {
+            if !drain_buffered_batches(
+                &mut ctx.data_map_channel,
+                &senders,
+                &mut rr,
+                segment_worker.as_mut(),
+            )
+            .await
+            {
                 log::error!("Data Map Task — list streaming worker gone, finalizing output");
                 ctx.g_state.inc_output_error();
             }
@@ -473,7 +687,14 @@ pub async fn data_map_task_list_streaming(
         } else if !ctx.all_list_tasks_is_running() {
             // Drained batches are forwarded straight to finalize; no further
             // pool growth on this path.
-            if !drain_buffered_batches(&mut ctx.data_map_channel, &senders, &mut rr).await {
+            if !drain_buffered_batches(
+                &mut ctx.data_map_channel,
+                &senders,
+                &mut rr,
+                segment_worker.as_mut(),
+            )
+            .await
+            {
                 log::error!("Data Map Task — list streaming worker gone, finalizing output");
                 ctx.g_state.inc_output_error();
             }
@@ -526,10 +747,7 @@ async fn coordinator_finalize(
     for handle in handles {
         match handle.await {
             Ok(result) => {
-                parts.push(core::OutputPart {
-                    index: result.index,
-                    rows: result.parquet_rows,
-                });
+                parts.extend(result.parts);
                 merged_stats.received_batches += result.stats.received_batches;
                 merged_stats.received_objects += result.stats.received_objects;
                 merged_stats.streamed_rows += result.stats.streamed_rows;
@@ -1001,7 +1219,7 @@ fn render_text_row_at(
     } else {
         let md5 = batch.etag_md5_at(idx);
         let parts = batch.etag_parts_at(idx);
-        if parts == 0 && u128::from_ne_bytes(*md5) == 0 {
+        if parts == 0 && u128::from_ne_bytes(*md5) == 0 && !batch.is_zero_md5_at(idx) {
             (None, false)
         } else {
             (
@@ -1406,16 +1624,6 @@ impl DiffSideStream {
         self.cursor < self.buf.len()
     }
 
-    #[inline]
-    fn peek_key(&self) -> &str {
-        self.buf.key(self.cursor)
-    }
-
-    #[inline]
-    fn advance(&mut self) {
-        self.cursor += 1;
-    }
-
     /// Receive the next batch, moving to the next segment in key order as
     /// each segment's channel closes.
     async fn recv_next(&mut self) -> Option<ObjectPage> {
@@ -1626,47 +1834,6 @@ impl DiffRowSink {
         Ok(())
     }
 
-    #[inline]
-    async fn push_left_only(
-        &mut self,
-        writer_tx: &mut impl RowOut,
-        left: &ObjectPage,
-        li: usize,
-        rel_key: &str,
-    ) -> Result<(), String> {
-        self.tally.plus += 1;
-        self.buf.push_left_only(left, li, rel_key);
-        self.maybe_flush(writer_tx).await
-    }
-
-    #[inline]
-    async fn push_right_only(
-        &mut self,
-        writer_tx: &mut impl RowOut,
-        right: &ObjectPage,
-        ri: usize,
-        rel_key: &str,
-    ) -> Result<(), String> {
-        self.tally.minus += 1;
-        self.buf.push_right_only(right, ri, rel_key);
-        self.maybe_flush(writer_tx).await
-    }
-
-    #[inline]
-    async fn push_changed(
-        &mut self,
-        writer_tx: &mut impl RowOut,
-        left: &ObjectPage,
-        li: usize,
-        right: &ObjectPage,
-        ri: usize,
-        rel_key: &str,
-    ) -> Result<(), String> {
-        self.tally.astrisk += 1;
-        self.buf.push_changed(left, li, right, ri, rel_key);
-        self.maybe_flush(writer_tx).await
-    }
-
     async fn flush_all(&mut self, writer_tx: &mut impl RowOut) -> Result<(), String> {
         if !self.buf.is_empty() {
             let batch = std::mem::take(&mut self.buf);
@@ -1718,44 +1885,67 @@ async fn merge_diff_streams(
         let has_left = left.ensure_filled().await?;
         let has_right = right.ensure_filled().await?;
 
-        let order = match (has_left, has_right) {
+        match (has_left, has_right) {
             (false, false) => break,
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            (true, true) => {
-                let lk = left.peek_key();
-                let rk = right.peek_key();
-                relative(lk, strip.0).cmp(relative(rk, strip.1))
-            }
-        };
-
-        match order {
-            std::cmp::Ordering::Less => {
-                let li = left.cursor;
-                let rel = relative(left.buf.key(li), strip.0);
-                sink.push_left_only(writer_tx, &left.buf, li, rel).await?;
-                left.advance();
-            }
-            std::cmp::Ordering::Greater => {
-                let ri = right.cursor;
-                let rel = relative(right.buf.key(ri), strip.1);
-                sink.push_right_only(writer_tx, &right.buf, ri, rel).await?;
-                right.advance();
-            }
-            std::cmp::Ordering::Equal => {
-                let li = left.cursor;
-                let ri = right.cursor;
-                if ObjectPage::pair_is_equal(compare, &left.buf, li, &right.buf, ri) {
-                    left.advance();
-                    right.advance();
-                    sink.push_equal();
-                } else {
+            (true, false) => {
+                let mut li = left.cursor;
+                let l_len = left.buf.len();
+                while li < l_len && sink.buf.len() < sink.flush_rows {
                     let rel = relative(left.buf.key(li), strip.0);
-                    sink.push_changed(writer_tx, &left.buf, li, &right.buf, ri, rel)
-                        .await?;
-                    left.advance();
-                    right.advance();
+                    sink.tally.plus += 1;
+                    sink.buf.push_left_only(&left.buf, li, rel);
+                    li += 1;
                 }
+                left.cursor = li;
+                sink.maybe_flush(writer_tx).await?;
+            }
+            (false, true) => {
+                let mut ri = right.cursor;
+                let r_len = right.buf.len();
+                while ri < r_len && sink.buf.len() < sink.flush_rows {
+                    let rel = relative(right.buf.key(ri), strip.1);
+                    sink.tally.minus += 1;
+                    sink.buf.push_right_only(&right.buf, ri, rel);
+                    ri += 1;
+                }
+                right.cursor = ri;
+                sink.maybe_flush(writer_tx).await?;
+            }
+            (true, true) => {
+                let mut li = left.cursor;
+                let mut ri = right.cursor;
+                let l_len = left.buf.len();
+                let r_len = right.buf.len();
+                let flush_at = sink.flush_rows;
+                while li < l_len && ri < r_len && sink.buf.len() < flush_at {
+                    let lk = relative(left.buf.key(li), strip.0);
+                    let rk = relative(right.buf.key(ri), strip.1);
+                    match lk.cmp(rk) {
+                        std::cmp::Ordering::Less => {
+                            sink.tally.plus += 1;
+                            sink.buf.push_left_only(&left.buf, li, lk);
+                            li += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            sink.tally.minus += 1;
+                            sink.buf.push_right_only(&right.buf, ri, rk);
+                            ri += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            if ObjectPage::pair_is_equal(compare, &left.buf, li, &right.buf, ri) {
+                                sink.push_equal();
+                            } else {
+                                sink.tally.astrisk += 1;
+                                sink.buf.push_changed(&left.buf, li, &right.buf, ri, lk);
+                            }
+                            li += 1;
+                            ri += 1;
+                        }
+                    }
+                }
+                left.cursor = li;
+                right.cursor = ri;
+                sink.maybe_flush(writer_tx).await?;
             }
         }
     }
@@ -2012,7 +2202,106 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
         tally.received_objects = left.received_objects + right.received_objects;
         Ok::<_, String>(tally)
     });
-    run_diff_pipeline(writer_rx, merge_task, parquet, options, aborted, None).await
+    run_diff_pipeline(
+        writer_rx,
+        merge_task,
+        match parquet {
+            Some(p) => DiffParquetOut::Borrowed(p),
+            None => DiffParquetOut::None,
+        },
+        options,
+        aborted,
+        None,
+    )
+    .await
+}
+
+fn open_diff_parquet(
+    writer: crate::s3_output::PartWriter,
+    output_config: &OutputConfig,
+) -> crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter> {
+    crate::utils::AsyncParquetOutput::with_settings(
+        writer,
+        crate::utils::Layout::Diff,
+        output_config.row_group_size,
+        &output_config.compression,
+        output_config.compression_level,
+    )
+    .with_max_in_flight(
+        std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 8),
+    )
+}
+
+struct DiffWalRotator<'a> {
+    writer: &'a mut Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
+    wal: Arc<crate::checkpoint::WalCommitter>,
+    sink: PartSink,
+    output_config: OutputConfig,
+    current_part: &'a mut usize,
+    committed_parts: &'a mut Vec<core::OutputPart>,
+    last_wal_after: String,
+}
+
+enum DiffParquetOut<'a, W: parquet::arrow::async_writer::AsyncFileWriter> {
+    None,
+    Borrowed(&'a mut crate::utils::AsyncParquetOutput<W>),
+    Rotating(DiffWalRotator<'a>),
+}
+
+impl<W: parquet::arrow::async_writer::AsyncFileWriter> DiffParquetOut<'_, W> {
+    fn is_some(&self) -> bool {
+        match self {
+            Self::None => false,
+            Self::Borrowed(_) => true,
+            Self::Rotating(r) => r.writer.is_some(),
+        }
+    }
+
+    async fn write_diff_batch(&mut self, batch: DiffColumnBatch) -> Result<(), String> {
+        match self {
+            Self::None => Ok(()),
+            Self::Borrowed(p) => p.write_diff_batch(batch).await,
+            Self::Rotating(r) => match r.writer.as_mut() {
+                Some(p) => p.write_diff_batch(batch).await,
+                None => Ok(()),
+            },
+        }
+    }
+
+    async fn maybe_rotate(&mut self, after: &str) -> Result<(), String> {
+        let Self::Rotating(r) = self else {
+            return Ok(());
+        };
+        let Some(rows) = r.writer.as_ref().map(|p| p.total_rows()) else {
+            return Ok(());
+        };
+        if rows < r.wal.rotate_rows() || after <= r.last_wal_after.as_str() {
+            return Ok(());
+        }
+        let finished_part = *r.current_part;
+        let closing = r.writer.take().expect("open diff parquet writer");
+        closing.close().await?;
+        let wal = Arc::clone(&r.wal);
+        let after_owned = after.to_string();
+        tokio::task::spawn_blocking(move || {
+            wal.publish_diff_part_and_commit(finished_part, &after_owned)
+        })
+        .await
+        .map_err(|e| format!("WAL commit task failed: {}", e))??;
+        r.committed_parts.push(core::OutputPart {
+            index: finished_part,
+            rows,
+        });
+        r.last_wal_after.clear();
+        r.last_wal_after.push_str(after);
+        let next_part = r.wal.alloc_part_index();
+        *r.current_part = next_part;
+        let writer = r.sink.open(next_part).await?;
+        *r.writer = Some(open_diff_parquet(writer, &r.output_config));
+        Ok(())
+    }
 }
 
 /// The stages after the merge: checksum verification (`--compare
@@ -2021,7 +2310,7 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
 async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
     writer_rx: tokio::sync::mpsc::Receiver<DiffWriteBatch>,
     merge_task: tokio::task::JoinHandle<Result<DiffTally, String>>,
-    mut parquet: Option<&mut crate::utils::AsyncParquetOutput<W>>,
+    mut parquet: DiffParquetOut<'_, W>,
     options: DiffOptions,
     aborted: Arc<dyn Fn() -> bool + Send + Sync>,
     progress: Option<Arc<DiffProgress>>,
@@ -2120,9 +2409,9 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
                 }
             }
             rows += n;
-            let Some(parquet) = parquet.as_deref_mut() else {
+            if !parquet.is_some() {
                 continue;
-            };
+            }
             let result = if keeps_writes {
                 parquet.write_diff_batch(batch).await
             } else {
@@ -2137,6 +2426,11 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
             }
             if let Some(progress) = &progress {
                 progress.finished_batch();
+                let after = progress.resume_after();
+                if let Err(e) = parquet.maybe_rotate(&after).await {
+                    write_error = Some(e);
+                    break;
+                }
             }
         }
         drop(source);
@@ -2201,27 +2495,42 @@ pub async fn data_map_task_diff_streaming(
     part: usize,
     resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
 ) {
+    data_map_task_diff_streaming_with_wal(
+        g_state,
+        input,
+        sink,
+        output_config,
+        options,
+        part,
+        resume,
+        None,
+    )
+    .await
+}
+
+/// Like [`data_map_task_diff_streaming`], optionally rotating and durably
+/// WAL-committing closed parts mid-run via `wal` on local `-o DIR` runs.
+#[allow(clippy::too_many_arguments)]
+pub async fn data_map_task_diff_streaming_with_wal(
+    g_state: core::GlobalState,
+    input: DiffInput,
+    sink: Option<PartSink>,
+    output_config: OutputConfig,
+    options: DiffOptions,
+    part: usize,
+    resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+) {
     g_state.data_map_task_start();
 
     info!("Data Map Task — diff streaming started");
 
+    let mut current_part = wal.as_ref().map_or(part, |w| w.alloc_part_index());
+    let mut committed_parts: Vec<core::OutputPart> = Vec::new();
     let mut parquet = match &sink {
         None => None,
-        Some(sink) => match sink.open(part).await {
-            Ok(writer) => Some(
-                crate::utils::AsyncParquetOutput::with_settings(
-                    writer,
-                    crate::utils::Layout::Diff,
-                    output_config.row_group_size,
-                    &output_config.compression,
-                    output_config.compression_level,
-                )
-                .with_max_in_flight(
-                    std::thread::available_parallelism()
-                        .map_or(2, |n| n.get())
-                        .clamp(2, 8),
-                ),
-            ),
+        Some(sink) => match sink.open(current_part).await {
+            Ok(writer) => Some(open_diff_parquet(writer, &output_config)),
             Err(e) => {
                 g_state.note_output_error(e);
                 g_state.inc_output_error();
@@ -2243,7 +2552,33 @@ pub async fn data_map_task_diff_streaming(
         }
         DiffInput::Ranges(ranges) => {
             progress = ranges.progress.clone().filter(|_| resume.is_some());
-            run_diff_ranges(ranges, parquet.as_mut(), options, aborted).await
+            if let (Some(wal_ref), Some(sink_ref), Some(prog_ref)) = (&wal, &sink, &progress) {
+                let (writer_tx, writer_rx) =
+                    tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
+                let aborted_arc: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
+                let emitter =
+                    tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted_arc)));
+                let rotator = DiffWalRotator {
+                    writer: &mut parquet,
+                    wal: Arc::clone(wal_ref),
+                    sink: sink_ref.clone(),
+                    output_config: output_config.clone(),
+                    current_part: &mut current_part,
+                    committed_parts: &mut committed_parts,
+                    last_wal_after: prog_ref.started_after.clone(),
+                };
+                run_diff_pipeline(
+                    writer_rx,
+                    emitter,
+                    DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(rotator),
+                    options,
+                    aborted_arc,
+                    Some(Arc::clone(prog_ref)),
+                )
+                .await
+            } else {
+                run_diff_ranges(ranges, parquet.as_mut(), options, aborted).await
+            }
         }
     };
     let mut stopped = None;
@@ -2284,6 +2619,7 @@ pub async fn data_map_task_diff_streaming(
             stopped = Some((partial, after));
         }
     }
+    let committed_rows: usize = committed_parts.iter().map(|p| p.rows).sum();
     if let Some((partial, after)) = stopped {
         let rows = parquet.as_ref().map_or(0, |p| p.total_rows());
         let closed = match parquet.take() {
@@ -2295,24 +2631,27 @@ pub async fn data_map_task_diff_streaming(
                 g_state.note_output_error(format!("diff output: {}", e));
                 g_state.inc_output_error();
                 if let Some(sink) = &sink {
-                    sink.discard(part).await;
+                    sink.discard(current_part).await;
                 }
             }
             Ok(kept) => {
                 if !kept && let Some(sink) = &sink {
-                    sink.discard(part).await;
+                    sink.discard(current_part).await;
+                }
+                let mut all_parts = committed_parts;
+                if kept {
+                    all_parts.push(core::OutputPart {
+                        index: current_part,
+                        rows,
+                    });
                 }
                 g_state.record_data(core::DataSummary {
                     objects: partial.plus + partial.minus + partial.astrisk,
                     folders: 0,
                     bytes: partial.bytes_total,
-                    rows_written: rows,
+                    rows_written: committed_rows + if kept { rows } else { 0 },
                     top_prefixes: top_prefixes(&partial.prefix_stats, TOP_PREFIXES),
-                    parts: if kept {
-                        vec![core::OutputPart { index: part, rows }]
-                    } else {
-                        Vec::new()
-                    },
+                    parts: all_parts,
                     diff: Some(core::DiffCounts {
                         left_only: partial.plus,
                         right_only: partial.minus,
@@ -2338,7 +2677,7 @@ pub async fn data_map_task_diff_streaming(
         return;
     }
 
-    let parquet_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
+    let open_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
     // A failed merge's part is discarded below: closing it first would only
     // wait on its last writes (a stalled upload included).
     let parquet = parquet.filter(|_| outcome.is_some());
@@ -2358,25 +2697,25 @@ pub async fn data_map_task_diff_streaming(
     {
         // A partial merge describes part of one side against an unfinished
         // other side; it parses, which is what makes it dangerous.
-        sink.discard(part).await;
+        sink.discard(current_part).await;
     }
 
     if let Some(outcome) = outcome {
         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+        let mut all_parts = committed_parts;
+        if sink.is_some() {
+            all_parts.push(core::OutputPart {
+                index: current_part,
+                rows: open_rows,
+            });
+        }
         g_state.record_data(core::DataSummary {
             objects: outcome.plus + outcome.minus + outcome.astrisk + outcome.equal,
             folders: 0,
             bytes: outcome.bytes_total,
-            rows_written: parquet_rows,
+            rows_written: committed_rows + open_rows,
             top_prefixes: top_prefixes(&outcome.prefix_stats, TOP_PREFIXES),
-            parts: if sink.is_some() {
-                vec![core::OutputPart {
-                    index: part,
-                    rows: parquet_rows,
-                }]
-            } else {
-                Vec::new()
-            },
+            parts: all_parts,
             diff: Some(core::DiffCounts {
                 left_only: outcome.plus,
                 right_only: outcome.minus,
@@ -2761,7 +3100,18 @@ pub async fn run_diff_ranges<W: parquet::arrow::async_writer::AsyncFileWriter>(
     let aborted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
     let progress = ranges.progress.clone();
     let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted)));
-    run_diff_pipeline(writer_rx, emitter, parquet, options, aborted, progress).await
+    run_diff_pipeline(
+        writer_rx,
+        emitter,
+        match parquet {
+            Some(p) => DiffParquetOut::Borrowed(p),
+            None => DiffParquetOut::None,
+        },
+        options,
+        aborted,
+        progress,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3080,5 +3430,46 @@ mod tests {
                 "heavy hitter {p} missing from top 10: {top:?}"
             );
         }
+    }
+
+    #[test]
+    fn prefix_stats_does_not_starve_late_giant_prefix_across_pages_or_merge() {
+        let mut stats = super::PrefixStats::default();
+        // Fill all 256 slots with small prefixes, each accumulating 1,001 objects
+        // (two runs: 1,000 + 1) so every table entry exceeds a single 1,000-key page.
+        for i in 0..super::PREFIX_SKETCH_CAPACITY {
+            let p = format!("a-small-{i:04}/");
+            stats.add_run(&p, 1_000, 1_000);
+            stats.add_run(&p, 1, 1);
+        }
+        // Now a late giant prefix arrives in 50 pages of 1,000 objects each.
+        for _ in 0..50 {
+            stats.add_run("z-giant/", 1_000, 100_000);
+        }
+        let top = super::top_prefixes(&stats, 5);
+        assert_eq!(
+            top[0].prefix, "z-giant/",
+            "giant late prefix must rank #1 instead of being starved: {top:?}"
+        );
+        assert_eq!(top[0].objects, 50_000);
+
+        // Multi-worker Cafaro-Tempesta merge also preserves a late giant prefix
+        // split across two workers.
+        let mut w1 = super::PrefixStats::default();
+        let mut w2 = super::PrefixStats::default();
+        for i in 0..super::PREFIX_SKETCH_CAPACITY {
+            let p = format!("w1-small-{i:04}/");
+            w1.add_run(&p, 1_001, 1_001);
+        }
+        for _ in 0..30 {
+            w2.add_run("z-merged-giant/", 1_000, 10_000);
+        }
+        w1.merge(w2);
+        let merged_top = super::top_prefixes(&w1, 5);
+        assert_eq!(
+            merged_top[0].prefix, "z-merged-giant/",
+            "merged giant prefix must rank #1: {merged_top:?}"
+        );
+        assert_eq!(merged_top[0].objects, 30_000);
     }
 }

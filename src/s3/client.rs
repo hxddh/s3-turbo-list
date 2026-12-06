@@ -3,28 +3,33 @@
 
 use crate::s3::credentials::{CredentialsCache, CredsError};
 use crate::s3::endpoint::BucketEndpoint;
-use crate::s3::pool::{PooledBody, RawResponse, S3Transport, TransportError};
+use crate::s3::pool::{OriginPool, PooledBody, RawResponse, S3Transport, TransportError};
 use crate::s3::sigv4::{EMPTY_PAYLOAD_SHA256, ExtraHeader, SigV4Signer, build_canonical_query};
 use crate::s3::xml::{
-    ListV2Page, ListV2StreamParser, ListVersionsPage, ListVersionsStreamParser, parse_error_xml,
-    parse_upload_id_xml,
+    CompleteMultipartOutcome, ListV2Page, ListV2StreamParser, ListVersionsPage,
+    ListVersionsStreamParser, parse_complete_multipart_xml, parse_error_xml, parse_upload_id_xml,
 };
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue, USER_AGENT};
 use http::{HeaderMap, Method};
 use http_body_util::BodyExt;
+use hyper_util::client::proxy::matcher::Intercept;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 const MAX_SMALL_BODY_BYTES: usize = 64 * 1024;
+/// Stop draining error bodies once we've read past 256 KiB (prevents a broken
+/// proxy returning a multi-MiB HTML error page from stalling until timeout).
+const MAX_ERROR_DRAIN_BYTES: usize = 256 * 1024;
 const ERROR_EXCERPT_BYTES: usize = 512;
+const OFFLOAD_SHA256_MIN_BYTES: usize = 256 * 1024;
 
 static H_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 static H_AMZ_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
 static H_AMZ_SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token");
 static H_AMZ_CHECKSUM_MODE: HeaderName = HeaderName::from_static("x-amz-checksum-mode");
-static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/2.0");
+static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/2.1");
 static V_CHECKSUM_ENABLED: HeaderValue = HeaderValue::from_static("ENABLED");
 static V_EMPTY_SHA256: HeaderValue = HeaderValue::from_static(EMPTY_PAYLOAD_SHA256);
 
@@ -85,6 +90,8 @@ pub enum S3Error {
     MissingCredentials(String),
     /// A credential provider failed to load/refresh credentials.
     Credentials(String),
+    /// Non-retryable proxy configuration or authentication failure (e.g. 407, socks5).
+    ProxyConfig(String),
     /// Connect, DNS, TLS, or read timed out.
     Timeout(String),
     /// TCP connect or DNS resolution failed (endpoint unreachable).
@@ -111,6 +118,7 @@ impl std::fmt::Display for S3Error {
             },
             S3Error::MissingCredentials(m)
             | S3Error::Credentials(m)
+            | S3Error::ProxyConfig(m)
             | S3Error::Timeout(m)
             | S3Error::Connect(m)
             | S3Error::Transport(m)
@@ -256,11 +264,22 @@ pub struct S3Client {
     inner: Arc<S3ClientInner>,
 }
 
-#[derive(Debug)]
 struct S3ClientInner {
     endpoint: BucketEndpoint,
     shared: S3Shared,
     signer: SigV4Signer,
+    pool: Arc<OriginPool>,
+    proxy_intercept: Option<Intercept>,
+}
+
+impl std::fmt::Debug for S3ClientInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3ClientInner")
+            .field("endpoint", &self.endpoint)
+            .field("pool", &self.pool)
+            .field("has_proxy", &self.proxy_intercept.is_some())
+            .finish()
+    }
 }
 
 impl S3Client {
@@ -276,11 +295,19 @@ impl S3Client {
             .or(shared.default_region.as_deref())
             .unwrap_or("us-east-1");
         let endpoint = BucketEndpoint::resolve(bucket, eff_region, endpoint_url, force_path_style)?;
+        let pool = shared
+            .transport
+            .origin_pool(endpoint.scheme, &endpoint.host, endpoint.port);
+        let proxy_intercept = shared
+            .transport
+            .proxy_for_origin(endpoint.scheme, &endpoint.host_header);
         Ok(Self {
             inner: Arc::new(S3ClientInner {
                 endpoint,
                 shared: shared.clone(),
                 signer: SigV4Signer::new(),
+                pool,
+                proxy_intercept,
             }),
         })
     }
@@ -304,32 +331,43 @@ impl S3Client {
         req: &ListObjectsV2Request<'_>,
     ) -> Result<ListObjectsV2Response, S3Error> {
         let mut max_keys_buf = itoa::Buffer::new();
-        let mut params: Vec<(&str, &str)> = Vec::with_capacity(7);
-        params.push(("encoding-type", "url"));
-        params.push(("list-type", "2"));
-        if !req.prefix.is_empty() {
-            params.push(("prefix", req.prefix));
-        }
-        if let Some(sa) = req.start_after.filter(|s| !s.is_empty()) {
-            params.push(("start-after", sa));
-        }
+        // Kept in strict alphabetical order so `build_canonical_query` takes its
+        // single-allocation zero-sort fast path.
+        let mut params: [(&str, &str); 7] = [("", ""); 7];
+        let mut plen = 0usize;
         if let Some(tok) = req.continuation_token.filter(|s| !s.is_empty()) {
-            params.push(("continuation-token", tok));
+            params[plen] = ("continuation-token", tok);
+            plen += 1;
         }
         if let Some(delim) = req.delimiter.filter(|s| !s.is_empty()) {
-            params.push(("delimiter", delim));
+            params[plen] = ("delimiter", delim);
+            plen += 1;
         }
+        params[plen] = ("encoding-type", "url");
+        plen += 1;
+        params[plen] = ("list-type", "2");
+        plen += 1;
         if let Some(mk) = req.max_keys {
-            params.push(("max-keys", max_keys_buf.format(mk)));
+            params[plen] = ("max-keys", max_keys_buf.format(mk));
+            plen += 1;
+        }
+        if !req.prefix.is_empty() {
+            params[plen] = ("prefix", req.prefix);
+            plen += 1;
+        }
+        if let Some(sa) = req.start_after.filter(|s| !s.is_empty()) {
+            params[plen] = ("start-after", sa);
+            plen += 1;
         }
 
         let resp = self
             .send_signed(
                 Method::GET,
                 self.inner.endpoint.bucket_path(),
-                &params,
+                &params[..plen],
                 &[],
                 Bytes::new(),
+                None,
             )
             .await?;
 
@@ -358,32 +396,42 @@ impl S3Client {
         req: &ListVersionsRequest<'_>,
     ) -> Result<ListVersionsResponse, S3Error> {
         let mut max_keys_buf = itoa::Buffer::new();
-        let mut params: Vec<(&str, &str)> = Vec::with_capacity(7);
-        params.push(("encoding-type", "url"));
-        params.push(("versions", ""));
-        if !req.prefix.is_empty() {
-            params.push(("prefix", req.prefix));
-        }
-        if let Some(km) = req.key_marker.filter(|s| !s.is_empty()) {
-            params.push(("key-marker", km));
-        }
-        if let Some(vm) = req.version_id_marker.filter(|s| !s.is_empty()) {
-            params.push(("version-id-marker", vm));
-        }
+        // Strict alphabetical order for zero-sort canonical query fast path.
+        let mut params: [(&str, &str); 7] = [("", ""); 7];
+        let mut plen = 0usize;
         if let Some(delim) = req.delimiter.filter(|s| !s.is_empty()) {
-            params.push(("delimiter", delim));
+            params[plen] = ("delimiter", delim);
+            plen += 1;
+        }
+        params[plen] = ("encoding-type", "url");
+        plen += 1;
+        if let Some(km) = req.key_marker.filter(|s| !s.is_empty()) {
+            params[plen] = ("key-marker", km);
+            plen += 1;
         }
         if let Some(mk) = req.max_keys {
-            params.push(("max-keys", max_keys_buf.format(mk)));
+            params[plen] = ("max-keys", max_keys_buf.format(mk));
+            plen += 1;
         }
+        if !req.prefix.is_empty() {
+            params[plen] = ("prefix", req.prefix);
+            plen += 1;
+        }
+        if let Some(vm) = req.version_id_marker.filter(|s| !s.is_empty()) {
+            params[plen] = ("version-id-marker", vm);
+            plen += 1;
+        }
+        params[plen] = ("versions", "");
+        plen += 1;
 
         let resp = self
             .send_signed(
                 Method::GET,
                 self.inner.endpoint.bucket_path(),
-                &params,
+                &params[..plen],
                 &[],
                 Bytes::new(),
+                None,
             )
             .await?;
 
@@ -415,6 +463,7 @@ impl S3Client {
                 &[],
                 &[],
                 Bytes::new(),
+                None,
             )
             .await?;
         let status = resp.status.as_u16();
@@ -442,7 +491,7 @@ impl S3Client {
             value: "ENABLED",
         }];
         let resp = self
-            .send_signed(Method::HEAD, &path, &[], &extra, Bytes::new())
+            .send_signed(Method::HEAD, &path, &[], &extra, Bytes::new(), None)
             .await?;
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
@@ -463,7 +512,7 @@ impl S3Client {
     pub async fn head_object_exists(&self, key: &str) -> Result<bool, S3Error> {
         let path = self.inner.endpoint.object_path(key);
         let resp = self
-            .send_signed(Method::HEAD, &path, &[], &[], Bytes::new())
+            .send_signed(Method::HEAD, &path, &[], &[], Bytes::new(), None)
             .await?;
         if resp.status.is_success() {
             drain_empty_body(resp.body).await;
@@ -476,6 +525,23 @@ impl S3Client {
         Err(read_service_error(resp).await)
     }
 
+    /// Compute a body's SHA-256 hex digest once (offloading buffers >= 256 KiB
+    /// to `spawn_blocking` so Tokio async workers never stall).
+    pub async fn compute_payload_sha256(body: &Bytes) -> String {
+        if body.is_empty() {
+            return EMPTY_PAYLOAD_SHA256.to_string();
+        }
+        if body.len() >= OFFLOAD_SHA256_MIN_BYTES {
+            let buf = body.clone();
+            if let Ok(hash) =
+                tokio::task::spawn_blocking(move || SigV4Signer::payload_sha256(&buf)).await
+            {
+                return hash;
+            }
+        }
+        SigV4Signer::payload_sha256(body)
+    }
+
     /// Execute single-shot `PutObject`.
     pub async fn put_object(
         &self,
@@ -483,13 +549,27 @@ impl S3Client {
         content_type: &str,
         body: Bytes,
     ) -> Result<(), S3Error> {
+        let sha = Self::compute_payload_sha256(&body).await;
+        self.put_object_with_sha256(key, content_type, body, &sha)
+            .await
+    }
+
+    /// Execute single-shot `PutObject` with a precomputed `payload_sha256`
+    /// (avoids re-hashing multi-MiB Parquet buffers across retries).
+    pub async fn put_object_with_sha256(
+        &self,
+        key: &str,
+        content_type: &str,
+        body: Bytes,
+        payload_sha256: &str,
+    ) -> Result<(), S3Error> {
         let path = self.inner.endpoint.object_path(key);
         let extra = [ExtraHeader {
             name: "content-type",
             value: content_type,
         }];
         let resp = self
-            .send_signed(Method::PUT, &path, &[], &extra, body)
+            .send_signed(Method::PUT, &path, &[], &extra, body, Some(payload_sha256))
             .await?;
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
@@ -516,6 +596,7 @@ impl S3Client {
                 &[("uploads", "")],
                 &extra,
                 Bytes::new(),
+                None,
             )
             .await?;
         if !resp.status.is_success() {
@@ -533,6 +614,20 @@ impl S3Client {
         part_number: i32,
         body: Bytes,
     ) -> Result<String, S3Error> {
+        let sha = Self::compute_payload_sha256(&body).await;
+        self.upload_part_with_sha256(key, upload_id, part_number, body, &sha)
+            .await
+    }
+
+    /// Execute `UploadPart` with a precomputed `payload_sha256`.
+    pub async fn upload_part_with_sha256(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: Bytes,
+        payload_sha256: &str,
+    ) -> Result<String, S3Error> {
         let path = self.inner.endpoint.object_path(key);
         let mut num_buf = itoa::Buffer::new();
         let params = [
@@ -540,12 +635,18 @@ impl S3Client {
             ("uploadId", upload_id),
         ];
         let resp = self
-            .send_signed(Method::PUT, &path, &params, &[], body)
+            .send_signed(Method::PUT, &path, &params, &[], body, Some(payload_sha256))
             .await?;
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
-        let etag = header_str(&resp.headers, "etag").unwrap_or_default();
+        let etag = header_str(&resp.headers, "etag")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                S3Error::Transport(format!(
+                    "UploadPart {part_number} for '{key}' returned no ETag header"
+                ))
+            })?;
         drain_empty_body(resp.body).await;
         Ok(etag)
     }
@@ -580,34 +681,34 @@ impl S3Client {
                 &[("uploadId", upload_id)],
                 &extra,
                 Bytes::from(xml),
+                None,
             )
             .await?;
-        let status = resp.status.as_u16();
         let request_id = header_str(&resp.headers, "x-amz-request-id");
         let request_id_2 = header_str(&resp.headers, "x-amz-id-2");
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
-        // S3 can return HTTP 200 with an embedded `<Error>` body if internal
-        // assembly fails after headers were sent.
+        // S3 returns HTTP 200 immediately and streams keep-alive whitespace
+        // during assembly, then emits either `<CompleteMultipartUploadResult>`
+        // or an embedded `<Error ...>` (which may carry `xmlns` attributes or
+        // namespace prefixes). Truncated/empty 200 bodies MUST NOT succeed.
         let bytes = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES).await?;
-        if memchr::memmem::find(&bytes, b"<Error>").is_some() {
-            let err = parse_error_xml(&bytes);
-            if err.code.is_some() {
-                let excerpt = excerpt_of(&bytes);
-                return Err(S3Error::Service {
-                    status: 500,
-                    code: err.code,
-                    message: err.message,
-                    request_id: err.request_id.or(request_id),
-                    request_id_2: err.host_id.or(request_id_2),
-                    bucket_region: None,
-                    body_excerpt: excerpt,
-                });
-            }
+        match parse_complete_multipart_xml(&bytes) {
+            Ok(CompleteMultipartOutcome::Ok) => Ok(()),
+            Ok(CompleteMultipartOutcome::Error(err)) => Err(S3Error::Service {
+                status: 500,
+                code: err.code.or_else(|| Some("InternalError".to_string())),
+                message: err.message,
+                request_id: err.request_id.or(request_id),
+                request_id_2: err.host_id.or(request_id_2),
+                bucket_region: None,
+                body_excerpt: excerpt_of(&bytes),
+            }),
+            Err(e) => Err(S3Error::XmlParse(format!(
+                "invalid CompleteMultipartUpload response: {e}"
+            ))),
         }
-        let _ = status;
-        Ok(())
     }
 
     /// Execute `AbortMultipartUpload`.
@@ -620,6 +721,7 @@ impl S3Client {
                 &[("uploadId", upload_id)],
                 &[],
                 Bytes::new(),
+                None,
             )
             .await?;
         if !resp.status.is_success() {
@@ -633,7 +735,7 @@ impl S3Client {
     pub async fn delete_object(&self, key: &str) -> Result<(), S3Error> {
         let path = self.inner.endpoint.object_path(key);
         let resp = self
-            .send_signed(Method::DELETE, &path, &[], &[], Bytes::new())
+            .send_signed(Method::DELETE, &path, &[], &[], Bytes::new(), None)
             .await?;
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
@@ -649,6 +751,7 @@ impl S3Client {
         query_params: &[(&str, &str)],
         extra_headers: &[ExtraHeader<'_>],
         body: Bytes,
+        precomputed_sha: Option<&str>,
     ) -> Result<RawResponse, S3Error> {
         let creds = self
             .inner
@@ -662,19 +765,24 @@ impl S3Client {
             })?;
 
         let canonical_query = build_canonical_query(query_params);
-        let path_and_query = if canonical_query.is_empty() {
-            canonical_uri.to_string()
-        } else {
-            format!("{canonical_uri}?{canonical_query}")
-        };
+        let mut path_and_query =
+            String::with_capacity(canonical_uri.len() + 1 + canonical_query.len());
+        path_and_query.push_str(canonical_uri);
+        if !canonical_query.is_empty() {
+            path_and_query.push('?');
+            path_and_query.push_str(&canonical_query);
+        }
 
         let ep = &self.inner.endpoint;
-        let payload_sha = if body.is_empty() {
-            None
+        let computed_sha;
+        let sha_ref = if let Some(sha) = precomputed_sha {
+            sha
+        } else if body.is_empty() {
+            EMPTY_PAYLOAD_SHA256
         } else {
-            Some(SigV4Signer::payload_sha256(&body))
+            computed_sha = Self::compute_payload_sha256(&body).await;
+            &computed_sha
         };
-        let sha_ref = payload_sha.as_deref().unwrap_or(EMPTY_PAYLOAD_SHA256);
 
         let signed = self.inner.signer.sign(
             method.as_str(),
@@ -689,22 +797,18 @@ impl S3Client {
         );
 
         let mut headers = HeaderMap::with_capacity(8);
-        headers.insert(
-            HOST,
-            HeaderValue::from_str(&ep.host_header)
-                .map_err(|e| S3Error::Transport(format!("invalid Host header: {e}")))?,
-        );
+        headers.insert(HOST, ep.host_header_value.clone());
         headers.insert(USER_AGENT, V_USER_AGENT.clone());
         headers.insert(
             H_AMZ_DATE.clone(),
-            HeaderValue::from_str(&signed.amz_date).expect("ASCII amz date"),
+            HeaderValue::from_str(signed.amz_date_str()).expect("ASCII amz date"),
         );
         headers.insert(
             H_AMZ_CONTENT_SHA256.clone(),
             if body.is_empty() {
                 V_EMPTY_SHA256.clone()
             } else {
-                HeaderValue::from_str(&signed.content_sha256).expect("ASCII sha256")
+                HeaderValue::from_str(sha_ref).expect("ASCII sha256")
             },
         );
         headers.insert(
@@ -712,7 +816,9 @@ impl S3Client {
             HeaderValue::from_str(&signed.authorization)
                 .map_err(|e| S3Error::Transport(format!("invalid Authorization header: {e}")))?,
         );
-        if let Some(tok) = &signed.security_token {
+        if let Some(tok_hdr) = &creds.session_token_header {
+            headers.insert(H_AMZ_SECURITY_TOKEN.clone(), tok_hdr.clone());
+        } else if let Some(tok) = &creds.session_token {
             headers.insert(
                 H_AMZ_SECURITY_TOKEN.clone(),
                 HeaderValue::from_str(tok).map_err(|e| {
@@ -747,7 +853,9 @@ impl S3Client {
         self.inner
             .shared
             .transport
-            .send(
+            .send_on_pool(
+                &self.inner.pool,
+                self.inner.proxy_intercept.as_ref(),
                 ep.scheme,
                 &ep.host,
                 ep.port,
@@ -766,6 +874,7 @@ fn map_transport_error(err: TransportError) -> S3Error {
     match err {
         TransportError::ConnectTimeout(m) => S3Error::Timeout(m),
         TransportError::Connect(e) => S3Error::Connect(e.to_string()),
+        TransportError::ProxyConfig(m) => S3Error::ProxyConfig(m),
         TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
             S3Error::Transport(m)
         }
@@ -787,12 +896,18 @@ async fn stream_into_parser(
 
 async fn read_bounded_body(mut body: PooledBody, limit: usize) -> Result<Vec<u8>, S3Error> {
     let mut out = Vec::new();
+    let mut drained = 0usize;
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|e| S3Error::Transport(format!("body read error: {e}")))?;
         if let Some(data) = frame.data_ref() {
             let take = limit.saturating_sub(out.len()).min(data.len());
             if take > 0 {
                 out.extend_from_slice(&data[..take]);
+            }
+            drained = drained.saturating_add(data.len());
+            if drained >= MAX_ERROR_DRAIN_BYTES {
+                // Drop oversized error/unexpected bodies instead of stalling until timeout.
+                break;
             }
         }
     }

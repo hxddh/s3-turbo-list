@@ -24,11 +24,17 @@ impl CompatProbeReport {
         let mut errors = self.tests.iter().filter(|t| t.status == "error").peekable();
         errors.peek().is_some()
             && errors.all(|t| match (t.s3_error_code.as_deref(), t.http_status) {
-                // No credentials: the request never left the client.
-                _ if t.diagnostic_code.as_deref() == Some("credentials_missing") => true,
+                // Local setup failures: missing/broken credentials or proxy config.
+                _ if matches!(
+                    t.diagnostic_code.as_deref(),
+                    Some("credentials_missing" | "credentials_provider" | "proxy_config")
+                ) =>
+                {
+                    true
+                }
                 // HEAD responses carry no body, so HeadBucket's refusal has a
-                // status and no code: 401/403 is access, 404 is the bucket.
-                (None, Some(401 | 403 | 404)) => true,
+                // status and no code: 301/307/308 is region, 401/403 is access, 404 is bucket.
+                (None, Some(301 | 307 | 308 | 401 | 403 | 404)) => true,
                 (code, status) => crate::error::is_setup_error(crate::error::service_error_errno(
                     code,
                     status.unwrap_or(0),
@@ -279,9 +285,9 @@ impl ProbeCallError {
     fn error_kind(&self) -> Option<&'static str> {
         match self {
             Self::S3(S3Error::Service { .. }) => Some("service"),
-            Self::S3(S3Error::MissingCredentials(_) | S3Error::Credentials(_)) => {
-                Some("credentials")
-            }
+            Self::S3(S3Error::MissingCredentials(_)) => Some("credentials"),
+            Self::S3(S3Error::Credentials(_)) => Some("credentials_provider"),
+            Self::S3(S3Error::ProxyConfig(_)) => Some("proxy_config"),
             Self::S3(S3Error::Timeout(_)) | Self::Timeout(_) => Some("timeout"),
             Self::S3(S3Error::Connect(_) | S3Error::Transport(_)) => Some("dispatch"),
             Self::S3(S3Error::XmlParse(_)) => Some("response"),
@@ -633,6 +639,14 @@ fn diagnostic_for(
             Some("credentials") => (
                 "credentials_missing",
                 "No AWS credentials were found: set AWS_PROFILE or AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY",
+            ),
+            Some("credentials_provider") => (
+                "credentials_provider",
+                "Credential provider failed to load or refresh credentials: check AWS_PROFILE, SSO login, STS role, or credential_process",
+            ),
+            Some("proxy_config") => (
+                "proxy_config",
+                "Proxy configuration or authentication failed: check HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY",
             ),
             Some("dispatch") => (
                 "transport_failure",

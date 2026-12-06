@@ -18,8 +18,8 @@ use std::sync::Arc;
 /// list its whole range alone at the end; runtime splitting covers skew).
 pub fn startup_targets(slots: usize) -> (usize, usize) {
     (
-        slots.saturating_mul(2).clamp(16, 512),
-        slots.saturating_sub(1).clamp(1, 255),
+        slots.saturating_mul(2).clamp(16, 2048),
+        slots.saturating_sub(1).clamp(1, 1023),
     )
 }
 
@@ -192,18 +192,26 @@ pub async fn startup_boundaries_from(
     };
     tokio::select! {
         mut boundaries = async {
-            let discovery = auto_hints::discover_startup_boundaries_from(
+            let discovery = auto_hints::discover_startup_boundaries_sized(
                 client,
                 bucket,
                 prefix,
                 start_after,
                 structural_target,
+                latency_sized,
                 timeout_secs,
                 window,
                 &emit,
                 versions,
             )
             .await;
+            let (effective_structural, effective_flat) = match window.latency_target() {
+                Some(cap) if latency_sized => (
+                    structural_target.max(cap.saturating_mul(2).min(2048)),
+                    flat_target.max(cap.saturating_sub(1)),
+                ),
+                _ => (structural_target, flat_target),
+            };
             if !discovery.boundaries.is_empty() {
                 let tails = discovery.tails.clone();
                 // Flat runs share the structural budget (about two segments
@@ -214,8 +222,8 @@ pub async fn startup_boundaries_from(
                 // at least one cut for the same reason. (One segment per slot
                 // was measured: a diff, which runs at most 32 segments a side,
                 // took twice as long on its larger, later segments.)
-                let refine_target = structural_target
-                    .max(flat_target)
+                let refine_target = effective_structural
+                    .max(effective_flat)
                     .max(discovery.boundaries.len() + discovery.flat_runs.len());
                 if tails.is_empty() {
                     refine_flat_leaves(
@@ -249,7 +257,7 @@ pub async fn startup_boundaries_from(
                             window,
                             Vec::new(),
                             &tails,
-                            flat_target,
+                            effective_flat,
                             timeout_secs,
                             versions,
                         ),

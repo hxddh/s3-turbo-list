@@ -88,6 +88,17 @@ fn classify(err: &S3Error) -> HeadError {
             if status == 404 {
                 return HeadError::Inconclusive;
             }
+            // Bare 301/307/308 on HEAD is a wrong-region redirect, not inconclusive.
+            if code.is_none() && matches!(status, 301 | 307 | 308) {
+                return HeadError::Setup(
+                    ERROR_PERMANENT_REDIRECT,
+                    format!("wrong bucket region (HTTP {status})"),
+                );
+            }
+            // Bare 400/401/403 on HEAD carries no error body (e.g. ExpiredToken
+            // returns bare 400, AccessDenied returns bare 403): trigger the
+            // one-key listing refusal check to distinguish credential/bucket
+            // failures from per-object ACL/SSE-C refusals.
             if code.is_none() && matches!(status, 400 | 401 | 403) {
                 return HeadError::Refused(status);
             }
@@ -108,14 +119,15 @@ fn classify(err: &S3Error) -> HeadError {
             ERROR_S3_MISSING_CREDENTIALS,
             MISSING_CREDENTIALS_MESSAGE.to_string(),
         ),
+        S3Error::Credentials(m) => HeadError::Setup(ERROR_ACCESS_DENIED, m.clone()),
+        S3Error::ProxyConfig(m) => HeadError::Setup(ERROR_ENDPOINT_UNREACHABLE, m.clone()),
         S3Error::Timeout(_) => HeadError::Transient(
             ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
             "connection timed out".to_string(),
         ),
-        S3Error::Connect(m)
-        | S3Error::Credentials(m)
-        | S3Error::Transport(m)
-        | S3Error::XmlParse(m) => HeadError::Transient(ERROR_S3_CLIENT_GENERIC, m.clone()),
+        S3Error::Connect(m) | S3Error::Transport(m) | S3Error::XmlParse(m) => {
+            HeadError::Transient(ERROR_S3_CLIENT_GENERIC, m.clone())
+        }
     }
 }
 
@@ -374,7 +386,7 @@ async fn head_checksums(
         // otherwise holds a verification slot and the writing of its batch.
         let make = || async move {
             let answer = match side.client.head_object_checksums(key).await {
-                Ok(out) => Ok(checksums_of(&out)),
+                Ok(out) => Ok(checksums_of(out)),
                 Err(err) => {
                     if matches!(err, S3Error::Service { .. }) {
                         g_state.mark_answered();
@@ -484,22 +496,22 @@ fn count_transient(errno: u8, g_state: &GlobalState) {
     }
 }
 
-fn checksums_of(out: &HeadChecksumsResponse) -> Checksums {
+fn checksums_of(out: HeadChecksumsResponse) -> Checksums {
     let mut values = Vec::new();
     for (algorithm, value) in [
-        ("CRC64NVME", out.crc64nvme.as_deref()),
-        ("SHA256", out.sha256.as_deref()),
-        ("SHA1", out.sha1.as_deref()),
-        ("CRC32C", out.crc32c.as_deref()),
-        ("CRC32", out.crc32.as_deref()),
+        ("CRC64NVME", out.crc64nvme),
+        ("SHA256", out.sha256),
+        ("SHA1", out.sha1),
+        ("CRC32C", out.crc32c),
+        ("CRC32", out.crc32),
     ] {
         if let Some(value) = value.filter(|v| !v.is_empty()) {
-            values.push((algorithm, value.to_string()));
+            values.push((algorithm, value));
         }
     }
     Checksums {
         values,
-        kind: out.checksum_type.clone(),
+        kind: out.checksum_type,
     }
 }
 
@@ -530,11 +542,23 @@ pub fn verifier(
         let (retry, g_state) = (Arc::clone(&retry), g_state.clone());
         let refused = Arc::clone(&counted);
         Box::pin(async move {
-            let left_key = format!("{}{}", left.side.prefix, key);
-            let right_key = format!("{}{}", right.side.prefix, key);
+            let left_owned;
+            let left_key = if left.side.prefix.is_empty() {
+                key.as_str()
+            } else {
+                left_owned = format!("{}{}", left.side.prefix, key);
+                left_owned.as_str()
+            };
+            let right_owned;
+            let right_key = if right.side.prefix.is_empty() {
+                key.as_str()
+            } else {
+                right_owned = format!("{}{}", right.side.prefix, key);
+                right_owned.as_str()
+            };
             let (l, r) = tokio::join!(
-                head_checksums(&left, &left_key, &retry, &g_state, &refused),
-                head_checksums(&right, &right_key, &retry, &g_state, &refused)
+                head_checksums(&left, left_key, &retry, &g_state, &refused),
+                head_checksums(&right, right_key, &retry, &g_state, &refused)
             );
             let fail = |side: &Side, key: &str, f: HeadFailure| {
                 if !g_state.is_quit() {
@@ -550,11 +574,11 @@ pub fn verifier(
             };
             match (l, r) {
                 (Err(f), _) => {
-                    fail(&left.side, &left_key, f);
+                    fail(&left.side, left_key, f);
                     None
                 }
                 (_, Err(f)) => {
-                    fail(&right.side, &right_key, f);
+                    fail(&right.side, right_key, f);
                     None
                 }
                 (Ok(l), Ok(r)) => settle(&l?, &r?),
