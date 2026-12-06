@@ -10,6 +10,7 @@
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use bytes::{Bytes, BytesMut};
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::errors::ParquetError;
@@ -17,12 +18,19 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::core::OutputPart;
 
 /// Upload parts in flight per writer.
 const UPLOADS_IN_FLIGHT: usize = 4;
+/// Maximum upload parts in flight across all writers of one `S3Output`
+/// (16 × 16 MiB = 256 MiB max in-flight buffers, matching the local writer
+/// pool budget instead of scaling to 32 × 4 × 16 MiB = 2+ GiB).
+const MAX_TOTAL_UPLOADS_IN_FLIGHT: usize = 16;
+/// Concurrent control-plane requests during `commit`, `abort_all` and `unpublish`.
+const CONTROL_CONCURRENCY: usize = 16;
 /// Per-writer output buffer between the Parquet encoder and the file (local parts only; S3 parts buffer upload parts instead). The
 /// `AsyncArrowWriter` already buffers and flushes whole row groups, so this only
 /// coalesces those large, sequential writes into fewer syscalls — past a few MB
@@ -108,16 +116,25 @@ pub struct S3Output {
     /// Ends in `/` unless empty.
     prefix: String,
     timeout: Duration,
+    /// Timeout for uploading one multipart body (scaled above the metadata
+    /// request timeout because a 16 MiB upload takes longer than a small GET).
+    upload_timeout: Duration,
+    /// Retry attempts per S3 output request (the SDK makes one attempt).
+    max_attempts: u32,
+    /// Backoff seed in seconds (0 in fast mock tests).
+    initial_backoff_secs: u64,
     /// Size of each upload part but the last (S3 needs at least 5 MiB;
     /// `OutputConfig::upload_part_bytes`).
     part_bytes: usize,
+    /// Global cap on concurrent UploadPart calls across all writers.
+    upload_slots: Arc<Semaphore>,
     /// Uploads by part index: opened, then filled in when the part is done.
     uploads: Mutex<BTreeMap<usize, Upload>>,
 }
 
 fn sdk_message<E>(e: &aws_sdk_s3::error::SdkError<E>) -> String
 where
-    E: aws_sdk_s3::error::ProvideErrorMetadata + std::fmt::Debug,
+    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     match e.as_service_error() {
         Some(service) => format!(
@@ -125,8 +142,51 @@ where
             service.code().unwrap_or("error"),
             service.message().unwrap_or("")
         ),
-        None => format!("{:?}", e),
+        None => {
+            let concise = crate::error::concise_sdk_error(e);
+            let cause = crate::error::root_cause(e);
+            if cause.is_empty() || concise.contains(&cause) {
+                concise
+            } else {
+                format!("{}: {}", concise, cause)
+            }
+        }
     }
+}
+
+/// Retryability of a failed S3 output SDK call: `(retryable, throttled)`.
+fn output_error_retryable<E>(err: &aws_sdk_s3::error::SdkError<E>) -> (bool, bool)
+where
+    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    use crate::error as e;
+    use aws_sdk_s3::error::SdkError;
+    match err {
+        SdkError::ServiceError(service) => {
+            let status = service.raw().status().as_u16();
+            let code = service.err().code();
+            let errno = e::service_error_errno(code, status);
+            let throttled = e::is_throttle(errno) || e::is_throttle_response(code, Some(status));
+            (e::is_retryable(errno), throttled)
+        }
+        SdkError::DispatchFailure(dispatch) => {
+            if dispatch
+                .as_connector_error()
+                .is_some_and(|c| e::is_missing_credentials(c))
+            {
+                return (false, false);
+            }
+            (true, false)
+        }
+        SdkError::TimeoutError(_) | SdkError::ResponseError(_) => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// Outcome of one retried S3 output call.
+enum OutputCallError<E> {
+    Sdk(Box<aws_sdk_s3::error::SdkError<E>>),
+    TimedOut,
 }
 
 impl S3Output {
@@ -137,19 +197,83 @@ impl S3Output {
         timeout_secs: u64,
         part_bytes: usize,
     ) -> Arc<Self> {
+        let defaults = crate::config::S3Config::default();
+        Self::new_with_retry(
+            client,
+            bucket,
+            prefix,
+            timeout_secs,
+            part_bytes,
+            defaults.max_attempts,
+            defaults.initial_backoff_secs,
+        )
+    }
+
+    pub fn new_with_retry(
+        client: aws_sdk_s3::Client,
+        bucket: &str,
+        prefix: &str,
+        timeout_secs: u64,
+        part_bytes: usize,
+        max_attempts: u32,
+        initial_backoff_secs: u64,
+    ) -> Arc<Self> {
         let prefix = if prefix.is_empty() || prefix.ends_with('/') {
             prefix.to_string()
         } else {
             format!("{}/", prefix)
         };
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        // Scale body-upload timeout (60s at the default 10s operation timeout,
+        // while still failing fast when tests lower `S3TL_TIMEOUT_SECS`).
+        let upload_timeout = timeout.saturating_mul(6).min(Duration::from_secs(120));
         Arc::new(Self {
             client,
             bucket: bucket.to_string(),
             prefix,
-            timeout: Duration::from_secs(timeout_secs.max(1)),
+            timeout,
+            upload_timeout,
+            max_attempts: max_attempts.max(1),
+            initial_backoff_secs,
             part_bytes: part_bytes.max(1),
+            upload_slots: Arc::new(Semaphore::new(MAX_TOTAL_UPLOADS_IN_FLIGHT)),
             uploads: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    async fn retry_call<T, E, F, Fut>(
+        &self,
+        timeout: Duration,
+        mut make: F,
+    ) -> Result<T, OutputCallError<E>>
+    where
+        E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, aws_sdk_s3::error::SdkError<E>>>,
+    {
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            let (retryable, throttled, err) = match tokio::time::timeout(timeout, make()).await {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(e)) => {
+                    let (r, t) = output_error_retryable(&e);
+                    (r, t, OutputCallError::Sdk(Box::new(e)))
+                }
+                Err(_) => (true, false, OutputCallError::TimedOut),
+            };
+            if !retryable || attempt >= self.max_attempts {
+                return Err(err);
+            }
+            let delay = if throttled {
+                crate::tasks_s3::throttle_backoff(self.initial_backoff_secs, attempt)
+            } else {
+                crate::tasks_s3::retry_backoff(self.initial_backoff_secs, attempt)
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
     }
 
     /// `s3://bucket/prefix/` of the dataset.
@@ -165,8 +289,6 @@ impl S3Output {
         format!("{}{}", self.prefix, crate::data_map::part_file_name(index))
     }
 
-    /// Whether the prefix holds no object yet (a dataset is never written
-    /// over another one).
     /// Whether the output prefix holds no objects. An error carries its
     /// class (`crate::error` errno: a missing bucket, refused or expired
     /// credentials, a timeout) so the run reports it like a listing would.
@@ -209,17 +331,24 @@ impl S3Output {
 
     async fn open(self: &Arc<Self>, index: usize) -> Result<S3PartWriter, String> {
         let key = self.part_key(index);
-        let request = self
-            .client
-            .create_multipart_upload()
-            .bucket(&self.bucket)
-            .key(&key)
-            .content_type("application/vnd.apache.parquet")
-            .send();
-        let out = tokio::time::timeout(self.timeout, request)
+        let out = self
+            .retry_call(self.timeout, || {
+                self.client
+                    .create_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(&key)
+                    .content_type("application/vnd.apache.parquet")
+                    .send()
+            })
             .await
-            .map_err(|_| format!("starting the upload of {} timed out", self.url(&key)))?
-            .map_err(|e| format!("cannot upload {}: {}", self.url(&key), sdk_message(&e)))?;
+            .map_err(|e| match e {
+                OutputCallError::TimedOut => {
+                    format!("starting the upload of {} timed out", self.url(&key))
+                }
+                OutputCallError::Sdk(e) => {
+                    format!("cannot upload {}: {}", self.url(&key), sdk_message(&e))
+                }
+            })?;
         let upload_id = out
             .upload_id()
             .ok_or_else(|| format!("no upload id for {}", self.url(&key)))?
@@ -270,12 +399,16 @@ impl S3Output {
         }
     }
 
-    /// Abort every upload of a run that does not commit.
+    /// Abort every upload of a run that does not commit, concurrently.
     pub async fn abort_all(&self) {
-        let uploads = std::mem::take(&mut *self.uploads.lock().unwrap());
-        for upload in uploads.values() {
-            self.abort_upload(upload).await;
-        }
+        let uploads: Vec<Upload> = std::mem::take(&mut *self.uploads.lock().unwrap())
+            .into_values()
+            .collect();
+        futures::stream::iter(uploads)
+            .for_each_concurrent(CONTROL_CONCURRENCY, |upload| async move {
+                self.abort_upload(&upload).await;
+            })
+            .await;
     }
 
     async fn delete(&self, key: &str) {
@@ -290,75 +423,156 @@ impl S3Output {
         }
     }
 
-    /// Remove committed objects again (a later commit step failed).
+    /// Remove committed objects again (a later commit step failed), concurrently.
     pub async fn unpublish(&self, objects: &[CommittedObject]) {
-        for object in objects {
-            let key = object
-                .url
-                .strip_prefix(&format!("s3://{}/", self.bucket))
-                .unwrap_or(&object.url);
-            self.delete(key).await;
-        }
+        let prefix = format!("s3://{}/", self.bucket);
+        let keys: Vec<&str> = objects
+            .iter()
+            .map(|o| o.url.strip_prefix(&prefix).unwrap_or(&o.url))
+            .collect();
+        futures::stream::iter(keys)
+            .for_each_concurrent(CONTROL_CONCURRENCY, |key| async move {
+                self.delete(key).await;
+            })
+            .await;
     }
 
-    /// Complete the uploads of `parts`, all or nothing. Empty parts are
-    /// dropped unless the dataset would otherwise have no file.
+    /// Complete the uploads of `parts`, all or nothing, concurrently. Empty
+    /// parts (and any orphaned uploads) are aborted unless the dataset would
+    /// otherwise have no file.
     pub async fn commit(&self, parts: &[OutputPart]) -> Result<Vec<CommittedObject>, String> {
         let total: usize = parts.iter().map(|p| p.rows).sum();
         let mut uploads = std::mem::take(&mut *self.uploads.lock().unwrap());
-        let mut published: Vec<CommittedObject> = Vec::new();
-        let mut failed: Option<String> = None;
+        let mut to_complete: Vec<(usize, OutputPart, Upload)> = Vec::new();
+        let mut to_abort: Vec<Upload> = Vec::new();
+        let mut missing: Option<String> = None;
+
         for (i, part) in parts.iter().enumerate() {
             let Some(upload) = uploads.remove(&part.index) else {
-                failed = Some(format!("part {} has no upload", part.index));
+                missing = Some(format!("part {} has no upload", part.index));
                 break;
             };
             if part.rows == 0 && !(total == 0 && i == 0) {
-                self.abort_upload(&upload).await;
-                continue;
-            }
-            let request = self
-                .client
-                .complete_multipart_upload()
-                .bucket(&self.bucket)
-                .key(&upload.key)
-                .upload_id(&upload.upload_id)
-                .multipart_upload(
-                    CompletedMultipartUpload::builder()
-                        .set_parts(Some(upload.parts.clone()))
-                        .build(),
-                )
-                .send();
-            match tokio::time::timeout(self.timeout, request).await {
-                Ok(Ok(_)) => published.push(CommittedObject {
-                    url: self.url(&upload.key),
-                    rows: part.rows,
-                    bytes: upload.bytes,
-                }),
-                Ok(Err(e)) => {
-                    failed = Some(format!(
-                        "cannot commit {}: {}",
-                        self.url(&upload.key),
-                        sdk_message(&e)
-                    ));
-                    self.abort_upload(&upload).await;
-                    break;
-                }
-                Err(_) => {
-                    failed = Some(format!("committing {} timed out", self.url(&upload.key)));
-                    self.abort_upload(&upload).await;
-                    break;
-                }
+                to_abort.push(upload);
+            } else {
+                to_complete.push((i, part.clone(), upload));
             }
         }
-        if let Some(e) = failed {
-            for upload in uploads.values() {
-                self.abort_upload(upload).await;
-            }
-            self.unpublish(&published).await;
+        // Any remaining uploads (not referenced in `parts`, or left after a
+        // missing-upload error) must be aborted so nothing leaks.
+        to_abort.extend(uploads.into_values());
+
+        if let Some(e) = missing {
+            to_abort.extend(to_complete.into_iter().map(|(_, _, u)| u));
+            futures::stream::iter(to_abort)
+                .for_each_concurrent(CONTROL_CONCURRENCY, |u| async move {
+                    self.abort_upload(&u).await;
+                })
+                .await;
             return Err(e);
         }
-        Ok(published)
+
+        enum CommitOutcome {
+            Ok(usize, CommittedObject),
+            Err {
+                message: String,
+                upload: Upload,
+                /// True when the request timed out: the server may still have
+                /// committed it, so rollback also issues a best-effort delete.
+                maybe_committed: bool,
+            },
+        }
+
+        let results: Vec<CommitOutcome> = futures::stream::iter(to_complete)
+            .map(|(order, part, upload)| async move {
+                let res = self
+                    .retry_call(self.timeout, || {
+                        self.client
+                            .complete_multipart_upload()
+                            .bucket(&self.bucket)
+                            .key(&upload.key)
+                            .upload_id(&upload.upload_id)
+                            .multipart_upload(
+                                CompletedMultipartUpload::builder()
+                                    .set_parts(Some(upload.parts.clone()))
+                                    .build(),
+                            )
+                            .send()
+                    })
+                    .await;
+                match res {
+                    Ok(_) => CommitOutcome::Ok(
+                        order,
+                        CommittedObject {
+                            url: self.url(&upload.key),
+                            rows: part.rows,
+                            bytes: upload.bytes,
+                        },
+                    ),
+                    Err(OutputCallError::Sdk(e)) => CommitOutcome::Err {
+                        message: format!(
+                            "cannot commit {}: {}",
+                            self.url(&upload.key),
+                            sdk_message(&e)
+                        ),
+                        upload,
+                        maybe_committed: false,
+                    },
+                    Err(OutputCallError::TimedOut) => CommitOutcome::Err {
+                        message: format!("committing {} timed out", self.url(&upload.key)),
+                        upload,
+                        maybe_committed: true,
+                    },
+                }
+            })
+            .buffer_unordered(CONTROL_CONCURRENCY)
+            .collect()
+            .await;
+
+        let mut published: Vec<(usize, CommittedObject)> = Vec::new();
+        let mut failed: Option<String> = None;
+        let mut maybe_keys: Vec<String> = Vec::new();
+        for outcome in results {
+            match outcome {
+                CommitOutcome::Ok(order, obj) => published.push((order, obj)),
+                CommitOutcome::Err {
+                    message,
+                    upload,
+                    maybe_committed,
+                } => {
+                    if failed.is_none() {
+                        failed = Some(message);
+                    }
+                    if maybe_committed {
+                        maybe_keys.push(upload.key.clone());
+                    }
+                    to_abort.push(upload);
+                }
+            }
+        }
+
+        futures::stream::iter(to_abort)
+            .for_each_concurrent(CONTROL_CONCURRENCY, |u| async move {
+                self.abort_upload(&u).await;
+            })
+            .await;
+
+        if let Some(e) = failed {
+            let mut rollback: Vec<CommittedObject> =
+                published.into_iter().map(|(_, o)| o).collect();
+            for key in maybe_keys {
+                rollback.push(CommittedObject {
+                    url: self.url(&key),
+                    rows: 0,
+                    bytes: 0,
+                });
+            }
+            self.unpublish(&rollback).await;
+            return Err(e);
+        }
+
+        published.sort_by_key(|(order, _)| *order);
+        Ok(published.into_iter().map(|(_, obj)| obj).collect())
     }
 
     fn result_key(&self) -> String {
@@ -388,18 +602,23 @@ impl S3Output {
     /// Write `_result.json` (the last object of a committed dataset).
     pub async fn put_result(&self, body: Vec<u8>) -> Result<(), String> {
         let key = self.result_key();
-        let request = self
-            .client
-            .put_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .content_type("application/json")
-            .body(ByteStream::from(body))
-            .send();
-        tokio::time::timeout(self.timeout, request)
-            .await
-            .map_err(|_| format!("writing {} timed out", self.url(&key)))?
-            .map_err(|e| format!("cannot write {}: {}", self.url(&key), sdk_message(&e)))?;
+        let body = Bytes::from(body);
+        self.retry_call(self.timeout, || {
+            self.client
+                .put_object()
+                .bucket(&self.bucket)
+                .key(&key)
+                .content_type("application/json")
+                .body(ByteStream::from(body.clone()))
+                .send()
+        })
+        .await
+        .map_err(|e| match e {
+            OutputCallError::TimedOut => format!("writing {} timed out", self.url(&key)),
+            OutputCallError::Sdk(e) => {
+                format!("cannot write {}: {}", self.url(&key), sdk_message(&e))
+            }
+        })?;
         Ok(())
     }
 }
@@ -422,31 +641,49 @@ fn external(message: String) -> ParquetError {
 }
 
 impl S3PartWriter {
-    fn upload(&mut self, body: Bytes) {
+    async fn upload(&mut self, body: Bytes) -> Result<(), String> {
+        // Bound per-writer in-flight count before taking a global slot so we
+        // never block holding a permit while waiting on our own uploads.
+        while self.in_flight.len() >= UPLOADS_IN_FLIGHT {
+            self.join_one().await?;
+        }
+        let permit = Arc::clone(&self.out.upload_slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| "upload slot semaphore closed".to_string())?;
         let number = self.next_part;
         self.next_part += 1;
         self.bytes += body.len() as u64;
         let out = Arc::clone(&self.out);
         let (key, upload_id) = (self.key.clone(), self.upload_id.clone());
         self.in_flight.spawn(async move {
-            let request = out
-                .client
-                .upload_part()
-                .bucket(&out.bucket)
-                .key(&key)
-                .upload_id(&upload_id)
-                .part_number(number)
-                .body(ByteStream::from(body))
-                .send();
-            let res = tokio::time::timeout(out.timeout, request)
+            let _permit = permit;
+            let res = out
+                .retry_call(out.upload_timeout, || {
+                    out.client
+                        .upload_part()
+                        .bucket(&out.bucket)
+                        .key(&key)
+                        .upload_id(&upload_id)
+                        .part_number(number)
+                        .body(ByteStream::from(body.clone()))
+                        .send()
+                })
                 .await
-                .map_err(|_| format!("uploading part {} of {} timed out", number, out.url(&key)))?
-                .map_err(|e| format!("cannot upload {}: {}", out.url(&key), sdk_message(&e)))?;
+                .map_err(|e| match e {
+                    OutputCallError::TimedOut => {
+                        format!("uploading part {} of {} timed out", number, out.url(&key))
+                    }
+                    OutputCallError::Sdk(e) => {
+                        format!("cannot upload {}: {}", out.url(&key), sdk_message(&e))
+                    }
+                })?;
             Ok(CompletedPart::builder()
                 .part_number(number)
                 .set_e_tag(res.e_tag().map(str::to_string))
                 .build())
         });
+        Ok(())
     }
 
     async fn join_one(&mut self) -> Result<(), String> {
@@ -468,10 +705,7 @@ impl AsyncFileWriter for S3PartWriter {
             let part_bytes = self.out.part_bytes;
             while self.buf.len() >= part_bytes {
                 let body = self.buf.split_to(part_bytes).freeze();
-                self.upload(body);
-                while self.in_flight.len() >= UPLOADS_IN_FLIGHT {
-                    self.join_one().await.map_err(external)?;
-                }
+                self.upload(body).await.map_err(external)?;
             }
             Ok(())
         })
@@ -482,7 +716,7 @@ impl AsyncFileWriter for S3PartWriter {
             // The last part may be short (and is the only one of a small file).
             if !self.buf.is_empty() || self.next_part == 1 {
                 let body = std::mem::take(&mut self.buf).freeze();
-                self.upload(body);
+                self.upload(body).await.map_err(external)?;
             }
             while !self.in_flight.is_empty() {
                 self.join_one().await.map_err(external)?;

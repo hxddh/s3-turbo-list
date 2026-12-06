@@ -4,7 +4,7 @@
 use super::sdk_error::{TracedRequest, handle_sdk_error, write_trace};
 use super::split::{SegmentControl, SplitSender};
 use crate::core;
-use crate::core::{ObjectKey, ObjectProps, S3TaskContext};
+use crate::core::{ObjectKey, ObjectPage, ObjectProps, S3TaskContext};
 use crate::error::*;
 use crate::list_page::{
     FastContentsInterceptor, ParsedPageSlot, ParsedVersionsSlot, url_decode_key,
@@ -286,10 +286,15 @@ async fn flat_list(
             timeout_dur,
             || {
                 let slot = ParsedPageSlot::default();
+                let interceptor = if ctx.summary_only {
+                    FastContentsInterceptor::summary(slot.clone())
+                } else {
+                    FastContentsInterceptor::new(slot.clone())
+                };
                 let send = page_request
                     .clone()
                     .customize()
-                    .interceptor(FastContentsInterceptor::new(slot.clone()))
+                    .interceptor(interceptor)
                     .send();
                 async move { (send.await, slot) }
             },
@@ -377,11 +382,7 @@ async fn flat_list(
                     )
                 };
                 match &parsed {
-                    Some(rows) => emit_page(
-                        rows.len(),
-                        rows.first().map(|(key, _)| key.as_str()),
-                        rows.last().map(|(key, _)| key.as_str()),
-                    ),
+                    Some(rows) => emit_page(rows.len(), rows.first_key(), rows.last_key()),
                     None => emit_page(
                         objects.contents().len(),
                         objects.contents().first().and_then(|o| o.key()),
@@ -397,21 +398,24 @@ async fn flat_list(
                 let shaping = control.shaping();
                 let until = control.current_end();
 
-                // Either path moves each key's String into the batch; the
-                // fast path's rows already are the batch.
-                let batch: Vec<(ObjectKey, ObjectProps)> = match parsed {
+                // Fast path rows already live in an `ObjectPage`; SDK fallback
+                // builds one from `objects.contents`.
+                let batch: ObjectPage = match parsed {
                     Some(rows) => rows,
-                    None => objects
-                        .contents
-                        .take()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter_map(|mut obj| {
-                            let key = obj.key.take()?;
-                            let props: ObjectProps = (&obj).into();
-                            Some((ObjectKey::from(key), props))
-                        })
-                        .collect(),
+                    None => {
+                        let contents = objects.contents.take().unwrap_or_default();
+                        let mut page = ObjectPage::with_capacity(
+                            contents.len(),
+                            contents.len().saturating_mul(32),
+                        );
+                        for obj in contents {
+                            if let Some(key) = obj.key.as_deref() {
+                                let props: ObjectProps = (&obj).into();
+                                page.push(key, props);
+                            }
+                        }
+                        page
+                    }
                 };
 
                 let prefixes: Vec<String> = objects
@@ -633,23 +637,30 @@ fn emit_segment_summary(
     writer.write_event(event);
 }
 
-/// Merge two key-ordered row lists into one key-ordered list.
-fn merge_by_key(
-    left: Vec<(ObjectKey, ObjectProps)>,
-    right: Vec<(ObjectKey, ObjectProps)>,
-) -> Vec<(ObjectKey, ObjectProps)> {
-    let mut merged = Vec::with_capacity(left.len() + right.len());
-    let mut left = left.into_iter().peekable();
-    let mut right = right.into_iter().peekable();
-    loop {
-        let take_left = match (left.peek(), right.peek()) {
-            (Some(l), Some(r)) => l.0.as_str() <= r.0.as_str(),
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        let next = if take_left { left.next() } else { right.next() };
-        merged.extend(next);
+/// Merge two key-ordered row lists into one key-ordered page.
+fn merge_by_key(left: ObjectPage, right: ObjectPage) -> ObjectPage {
+    let mut merged = ObjectPage::with_capacity(
+        left.len() + right.len(),
+        left.key_data().len() + right.key_data().len(),
+    );
+    let mut li = 0usize;
+    let mut ri = 0usize;
+    while li < left.len() && ri < right.len() {
+        if left.key(li) <= right.key(ri) {
+            merged.push(left.key(li), left.props(li).clone());
+            li += 1;
+        } else {
+            merged.push(right.key(ri), right.props(ri).clone());
+            ri += 1;
+        }
+    }
+    while li < left.len() {
+        merged.push(left.key(li), left.props(li).clone());
+        li += 1;
+    }
+    while ri < right.len() {
+        merged.push(right.key(ri), right.props(ri).clone());
+        ri += 1;
     }
     merged
 }
@@ -662,8 +673,8 @@ fn merge_by_key(
 async fn send_batch(
     ctx: &S3TaskContext,
     control: &SegmentControl,
-    batch: Vec<(ObjectKey, ObjectProps)>,
-) -> Result<(), tokio::sync::mpsc::error::SendError<Vec<(ObjectKey, ObjectProps)>>> {
+    batch: ObjectPage,
+) -> Result<(), tokio::sync::mpsc::error::SendError<ObjectPage>> {
     let full = ctx.data_map_channel.capacity() == 0 && control.waits_on_channel();
     if full {
         control.set_waiting(true);
@@ -738,7 +749,12 @@ where
             let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
             if crate::error::is_throttle_response(code, status) {
                 Outcome::Throttled
-            } else if matches!(err, aws_sdk_s3::error::SdkError::TimeoutError(_)) {
+            } else if matches!(err, aws_sdk_s3::error::SdkError::TimeoutError(_))
+                || matches!(
+                    err,
+                    aws_sdk_s3::error::SdkError::DispatchFailure(d) if d.is_timeout()
+                )
+            {
                 Outcome::TimedOut
             } else {
                 Outcome::Answered(latency)
@@ -795,7 +811,7 @@ pub(super) struct VersionsCursor {
     key_marker: String,
     version_marker: Option<String>,
     /// Versions of the key under the markers, not yet sent.
-    held: Vec<(ObjectKey, ObjectProps)>,
+    held: ObjectPage,
     /// Version markers handed out for the key of `key_marker`.
     seen_versions: std::collections::HashSet<String>,
 }
@@ -806,7 +822,7 @@ impl VersionsCursor {
             next_start: start_after.to_string(),
             key_marker: start_after.to_string(),
             version_marker: None,
-            held: Vec::new(),
+            held: ObjectPage::new(),
             seen_versions: std::collections::HashSet::new(),
         }
     }
@@ -965,8 +981,7 @@ async fn versions_list(
             rows.push((ObjectKey::from(decode(key)), props, ms));
         }
         order_versions(&mut rows);
-        let mut rows: Vec<(ObjectKey, ObjectProps)> =
-            rows.into_iter().map(|(k, p, _)| (k, p)).collect();
+        let mut rows: ObjectPage = rows.into_iter().map(|(k, p, _)| (k, p)).collect();
         write_trace(
             ctx,
             traced.event(ctx, 200).map(|mut event| {
@@ -975,17 +990,17 @@ async fn versions_list(
                 event.next_continuation_token_present =
                     Some(page.next_version_id_marker().is_some());
                 event.contents_count = Some(rows.len() as i32);
-                event.first_key = rows.first().map(|(k, _)| k.as_str().to_string());
-                event.last_key = rows.last().map(|(k, _)| k.as_str().to_string());
+                event.first_key = rows.first_key().map(str::to_string);
+                event.last_key = rows.last_key().map(str::to_string);
                 event
             }),
         );
 
         // Keys never go backwards, and a fresh key marker means keys after it.
-        let floor = held.last().map_or(next_start.as_str(), |(k, _)| k.as_str());
+        let floor = held.last_key().unwrap_or(next_start.as_str());
         let fresh = version_marker.is_none() && held.is_empty();
-        if let Some((first, _)) = rows.first()
-            && (first.as_str() < floor || (fresh && first.as_str() == floor && !floor.is_empty()))
+        if let Some(first) = rows.first_key()
+            && (first < floor || (fresh && first == floor && !floor.is_empty()))
         {
             return Err(FlatRuntimeError::new(
                 ERROR_INCONSISTENT_LISTING,
@@ -996,7 +1011,7 @@ async fn versions_list(
                 next_start.clone(),
             ));
         }
-        if rows.windows(2).any(|w| w[1].0.as_str() < w[0].0.as_str()) {
+        if (1..rows.len()).any(|i| rows.key(i) < rows.key(i - 1)) {
             return Err(FlatRuntimeError::new(
                 ERROR_INCONSISTENT_LISTING,
                 "ListObjectVersions returned keys out of order within a page".into(),
@@ -1011,35 +1026,34 @@ async fn versions_list(
         let until = control.current_end();
         let mut ended = false;
         if let Some(end) = until.as_deref()
-            && let Some(cut) = batch.iter().position(|(k, _)| end < k.as_str())
+            && let Some(cut) = (0..batch.len()).find(|&i| end < batch.key(i))
         {
             batch.truncate(cut);
             ended = true;
         }
         if truncated
             && !ended
-            && let Some((last, _)) = batch.last()
+            && let Some(last) = batch.last_key()
         {
-            let last = last.as_str().to_string();
-            let split_at = batch
-                .iter()
-                .rposition(|(k, _)| k.as_str() != last)
+            let last = last.to_string();
+            let split_at = (0..batch.len())
+                .rposition(|i| batch.key(i) != last)
                 .map_or(0, |i| i + 1);
             *held = batch.split_off(split_at);
         }
-        for (_, props) in batch.iter_mut() {
+        for props in batch.props_slice_mut() {
             props.set_dir(ctx.dir);
         }
-        for (_, props) in held.iter_mut() {
+        for props in held.props_slice_mut() {
             props.set_dir(ctx.dir);
         }
         // Splits may cut only past every key seen, held ones included.
         let seen = held
-            .last()
-            .or(batch.last())
-            .map_or(next_start.clone(), |(k, _)| k.as_str().to_string());
-        if let Some((key, _)) = batch.last() {
-            *next_start = key.as_str().to_string();
+            .last_key()
+            .or_else(|| batch.last_key())
+            .map_or_else(|| next_start.clone(), str::to_string);
+        if let Some(key) = batch.last_key() {
+            *next_start = key.to_string();
         }
         control.record_page(&seen);
         control.record_sample(&batch);
@@ -1159,7 +1173,7 @@ fn markers_advance(
 struct ShapedPage {
     /// The rows to send: objects (and, for a `--delimiter` list, folder
     /// rows) in key order, cut at the segment's end.
-    batch: Vec<(ObjectKey, ObjectProps)>,
+    batch: ObjectPage,
     /// The page reached past the segment's end: the segment is complete.
     ended: bool,
     /// Objects among the rows (folder rows excluded).
@@ -1178,7 +1192,7 @@ struct ShapedPage {
 /// - `cursor` advances to the last row, and over trailing CommonPrefixes
 ///   (a page can hold only prefixes; a retry must not re-list them).
 fn shape_page(
-    mut batch: Vec<(ObjectKey, ObjectProps)>,
+    mut batch: ObjectPage,
     prefixes: Vec<String>,
     cursor: &mut String,
     start_after: &str,
@@ -1191,31 +1205,31 @@ fn shape_page(
     }
     let mut ended = false;
     if let Some(end) = until
-        && let Some(cut) = batch.iter().position(|(key, _)| end < key.as_str())
+        && let Some(cut) = (0..batch.len()).find(|&i| end < batch.key(i))
     {
-        debug!("Segment boundary reached at key: {}", batch[cut].0);
+        debug!("Segment boundary reached at key: {}", batch.key(cut));
         batch.truncate(cut);
         ended = true;
     }
-    for (_, props) in batch.iter_mut() {
+    for props in batch.props_slice_mut() {
         props.set_dir(dir);
     }
     let objects = batch.len();
     let last_prefix = prefixes.last().cloned();
     if emit_common_prefixes {
-        let folders: Vec<(ObjectKey, ObjectProps)> = prefixes
-            .into_iter()
-            .filter(|cp| cp.as_str() != start_after)
-            .filter(|cp| !ended && until.is_none_or(|end| cp.as_str() <= end))
-            .map(|cp| (cp.into(), ObjectProps::new_common_prefix(dir)))
-            .collect();
+        let mut folders = ObjectPage::new();
+        for cp in prefixes {
+            if cp.as_str() != start_after && !ended && until.is_none_or(|end| cp.as_str() <= end) {
+                folders.push(&cp, ObjectProps::new_common_prefix(dir));
+            }
+        }
         if !folders.is_empty() {
             batch = merge_by_key(std::mem::take(&mut batch), folders);
         }
     }
-    if let Some((key, _)) = batch.last() {
+    if let Some(key) = batch.last_key() {
         cursor.clear();
-        cursor.push_str(key.as_str());
+        cursor.push_str(key);
     }
     // Safe: a prefix sorts before every key it covers, and its keys are
     // rolled up into it (never emitted), so nothing is skipped.
@@ -1234,13 +1248,13 @@ fn shape_page(
 
 /// The first ordering violation of a page: a key not after the cursor the
 /// page was requested from, or not after its predecessor.
-fn order_violation(batch: &[(ObjectKey, ObjectProps)], cursor: &str) -> Option<String> {
+fn order_violation(batch: &ObjectPage, cursor: &str) -> Option<String> {
     let mut prev = cursor;
-    for (key, _) in batch {
-        if key.as_str() <= prev {
-            return Some(format!("'{}' after '{}'", key.as_str(), prev));
+    for (key, _) in batch.iter() {
+        if key <= prev {
+            return Some(format!("'{}' after '{}'", key, prev));
         }
-        prev = key.as_str();
+        prev = key;
     }
     None
 }
@@ -1249,16 +1263,10 @@ fn order_violation(batch: &[(ObjectKey, ObjectProps)], cursor: &str) -> Option<S
 /// path rows or SDK contents) and CommonPrefixes.
 fn decode_page_keys(
     objects: &mut aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
-    parsed: Option<&mut Vec<(ObjectKey, ObjectProps)>>,
+    parsed: Option<&mut ObjectPage>,
 ) {
     match parsed {
-        Some(rows) => {
-            for (key, _) in rows.iter_mut() {
-                if let Some(decoded) = url_decode_key(key.as_str()) {
-                    *key = ObjectKey::from(decoded);
-                }
-            }
-        }
+        Some(rows) => rows.url_decode_in_place(),
         None => {
             for object in objects.contents.iter_mut().flatten() {
                 if let Some(decoded) = object.key.as_deref().and_then(url_decode_key) {
@@ -1278,7 +1286,7 @@ fn decode_page_keys(
 mod tests {
     use super::*;
 
-    fn rows(keys: &[&str]) -> Vec<(ObjectKey, ObjectProps)> {
+    fn rows(keys: &[&str]) -> ObjectPage {
         keys.iter()
             .map(|k| (ObjectKey::from(*k), ObjectProps::default()))
             .collect()
@@ -1335,7 +1343,7 @@ mod tests {
     }
 
     fn keys(page: &ShapedPage) -> Vec<&str> {
-        page.batch.iter().map(|(k, _)| k.as_str()).collect()
+        page.batch.iter().map(|(k, _)| k).collect()
     }
 
     #[test]
@@ -1389,7 +1397,7 @@ mod tests {
     fn shape_page_advances_over_a_page_of_only_prefixes() {
         let mut cursor = String::new();
         let page = shape_page(
-            vec![],
+            ObjectPage::new(),
             vec!["x/".into(), "y/".into()],
             &mut cursor,
             "",
@@ -1419,11 +1427,6 @@ mod tests {
 
     #[test]
     fn order_violation_checks_cursor_and_succession() {
-        let rows = |keys: &[&str]| -> Vec<(ObjectKey, ObjectProps)> {
-            keys.iter()
-                .map(|k| (ObjectKey::from(*k), ObjectProps::default()))
-                .collect()
-        };
         assert_eq!(order_violation(&rows(&["b", "c"]), "a"), None);
         assert_eq!(order_violation(&rows(&["a"]), ""), None);
         assert!(

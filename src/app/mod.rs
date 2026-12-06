@@ -48,13 +48,17 @@ pub fn main() -> i32 {
     };
     init_logging(cli.global.verbose);
     let command = cli.cmd.name();
+    let stdout_is_data = matches!(&cli.cmd, cli::Command::List { output: Some(o), .. } if o == "-");
     let outcome = std::panic::catch_unwind(|| dispatch(&cli)).unwrap_or_else(|_| {
         let mut result = RunResult::new(command);
         result.fail(
             Failure::new(ExitCode::Internal, "internal.panic", panic_message())
                 .hint("this is a bug; please report it with the command line"),
         );
-        Outcome::plain(result)
+        Outcome {
+            stdout_is_data,
+            ..Outcome::plain(result)
+        }
     });
     emit(outcome)
 }

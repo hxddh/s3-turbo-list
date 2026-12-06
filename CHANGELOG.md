@@ -5,6 +5,71 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0] - 2026-12-06
+
+### Changed
+- **Shared SDK HTTP client & multi-shard HTTP/2 pooling** (`src/http_client.rs`):
+  all S3 clients in a run (region discovery, startup probes, listing, diff,
+  checksum HEADs, and `S3Output`) now share one `SharedHttpClient` with a
+  30s round-robin multi-IP DNS cache (`CachedDnsResolver`) and adaptive
+  multi-shard pooling (`ShardedConnector`, 1–16 shards with single-flight
+  per-shard warmup to avoid cold-shard TLS handshake storms while unlocking
+  parallel TCP/HTTP/2 streams beyond single-connection `MAX_CONCURRENT_STREAMS`).
+- **Columnar key-arena `ObjectPage` (pragmatic SoA)** (`src/core.rs`,
+  `src/list_page.rs`, `src/tasks_s3/chain.rs`, `src/data_map.rs`,
+  `src/utils.rs`): replaces `Vec<(ObjectKey, ObjectProps)>` across the listing
+  and diff pipeline with one contiguous UTF-8 key arena + `u32` offsets paired
+  with `Vec<ObjectProps>`, cutting per-page heap allocations from ~1,001 to 3,
+  vectorizing whole-page `encoding-type=url` fast-path checks, and enabling
+  zero-allocation equal-key comparison in `DiffSideStream`.
+- **Parquet, XML, NDJSON, and scheduler hot paths**:
+  - Parquet disables dictionary encoding globally except on low-cardinality
+    `storage_class` and `status`, pre-allocates full row groups, and encodes
+    all layouts (`List`, `ListVersions`, `Diff`) via `ParallelRowGroups` on
+    `spawn_blocking` (reducing 1M-row Parquet size by 38%–50%).
+  - `list` without `-o` uses `FastContentsInterceptor::summary` to skip
+    parsing unused metadata fields; `probe::versions_page` uses
+    `FastContentsInterceptor::versions`; `list_page` adds a page-local
+    `YYYY-MM-DD` date cache and speculative tag matching.
+  - `data_map` fuses `PrefixStats` accounting into parallel `list_output_worker`
+    tasks; NDJSON uses a 256 KiB buffer, `DatePrefixCache`, and branchless
+    string escaping.
+  - `hedge::send_page` uses a zero-heap-allocation stack-pinned fast path;
+    Depth-0 startup discovery streams page-1 `CommonPrefixes` immediately;
+    `refine_flat_leaves` and `bisect_tails` run concurrently; `SegmentOrder`
+    uses `foldhash` and O(1)-first budget checks.
+- **Diff & checksum performance**:
+  - `diff` now supports right-side runtime splitting when the left side has
+    finished while the right side still has a long tail.
+  - `list_page` captures `<ChecksumAlgorithm>` bits in `ObjectProps::vflags`
+    (zero extra memory) so `diff --compare checksum` skips `HeadObject` pairs
+    with disjoint known algorithms, and `checksum::settle` continues past a
+    mismatched `COMPOSITE` checksum to check remaining `FULL_OBJECT` ones.
+- **Benchmarks**: `examples/bench_local.rs` now uses `MiMalloc`, 8 MiB
+  `BufWriter`, `ObjectPage`, and a production `RangeOrder` `diff-heavy`
+  scenario (50% changed across 8 ranges). See
+  `docs/validation-results/shared-http-soa-and-reliability-20261205.md`.
+
+### Fixed
+- **Hedged probe race (`ParsedPageSlot`)**: `auto_hints` and runtime split
+  probes now allocate an isolated `ParsedPageSlot` per attempt via
+  `probe::send_with`, preventing a hedged attempt from clearing the winning
+  attempt's parsed rows.
+- **`S3Output` resilience**: added retry/backoff (`new_with_retry`), scaled
+  upload timeouts, a global 16-slot upload semaphore (256 MiB cap), parallel
+  `commit`/`abort_all`/`unpublish`, and orphan cleanup on uncertain
+  `CompleteMultipartUpload`.
+- **Reliability & edge-case fixes**: overflow-safe `mul_div_u128` in
+  `RunScale::at_fraction`; `redact_url` handling of raw passwords containing
+  `?`/`#`; bare HTTP 503 throttling classification and timeout classification
+  in `probe`/`chain`; multi-page root `last_key` preservation in `auto_hints`;
+  `Window::acquire` lost-wakeup race and AIMD `+1` wake-up stampede;
+  `SegmentControl` `Acquire`/`Release` memory ordering; `compat_probe`
+  per-request timeout and pre-write pagination trace annotation; `diff --resume`
+  starting startup discovery after the checkpoint key; `Checkpoint::remove`
+  rollback syncing `result.output.files`; `list -o -` panic output routing to
+  stderr.
+
 ## [1.13.0] - 2026-12-05
 
 ### Added

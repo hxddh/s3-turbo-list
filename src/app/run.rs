@@ -8,7 +8,7 @@ use super::result::{ExitCode, Failure, FileInfo, ResumeInfo, RunResult, Stats, S
 use log::info;
 use s3tl::checkpoint::{Checkpoint, ResumeProgress};
 use s3tl::config::EngineConfig;
-use s3tl::core::{self, ObjectKey, ObjectProps, RunMode};
+use s3tl::core::{self, RunMode};
 use s3tl::s3_output::{CommittedObject, PartSink, S3Output};
 use s3tl::{data_map, mon, startup, tasks_s3, trace};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-type Batch = Vec<(ObjectKey, ObjectProps)>;
+type Batch = core::ObjectPage;
 type ResumeSlot = Arc<Mutex<Option<ResumeProgress>>>;
 
 /// The `--dry-run` result: the job as it would run.
@@ -237,7 +237,7 @@ impl Contexts<'_> {
         dir: u8,
         window: &Arc<s3tl::window::Window>,
     ) -> core::S3TaskContext {
-        core::S3TaskContext::new(core::TaskContextParams {
+        let mut ctx = core::S3TaskContext::new(core::TaskContextParams {
             bucket: &side.url.bucket,
             region: Some(region),
             endpoint: side.endpoint.as_deref(),
@@ -253,7 +253,12 @@ impl Contexts<'_> {
             max_keys: self.job.max_keys,
             versions: self.job.versions,
             window: Arc::clone(window),
-        })
+        });
+        ctx.summary_only = matches!(self.job.output, Output::None)
+            && self.job.target.is_none()
+            && self.job.delimiter.is_empty()
+            && !self.job.versions;
+        ctx
     }
 }
 
@@ -275,9 +280,7 @@ async fn run_listing(
         }
     };
     let s3_output = match &job.output {
-        Output::S3(spec) => {
-            Some(open_s3_output(&sdk, spec, timeout, cfg.output.upload_part_bytes).await?)
-        }
+        Output::S3(spec) => Some(open_s3_output(&sdk, spec, cfg).await?),
         _ => None,
     };
     let sink = match &job.output {
@@ -339,9 +342,9 @@ async fn run_listing(
 async fn open_s3_output(
     sdk: &aws_config::SdkConfig,
     spec: &SideSpec,
-    timeout: u64,
-    part_bytes: usize,
+    cfg: &EngineConfig,
 ) -> Result<Arc<S3Output>, Failure> {
+    let timeout = cfg.s3.operation_timeout_secs;
     let region = resolve_region(sdk, spec, timeout).await?;
     let client = core::build_s3_client(
         sdk,
@@ -349,12 +352,14 @@ async fn open_s3_output(
         spec.endpoint.as_deref(),
         spec.path_style,
     );
-    let out = S3Output::new(
+    let out = S3Output::new_with_retry(
         client,
         &spec.url.bucket,
         &spec.url.prefix,
         timeout,
-        part_bytes,
+        cfg.output.upload_part_bytes,
+        cfg.s3.max_attempts,
+        cfg.s3.initial_backoff_secs,
     );
     match out.is_empty().await {
         Ok(true) => Ok(out),
@@ -523,45 +528,50 @@ async fn spawn_diff(
     // diff may compare two providers) does not slow the other.
     let left_window = open_window(job);
     let right_window = open_window(job);
-    let side_discovery =
-        |side: &SideSpec, region: &str, name: &'static str, window: &Arc<s3tl::window::Window>| {
-            let window = Arc::clone(window);
-            let side = side.clone();
-            let region = region.to_string();
-            let cfg = contexts.cfg.clone();
-            let sdk = contexts.sdk.clone();
-            let g_state = contexts.g_state.clone();
-            let (no_auto_hints, max_keys) = (job.no_auto_hints, job.max_keys);
-            tasks_s3::LateBoundaries::new(|early| async move {
-                let bounds = startup::diff_side_boundaries(
-                    &side.url.bucket,
-                    Some(&region),
-                    side.endpoint.as_deref(),
-                    side.path_style,
-                    &side.url.prefix,
-                    &cfg,
-                    no_auto_hints,
-                    "",
-                    max_keys,
-                    &sdk,
-                    &g_state,
-                    &window,
-                    &early,
-                )
-                .await;
-                info!("Diff segments: {} {}", name, bounds.len() + 1);
-                bounds
-            })
-        };
-    let left_discovery = side_discovery(&job.source, source_region, "left", &left_window);
-    let right_discovery = side_discovery(target, target_region, "right", &right_window);
     let (left_prefix, right_prefix) = (job.source.url.prefix.clone(), target.url.prefix.clone());
+    let key_map = tasks_s3::KeyMap::new(&left_prefix, &right_prefix);
+    let left_start = (!start.is_empty()).then(|| start.clone());
+    let right_start = left_start.as_deref().map(|k| key_map.to_right(k));
+    let side_discovery = |side: &SideSpec,
+                          region: &str,
+                          name: &'static str,
+                          window: &Arc<s3tl::window::Window>,
+                          start_after: Option<String>| {
+        let window = Arc::clone(window);
+        let side = side.clone();
+        let region = region.to_string();
+        let cfg = contexts.cfg.clone();
+        let sdk = contexts.sdk.clone();
+        let g_state = contexts.g_state.clone();
+        let (no_auto_hints, max_keys) = (job.no_auto_hints, job.max_keys);
+        tasks_s3::LateBoundaries::new(|early| async move {
+            let bounds = startup::diff_side_boundaries_from(
+                &side.url.bucket,
+                Some(&region),
+                side.endpoint.as_deref(),
+                side.path_style,
+                &side.url.prefix,
+                start_after.as_deref(),
+                &cfg,
+                no_auto_hints,
+                "",
+                max_keys,
+                &sdk,
+                &g_state,
+                &window,
+                &early,
+            )
+            .await;
+            info!("Diff segments: {} {}", name, bounds.len() + 1);
+            bounds
+        })
+    };
+    let left_discovery =
+        side_discovery(&job.source, source_region, "left", &left_window, left_start);
+    let right_discovery =
+        side_discovery(target, target_region, "right", &right_window, right_start);
     // Ranges are cut wherever either side has structure.
-    let discovery = tasks_s3::LateBoundaries::merged(
-        left_discovery,
-        right_discovery,
-        tasks_s3::KeyMap::new(&left_prefix, &right_prefix),
-    );
+    let discovery = tasks_s3::LateBoundaries::merged(left_discovery, right_discovery, key_map);
     // A range's channel holds as much as the budget (see DIFF_OUTPUT_BUDGET).
     let ranges = Arc::new(
         data_map::RangeOrder::new(1, tasks_s3::DIFF_OUTPUT_BUDGET)
@@ -1046,6 +1056,11 @@ fn finish(
                     // list its ranges again: take this run's parts back so
                     // the dataset still matches it, and say so in the result.
                     unpublish(dir, &published);
+                    if let Some(output) = result.output.as_mut() {
+                        output
+                            .files
+                            .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
+                    }
                     if let Some(cp) = resumed {
                         result.resume = Some(ResumeInfo {
                             resumed: true,

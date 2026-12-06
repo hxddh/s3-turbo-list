@@ -27,7 +27,7 @@
 //! fallback is per page and automatic, so the fast path can only change how a
 //! page is parsed, never what it lists.
 
-use crate::core::{ObjectKey, ObjectProps};
+use crate::core::{ObjectPage, ObjectProps};
 use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextMut;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat, SdkBody};
@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 /// Rows of one page, in document order.
-pub(crate) type PageObjects = Vec<(ObjectKey, ObjectProps)>;
+pub(crate) type PageObjects = ObjectPage;
 
 /// Nesting allowed below the root before the parser gives up on a page.
 const MAX_DEPTH: usize = 32;
@@ -109,6 +109,15 @@ impl FastContentsInterceptor {
         Self {
             slot,
             parse: parse_list_page,
+        }
+    }
+
+    /// Summary-only fast path (`s3tl list` without `-o`): parses only `<Key>`
+    /// and `<Size>` while still validating XML syntax and stripping `<Contents>`.
+    pub(crate) fn summary(slot: ParsedPageSlot) -> Self {
+        Self {
+            slot,
+            parse: parse_list_page_summary,
         }
     }
 }
@@ -280,8 +289,22 @@ fn parse_etag(raw: &str) -> ([u8; 16], u32, Option<String>) {
 /// `LastModified` (`DateTime::from_str(.., DateTimeWithOffset)`, then
 /// `to_millis()`, which truncates sub-millisecond digits).  `None` where the
 /// SDK would reject the value.
+/// Single-slot `YYYY-MM-DD` → epoch-day-ms cache shared across all rows of one
+/// listing page: objects in a page almost always share dates, skipping year /
+/// month / day parsing and Hinnant's calendar arithmetic on hits.
+#[derive(Default)]
+struct DateCache {
+    ymd: [u8; 10],
+    day_ms: i64,
+    valid: bool,
+}
+
 fn parse_timestamp_millis(s: &str) -> Option<i64> {
-    if let Some(ms) = parse_canonical_timestamp(s.as_bytes()) {
+    parse_timestamp_millis_cached(s, &mut DateCache::default())
+}
+
+fn parse_timestamp_millis_cached(s: &str, cache: &mut DateCache) -> Option<i64> {
+    if let Some(ms) = parse_canonical_timestamp(s.as_bytes(), cache) {
         return Some(ms);
     }
     let dt = DateTime::from_str(s, DateTimeFormat::DateTimeWithOffset).ok()?;
@@ -293,7 +316,7 @@ fn parse_timestamp_millis(s: &str) -> Option<i64> {
 /// general RFC 3339 parser, to epoch milliseconds.  Anything else returns
 /// `None` and is left to `DateTime::from_str`, so unusual input keeps the
 /// SDK's exact semantics.
-fn parse_canonical_timestamp(b: &[u8]) -> Option<i64> {
+fn parse_canonical_timestamp(b: &[u8], cache: &mut DateCache) -> Option<i64> {
     if b.len() < 20
         || b[4] != b'-'
         || b[7] != b'-'
@@ -329,32 +352,44 @@ fn parse_canonical_timestamp(b: &[u8]) -> Option<i64> {
         }
         Some(value)
     };
-    let year = num(0..4)?;
-    let month = num(5..7)?;
-    let day = num(8..10)?;
     let hour = num(11..13)?;
     let minute = num(14..16)?;
     let second = num(17..19)?;
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if year < 1970 || day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+    if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    // Days from civil (proleptic Gregorian), Howard Hinnant's algorithm.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000 + millis)
+    let day_ms = if cache.valid && b[..10] == cache.ymd {
+        cache.day_ms
+    } else {
+        let year = num(0..4)?;
+        let month = num(5..7)?;
+        let day = num(8..10)?;
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let days_in_month = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => return None,
+        };
+        if year < 1970 || day < 1 || day > days_in_month {
+            return None;
+        }
+        // Days from civil (proleptic Gregorian), Howard Hinnant's algorithm.
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = (month + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let day_ms = days * 86_400_000;
+        cache.ymd.copy_from_slice(&b[..10]);
+        cache.day_ms = day_ms;
+        cache.valid = true;
+        day_ms
+    };
+    Some(day_ms + (hour * 3_600 + minute * 60 + second) * 1_000 + millis)
 }
 
 // ── XML text ───────────────────────────────────────────────
@@ -564,8 +599,21 @@ fn leaf_text<'a>(text: &'a str, start: usize, name: &[u8]) -> Option<(&'a str, u
 /// `None` when the page is outside the fast subset (the caller then passes
 /// the body to the SDK unchanged).
 pub(crate) fn parse_list_page(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
+    parse_list_page_inner::<false>(body)
+}
+
+/// Summary-only ListObjectsV2 fast parser (`s3tl list` without `-o`): parses
+/// only `<Key>` and `<Size>` while keeping XML validation and SDK fallback.
+pub(crate) fn parse_list_page_summary(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
+    parse_list_page_inner::<true>(body)
+}
+
+fn parse_list_page_inner<const SUMMARY_ONLY: bool>(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
     let template = ObjectProps::from(&aws_sdk_s3::types::Object::builder().build());
-    let mut objects: PageObjects = Vec::with_capacity((body.len() / 256).min(1024));
+    let est_rows = (body.len() / 256).min(1024);
+    let est_key_bytes = (body.len() / 5).min(64 * 1024);
+    let mut objects = ObjectPage::with_capacity(est_rows, est_key_bytes);
+    let mut date_cache = DateCache::default();
     let stripped = strip_page(
         body,
         b"ListBucketResult",
@@ -579,8 +627,14 @@ pub(crate) fn parse_list_page(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
             if !top_level || self_closing {
                 return None;
             }
-            let (row, end) = parse_contents(text, after, &template, scratch)?;
-            objects.push(row);
+            let end = parse_contents::<SUMMARY_ONLY>(
+                text,
+                after,
+                &template,
+                scratch,
+                &mut date_cache,
+                &mut objects,
+            )?;
             Some(Some(end))
         },
     )?;
@@ -724,6 +778,7 @@ pub(crate) fn parse_versions_page(body: &[u8]) -> Option<(VersionRows, Vec<u8>)>
         versions: Vec::with_capacity((body.len() / 320).min(1024)),
         markers: Vec::new(),
     };
+    let mut date_cache = DateCache::default();
     let stripped = strip_page(
         body,
         b"ListVersionsResult",
@@ -737,7 +792,7 @@ pub(crate) fn parse_versions_page(body: &[u8]) -> Option<(VersionRows, Vec<u8>)>
             if !top_level || self_closing {
                 return None;
             }
-            let (row, end) = parse_version(text, after, marker, scratch)?;
+            let (row, end) = parse_version(text, after, marker, scratch, &mut date_cache)?;
             if marker {
                 rows.markers.push(row);
             } else {
@@ -759,6 +814,7 @@ fn parse_version(
     mut pos: usize,
     marker: bool,
     scratch: &mut String,
+    date_cache: &mut DateCache,
 ) -> Option<(VersionRow, usize)> {
     let b = text.as_bytes();
     let close: &[u8] = if marker { b"DeleteMarker" } else { b"Version" };
@@ -861,7 +917,7 @@ fn parse_version(
                 if last_modified.is_some() {
                     return None;
                 }
-                last_modified = Some(parse_timestamp_millis(value!())?);
+                last_modified = Some(parse_timestamp_millis_cached(value!(), date_cache)?);
             }
             (_, Some(Field::ETag)) => {
                 if etag.is_some() {
@@ -944,27 +1000,35 @@ enum Field {
     ETag,
     Size,
     StorageClass,
+    ChecksumAlgorithm,
     /// A child the SDK reads as text but that does not affect a row
-    /// (`ChecksumAlgorithm`, ... and unknown elements).
+    /// (`ChecksumType`, ... and unknown elements).
     Other,
     Owner,
     RestoreStatus,
 }
 
-/// One `<Contents>` element, starting just after its start tag.  Returns the
-/// row and the index after `</Contents>`.
-fn parse_contents(
+/// One `<Contents>` element, starting just after its start tag.  Appends the
+/// row directly into `objects`'s key arena and returns the index after
+/// `</Contents>`.
+fn parse_contents<const SUMMARY_ONLY: bool>(
     text: &str,
     mut pos: usize,
     template: &ObjectProps,
     scratch: &mut String,
-) -> Option<((ObjectKey, ObjectProps), usize)> {
+    date_cache: &mut DateCache,
+    objects: &mut ObjectPage,
+) -> Option<usize> {
     let b = text.as_bytes();
-    let mut key: Option<String> = None;
+    let mut has_key = false;
     let mut last_modified: Option<i64> = None;
     let mut etag: Option<([u8; 16], u32, Option<String>)> = None;
+    let mut seen_last_modified = false;
+    let mut seen_etag = false;
     let mut size: Option<i64> = None;
     let mut storage_class: Option<u8> = None;
+    let mut checksum_mask = 0u8;
+    let mut unknown_checksum = false;
 
     loop {
         // Fields are usually back to back: skip the search when `pos` is
@@ -977,29 +1041,55 @@ fn parse_contents(
         if lt > pos && memchr(b'&', &b[pos..lt]).is_some() {
             return None;
         }
-        match *b.get(lt + 1)? {
-            b'/' => {
-                let (name, after) = close_tag(b, lt)?;
-                if name != b"Contents" {
-                    return None;
-                }
-                pos = after;
+        let rest = &b[lt..];
+        let (field, name, after, self_closing): (Field, &[u8], usize, bool) =
+            if rest.starts_with(b"</Contents>") {
+                pos = lt + b"</Contents>".len();
                 break;
-            }
-            b'!' | b'?' => return None,
-            _ => {}
-        }
-        let (name, after, self_closing) = open_tag(b, lt)?;
-        let field = match name {
-            b"Key" => Field::Key,
-            b"LastModified" => Field::LastModified,
-            b"ETag" => Field::ETag,
-            b"Size" => Field::Size,
-            b"StorageClass" => Field::StorageClass,
-            b"Owner" => Field::Owner,
-            b"RestoreStatus" => Field::RestoreStatus,
-            _ => Field::Other,
-        };
+            } else if rest.starts_with(b"<Key>") {
+                (Field::Key, b"Key", lt + 5, false)
+            } else if rest.starts_with(b"<LastModified>") {
+                (Field::LastModified, b"LastModified", lt + 14, false)
+            } else if rest.starts_with(b"<ETag>") {
+                (Field::ETag, b"ETag", lt + 6, false)
+            } else if rest.starts_with(b"<Size>") {
+                (Field::Size, b"Size", lt + 6, false)
+            } else if rest.starts_with(b"<StorageClass>") {
+                (Field::StorageClass, b"StorageClass", lt + 14, false)
+            } else if rest.starts_with(b"<ChecksumAlgorithm>") {
+                (
+                    Field::ChecksumAlgorithm,
+                    b"ChecksumAlgorithm",
+                    lt + 19,
+                    false,
+                )
+            } else {
+                match *b.get(lt + 1)? {
+                    b'/' => {
+                        let (name, after) = close_tag(b, lt)?;
+                        if name != b"Contents" {
+                            return None;
+                        }
+                        pos = after;
+                        break;
+                    }
+                    b'!' | b'?' => return None,
+                    _ => {}
+                }
+                let (name, after, self_closing) = open_tag(b, lt)?;
+                let field = match name {
+                    b"Key" => Field::Key,
+                    b"LastModified" => Field::LastModified,
+                    b"ETag" => Field::ETag,
+                    b"Size" => Field::Size,
+                    b"StorageClass" => Field::StorageClass,
+                    b"ChecksumAlgorithm" => Field::ChecksumAlgorithm,
+                    b"Owner" => Field::Owner,
+                    b"RestoreStatus" => Field::RestoreStatus,
+                    _ => Field::Other,
+                };
+                (field, name, after, self_closing)
+            };
         if matches!(field, Field::Owner | Field::RestoreStatus) {
             pos = if self_closing {
                 after
@@ -1028,29 +1118,55 @@ fn parse_contents(
         }
         match field {
             Field::Key => {
-                if key.is_some() {
+                if has_key {
+                    objects.abort_key();
                     return None;
                 }
-                key = Some(if has_ref {
-                    unescape_owned(raw)?
-                } else {
-                    raw.to_owned()
-                });
+                let val = value!();
+                objects.key_buf_mut().extend_from_slice(val.as_bytes());
+                has_key = true;
             }
             Field::LastModified => {
-                if last_modified.is_some() {
-                    return None;
+                if SUMMARY_ONLY {
+                    if seen_last_modified {
+                        return None;
+                    }
+                    seen_last_modified = true;
+                    if has_ref {
+                        validate_text(raw, scratch)?;
+                    }
+                } else {
+                    if last_modified.is_some() {
+                        return None;
+                    }
+                    last_modified = Some(parse_timestamp_millis_cached(value!(), date_cache)?);
                 }
-                last_modified = Some(parse_timestamp_millis(value!())?);
             }
             Field::ETag => {
-                if etag.is_some() {
-                    return None;
+                if SUMMARY_ONLY {
+                    if seen_etag {
+                        return None;
+                    }
+                    seen_etag = true;
+                    if has_ref {
+                        let rb = raw.as_bytes();
+                        let simple_quoted = rb.len() >= 12
+                            && rb.starts_with(b"&quot;")
+                            && rb.ends_with(b"&quot;")
+                            && memchr(b'&', &rb[6..rb.len() - 6]).is_none();
+                        if !simple_quoted {
+                            validate_text(raw, scratch)?;
+                        }
+                    }
+                } else {
+                    if etag.is_some() {
+                        return None;
+                    }
+                    etag = Some(match quoted_etag(raw) {
+                        Some(parsed) => parsed,
+                        None => parse_etag(value!()),
+                    });
                 }
-                etag = Some(match quoted_etag(raw) {
-                    Some(parsed) => parsed,
-                    None => parse_etag(value!()),
-                });
             }
             Field::Size => {
                 if size.is_some() {
@@ -1061,23 +1177,55 @@ fn parse_contents(
             // A repeated StorageClass is legal for the SDK (the last one
             // wins), as it was when this field was ignored.
             Field::StorageClass => {
-                storage_class = Some(crate::core::storage_class_code(value!()));
+                if SUMMARY_ONLY {
+                    if has_ref {
+                        validate_text(raw, scratch)?;
+                    }
+                } else {
+                    storage_class = Some(crate::core::storage_class_code(value!()));
+                }
+            }
+            // `<ChecksumAlgorithm>` may repeat when an object stores multiple
+            // checksums.
+            Field::ChecksumAlgorithm => {
+                if SUMMARY_ONLY {
+                    if has_ref {
+                        validate_text(raw, scratch)?;
+                    }
+                } else {
+                    let bit = crate::core::checksum_algorithm_bit(value!());
+                    if bit == 0 {
+                        unknown_checksum = true;
+                    } else {
+                        checksum_mask |= bit;
+                    }
+                }
             }
             _ if has_ref => validate_text(raw, scratch)?,
             _ => {}
         }
     }
 
-    let mut props = template.clone();
-    if let Some((md5, parts, other)) = etag {
-        props.etag_md5 = md5;
-        props.etag_parts = parts;
-        props.set_etag_other(other);
+    if !has_key {
+        objects.abort_key();
+        return None;
     }
-    props.last_modified = last_modified.map_or(0, epoch_millis_to_u64);
+    let mut props = template.clone();
+    if !SUMMARY_ONLY {
+        if let Some((md5, parts, other)) = etag {
+            props.etag_md5 = md5;
+            props.etag_parts = parts;
+            props.set_etag_other(other);
+        }
+        props.last_modified = last_modified.map_or(0, epoch_millis_to_u64);
+        props.storage_class = storage_class.unwrap_or(0);
+        if !unknown_checksum {
+            props.set_checksum_alg_mask(checksum_mask);
+        }
+    }
     props.size = size.map_or(0, |s| s.max(0) as u64);
-    props.storage_class = storage_class.unwrap_or(0);
-    Some(((ObjectKey::from(key?), props), pos))
+    objects.commit_key(props);
+    Some(pos)
 }
 
 /// `<Owner>` / `<RestoreStatus>`: children must be text-only; the values the

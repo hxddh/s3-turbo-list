@@ -5,7 +5,6 @@ use arrow_array::builder::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use log::{info, warn};
-use parquet::arrow::async_writer::AsyncArrowWriter;
 use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::basic::{Compression, Encoding};
 use parquet::file::metadata::KeyValue;
@@ -14,7 +13,7 @@ use parquet::schema::types::ColumnPath;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::core::{ObjectKey, ObjectProps};
+use crate::core::{ObjectKey, ObjectPage, ObjectProps};
 
 // ── Output schemas ─────────────────────────────────────────
 
@@ -194,8 +193,10 @@ enum RowBatch {
 
 impl RowBatch {
     fn with_capacity(layout: Layout, rows: usize) -> Self {
-        // Builders grow as needed: cap the up-front reservation.
-        let reserve = rows.min(65_536);
+        // Reserve the full row group up front (default 100k) so builders do
+        // not reallocate and copy every column mid-group, while capping huge
+        // user-specified row group sizes.
+        let reserve = rows.min(262_144);
         match layout {
             Layout::List | Layout::ListVersions => RowBatch::List {
                 key: StringBuilder::with_capacity(reserve, reserve.saturating_mul(40)),
@@ -221,7 +222,7 @@ impl RowBatch {
         }
     }
 
-    fn append_list(&mut self, k: &ObjectKey, props: &ObjectProps) {
+    fn append_list(&mut self, k: &str, props: &ObjectProps) {
         let RowBatch::List {
             key,
             object,
@@ -232,7 +233,7 @@ impl RowBatch {
         else {
             unreachable!("list row appended to a diff batch");
         };
-        key.append_value(k.as_str());
+        key.append_value(k);
         object.append(Some(props));
         match props.storage_class_name() {
             Some(name) => storage_class.append_value(name),
@@ -301,25 +302,16 @@ impl RowBatch {
 /// A streaming Parquet writer for one output file.
 pub struct AsyncParquetOutput<W: AsyncFileWriter> {
     layout: Layout,
-    schema_ref: SchemaRef,
-    writer: OutputSink<W>,
+    writer: Box<ParallelRowGroups<W>>,
     total_rows: usize,
     row_group_size: usize,
     batch: Option<RowBatch>,
 }
 
-/// Where an output's record batches go.
-enum OutputSink<W: AsyncFileWriter> {
-    /// One encoder (list parts: the run scales the number of parts).
-    Arrow(Box<AsyncArrowWriter<W>>),
-    /// Diff rows: one part, row groups encoded in parallel.
-    RowGroups(Box<ParallelRowGroups<W>>),
-}
-
 /// A Parquet file whose row groups are encoded on blocking threads, several
-/// at once, and appended in order: a diff writes one part in key order, and
-/// one encoder was its bottleneck (5M differing rows: 1.5 s of a 3.9 s
-/// run).  Memory is bounded by the row groups in flight.
+/// at once, and appended in order: encoding and Zstd compression never stall
+/// Tokio's async network workers, and a single writer pipelines across CPU
+/// cores from the first row group. Memory is bounded by `max_in_flight`.
 struct ParallelRowGroups<W: AsyncFileWriter> {
     file: parquet::file::writer::SerializedFileWriter<Vec<u8>>,
     factory: parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory,
@@ -334,11 +326,28 @@ struct ParallelRowGroups<W: AsyncFileWriter> {
 
 type EncodedRowGroup = Vec<parquet::arrow::arrow_writer::ArrowColumnChunk>;
 
-/// Diff row groups encoding at once (at most one per core): each holds its
-/// rows and their encoded pages, so four add about 180 MB at 100,000-row
-/// groups; on four cores they took a 5M-row diff with `-o` from 3.7 s to
-/// 3.1 s.
-const MAX_ROW_GROUPS_IN_FLIGHT: usize = 4;
+/// Row groups encoding at once (at most one per core, capped at 16).
+const MAX_ROW_GROUPS_IN_FLIGHT: usize = 16;
+
+fn encode_record_batch(
+    record_batch: RecordBatch,
+    writers: Vec<parquet::arrow::arrow_writer::ArrowColumnWriter>,
+    schema: &Schema,
+) -> Result<EncodedRowGroup, String> {
+    let err = |e: parquet::errors::ParquetError| format!("Parquet write error: {}", e);
+    let mut writers = writers.into_iter();
+    let mut chunks = Vec::new();
+    for (field, column) in schema.fields().iter().zip(record_batch.columns()) {
+        for leaf in parquet::arrow::arrow_writer::compute_leaves(field, column).map_err(err)? {
+            let mut writer = writers
+                .next()
+                .ok_or("Parquet write error: no column writer")?;
+            writer.write(&leaf).map_err(err)?;
+            chunks.push(writer.close().map_err(err)?);
+        }
+    }
+    Ok(chunks)
+}
 
 impl<W: AsyncFileWriter> ParallelRowGroups<W> {
     fn try_new(
@@ -387,6 +396,29 @@ impl<W: AsyncFileWriter> ParallelRowGroups<W> {
         Ok(())
     }
 
+    /// Start encoding a pre-built `RowBatch` (list or versions) on a blocking
+    /// thread, after appending the oldest in-flight group if at capacity.
+    async fn encode_batch(&mut self, batch: RowBatch) -> Result<(), String> {
+        if self.next_index == 0 {
+            self.send().await?;
+        }
+        while self.in_flight.len() >= self.max_in_flight {
+            self.append_oldest().await?;
+        }
+        let writers = self
+            .factory
+            .create_column_writers(self.next_index)
+            .map_err(|e| format!("Parquet write error: {}", e))?;
+        self.next_index += 1;
+        let schema = Arc::clone(&self.schema);
+        self.in_flight
+            .push_back(tokio::task::spawn_blocking(move || {
+                let record_batch = batch.finish(Arc::clone(&schema))?;
+                encode_record_batch(record_batch, writers, &schema)
+            }));
+        Ok(())
+    }
+
     /// Start encoding `rows` as the next row group, after appending the
     /// oldest one in flight if as many as allowed are.
     async fn encode(&mut self, rows: Vec<DiffRow>) -> Result<(), String> {
@@ -407,21 +439,7 @@ impl<W: AsyncFileWriter> ParallelRowGroups<W> {
                 }
                 drop(rows);
                 let record_batch = batch.finish(Arc::clone(&schema))?;
-                let err = |e: parquet::errors::ParquetError| format!("Parquet write error: {}", e);
-                let mut writers = writers.into_iter();
-                let mut chunks = Vec::new();
-                for (field, column) in schema.fields().iter().zip(record_batch.columns()) {
-                    for leaf in
-                        parquet::arrow::arrow_writer::compute_leaves(field, column).map_err(err)?
-                    {
-                        let mut writer = writers
-                            .next()
-                            .ok_or("Parquet write error: no column writer")?;
-                        writer.write(&leaf).map_err(err)?;
-                        chunks.push(writer.close().map_err(err)?);
-                    }
-                }
-                Ok(chunks)
+                encode_record_batch(record_batch, writers, &schema)
             }));
         Ok(())
     }
@@ -510,6 +528,7 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
             // costs encode CPU without buying pruning.
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_compression(compression)
+            .set_dictionary_enabled(false)
             .set_max_row_group_row_count(Some(row_group_size.max(1)))
             .set_key_value_metadata(Some(vec![KeyValue::new(
                 SCHEMA_METADATA_KEY.to_string(),
@@ -520,10 +539,11 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
                 }
                 .to_string(),
             )]));
-        // Keys and ETags are near-unique per row: a dictionary never pays for
-        // itself, and building one hashes every value until it overflows.
-        for column in ["key", "etag", "left_etag", "right_etag", "version_id"] {
-            props = props.set_column_dictionary_enabled(ColumnPath::from(column), false);
+        // Only low-cardinality enum-like columns benefit from dictionary
+        // encoding; high-cardinality keys, ETags, sizes and timestamps waste
+        // CPU hashing every value until the dictionary overflows.
+        for column in ["storage_class", "status"] {
+            props = props.set_column_dictionary_enabled(ColumnPath::from(column), true);
         }
         // Random hashes and version ids: min/max over them prunes nothing,
         // and comparing every value cost 3% of a 0 ms listing's CPU.
@@ -531,29 +551,29 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
             props = props
                 .set_column_statistics_enabled(ColumnPath::from(column), EnabledStatistics::None);
         }
-        let writer = match layout {
-            Layout::Diff => OutputSink::RowGroups(Box::new(
-                ParallelRowGroups::try_new(
-                    buf_wr,
-                    Arc::clone(&schema_ref),
-                    props.build(),
-                    row_group_size.max(1),
-                )
-                .expect("the output schema is valid"),
-            )),
-            _ => OutputSink::Arrow(Box::new(
-                AsyncArrowWriter::try_new(buf_wr, Arc::clone(&schema_ref), Some(props.build()))
-                    .expect("the output schema is valid"),
-            )),
-        };
+        let writer = Box::new(
+            ParallelRowGroups::try_new(
+                buf_wr,
+                Arc::clone(&schema_ref),
+                props.build(),
+                row_group_size.max(1),
+            )
+            .expect("the output schema is valid"),
+        );
         Self {
             layout,
-            schema_ref,
             writer,
             total_rows: 0,
             row_group_size: row_group_size.max(1),
             batch: None,
         }
+    }
+
+    /// Cap how many row groups this writer encodes concurrently (used by
+    /// multi-worker list output to bound total memory across workers).
+    pub fn with_max_in_flight(mut self, max_in_flight: usize) -> Self {
+        self.writer.max_in_flight = max_in_flight.clamp(1, MAX_ROW_GROUPS_IN_FLIGHT);
+        self
     }
 
     pub fn total_rows(&self) -> usize {
@@ -563,14 +583,14 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
     /// Write the rows of a list batch that `include` accepts.
     pub async fn write_list_batch_filtered<F>(
         &mut self,
-        v: Vec<(ObjectKey, ObjectProps)>,
+        v: ObjectPage,
         mut include: F,
     ) -> Result<usize, String>
     where
-        F: FnMut(&ObjectKey, &ObjectProps) -> bool,
+        F: FnMut(&str, &ObjectProps) -> bool,
     {
         let mut count = 0usize;
-        for (key, props) in &v {
+        for (key, props) in v.iter() {
             if !include(key, props) {
                 continue;
             }
@@ -592,15 +612,8 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
         if rows.is_empty() {
             return Ok(());
         }
-        if let OutputSink::RowGroups(groups) = &mut self.writer {
-            self.total_rows += rows.len();
-            return groups.push(rows).await;
-        }
-        let mut batch = RowBatch::with_capacity(self.layout, rows.len());
-        for row in &rows {
-            batch.append_diff(row);
-        }
-        self.write_batch(batch).await
+        self.total_rows += rows.len();
+        self.writer.push(rows).await
     }
 
     async fn write_batch(&mut self, batch: RowBatch) -> Result<(), String> {
@@ -608,14 +621,7 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
         if rows == 0 {
             return Ok(());
         }
-        let record_batch = batch.finish(Arc::clone(&self.schema_ref))?;
-        let OutputSink::Arrow(writer) = &mut self.writer else {
-            return Err("Parquet write error: list rows to a diff output".to_string());
-        };
-        writer
-            .write(&record_batch)
-            .await
-            .map_err(|e| format!("Parquet write error: {}", e))?;
+        self.writer.encode_batch(batch).await?;
         self.total_rows += rows;
         Ok(())
     }
@@ -629,15 +635,7 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
 
     pub async fn close(mut self) -> Result<(), String> {
         self.flush().await?;
-        match self.writer {
-            OutputSink::Arrow(writer) => {
-                writer
-                    .close()
-                    .await
-                    .map_err(|e| format!("Parquet close error: {}", e))?;
-            }
-            OutputSink::RowGroups(groups) => groups.close().await?,
-        }
+        self.writer.close().await?;
         info!("Parquet file written: {} rows", self.total_rows);
         Ok(())
     }

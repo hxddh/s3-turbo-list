@@ -88,16 +88,30 @@ pub async fn send<T, E, F, Fut>(
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
     F: FnMut() -> Fut,
-    Fut: Future<
-        Output = Result<
-            T,
-            aws_smithy_runtime_api::client::result::SdkError<
-                E,
-                aws_smithy_runtime_api::client::orchestrator::HttpResponse,
-            >,
-        >,
-    >,
+    Fut: Future<Output = Result<T, ProbeError<E>>>,
 {
+    let (value, ()) = send_with(window, timeout_secs, || {
+        let request = make();
+        async move { (request.await, ()) }
+    })
+    .await?;
+    Ok(value)
+}
+
+/// Like [`send`], but each attempt (initial, hedge, or retry) carries its own
+/// companion value `X` (e.g. a fresh [`crate::list_page::ParsedPageSlot`]) so
+/// concurrent hedged attempts never overwrite each other's parsed rows.
+pub async fn send_with<T, X, E, F, Fut>(
+    window: &crate::window::Window,
+    timeout_secs: u64,
+    mut make: F,
+) -> Result<(T, X), String>
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = (Result<T, ProbeError<E>>, X)>,
+{
+    use aws_smithy_runtime_api::client::result::SdkError;
     let floor = Duration::from_secs(timeout_secs.max(1));
     for attempt in 0..2 {
         let deadline = window.probe_deadline(floor);
@@ -115,13 +129,12 @@ where
             window,
             Kind::Probe,
             deadline,
-            || {
-                let request = make();
-                async move { (request.await, ()) }
-            },
+            &mut make,
             |answer, latency| match answer {
                 None => past_deadline,
                 Some(Err(err)) if is_throttle(err) => Outcome::Throttled,
+                Some(Err(SdkError::TimeoutError(_))) => Outcome::TimedOut,
+                Some(Err(SdkError::DispatchFailure(d))) if d.is_timeout() => Outcome::TimedOut,
                 Some(_) => Outcome::Answered(latency),
             },
             Result::is_ok,
@@ -133,16 +146,16 @@ where
         for err in sent.discarded.iter().filter_map(|a| a.as_ref().err()) {
             trace_error(latency, err);
         }
-        match sent.answer.map(|(answer, ())| answer) {
+        match sent.answer {
             None => {
                 trace(latency, 0, Some("ProbeDeadline".into()));
                 return Err("probe gave up waiting".to_string());
             }
-            Some(Ok(value)) => {
+            Some((Ok(value), companion)) => {
                 trace(latency, 200, None);
-                return Ok(value);
+                return Ok((value, companion));
             }
-            Some(Err(err)) if is_throttle(&err) => {
+            Some((Err(err), _)) if is_throttle(&err) => {
                 trace_error(latency, &err);
                 if attempt == 0 {
                     tokio::time::sleep(THROTTLE_RETRY_DELAY).await;
@@ -150,7 +163,7 @@ where
                 }
                 return Err(crate::error::concise_sdk_error(&err));
             }
-            Some(Err(err)) => {
+            Some((Err(err), _)) => {
                 trace_error(latency, &err);
                 return Err(crate::error::concise_sdk_error(&err));
             }
@@ -245,7 +258,8 @@ pub async fn versions_page(
     bucket: &str,
     query: VersionsQuery<'_>,
 ) -> Result<VersionsPage, String> {
-    let response = send(window, timeout_secs, || {
+    let (response, slot) = send_with(window, timeout_secs, || {
+        let slot = crate::list_page::ParsedVersionsSlot::default();
         let mut request = client
             .list_object_versions()
             .encoding_type(aws_sdk_s3::types::EncodingType::Url)
@@ -263,18 +277,32 @@ pub async fn versions_page(
         if let Some(max_keys) = query.max_keys {
             request = request.max_keys(max_keys);
         }
-        request.send()
+        let fut = request
+            .customize()
+            .interceptor(crate::list_page::FastContentsInterceptor::versions(
+                slot.clone(),
+            ))
+            .send();
+        async move { (fut.await, slot) }
     })
     .await?;
     let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
     let decode = |k: &str| crate::list_page::response_key(url, k);
-    let mut keys: Vec<String> = response
-        .versions()
-        .iter()
-        .filter_map(|v| v.key())
-        .chain(response.delete_markers().iter().filter_map(|m| m.key()))
-        .map(decode)
-        .collect();
+    let mut keys: Vec<String> = match slot.take() {
+        Some(fast) => fast
+            .versions
+            .into_iter()
+            .chain(fast.markers)
+            .map(|(k, _, _)| decode(&k))
+            .collect(),
+        None => response
+            .versions()
+            .iter()
+            .filter_map(|v| v.key())
+            .chain(response.delete_markers().iter().filter_map(|m| m.key()))
+            .map(decode)
+            .collect(),
+    };
     let rows = keys.len();
     keys.sort_unstable();
     keys.dedup();
@@ -291,4 +319,60 @@ pub async fn versions_page(
         next_key_marker: response.next_key_marker().map(decode),
         next_version_marker: response.next_version_id_marker().map(str::to_string),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct TestErr;
+    impl std::fmt::Display for TestErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("test error")
+        }
+    }
+    impl std::error::Error for TestErr {}
+    impl ProvideErrorMetadata for TestErr {
+        fn meta(&self) -> &aws_smithy_types::error::ErrorMetadata {
+            static META: OnceLock<aws_smithy_types::error::ErrorMetadata> = OnceLock::new();
+            META.get_or_init(|| aws_smithy_types::error::ErrorMetadata::builder().build())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn send_with_keeps_companion_state_isolated_per_hedged_attempt() {
+        let window = crate::window::Window::new(8);
+        // Prime latency history so hedging activates (30ms baseline => 120ms hedge delay).
+        for _ in 0..32 {
+            let slot = window.acquire(Kind::List).await;
+            slot.finish(Outcome::Answered(Duration::from_millis(30)));
+        }
+
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let (value, companion) = send_with::<usize, String, TestErr, _, _>(&window, 5, || {
+            let n = attempt.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if n == 1 {
+                    // First attempt stalls long enough for a hedge to fire.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    (Ok(1usize), "attempt-1-slot".to_string())
+                } else {
+                    // Hedged attempt finishes immediately with its own companion state.
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    (Ok(n), format!("attempt-{n}-slot"))
+                }
+            }
+        })
+        .await
+        .expect("hedged probe succeeds");
+
+        assert!(
+            attempt.load(Ordering::SeqCst) >= 2,
+            "expected hedge to fire"
+        );
+        assert_eq!(value, 2);
+        assert_eq!(companion, "attempt-2-slot");
+    }
 }

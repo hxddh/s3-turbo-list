@@ -6,7 +6,8 @@
 
 use super::chain::flat_list_run_to_complete;
 use super::split::{
-    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitRange, maybe_start_split_probes,
+    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitRange,
+    maybe_start_right_split_probes, maybe_start_split_probes,
 };
 use super::{JoinFailure, classify_join_failure};
 use crate::core;
@@ -274,6 +275,7 @@ async fn flat_reactor_task(
     };
     let mut split_count = 0usize;
     let flat_high: FlatHigh = Arc::new(Mutex::new(None));
+    let right_flat_high: FlatHigh = Arc::new(Mutex::new(None));
     let window = &ctx.window;
     // Startup discovery is waited for (no runtime probes cut the same range
     // blind) at most this long; past it, runtime splitting starts anyway.
@@ -602,6 +604,17 @@ async fn flat_reactor_task(
                         &split_tx,
                         &mut probes,
                     );
+                    if let Some(pairs) = pairs.as_ref() {
+                        maybe_start_right_split_probes(
+                            &pairs.right,
+                            &pairs.right_prefix,
+                            &controls,
+                            idle,
+                            &right_flat_high,
+                            &split_tx,
+                            &mut probes,
+                        );
+                    }
                 }
             },
         }

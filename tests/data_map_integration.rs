@@ -3,12 +3,13 @@
 // keys only, with both sides' values).
 
 use s3tl::core::{
-    ObjectKey, ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
+    ObjectKey, ObjectPage, ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
+    S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
 };
 use s3tl::data_map::{DiffMergeOutcome, DiffStreamSides, run_diff_merge};
 use s3tl::utils::{AsyncParquetOutput, Layout};
 
-type Batch = Vec<(ObjectKey, ObjectProps)>;
+type Batch = ObjectPage;
 
 fn left_obj(key: &str, size: u64, etag: [u8; 16]) -> (ObjectKey, ObjectProps) {
     (
@@ -26,9 +27,9 @@ fn right_obj(key: &str, size: u64, etag: [u8; 16]) -> (ObjectKey, ObjectProps) {
 
 /// Run the merge over in-memory batches; returns the outcome plus the
 /// (key, status) rows read back from the Parquet bytes.
-async fn merge(
-    left_batches: Vec<Batch>,
-    right_batches: Vec<Batch>,
+async fn merge<B: Into<Batch> + Send + 'static>(
+    left_batches: Vec<B>,
+    right_batches: Vec<B>,
 ) -> Result<(DiffMergeOutcome, Vec<(String, String)>), String> {
     let (outcome, rows) = merge_full(left_batches, right_batches).await?;
     Ok((
@@ -48,9 +49,9 @@ struct Row {
     right_etag: Option<String>,
 }
 
-async fn merge_full(
-    left_batches: Vec<Batch>,
-    right_batches: Vec<Batch>,
+async fn merge_full<B: Into<Batch> + Send + 'static>(
+    left_batches: Vec<B>,
+    right_batches: Vec<B>,
 ) -> Result<(DiffMergeOutcome, Vec<Row>), String> {
     merge_full_grouped(left_batches, right_batches, None)
         .await
@@ -59,23 +60,23 @@ async fn merge_full(
 
 /// `merge_full` with `row_group` rows a row group (the default when
 /// `None`); also returns the file's row group count.
-async fn merge_full_grouped(
-    left_batches: Vec<Batch>,
-    right_batches: Vec<Batch>,
+async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
+    left_batches: Vec<B>,
+    right_batches: Vec<B>,
     row_group: Option<usize>,
 ) -> Result<(DiffMergeOutcome, Vec<Row>, usize), String> {
-    let (ltx, lrx) = tokio::sync::mpsc::channel(8);
-    let (rtx, rrx) = tokio::sync::mpsc::channel(8);
+    let (ltx, lrx) = tokio::sync::mpsc::channel::<Batch>(8);
+    let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(8);
     tokio::spawn(async move {
         for batch in left_batches {
-            if ltx.send(batch).await.is_err() {
+            if ltx.send(batch.into()).await.is_err() {
                 return;
             }
         }
     });
     tokio::spawn(async move {
         for batch in right_batches {
-            if rtx.send(batch).await.is_err() {
+            if rtx.send(batch.into()).await.is_err() {
                 return;
             }
         }
@@ -250,7 +251,7 @@ async fn test_merge_handles_uneven_batches_and_one_empty_side() {
 
 #[tokio::test]
 async fn test_merge_empty_both_sides() {
-    let (outcome, rows) = merge(vec![], vec![]).await.unwrap();
+    let (outcome, rows) = merge::<Batch>(vec![], vec![]).await.unwrap();
     assert_eq!(outcome.rows, 0);
     assert!(rows.is_empty());
 }
@@ -303,15 +304,15 @@ async fn test_merge_many_parallel_segments_does_not_deadlock() {
             let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(CHANNEL_CAP);
             receivers.push(rx);
             tokio::spawn(async move {
-                let mut batch: Batch = Vec::new();
+                let mut batch = Batch::new();
                 for k in 0..KEYS_PER_SEGMENT {
                     let key = format!("seg-{:03}/key-{:03}", seg, k);
-                    let obj = if is_left {
+                    let (k, p) = if is_left {
                         left_obj(&key, 100, [7; 16])
                     } else {
                         right_obj(&key, 100, [7; 16])
                     };
-                    batch.push(obj);
+                    batch.push(k.as_str(), p);
                     if batch.len() == BATCH && tx.send(std::mem::take(&mut batch)).await.is_err() {
                         return;
                     }
@@ -389,7 +390,7 @@ async fn test_merge_under_a_tight_page_budget_does_not_deadlock() {
                     } else {
                         right_obj(&key, 100, [7; 16])
                     };
-                    if tx.send(vec![obj]).await.is_err() {
+                    if tx.send(Batch::from(vec![obj])).await.is_err() {
                         return;
                     }
                 }
@@ -460,12 +461,14 @@ async fn test_diff_rows_carry_both_sides() {
 
 #[tokio::test]
 async fn test_merge_without_output_only_counts() {
-    let (ltx, lrx) = tokio::sync::mpsc::channel(8);
-    let (rtx, rrx) = tokio::sync::mpsc::channel(8);
-    ltx.send(vec![left_obj("a", 1, [1; 16]), left_obj("b", 1, [1; 16])])
+    let (ltx, lrx) = tokio::sync::mpsc::channel::<Batch>(8);
+    let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(8);
+    ltx.send(vec![left_obj("a", 1, [1; 16]), left_obj("b", 1, [1; 16])].into())
         .await
         .unwrap();
-    rtx.send(vec![right_obj("b", 1, [1; 16])]).await.unwrap();
+    rtx.send(vec![right_obj("b", 1, [1; 16])].into())
+        .await
+        .unwrap();
     drop((ltx, rtx));
     let outcome = run_diff_merge::<tokio::io::Sink>(
         DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
@@ -650,10 +653,13 @@ async fn test_merge_aborts_when_the_run_is_failing() {
     // fatally failed side closes its channels.
     tokio::spawn(async move {
         let _ = ltx
-            .send(vec![
-                left_obj("a.txt", 1, [0u8; 16]),
-                left_obj("b.txt", 1, [0u8; 16]),
-            ])
+            .send(
+                vec![
+                    left_obj("a.txt", 1, [0u8; 16]),
+                    left_obj("b.txt", 1, [0u8; 16]),
+                ]
+                .into(),
+            )
             .await;
     });
 
@@ -673,11 +679,11 @@ async fn test_merge_aborts_when_the_run_is_failing() {
 async fn test_merge_completes_when_not_aborted() {
     // Same shape, abort predicate false: the right side is genuinely empty, so
     // the left keys are legitimately left-only.
-    let (ltx, lrx) = tokio::sync::mpsc::channel(8);
+    let (ltx, lrx) = tokio::sync::mpsc::channel::<Batch>(8);
     let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(8);
     drop(rtx);
     tokio::spawn(async move {
-        let _ = ltx.send(vec![left_obj("a.txt", 1, [0u8; 16])]).await;
+        let _ = ltx.send(vec![left_obj("a.txt", 1, [0u8; 16])].into()).await;
     });
 
     let mut parquet = AsyncParquetOutput::new(tokio::io::sink(), Layout::Diff);
@@ -703,7 +709,7 @@ async fn test_merge_completes_when_not_aborted() {
 async fn test_dropping_the_sender_delivers_buffered_batches_first() {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Batch>(64);
     for i in 0..32 {
-        tx.send(vec![left_obj(&format!("key-{:03}", i), 1, [0u8; 16])])
+        tx.send(vec![left_obj(&format!("key-{:03}", i), 1, [0u8; 16])].into())
             .await
             .unwrap();
     }
@@ -712,7 +718,7 @@ async fn test_dropping_the_sender_delivers_buffered_batches_first() {
 
     let mut received = Vec::new();
     while let Some(batch) = rx.recv().await {
-        received.extend(batch.into_iter().map(|(key, _)| key.as_str().to_string()));
+        received.extend(batch.iter().map(|(key, _)| key.to_string()));
     }
     assert_eq!(
         received.len(),
@@ -729,9 +735,11 @@ async fn test_merge_fails_when_run_aborts_as_the_last_segment_ends() {
     // A side whose last segment fails sets quit and drops its sender, so the
     // stream simply ends. Exhausting both streams must not read as success
     // while the run is aborting.
-    let (ltx, lrx) = tokio::sync::mpsc::channel(8);
+    let (ltx, lrx) = tokio::sync::mpsc::channel::<Batch>(8);
     let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(8);
-    ltx.send(vec![left_obj("k1", 1, [1; 16])]).await.unwrap();
+    ltx.send(vec![left_obj("k1", 1, [1; 16])].into())
+        .await
+        .unwrap();
     drop(ltx);
     drop(rtx);
 
@@ -768,20 +776,26 @@ async fn test_compare_modes_size_and_checksum() {
     use std::sync::Arc;
 
     async fn run(options: DiffOptions) -> DiffMergeOutcome {
-        let (ltx, lrx) = tokio::sync::mpsc::channel(8);
-        let (rtx, rrx) = tokio::sync::mpsc::channel(8);
-        ltx.send(vec![
-            left_obj("a", 5, [1; 16]), // same size, ETag differs
-            left_obj("b", 5, [2; 16]), // same size, ETag differs
-            left_obj("c", 5, [3; 16]), // size differs
-        ])
+        let (ltx, lrx) = tokio::sync::mpsc::channel::<Batch>(8);
+        let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(8);
+        ltx.send(
+            vec![
+                left_obj("a", 5, [1; 16]), // same size, ETag differs
+                left_obj("b", 5, [2; 16]), // same size, ETag differs
+                left_obj("c", 5, [3; 16]), // size differs
+            ]
+            .into(),
+        )
         .await
         .unwrap();
-        rtx.send(vec![
-            right_obj("a", 5, [9; 16]),
-            right_obj("b", 5, [8; 16]),
-            right_obj("c", 6, [3; 16]),
-        ])
+        rtx.send(
+            vec![
+                right_obj("a", 5, [9; 16]),
+                right_obj("b", 5, [8; 16]),
+                right_obj("c", 6, [3; 16]),
+            ]
+            .into(),
+        )
         .await
         .unwrap();
         drop((ltx, rtx));

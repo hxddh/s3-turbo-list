@@ -933,10 +933,8 @@ impl RunScale {
     /// The key position `num / den` page spans past the first key.
     pub(crate) fn at_fraction(&self, num: u128, den: u128) -> Option<String> {
         let radix = self.alphabet.len() as u128;
-        let mut v = (self.hi - self.lo)
-            .checked_mul(num)?
-            .checked_div(den.max(1))?
-            .checked_add(self.lo)?;
+        let offset = mul_div_u128(self.hi - self.lo, num, den.max(1))?;
+        let mut v = self.lo.checked_add(offset)?;
         let mut encoded = vec![0u8; self.width];
         for slot in encoded.iter_mut().rev() {
             *slot = self.alphabet[(v % radix) as usize];
@@ -951,6 +949,47 @@ impl RunScale {
             String::from_utf8(encoded).ok()?
         ))
     }
+}
+
+/// Exact `floor(a * b / den)` without intermediate `u128` overflow; returns
+/// `None` only when the quotient itself exceeds `u128::MAX`.
+fn mul_div_u128(a: u128, b: u128, den: u128) -> Option<u128> {
+    if let Some(prod) = a.checked_mul(b) {
+        return Some(prod / den);
+    }
+    let (aq, ar) = (a / den, a % den);
+    let (bq, br) = (b / den, b % den);
+    let tail = match ar.checked_mul(br) {
+        Some(prod) => prod / den,
+        None => {
+            // Both `ar` and `br` are `< den` (so `den > 2^64`). Compute
+            // `floor(ar * br / den)` bit-by-bit while keeping `rem < den`.
+            let (mut q, mut rem) = (0u128, 0u128);
+            for bit in (0..128).rev() {
+                q = q.checked_mul(2)?;
+                let (doubled, overflow) = rem.overflowing_add(rem);
+                if overflow || doubled >= den {
+                    rem = doubled.wrapping_sub(den);
+                    q = q.checked_add(1)?;
+                } else {
+                    rem = doubled;
+                }
+                if (br >> bit) & 1 != 0 {
+                    let (sum, overflow) = rem.overflowing_add(ar);
+                    if overflow || sum >= den {
+                        rem = sum.wrapping_sub(den);
+                        q = q.checked_add(1)?;
+                    } else {
+                        rem = sum;
+                    }
+                }
+            }
+            q
+        }
+    };
+    aq.checked_mul(b)?
+        .checked_add(ar.checked_mul(bq)?)?
+        .checked_add(tail)
 }
 
 /// Estimate how many keys a flat run holds from one page of it: `first` and
@@ -1572,6 +1611,60 @@ mod tests {
         assert!(cut.starts_with("logs/"), "{cut}");
         let at = position(&keys, &cut);
         assert!((200..=300).contains(&at), "cut at {at}");
+    }
+
+    #[test]
+    fn test_mul_div_u128_exact_without_intermediate_overflow() {
+        // Basic path (no overflow).
+        assert_eq!(mul_div_u128(100, 3, 4), Some(75));
+        assert_eq!(mul_div_u128(0, u128::MAX, 1), Some(0));
+
+        // Large numerator that overflows `a * b` in u128, but exact quotient fits.
+        let big = 10u128.pow(34); // 10^34 * 16384 * 512 ~ 8.39e40 > u128::MAX, / 513 ~ 1.64e38 < u128::MAX
+        assert!(big.checked_mul(16_384 * 512).is_none());
+        let expected = (big / 513) * (16_384 * 512) + ((big % 513) * (16_384 * 512)) / 513;
+        assert_eq!(mul_div_u128(big, 16_384 * 512, 513), Some(expected));
+        // When the quotient itself exceeds u128::MAX, returns None.
+        assert_eq!(mul_div_u128(10u128.pow(35), 16_384 * 512, 513), None);
+
+        // Both `a` and `b` close to `u128::MAX`, `den > 2^64` exercises bit-by-bit fallback.
+        let den = (1u128 << 100) + 12345;
+        let a = den - 7;
+        let b = den - 11;
+        // (den - 7)(den - 11) = den^2 - 18*den + 77 => floor(/ den) = den - 18.
+        assert_eq!(mul_div_u128(a, b, den), Some(den - 18));
+
+        // Exact division by self returns the other operand.
+        assert_eq!(
+            mul_div_u128(u128::MAX, u128::MAX - 5, u128::MAX),
+            Some(u128::MAX - 5)
+        );
+
+        // Quotient exceeding u128::MAX returns None.
+        assert_eq!(mul_div_u128(u128::MAX, 2, 1), None);
+    }
+
+    #[test]
+    fn test_run_scale_at_fraction_handles_wide_38_digit_and_base62_keys() {
+        // 38-digit decimal keys spanning ~10^34 per page: previously
+        // `(hi - lo).checked_mul(upto * j)` overflowed u128 for large `upto * j`
+        // even though the divided offset fits easily in 38 digits.
+        let first = format!("obj-{:038}", 1u128);
+        let last = format!("obj-{:038}", 1u128 + 10u128.pow(32));
+        let scale = RunScale::new(&first, &last, "").unwrap();
+        let upto = 16_384u128;
+        let n = 512u128;
+        let cand = scale.at_fraction(upto * n, n + 1).unwrap();
+        assert!(cand.starts_with("obj-"), "{cand}");
+        assert!(cand.as_str() > last.as_str(), "{cand} <= {last}");
+
+        // 20-char base62 keys (62^20 ~ 7e35, near u128::MAX).
+        let first_b62 = "k/00000000000000000000";
+        let last_b62 = "k/001Az000000000000000";
+        let scale_b62 = RunScale::new(first_b62, last_b62, "k/").unwrap();
+        let cand_b62 = scale_b62.at_fraction(500 * 512, 513).unwrap();
+        assert!(cand_b62.starts_with("k/"), "{cand_b62}");
+        assert!(cand_b62.as_str() > last_b62, "{cand_b62} <= {last_b62}");
     }
 }
 

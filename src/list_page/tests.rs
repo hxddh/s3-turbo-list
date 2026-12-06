@@ -40,14 +40,12 @@ fn view(p: &ObjectProps) -> PropsView {
     )
 }
 
-fn rows_view(rows: &[(ObjectKey, ObjectProps)]) -> Vec<(String, PropsView)> {
-    rows.iter()
-        .map(|(k, p)| (k.as_str().to_string(), view(p)))
-        .collect()
+fn rows_view(rows: &ObjectPage) -> Vec<(String, PropsView)> {
+    rows.iter().map(|(k, p)| (k.to_string(), view(p))).collect()
 }
 
 /// The verbatim (non-MD5) ETags of rows, which `PropsView` leaves out.
-fn other_etags(rows: &[(ObjectKey, ObjectProps)]) -> Vec<Option<String>> {
+fn other_etags(rows: &ObjectPage) -> Vec<Option<String>> {
     rows.iter()
         .map(|(_, p)| p.etag_other().map(str::to_string))
         .collect()
@@ -347,10 +345,19 @@ fn timestamps_match_the_sdk_parser() {
             .map(|d| d.to_millis().unwrap_or(0));
         assert_eq!(parse_timestamp_millis(s), sdk, "{s}");
     }
-    // Canonical values really take the fast path.
+    // Canonical values really take the fast path (and exercise DateCache hit + miss).
+    let mut cache = DateCache::default();
     assert_eq!(
-        parse_canonical_timestamp(b"2026-05-17T00:00:00.123Z"),
+        parse_canonical_timestamp(b"2026-05-17T00:00:00.123Z", &mut cache),
         Some(1_778_976_000_123)
+    );
+    assert_eq!(
+        parse_canonical_timestamp(b"2026-05-17T01:02:03.456Z", &mut cache),
+        Some(1_778_979_723_456)
+    );
+    assert_eq!(
+        parse_canonical_timestamp(b"2026-05-18T00:00:00.000Z", &mut cache),
+        Some(1_779_062_400_000)
     );
 }
 
@@ -827,10 +834,12 @@ async fn differential_against_sdk_deserializer() {
                 let expected = sdk_rows(&sdk);
                 rows_compared += expected.len();
                 assert_eq!(fast_rows, expected, "page {index}: {body}");
-                let sdk_props: Vec<(ObjectKey, ObjectProps)> = sdk
+                let sdk_props: ObjectPage = sdk
                     .contents()
                     .iter()
-                    .filter_map(|o| Some((ObjectKey::from(o.key()?), ObjectProps::from(o))))
+                    .filter_map(|o| {
+                        Some((crate::core::ObjectKey::from(o.key()?), ObjectProps::from(o)))
+                    })
                     .collect();
                 if let Some(rows) = &parsed {
                     assert_eq!(

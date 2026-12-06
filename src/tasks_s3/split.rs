@@ -84,7 +84,7 @@ impl KeyMap {
     }
 
     /// A left key (or the empty start) as the right side's key.
-    pub(crate) fn to_right(&self, left_key: &str) -> String {
+    pub fn to_right(&self, left_key: &str) -> String {
         Self::swap(&self.left, &self.right, left_key)
     }
 
@@ -251,22 +251,15 @@ impl SegmentControl {
     /// cut accepted from outside lands before or not at all).
     pub(super) fn mark_finished(&self) {
         let _shaping = self.shaping();
-        self.finished.store(true, Ordering::Relaxed);
+        self.finished.store(true, Ordering::Release);
     }
 
     /// Keep the segment's latest page (two keys or more) as its sample.
-    pub(super) fn record_sample(
-        &self,
-        rows: &[(crate::core::ObjectKey, crate::core::ObjectProps)],
-    ) {
-        if let (Some((first, _)), Some((last, _)), true) =
-            (rows.first(), rows.last(), rows.len() >= 2)
+    pub(super) fn record_sample(&self, rows: &crate::core::ObjectPage) {
+        if let (Some(first), Some(last), true) =
+            (rows.first_key(), rows.last_key(), rows.len() >= 2)
         {
-            *self.sample.lock().unwrap() = Some((
-                first.as_str().to_string(),
-                last.as_str().to_string(),
-                rows.len(),
-            ));
+            *self.sample.lock().unwrap() = Some((first.to_string(), last.to_string(), rows.len()));
         }
     }
 
@@ -298,13 +291,13 @@ impl SegmentControl {
     fn record_probe_failure(&self) {
         let failures = self.probe_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if failures >= SPLIT_PROBE_MAX_FAILURES {
-            self.unsplittable.store(true, Ordering::Relaxed);
+            self.unsplittable.store(true, Ordering::Release);
         } else {
             let pages = self.pages.load(Ordering::Relaxed);
             self.next_probe_page
-                .store(pages.saturating_add(SPLIT_MIN_PAGES), Ordering::Relaxed);
+                .store(pages.saturating_add(SPLIT_MIN_PAGES), Ordering::Release);
         }
-        self.splitting.store(false, Ordering::Relaxed);
+        self.splitting.store(false, Ordering::Release);
     }
 
     /// The remaining range is too short to cut: look again only after
@@ -312,8 +305,8 @@ impl SegmentControl {
     fn record_too_short(&self) {
         let pages = self.pages.load(Ordering::Relaxed);
         self.next_probe_page
-            .store(pages.saturating_add(SPLIT_MIN_PAGES), Ordering::Relaxed);
-        self.splitting.store(false, Ordering::Relaxed);
+            .store(pages.saturating_add(SPLIT_MIN_PAGES), Ordering::Release);
+        self.splitting.store(false, Ordering::Release);
     }
 
     pub(super) fn current_end(&self) -> Option<String> {
@@ -325,7 +318,7 @@ impl SegmentControl {
         guard.clear();
         guard.push_str(cursor);
         drop(guard);
-        self.pages.fetch_add(1, Ordering::Relaxed);
+        self.pages.fetch_add(1, Ordering::Release);
     }
 
     /// Where the remaining range starts, and its end. A diff range's
@@ -342,11 +335,39 @@ impl SegmentControl {
         (cursor, self.current_end())
     }
 
+    /// Snapshot for right-side splitting of a diff range whose left side has
+    /// already finished: returns `(right_floor, right_end)` where `right_floor`
+    /// is strictly past both the right cursor and the left side's final cursor.
+    fn right_snapshot(&self) -> Option<(String, Option<String>)> {
+        let twin = self.twin.as_ref()?;
+        let mut cursor = twin.control.cursor.lock().unwrap().clone();
+        let left_done = self.cursor.lock().unwrap().clone();
+        if !left_done.is_empty() {
+            let left_as_right = twin.keys.to_right(&left_done);
+            if left_as_right > cursor {
+                cursor = left_as_right;
+            }
+        }
+        Some((cursor, twin.control.current_end()))
+    }
+
     fn is_split_candidate(&self) -> bool {
-        self.pages.load(Ordering::Relaxed) >= self.next_probe_page.load(Ordering::Relaxed)
-            && !self.splitting.load(Ordering::Relaxed)
-            && !self.unsplittable.load(Ordering::Relaxed)
+        !self.finished.load(Ordering::Acquire)
+            && self.pages.load(Ordering::Acquire) >= self.next_probe_page.load(Ordering::Acquire)
+            && !self.splitting.load(Ordering::Acquire)
+            && !self.unsplittable.load(Ordering::Acquire)
             && !self.is_waiting()
+    }
+
+    /// Whether this diff range's left side has finished while its right side
+    /// (`twin`) still has a long tail eligible for runtime splitting.
+    fn is_right_split_candidate(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+            && !self.is_waiting()
+            && self
+                .twin
+                .as_ref()
+                .is_some_and(|t| t.control.is_split_candidate())
     }
 
     /// Hand the segment cuts found outside its own probes (startup discovery
@@ -355,13 +376,19 @@ impl SegmentControl {
     /// whether any cut lies inside the current range.  A segment with a
     /// probe in flight keeps that probe's proposal.
     pub(super) fn propose_cuts(&self, cuts: &[String]) -> bool {
+        if self.splitting.load(Ordering::Acquire) {
+            return false;
+        }
+        let cursor = self.cursor.lock().unwrap().clone();
         let end = self.current_end();
         let inside: Vec<String> = cuts
             .iter()
-            .filter(|c| end.as_deref().is_none_or(|e| c.as_str() < e))
+            .filter(|c| {
+                c.as_str() > cursor.as_str() && end.as_deref().is_none_or(|e| c.as_str() < e)
+            })
             .cloned()
             .collect();
-        if inside.is_empty() || self.splitting.swap(true, Ordering::Relaxed) {
+        if inside.is_empty() || self.splitting.swap(true, Ordering::AcqRel) {
             return false;
         }
         *self.pending_split.lock().unwrap() = Some(inside);
@@ -383,10 +410,10 @@ impl SegmentControl {
         // still be listing: a side that finished has sent keys past any cut.
         let twin = self.twin.as_ref();
         let _twin_shaping = twin.map(|t| t.control.shaping());
-        if self.finished.load(Ordering::Relaxed)
-            || twin.is_some_and(|t| t.control.finished.load(Ordering::Relaxed))
+        if self.finished.load(Ordering::Acquire)
+            || twin.is_some_and(|t| t.control.finished.load(Ordering::Acquire))
         {
-            self.splitting.store(false, Ordering::Relaxed);
+            self.splitting.store(false, Ordering::Release);
             return Vec::new();
         }
         let twin_cursor = twin.map(|t| t.keys.to_left(&t.control.cursor.lock().unwrap()));
@@ -402,7 +429,7 @@ impl SegmentControl {
             .collect();
         cuts.sort();
         cuts.dedup();
-        self.splitting.store(false, Ordering::Relaxed);
+        self.splitting.store(false, Ordering::Release);
         let Some(first) = cuts.first().cloned() else {
             return Vec::new();
         };
@@ -420,6 +447,72 @@ impl SegmentControl {
         }
         children.reverse();
         children
+    }
+
+    /// Accept right-side cuts (`cuts_right`, in right key space) for a diff
+    /// range whose left side has already finished while its right side is
+    /// still listing. Takes locks in the same `left -> right` order as
+    /// `try_accept_split`, rejects any cut at or before the left side's final
+    /// cursor (so every left key stays matched in parent `index`), shrinks the
+    /// right side's `end_before`, and queues the mapped child ranges on
+    /// `split_tx` before releasing `twin.control.shaping()`.
+    pub(super) fn accept_right_split_now_into(
+        &self,
+        index: usize,
+        proposed_right: Vec<String>,
+        split_tx: &SplitSender,
+    ) -> usize {
+        let Some(twin) = self.twin.as_ref() else {
+            return 0;
+        };
+        let _left_shaping = self.shaping();
+        let _right_shaping = twin.control.shaping();
+        if !self.finished.load(Ordering::Acquire) || twin.control.finished.load(Ordering::Acquire) {
+            twin.control.splitting.store(false, Ordering::Release);
+            return 0;
+        }
+        let left_final_cursor = self.cursor.lock().unwrap().clone();
+        let right_cursor = twin.control.cursor.lock().unwrap();
+        let mut right_end = twin.control.end_before.lock().unwrap();
+        let mut cuts_right: Vec<String> = proposed_right
+            .into_iter()
+            .filter(|c| {
+                c.as_str() > right_cursor.as_str()
+                    && right_end.as_deref().is_none_or(|e| c.as_str() < e)
+                    && twin.keys.to_left(c).as_str() > left_final_cursor.as_str()
+            })
+            .collect();
+        cuts_right.sort();
+        cuts_right.dedup();
+        twin.control.splitting.store(false, Ordering::Release);
+        let Some(first_right) = cuts_right.first().cloned() else {
+            return 0;
+        };
+        let first_left = twin.keys.to_left(&first_right);
+        *right_end = Some(first_right);
+        let old_left_end = self.end_before.lock().unwrap().replace(first_left);
+        let cuts_left: Vec<String> = cuts_right.iter().map(|c| twin.keys.to_left(c)).collect();
+        let mut children = Vec::with_capacity(cuts_left.len());
+        for (i, start) in cuts_left.iter().enumerate() {
+            children.push(SplitRange {
+                start: start.clone(),
+                end: cuts_left
+                    .get(i + 1)
+                    .cloned()
+                    .or_else(|| old_left_end.clone()),
+                parent: index,
+            });
+        }
+        children.reverse();
+        let accepted = children.len();
+        for child in children {
+            info!(
+                "Segment {} accepted right-side runtime split at '{}'",
+                index, child.start
+            );
+            let _ = split_tx.send(child);
+        }
+        accepted
     }
 }
 
@@ -616,9 +709,10 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
             truncated: Some(page.truncated),
         });
     }
-    let slot = ParsedPageSlot::default();
-    let response = crate::probe::send(&ctx.window, ctx.operation_timeout_secs, || {
-        ctx.s3_client
+    let (response, slot) = crate::probe::send_with(&ctx.window, ctx.operation_timeout_secs, || {
+        let slot = ParsedPageSlot::default();
+        let send = ctx
+            .s3_client
             .list_objects_v2()
             .encoding_type(aws_sdk_s3::types::EncodingType::Url)
             .bucket(&ctx.s3_bucket_name)
@@ -632,7 +726,8 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
             // cut at (see `probe_split_candidate`).
             .customize()
             .interceptor(FastContentsInterceptor::new(slot.clone()))
-            .send()
+            .send();
+        async move { (send.await, slot) }
     })
     .await?;
     let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
@@ -646,7 +741,7 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
             .collect(),
         rows: slot
             .take()
-            .map(|rows| rows.into_iter().map(|(key, _)| dec(key.as_str())).collect()),
+            .map(|rows| rows.iter().map(|(key, _)| dec(key)).collect()),
         truncated: response.is_truncated(),
         rows_per_key: 1.0,
     })
@@ -885,8 +980,18 @@ async fn probe_flat_cut(
 fn unreserved_slots(controls: &HashMap<usize, Arc<SegmentControl>>, idle_capacity: usize) -> usize {
     let reserved: usize = controls
         .values()
-        .filter(|c| c.splitting.load(Ordering::Relaxed))
-        .map(|c| c.reserved.load(Ordering::Relaxed).max(1) as usize)
+        .map(|c| {
+            let mut r = 0usize;
+            if c.splitting.load(Ordering::Acquire) {
+                r += c.reserved.load(Ordering::Relaxed).max(1) as usize;
+            }
+            if let Some(t) = &c.twin
+                && t.control.splitting.load(Ordering::Acquire)
+            {
+                r += t.control.reserved.load(Ordering::Relaxed).max(1) as usize;
+            }
+            r
+        })
         .sum();
     idle_capacity.saturating_sub(reserved)
 }
@@ -958,7 +1063,7 @@ pub(super) fn maybe_start_split_probes(
     for index in targets {
         let control = Arc::clone(&controls[&index]);
         control.reserved.store(share as u32, Ordering::Relaxed);
-        control.splitting.store(true, Ordering::Relaxed);
+        control.splitting.store(true, Ordering::Release);
         let probe_ctx = ctx.clone();
         let listing_prefix = start_prefix.to_string();
         let flat_high = Arc::clone(flat_high);
@@ -966,7 +1071,7 @@ pub(super) fn maybe_start_split_probes(
         probes.spawn(async move {
             let (cursor, end) = control.snapshot();
             if cursor.is_empty() {
-                control.splitting.store(false, Ordering::Relaxed);
+                control.splitting.store(false, Ordering::Release);
                 return;
             }
             let sample = control.sample.lock().unwrap().clone();
@@ -1002,7 +1107,7 @@ pub(super) fn maybe_start_split_probes(
             match found {
                 SplitProbe::Cut(_) if probe_ctx.is_quit() => {
                     // The run is stopping: its resume ranges are being taken.
-                    control.splitting.store(false, Ordering::Relaxed);
+                    control.splitting.store(false, Ordering::Release);
                 }
                 SplitProbe::Cut(cuts) => {
                     debug!(
@@ -1041,8 +1146,120 @@ pub(super) fn maybe_start_split_probes(
                         "Split probe for segment {}: no structural boundary in remaining range",
                         index
                     );
-                    control.unsplittable.store(true, Ordering::Relaxed);
-                    control.splitting.store(false, Ordering::Relaxed);
+                    control.unsplittable.store(true, Ordering::Release);
+                    control.splitting.store(false, Ordering::Release);
+                }
+            }
+        });
+    }
+}
+
+/// Probe right-heavy diff ranges whose left side has already finished while
+/// the right side (`twin`) is still listing a long tail. Prevents a range with
+/// 0–1k left keys and millions of right keys from serializing at 1 page/RTT.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn maybe_start_right_split_probes(
+    right_ctx: &S3TaskContext,
+    right_prefix: &str,
+    controls: &HashMap<usize, Arc<SegmentControl>>,
+    idle_capacity: usize,
+    right_flat_high: &FlatHigh,
+    split_tx: &SplitSender,
+    probes: &mut tokio::task::JoinSet<()>,
+) {
+    let free = unreserved_slots(controls, idle_capacity);
+    if free == 0 {
+        return;
+    }
+    let mut lowest: Vec<(usize, String)> = controls
+        .iter()
+        .filter(|(_, c)| c.is_right_split_candidate())
+        .filter_map(|(index, c)| Some((*index, c.right_snapshot()?.0)))
+        .collect();
+    if lowest.is_empty() {
+        return;
+    }
+    lowest.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    let targets: Vec<usize> = lowest
+        .into_iter()
+        .take(free.div_ceil(RANGE_PROBE_CUTS))
+        .map(|(index, _)| index)
+        .collect();
+    let share = (free / targets.len().max(1)).clamp(1, SPLIT_MAX_CUTS);
+    for index in targets {
+        let control = Arc::clone(&controls[&index]);
+        let Some(twin) = control.twin.as_ref() else {
+            continue;
+        };
+        let twin_control = Arc::clone(&twin.control);
+        twin_control.reserved.store(share as u32, Ordering::Relaxed);
+        twin_control.splitting.store(true, Ordering::Release);
+        let probe_ctx = right_ctx.clone();
+        let listing_prefix = right_prefix.to_string();
+        let flat_high = Arc::clone(right_flat_high);
+        let split_tx = split_tx.clone();
+        probes.spawn(async move {
+            let Some((cursor, end)) = control.right_snapshot() else {
+                twin_control.splitting.store(false, Ordering::Release);
+                return;
+            };
+            if cursor.is_empty() {
+                twin_control.splitting.store(false, Ordering::Release);
+                return;
+            }
+            let sample = twin_control.sample.lock().unwrap().clone();
+            let page = probe_ctx
+                .max_keys
+                .filter(|m| *m > 0)
+                .map_or(1000, |m| m as usize);
+            let local = sample.and_then(|sample| {
+                local_cuts(
+                    &sample,
+                    &listing_prefix,
+                    &cursor,
+                    end.as_deref()?,
+                    share,
+                    page,
+                )
+            });
+            let found = match local {
+                Some(cuts) if cuts.is_empty() => SplitProbe::TooShort,
+                Some(cuts) => SplitProbe::Cut(cuts),
+                None => {
+                    probe_split_candidate(
+                        &probe_ctx,
+                        &listing_prefix,
+                        &cursor,
+                        end.as_deref(),
+                        &flat_high,
+                        share,
+                    )
+                    .await
+                }
+            };
+            match found {
+                SplitProbe::Cut(_) if probe_ctx.is_quit() => {
+                    twin_control.splitting.store(false, Ordering::Release);
+                }
+                SplitProbe::Cut(cuts_right) => {
+                    debug!(
+                        "Right-side split probe for segment {}: proposing {} cut(s) from '{}'",
+                        index,
+                        cuts_right.len(),
+                        cuts_right[0]
+                    );
+                    twin_control.probe_failures.store(0, Ordering::Relaxed);
+                    control.accept_right_split_now_into(index, cuts_right, &split_tx);
+                }
+                SplitProbe::Failed => {
+                    twin_control.record_probe_failure();
+                }
+                SplitProbe::TooShort => {
+                    twin_control.record_too_short();
+                }
+                SplitProbe::NoBoundary => {
+                    twin_control.unsplittable.store(true, Ordering::Release);
+                    twin_control.splitting.store(false, Ordering::Release);
                 }
             }
         });
@@ -1390,5 +1607,60 @@ mod tests {
 
         assert_eq!(select_split_targets(&controls, 2, false), vec![1]);
         assert!(select_split_targets(&controls, 1, false).is_empty());
+    }
+
+    #[test]
+    fn test_right_side_diff_split_respects_left_final_cursor() {
+        let keys = KeyMap::new("left/", "right/");
+        let right =
+            Arc::new(SegmentControl::new(Some("right/z".to_string())).starting_at("right/"));
+        for i in 0..SPLIT_MIN_PAGES {
+            right.record_page(&format!("right/a{:04}", i));
+        }
+        let left = Arc::new(
+            SegmentControl::new(Some("left/z".to_string()))
+                .starting_at("left/")
+                .with_twin(Arc::clone(&right), keys),
+        );
+        left.record_page("left/m0000");
+        // While left is still running, right-side splitting is not eligible.
+        assert!(!left.is_right_split_candidate());
+
+        left.mark_finished();
+        assert!(left.is_right_split_candidate());
+        // Snapshot floor clamps past left's final cursor (`right/m0000`).
+        assert_eq!(
+            left.right_snapshot(),
+            Some(("right/m0000".to_string(), Some("right/z".to_string())))
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Cuts at or below left's final cursor (`right/c0000`, `right/m0000`)
+        // must be rejected so left keys stay matched in the parent range.
+        let accepted = left.accept_right_split_now_into(
+            7,
+            vec![
+                "right/c0000".to_string(),
+                "right/m0000".to_string(),
+                "right/p0000".to_string(),
+                "right/t0000".to_string(),
+            ],
+            &tx,
+        );
+        assert_eq!(accepted, 2);
+        assert_eq!(right.current_end().as_deref(), Some("right/p0000"));
+        assert_eq!(left.current_end().as_deref(), Some("left/p0000"));
+        // Children arrive last-first, mapped into left key space.
+        let c1 = rx.try_recv().unwrap();
+        let c2 = rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            (c1.parent, c1.start.as_str(), c1.end.as_deref()),
+            (7, "left/t0000", Some("left/z"))
+        );
+        assert_eq!(
+            (c2.parent, c2.start.as_str(), c2.end.as_deref()),
+            (7, "left/p0000", Some("left/t0000"))
+        );
     }
 }

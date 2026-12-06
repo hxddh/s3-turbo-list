@@ -5373,6 +5373,8 @@ struct MockStore {
     /// How `PUT _result.json` behaves: 0 stores it, 1 fails without
     /// storing it, 2 stores it and still fails (a lost response).
     result_put: u8,
+    /// Number of initial `UploadPart` requests to reject with 503 SlowDown.
+    fail_upload_parts: usize,
 }
 
 fn store_server(
@@ -5416,6 +5418,10 @@ fn store_server(
                 ))
             }
             "PUT" if request.query.contains_key("partNumber") => {
+                if store.fail_upload_parts > 0 {
+                    store.fail_upload_parts -= 1;
+                    return MockResponse::error(503, "SlowDown", "please reduce your request rate");
+                }
                 let id = query(&request, "uploadId").unwrap().to_string();
                 let number: u32 = query(&request, "partNumber").unwrap().parse().unwrap();
                 let upload = store.uploads.get_mut(&id).expect("known upload");
@@ -5720,6 +5726,37 @@ fn local_mock_s3_output_stored_result_marker_with_a_lost_response_commits() {
     let store = store.lock().unwrap();
     assert!(store.objects.contains_key("out/_result.json"));
     assert!(store.objects.keys().any(|k| k.ends_with(".parquet")));
+}
+
+#[test]
+fn local_mock_s3_output_retries_transient_upload_part_503() {
+    let store = Arc::new(Mutex::new(MockStore {
+        fail_upload_parts: 2,
+        ..Default::default()
+    }));
+    let server = store_server(Arc::clone(&store), source_keys(), false);
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/src/",
+            "-o",
+            "s3://mock-bucket/out/",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    ok_result(code, &stdout, &stderr);
+    let store = store.lock().unwrap();
+    assert_eq!(store.fail_upload_parts, 0, "expected injected 503s to fire");
+    assert!(store.objects.contains_key("out/_result.json"));
+    let part = store
+        .objects
+        .iter()
+        .find(|(k, _)| k.ends_with(".parquet"))
+        .expect("committed parquet part");
+    assert_eq!(parquet_keys(part.1), source_keys());
 }
 
 // ── Wide namespaces: more top-level prefixes than a page ────
@@ -7286,4 +7323,133 @@ fn local_mock_checksum_refusal_check_retries_a_dropped_connection() {
     let result = ok_result(code, &stdout, &stderr);
     assert_eq!(result["diff"]["unverified"], 1, "{}", result);
     assert!(refusal_checks(&server) >= 2, "{}", refusal_checks(&server));
+}
+
+#[test]
+fn local_mock_diff_right_heavy_splits_and_matches_key_for_key() {
+    // Left has only 5 keys (finishes in 1 page), while right has those 5 keys
+    // plus 250 right-only keys across 25 pages (max-keys=10, --no-auto-hints
+    // so only runtime splitting can fan out). Right-side splitting must split
+    // past left's final cursor and still match all 5 shared keys + emit all
+    // 250 right_only keys in strict order.
+    let left_keys: Vec<String> = (0..5).map(|i| format!("a/{:04}", i)).collect();
+    let mut right_keys = left_keys.clone();
+    right_keys.extend((0..250).map(|i| format!("z/{:04}", i)));
+    let left_keys = Arc::new(left_keys);
+    let right_keys = Arc::new(right_keys);
+
+    let server = MockS3Server::start(move |request, _| {
+        let keys = if request.path.starts_with("/left-bucket") {
+            &left_keys
+        } else {
+            // Pace right pages slightly so runtime splitting ticks fire.
+            if query(&request, "delimiter").is_none() && query(&request, "max-keys") != Some("1") {
+                thread::sleep(Duration::from_millis(25));
+            }
+            &right_keys
+        };
+        MockResponse::ok_xml(emulated_list(keys, &request.query))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("diff-out");
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left-bucket/",
+            "s3://right-bucket/",
+            "-o",
+            out_dir.to_str().unwrap(),
+            "-c",
+            "8",
+            "--max-keys",
+            "10",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["equal"], 5, "{}", result["diff"]);
+    assert_eq!(result["diff"]["left_only"], 0, "{}", result["diff"]);
+    assert_eq!(result["diff"]["changed"], 0, "{}", result["diff"]);
+    assert_eq!(result["diff"]["right_only"], 250, "{}", result["diff"]);
+    assert!(
+        result["stats"]["segments"].as_u64().unwrap() > 1,
+        "expected right-side runtime splits, got {}",
+        result["stats"]
+    );
+    let keys: Vec<String> = dataset_strings(&out_dir, "key")
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    let statuses: Vec<String> = dataset_strings(&out_dir, "status")
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+    assert_eq!(keys.len(), 250);
+    assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "diff rows in key order"
+    );
+    assert_eq!(keys.first().unwrap(), "z/0000");
+    assert_eq!(keys.last().unwrap(), "z/0249");
+    assert!(statuses.iter().all(|s| s == "right_only"));
+}
+
+#[test]
+fn local_mock_checksum_compare_skips_heads_for_disjoint_list_algorithms() {
+    // Both sides return same-size objects with different ETags, but ListObjectsV2
+    // reports disjoint <ChecksumAlgorithm> values (CRC32 vs SHA256). The engine
+    // must skip all HeadObject calls and report every pair as unverified.
+    let xml_for = |etag: &str, alg: &str| {
+        let mut contents = String::new();
+        for i in 0..5 {
+            contents.push_str(&format!(
+                "<Contents><Key>k{:02}</Key><LastModified>2026-05-01T00:00:00.000Z</LastModified>\
+                 <ETag>\"{}\"</ETag><Size>42</Size><StorageClass>STANDARD</StorageClass>\
+                 <ChecksumAlgorithm>{}</ChecksumAlgorithm></Contents>",
+                i, etag, alg
+            ));
+        }
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Name>b</Name><Prefix></Prefix><KeyCount>5</KeyCount><MaxKeys>1000</MaxKeys>\
+             <IsTruncated>false</IsTruncated>{}</ListBucketResult>",
+            contents
+        )
+    };
+    let left_xml = xml_for("11111111111111111111111111111111-2", "CRC32");
+    let right_xml = xml_for("22222222222222222222222222222222-3", "SHA256");
+
+    let server = MockS3Server::start(move |request, _| {
+        assert_ne!(
+            request.method, "HEAD",
+            "disjoint ChecksumAlgorithm pairs must not issue HeadObject"
+        );
+        if request.path.starts_with("/left-bucket") {
+            MockResponse::ok_xml(left_xml.clone())
+        } else {
+            MockResponse::ok_xml(right_xml.clone())
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left-bucket/",
+            "s3://right-bucket/",
+            "--compare",
+            "checksum",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["changed"], 5, "{}", result["diff"]);
+    assert_eq!(result["diff"]["unverified"], 5, "{}", result["diff"]);
+    assert_eq!(result["stats"]["head_requests"], 0, "{}", result["stats"]);
 }

@@ -428,6 +428,9 @@ impl Window {
     /// Wait for a slot.
     pub async fn acquire(&self, kind: Kind) -> Permit<'_> {
         loop {
+            let notified = self.freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(permit) = self.try_acquire(kind) {
                 // One release can free room for several waiters (a page's
                 // units fit three probes): pass the wake-up on while room
@@ -439,7 +442,7 @@ impl Window {
                 return permit;
             }
             tokio::select! {
-                _ = self.freed.notified() => {}
+                _ = notified => {}
                 _ = tokio::time::sleep(RECHECK) => {}
             }
         }
@@ -547,12 +550,16 @@ impl Window {
                 }
                 Some(Outcome::Abandoned) | None => {}
             }
-            s.limit > before
+            s.limit - before
         };
-        if grew {
-            // The window opened (the cap set from page latency, or one more
-            // slot): every waiter may now have room.
+        if grew > 1.0 {
+            // The window jumped open (cap set from page latency): wake every
+            // waiter so all newly opened slots fill immediately.
             self.freed.notify_waiters();
+        } else if grew > 0.0 {
+            // AIMD +1 slot: wake one extra waiter (acquire relays if more room
+            // remains) instead of stampeding all waiters onto the Mutex.
+            self.freed.notify_one();
         }
         self.freed.notify_one();
     }

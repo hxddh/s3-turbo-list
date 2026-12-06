@@ -106,10 +106,44 @@ pub async fn discover_startup_boundaries(
     emit: &(dyn Fn(&[String]) + Sync),
     versions: bool,
 ) -> StartupDiscovery {
+    discover_startup_boundaries_from(
+        client,
+        bucket,
+        prefix,
+        None,
+        target_boundaries,
+        timeout_secs,
+        window,
+        emit,
+        versions,
+    )
+    .await
+}
+
+/// Same as [`discover_startup_boundaries`], starting root discovery strictly
+/// after `start_after` when given (used by `diff --resume` so boundaries land
+/// in the remaining key range rather than before the checkpoint).
+#[allow(clippy::too_many_arguments)]
+pub async fn discover_startup_boundaries_from(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    target_boundaries: usize,
+    timeout_secs: u64,
+    window: &std::sync::Arc<crate::window::Window>,
+    emit: &(dyn Fn(&[String]) + Sync),
+    versions: bool,
+) -> StartupDiscovery {
+    let root_prefix = prefix.to_string();
+    let root_start_after = start_after.filter(|s| !s.is_empty()).map(str::to_string);
     discover_with_paged_probe(prefix, target_boundaries, emit, |p, max_pages| {
         let client = client.clone();
         let window = std::sync::Arc::clone(window);
         let bucket = bucket.to_string();
+        let page_start_after = (p == root_prefix)
+            .then(|| root_start_after.clone())
+            .flatten();
         async move {
             if versions {
                 return versions_probe_page(&client, &bucket, &window, &p, max_pages, timeout_secs)
@@ -118,6 +152,7 @@ pub async fn discover_startup_boundaries(
             let mut prefixes: Vec<String> = Vec::new();
             let mut total_keys = 0usize;
             let mut first: Option<String> = None;
+            let mut last: Option<String> = None;
             let mut token: Option<String> = None;
             let mut pages = 0usize;
             loop {
@@ -125,11 +160,10 @@ pub async fn discover_startup_boundaries(
                 // takes them, as it does for listing pages (through the SDK's
                 // deserializer, a level of such pages cost ~100 ms of CPU before
                 // the first object was listed).  Only the first and last key and
-                // the count are kept.
-                let slot = crate::list_page::ParsedPageSlot::default();
-                // Startup discovery runs before the first object is listed; the
-                // probe's watchdog keeps a stalled endpoint from hanging it.
-                let response = crate::probe::send(&window, timeout_secs, || {
+                // the count are kept. Each hedged/retried attempt gets its own
+                // slot so concurrent attempts never clear each other's rows.
+                let (response, slot) = crate::probe::send_with(&window, timeout_secs, || {
+                    let slot = crate::list_page::ParsedPageSlot::default();
                     let mut request = client
                         .list_objects_v2()
                         .encoding_type(aws_sdk_s3::types::EncodingType::Url)
@@ -138,11 +172,14 @@ pub async fn discover_startup_boundaries(
                         .delimiter("/");
                     if let Some(token) = &token {
                         request = request.continuation_token(token);
+                    } else if let Some(sa) = &page_start_after {
+                        request = request.start_after(sa);
                     }
-                    request
+                    let send = request
                         .customize()
                         .interceptor(crate::list_page::FastContentsInterceptor::new(slot.clone()))
-                        .send()
+                        .send();
+                    async move { (send.await, slot) }
                 })
                 .await?;
                 pages += 1;
@@ -152,8 +189,8 @@ pub async fn discover_startup_boundaries(
                 let (keys, first_key, last_key) = match slot.take() {
                     Some(rows) => (
                         rows.len(),
-                        rows.first().map(|(k, _)| dec(k.as_str())),
-                        rows.last().map(|(k, _)| dec(k.as_str())),
+                        rows.first_key().map(dec),
+                        rows.last_key().map(dec),
                     ),
                     None => {
                         let key = |o: Option<&aws_sdk_s3::types::Object>| {
@@ -167,6 +204,9 @@ pub async fn discover_startup_boundaries(
                 if first.is_none() {
                     first = first_key;
                 }
+                if last_key.is_some() {
+                    last = last_key;
+                }
                 let page_prefixes: Vec<String> = response
                     .common_prefixes()
                     .iter()
@@ -175,11 +215,21 @@ pub async fn discover_startup_boundaries(
                     .collect();
                 let truncated = response.is_truncated().unwrap_or(false);
                 let more = !page_prefixes.is_empty();
-                prefixes.extend(page_prefixes);
                 token = response.next_continuation_token().map(str::to_string);
+                let will_continue = truncated && more && pages < max_pages && token.is_some();
+                if will_continue && pages == 1 {
+                    // Stream the first root page's boundaries right away so
+                    // the listing reactor fans out after 1 RTT instead of
+                    // waiting for all `max_pages` (8) root pages.
+                    let mut early_bounds = page_prefixes.clone();
+                    early_bounds.sort();
+                    early_bounds.dedup();
+                    emit(&cap_boundaries(early_bounds, target_boundaries));
+                }
+                prefixes.extend(page_prefixes);
                 // Follow pages only while they bring CommonPrefixes (structure);
                 // a page of plain keys is a flat run, bisected instead.
-                if truncated && more && pages < max_pages && token.is_some() {
+                if will_continue {
                     continue;
                 }
                 break Ok(ProbePage {
@@ -187,7 +237,7 @@ pub async fn discover_startup_boundaries(
                     truncated,
                     keys: total_keys,
                     first_key: first,
-                    last_key,
+                    last_key: last,
                 });
             }
         }
@@ -235,7 +285,9 @@ async fn versions_probe_page(
         if page.first_key.is_none() {
             page.first_key = got.keys.first().cloned();
         }
-        page.last_key = got.keys.last().cloned();
+        if let Some(last) = got.keys.last() {
+            page.last_key = Some(last.clone());
+        }
         page.truncated = got.truncated;
         let more = !got.prefixes.is_empty();
         page.prefixes.extend(got.prefixes);
