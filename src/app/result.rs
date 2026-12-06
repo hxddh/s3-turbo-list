@@ -101,95 +101,102 @@ impl Failure {
 
     /// A listing error, classified by the engine's errno.
     pub fn from_errno(errno: u8, message: impl Into<String>) -> Self {
-        let (exit, code, hint): (ExitCode, &'static str, Option<&str>) = match errno {
-            e::ERROR_S3_MISSING_CREDENTIALS => (
+        Self::from_error_kind(e::ErrorKind::from_errno(errno), message)
+    }
+
+    /// Exhaustive mapping from typed [`e::ErrorKind`] to exit code, stable
+    /// JSON error code, and operator hint (compiler-verified: no wildcard arm).
+    pub fn from_error_kind(kind: e::ErrorKind, message: impl Into<String>) -> Self {
+        use e::ErrorKind;
+        let (exit, code, hint): (ExitCode, &'static str, Option<&str>) = match kind {
+            ErrorKind::MissingCredentials => (
                 ExitCode::Setup,
                 "auth.missing_credentials",
                 Some(
                     "configure AWS credentials: AWS_PROFILE, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY, or an instance role",
                 ),
             ),
-            e::ERROR_EXPIRED_TOKEN => (
+            ErrorKind::ExpiredToken => (
                 ExitCode::Setup,
                 "auth.expired_token",
                 Some("refresh the session credentials (e.g. `aws sso login`)"),
             ),
-            e::ERROR_INVALID_ACCESS_KEY => (
+            ErrorKind::InvalidAccessKey => (
                 ExitCode::Setup,
                 "auth.invalid_access_key",
                 Some(
                     "the access key does not exist on this endpoint; check the credentials and --endpoint-url",
                 ),
             ),
-            e::ERROR_ACCESS_DENIED => (
+            ErrorKind::AccessDenied => (
                 ExitCode::Setup,
                 "auth.access_denied",
                 Some(
                     "the credentials need s3:ListBucket on the bucket (and s3:GetObject for diff --compare checksum)",
                 ),
             ),
-            e::ERROR_SIGNATURE_DOES_NOT_MATCH => (
+            ErrorKind::SignatureDoesNotMatch => (
                 ExitCode::Setup,
                 "auth.signature_mismatch",
                 Some("check the secret key, --region and --path-style"),
             ),
-            e::ERROR_PERMANENT_REDIRECT | e::ERROR_AUTH_HEADER_MALFORMED => (
+            ErrorKind::PermanentRedirect | ErrorKind::AuthHeaderMalformed => (
                 ExitCode::Setup,
                 "config.wrong_region",
                 Some("omit --region to detect the bucket's region, or pass the right one"),
             ),
-            e::ERROR_S3_MISSING_REGION => (
+            ErrorKind::MissingRegion => (
                 ExitCode::Setup,
                 "config.missing_region",
                 Some("pass --region or set AWS_REGION"),
             ),
-            e::ERROR_NO_BUCKET => (
+            ErrorKind::NoSuchBucket => (
                 ExitCode::Setup,
                 "config.no_such_bucket",
                 Some("check the bucket name and --endpoint-url"),
             ),
-            e::ERROR_INCONSISTENT_LISTING => (
+            ErrorKind::InconsistentListing => (
                 ExitCode::Setup,
                 "endpoint.inconsistent_listing",
                 Some(
                     "the endpoint broke the ListObjectsV2 ordering contract; run `s3tl check` against it",
                 ),
             ),
-            e::ERROR_ENDPOINT_UNREACHABLE => (
+            ErrorKind::EndpointUnreachable => (
                 ExitCode::Setup,
                 "endpoint.unreachable",
                 Some(
                     "check --endpoint-url, DNS and any proxy (HTTPS_PROXY); `s3tl check s3://BUCKET` tests the connection",
                 ),
             ),
-            e::ERROR_NOT_IMPLEMENTED => (
+            ErrorKind::NotImplemented => (
                 ExitCode::Setup,
                 "endpoint.unsupported",
                 Some(
                     "the endpoint does not implement this request (e.g. ListObjectVersions for --versions); `s3tl check` shows what it supports",
                 ),
             ),
-            e::ERROR_CLOCK_SKEW => (
+            ErrorKind::ClockSkew => (
                 ExitCode::Setup,
                 "config.clock_skew",
                 Some("this machine's clock is too far from the endpoint's: synchronize it (NTP)"),
             ),
-            e::ERROR_SLOW_DOWN | e::ERROR_TOO_MANY_REQUESTS => (
+            ErrorKind::SlowDown | ErrorKind::TooManyRequests => (
                 ExitCode::Retryable,
                 "net.throttled",
                 Some("the endpoint is rate limiting; retry later or lower -c"),
             ),
-            e::ERROR_S3_CLIENT_CONNECTION_TIMEOUT | e::ERROR_S3_NEXT_STREAM_TIMEOUT => (
+            ErrorKind::ClientConnectionTimeout | ErrorKind::StreamTimeout => (
                 ExitCode::Retryable,
                 "net.timeout",
                 Some("retry later; `s3tl check s3://BUCKET` measures the endpoint"),
             ),
-            e::ERROR_INTERNAL_ERROR | e::ERROR_SERVICE_UNAVAILABLE => (
+            ErrorKind::InternalError | ErrorKind::ServiceUnavailable => (
                 ExitCode::Retryable,
                 "net.unavailable",
                 Some("the endpoint reported a server error; retry later"),
             ),
-            _ => (
+            ErrorKind::ClientGeneric | ErrorKind::Unknown => (
                 ExitCode::Retryable,
                 "net.error",
                 Some("retry later; `s3tl check s3://BUCKET` diagnoses the connection"),

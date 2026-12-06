@@ -6,12 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::Barrier;
 use tokio::sync::mpsc;
 
 // ── Constants ──────────────────────────────────────────────
-
-pub(crate) const MB: usize = 1_048_576;
 
 pub(crate) const DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS: u64 = 5;
 
@@ -20,6 +17,7 @@ pub(crate) const DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS: u64 = 5;
 const OBJECT_PROPS_FLAG_S3_GP_BUCKET: u8 = 0b1;
 const OBJECT_PROPS_FLAG_DIR_LEFT: u8 = 0b1000_0000;
 const OBJECT_PROPS_FLAG_DIR_RIGHT: u8 = 0b0100_0000;
+#[cfg(test)]
 const OBJECT_PROPS_FLAG_DIR_BOTH: u8 = 0b1100_0000;
 pub(crate) const OBJECT_PROPS_FLAG_DIFF_MODE: u8 = 0b0010_0000;
 /// A `--delimiter` run's CommonPrefix, emitted as a row: not an object.
@@ -136,18 +134,171 @@ pub fn key_prefix(key: &str) -> &str {
     memchr::memrchr(b'/', key.as_bytes()).map_or("", |pos| &key[..=pos])
 }
 
-// ── ObjectPage (pragmatic SoA key arena) ───────────────────
+// ── SparseStringArena ──────────────────────────────────────
 
-/// Columnar key-arena page of S3 objects: all keys of a page share one
-/// contiguous UTF-8 buffer (`key_data` + `key_offsets`) paired with a compact
-/// `Vec<ObjectProps>`, cutting per-page heap allocations from ~1,001 to 3
-/// while keeping Arrow `StringArray` construction and Diff indexing trivial.
+/// Sparse per-row UTF-8 string arena: stores strings only for rows that carry
+/// one, ordered by ascending `row_idx`. Held inside `Option<SparseStringArena>`
+/// so standard S3 listings pay 0 bytes and 0 heap allocations.
+#[derive(Debug, Clone, Default)]
+pub struct SparseStringArena {
+    pub(crate) data: Vec<u8>,
+    /// Sorted by `row_idx` ascending: `(row_idx, byte_start, byte_end)`.
+    pub(crate) entries: Vec<(u32, u32, u32)>,
+}
+
+impl SparseStringArena {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn push(&mut self, row_idx: usize, val: &str) {
+        let start = u32::try_from(self.data.len()).expect("sparse arena fits u32");
+        self.data.extend_from_slice(val.as_bytes());
+        let end = u32::try_from(self.data.len()).expect("sparse arena fits u32");
+        self.entries.push((row_idx as u32, start, end));
+    }
+
+    #[inline]
+    pub fn get(&self, row_idx: usize) -> Option<&str> {
+        let pos = self
+            .entries
+            .binary_search_by_key(&(row_idx as u32), |&(r, _, _)| r)
+            .ok()?;
+        let (_, s, e) = self.entries[pos];
+        // SAFETY: only valid UTF-8 `&str` slices are ever pushed into `data`.
+        Some(unsafe { std::str::from_utf8_unchecked(&self.data[s as usize..e as usize]) })
+    }
+
+    #[inline]
+    pub fn slice(&self, start: u32, end: u32) -> &str {
+        // SAFETY: only valid UTF-8 `&str` slices are ever pushed into `data`.
+        unsafe { std::str::from_utf8_unchecked(&self.data[start as usize..end as usize]) }
+    }
+
+    pub fn truncate(&mut self, new_len: usize) {
+        let keep = self
+            .entries
+            .partition_point(|&(r, _, _)| (r as usize) < new_len);
+        self.entries.truncate(keep);
+        let bytes = self.entries.last().map_or(0, |&(_, _, e)| e as usize);
+        self.data.truncate(bytes);
+    }
+
+    pub fn append(&mut self, other: &SparseStringArena, row_offset: usize) {
+        if other.entries.is_empty() {
+            return;
+        }
+        let byte_base = u32::try_from(self.data.len()).expect("sparse arena fits u32");
+        self.data.extend_from_slice(&other.data);
+        self.entries.reserve(other.entries.len());
+        let row_offset = row_offset as u32;
+        for &(r, s, e) in &other.entries {
+            self.entries
+                .push((r + row_offset, byte_base + s, byte_base + e));
+        }
+    }
+
+    pub fn split_off(&mut self, at: usize) -> Option<SparseStringArena> {
+        let split = self.entries.partition_point(|&(r, _, _)| (r as usize) < at);
+        if split == self.entries.len() {
+            return None;
+        }
+        let tail_entries_raw = self.entries.split_off(split);
+        let byte_split = self.entries.last().map_or(0, |&(_, _, e)| e as usize);
+        let tail_data = self.data.split_off(byte_split);
+        let byte_base = byte_split as u32;
+        let at_u32 = at as u32;
+        let tail_entries = tail_entries_raw
+            .into_iter()
+            .map(|(r, s, e)| (r - at_u32, s - byte_base, e - byte_base))
+            .collect();
+        Some(SparseStringArena {
+            data: tail_data,
+            entries: tail_entries,
+        })
+    }
+}
+
+// ── Row flag bits for columnar ObjectPage ──────────────────
+
+/// `ObjectPage::row_flags`: CommonPrefix ("folder") row from `--delimiter`.
+pub(crate) const ROW_FLAG_COMMON_PREFIX: u8 = 0b0000_0001;
+/// `ObjectPage::row_flags`: newest version of its key (`--versions`).
+pub(crate) const ROW_FLAG_LATEST: u8 = 0b0000_0010;
+/// `ObjectPage::row_flags`: delete marker (`--versions`).
+pub(crate) const ROW_FLAG_DELETE_MARKER: u8 = 0b0000_0100;
+/// `ObjectPage::row_flags` upper 5 bits: `<ChecksumAlgorithm>` bitmask.
+pub(crate) const ROW_FLAG_CHECKSUM_MASK: u8 = 0b1111_1000;
+
+// ── ObjectPage (full-SoA Arrow-native columnar page) ───────
+
+/// Conservative page-level null/dictionary hint bits (monotonically OR'd on push).
+/// A cleared bit guarantees the entire page needs no null bitmap or extra
+/// dictionary table for that column, avoiding multi-MiB scans during Arrow assembly.
+pub(crate) const PAGE_HINT_ZERO_LM: u8 = 0b0001;
+pub(crate) const PAGE_HINT_NULL_ETAG: u8 = 0b0010;
+pub(crate) const PAGE_HINT_ZERO_SC: u8 = 0b0100;
+pub(crate) const PAGE_HINT_NON_STANDARD_SC: u8 = 0b1000;
+
+#[inline]
+fn row_page_hints(
+    last_modified: i64,
+    etag_md5: &[u8; 16],
+    etag_parts: u16,
+    storage_class: u8,
+    row_flags: u8,
+) -> u8 {
+    let mut h = 0u8;
+    if last_modified <= 0 {
+        h |= PAGE_HINT_ZERO_LM;
+    }
+    if (row_flags & ROW_FLAG_COMMON_PREFIX != 0)
+        || (etag_parts == 0 && u128::from_ne_bytes(*etag_md5) == 0)
+    {
+        h |= PAGE_HINT_NULL_ETAG;
+    }
+    if storage_class == 0 {
+        h |= PAGE_HINT_ZERO_SC;
+    } else if storage_class > KNOWN_STORAGE_CLASSES.len() as u8 {
+        h |= PAGE_HINT_NON_STANDARD_SC;
+    }
+    h
+}
+
+/// Full-SoA columnar page of S3 objects in Arrow-native buffer layout:
+/// keys (`key_data` + `i32` `key_offsets`), `sizes`, `last_modified`,
+/// contiguous 16-byte `etag_md5`, `u16` `etag_parts`, `u8` `storage_class`,
+/// `u8` `row_flags`, plus lazily-allocated sparse arenas for non-MD5 ETags
+/// (`etag_other`) and `--versions` (`version_id`). Zero per-row heap
+/// allocations even for versioned or SSE-KMS/R2/GCS listings.
 #[derive(Debug, Clone)]
 pub struct ObjectPage {
-    key_data: Vec<u8>,
-    /// Length is always `props.len() + 1`, starting with `0`.
-    key_offsets: Vec<u32>,
-    props: Vec<ObjectProps>,
+    pub(crate) key_data: Vec<u8>,
+    /// Length is always `len() + 1`, starting with `0` (Arrow `OffsetBuffer<i32>` layout).
+    pub(crate) key_offsets: Vec<i32>,
+    pub(crate) sizes: Vec<u64>,
+    /// Milliseconds since Unix epoch (`0` = absent / null).
+    pub(crate) last_modified: Vec<i64>,
+    /// Contiguous `16 * len()` bytes (`[0; 16]` = absent or non-MD5).
+    pub(crate) etag_md5: Vec<u8>,
+    /// Multipart part count (`0` = single-part or absent; `1..=u16::MAX` = multipart).
+    pub(crate) etag_parts: Vec<u16>,
+    /// Interned `storage_class_code` (`0` = null).
+    pub(crate) storage_class: Vec<u8>,
+    /// `ROW_FLAG_*` per row.
+    pub(crate) row_flags: Vec<u8>,
+    /// Non-MD5 vendor ETags (allocated only when present).
+    pub(crate) etag_other: Option<SparseStringArena>,
+    /// Version IDs for `--versions` (allocated only when present).
+    pub(crate) version_id: Option<SparseStringArena>,
+    /// True when rows came from `ListObjectVersions` (`--versions`).
+    pub(crate) versioned: bool,
+    /// Conservative superset of `PAGE_HINT_*` bits for rows in this page.
+    pub(crate) page_hints: u8,
+    /// Listing segment ID that produced this page (for key-coherent Parquet writer affinity).
+    pub segment_id: u32,
 }
 
 impl Default for ObjectPage {
@@ -161,7 +312,17 @@ impl ObjectPage {
         Self {
             key_data: Vec::new(),
             key_offsets: vec![0],
-            props: Vec::new(),
+            sizes: Vec::new(),
+            last_modified: Vec::new(),
+            etag_md5: Vec::new(),
+            etag_parts: Vec::new(),
+            storage_class: Vec::new(),
+            row_flags: Vec::new(),
+            etag_other: None,
+            version_id: None,
+            versioned: false,
+            page_hints: 0,
+            segment_id: 0,
         }
     }
 
@@ -171,18 +332,28 @@ impl ObjectPage {
         Self {
             key_data: Vec::with_capacity(key_bytes),
             key_offsets,
-            props: Vec::with_capacity(rows),
+            sizes: Vec::with_capacity(rows),
+            last_modified: Vec::with_capacity(rows),
+            etag_md5: Vec::with_capacity(rows.saturating_mul(16)),
+            etag_parts: Vec::with_capacity(rows),
+            storage_class: Vec::with_capacity(rows),
+            row_flags: Vec::with_capacity(rows),
+            etag_other: None,
+            version_id: None,
+            versioned: false,
+            page_hints: 0,
+            segment_id: 0,
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.props.len()
+        self.sizes.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.props.is_empty()
+        self.sizes.is_empty()
     }
 
     #[inline]
@@ -194,23 +365,142 @@ impl ObjectPage {
     }
 
     #[inline]
-    pub fn props(&self, idx: usize) -> &ObjectProps {
-        &self.props[idx]
+    pub fn size(&self, idx: usize) -> u64 {
+        self.sizes[idx]
     }
 
     #[inline]
-    pub fn props_mut(&mut self, idx: usize) -> &mut ObjectProps {
-        &mut self.props[idx]
+    pub fn last_modified_millis(&self, idx: usize) -> i64 {
+        self.last_modified[idx]
     }
 
     #[inline]
-    pub fn props_slice(&self) -> &[ObjectProps] {
-        &self.props
+    pub fn etag_md5_at(&self, idx: usize) -> &[u8; 16] {
+        let start = idx * 16;
+        self.etag_md5[start..start + 16]
+            .try_into()
+            .expect("etag_md5 has 16 bytes per row")
     }
 
     #[inline]
-    pub fn props_slice_mut(&mut self) -> &mut [ObjectProps] {
-        &mut self.props
+    pub fn etag_parts_at(&self, idx: usize) -> u16 {
+        self.etag_parts[idx]
+    }
+
+    #[inline]
+    pub fn storage_class_at(&self, idx: usize) -> u8 {
+        self.storage_class[idx]
+    }
+
+    #[inline]
+    pub fn storage_class_name_at(&self, idx: usize) -> Option<&'static str> {
+        storage_class_name(self.storage_class[idx])
+    }
+
+    #[inline]
+    pub fn row_flags_at(&self, idx: usize) -> u8 {
+        self.row_flags[idx]
+    }
+
+    #[inline]
+    pub fn is_common_prefix_at(&self, idx: usize) -> bool {
+        self.row_flags[idx] & ROW_FLAG_COMMON_PREFIX != 0
+    }
+
+    #[inline]
+    pub fn is_latest_at(&self, idx: usize) -> bool {
+        self.row_flags[idx] & ROW_FLAG_LATEST != 0
+    }
+
+    #[inline]
+    pub fn is_delete_marker_at(&self, idx: usize) -> bool {
+        self.row_flags[idx] & ROW_FLAG_DELETE_MARKER != 0
+    }
+
+    #[inline]
+    pub fn checksum_alg_mask_at(&self, idx: usize) -> u8 {
+        self.row_flags[idx] & ROW_FLAG_CHECKSUM_MASK
+    }
+
+    #[inline]
+    pub fn etag_other_at(&self, idx: usize) -> Option<&str> {
+        self.etag_other.as_ref()?.get(idx)
+    }
+
+    #[inline]
+    pub fn version_id_at(&self, idx: usize) -> Option<&str> {
+        self.version_id.as_ref()?.get(idx)
+    }
+
+    #[inline]
+    pub fn is_etag_not_avail_at(&self, idx: usize) -> bool {
+        u128::from_ne_bytes(*self.etag_md5_at(idx)) == 0
+            && self.etag_parts[idx] == 0
+            && self.etag_other_at(idx).is_none()
+    }
+
+    /// Format the ETag of row `idx` as text (used for NDJSON and tests).
+    #[inline]
+    pub fn etag_text_at<'a>(&'a self, idx: usize, buf: &'a mut [u8; 43]) -> Option<&'a str> {
+        if self.is_common_prefix_at(idx) {
+            return None;
+        }
+        if let Some(other) = self.etag_other_at(idx) {
+            return Some(other);
+        }
+        let md5 = self.etag_md5_at(idx);
+        let parts = self.etag_parts[idx];
+        if u128::from_ne_bytes(*md5) == 0 && parts == 0 {
+            return None;
+        }
+        Some(format_md5_etag(md5, parts as u32, buf))
+    }
+
+    /// Reconstruct an `ObjectProps` snapshot for row `idx` (tests / cold paths).
+    pub fn props_at(&self, idx: usize) -> ObjectProps {
+        let rf = self.row_flags[idx];
+        let mut flags = if self.versioned {
+            0
+        } else {
+            OBJECT_PROPS_FLAG_S3_GP_BUCKET
+        };
+        if rf & ROW_FLAG_COMMON_PREFIX != 0 {
+            flags |= OBJECT_PROPS_FLAG_COMMON_PREFIX;
+        }
+        let mut vflags = rf & ROW_FLAG_CHECKSUM_MASK;
+        if self.versioned {
+            vflags |= VFLAG_VERSIONED;
+        }
+        if rf & ROW_FLAG_LATEST != 0 {
+            vflags |= VFLAG_LATEST;
+        }
+        if rf & ROW_FLAG_DELETE_MARKER != 0 {
+            vflags |= VFLAG_DELETE_MARKER;
+        }
+        let etag_other = self.etag_other_at(idx).map(str::to_string);
+        let version_id = self.version_id_at(idx).map(str::to_string);
+        if version_id.is_some() || rf & (ROW_FLAG_LATEST | ROW_FLAG_DELETE_MARKER) != 0 {
+            vflags |= VFLAG_VERSIONED;
+        }
+        let extra = if etag_other.is_some() || version_id.is_some() {
+            Some(Box::new(ObjectExtra {
+                etag_other,
+                version_id,
+            }))
+        } else {
+            None
+        };
+        ObjectProps {
+            flags,
+            status: OBJECT_PROPS_STATUS_OPEN,
+            storage_class: self.storage_class[idx],
+            vflags,
+            etag_parts: self.etag_parts[idx] as u32,
+            last_modified: self.last_modified[idx].max(0) as u64,
+            size: self.sizes[idx],
+            etag_md5: *self.etag_md5_at(idx),
+            extra,
+        }
     }
 
     #[inline]
@@ -219,8 +509,38 @@ impl ObjectPage {
     }
 
     #[inline]
-    pub fn key_offsets(&self) -> &[u32] {
+    pub fn key_offsets(&self) -> &[i32] {
         &self.key_offsets
+    }
+
+    #[inline]
+    pub fn sizes(&self) -> &[u64] {
+        &self.sizes
+    }
+
+    #[inline]
+    pub fn last_modified_slice(&self) -> &[i64] {
+        &self.last_modified
+    }
+
+    #[inline]
+    pub fn etag_md5_bytes(&self) -> &[u8] {
+        &self.etag_md5
+    }
+
+    #[inline]
+    pub fn etag_parts_slice(&self) -> &[u16] {
+        &self.etag_parts
+    }
+
+    #[inline]
+    pub fn storage_class_slice(&self) -> &[u8] {
+        &self.storage_class
+    }
+
+    #[inline]
+    pub fn row_flags_slice(&self) -> &[u8] {
+        &self.row_flags
     }
 
     #[inline]
@@ -234,102 +554,334 @@ impl ObjectPage {
         (n > 0).then(|| self.key(n - 1))
     }
 
+    /// Zero-allocation push directly into columnar buffers.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub fn push(&mut self, key: &str, props: ObjectProps) {
+    pub fn push_columns(
+        &mut self,
+        key: &str,
+        size: u64,
+        last_modified: i64,
+        etag_md5: [u8; 16],
+        etag_parts: u16,
+        storage_class: u8,
+        row_flags: u8,
+        etag_other: Option<&str>,
+        version_id: Option<&str>,
+    ) {
+        let idx = self.sizes.len();
+        let lm = last_modified.max(0);
         self.key_data.extend_from_slice(key.as_bytes());
         self.key_offsets
-            .push(u32::try_from(self.key_data.len()).expect("page key arena fits u32"));
-        self.props.push(props);
+            .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
+        self.sizes.push(size);
+        self.last_modified.push(lm);
+        self.etag_md5.extend_from_slice(&etag_md5);
+        self.etag_parts.push(etag_parts);
+        self.storage_class.push(storage_class);
+        self.row_flags.push(row_flags);
+        self.page_hints |= row_page_hints(lm, &etag_md5, etag_parts, storage_class, row_flags);
+        if let Some(other) = etag_other {
+            self.etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, other);
+        }
+        if let Some(vid) = version_id {
+            self.version_id
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, vid);
+        }
+    }
+
+    /// Push a CommonPrefix ("folder") row.
+    #[inline]
+    pub fn push_common_prefix(&mut self, prefix: &str) {
+        self.push_columns(
+            prefix,
+            0,
+            0,
+            [0; 16],
+            0,
+            0,
+            ROW_FLAG_COMMON_PREFIX,
+            None,
+            None,
+        );
+    }
+
+    #[inline]
+    pub fn push(&mut self, key: &str, props: ObjectProps) {
+        let mut rf = props.checksum_alg_mask();
+        if props.is_common_prefix() {
+            rf |= ROW_FLAG_COMMON_PREFIX;
+        }
+        if props.is_latest() {
+            rf |= ROW_FLAG_LATEST;
+        }
+        if props.is_delete_marker() {
+            rf |= ROW_FLAG_DELETE_MARKER;
+        }
+        let mut md5 = props.etag_md5;
+        let mut parts_u16 = 0u16;
+        let mut overflow_etag: Option<String> = None;
+        if let Ok(p) = u16::try_from(props.etag_parts) {
+            parts_u16 = p;
+        } else {
+            let mut buf = [0u8; 43];
+            overflow_etag = Some(format_md5_etag(&md5, props.etag_parts, &mut buf).to_string());
+            md5 = [0; 16];
+        }
+        let etag_other = overflow_etag.as_deref().or_else(|| props.etag_other());
+        let version_id = props.version_id();
+        if props.is_versioned() {
+            self.versioned = true;
+        }
+        self.push_columns(
+            key,
+            props.size,
+            props.last_modified as i64,
+            md5,
+            parts_u16,
+            props.storage_class,
+            rf,
+            etag_other,
+            version_id,
+        );
     }
 
     /// Expose the raw UTF-8 key arena for zero-allocation direct writing during
-    /// XML parsing; caller MUST follow with [`commit_key`](Self::commit_key) or
-    /// [`abort_key`](Self::abort_key) and push only valid UTF-8 bytes.
+    /// XML parsing; caller MUST follow with [`commit_columns`](Self::commit_columns)
+    /// or [`abort_key`](Self::abort_key) and push only valid UTF-8 bytes.
     #[inline]
     pub(crate) fn key_buf_mut(&mut self) -> &mut Vec<u8> {
         &mut self.key_data
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(crate) fn commit_key(&mut self, props: ObjectProps) {
+    pub(crate) fn commit_columns(
+        &mut self,
+        size: u64,
+        last_modified: i64,
+        etag_md5: [u8; 16],
+        etag_parts: u16,
+        storage_class: u8,
+        row_flags: u8,
+        etag_other: Option<&str>,
+        version_id: Option<&str>,
+    ) {
+        let idx = self.sizes.len();
+        let lm = last_modified.max(0);
         self.key_offsets
-            .push(u32::try_from(self.key_data.len()).expect("page key arena fits u32"));
-        self.props.push(props);
+            .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
+        self.sizes.push(size);
+        self.last_modified.push(lm);
+        self.etag_md5.extend_from_slice(&etag_md5);
+        self.etag_parts.push(etag_parts);
+        self.storage_class.push(storage_class);
+        self.row_flags.push(row_flags);
+        self.page_hints |= row_page_hints(lm, &etag_md5, etag_parts, storage_class, row_flags);
+        if let Some(other) = etag_other {
+            self.etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, other);
+        }
+        if let Some(vid) = version_id {
+            self.version_id
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, vid);
+        }
     }
 
+    /// Copy row `idx` from `src` without materializing `ObjectProps`.
     #[inline]
-    pub(crate) fn abort_key(&mut self) {
-        let committed = *self.key_offsets.last().unwrap_or(&0) as usize;
-        self.key_data.truncate(committed);
+    pub fn copy_row_from(&mut self, src: &ObjectPage, idx: usize) {
+        self.versioned |= src.versioned;
+        self.push_columns(
+            src.key(idx),
+            src.sizes[idx],
+            src.last_modified[idx],
+            *src.etag_md5_at(idx),
+            src.etag_parts[idx],
+            src.storage_class[idx],
+            src.row_flags[idx],
+            src.etag_other_at(idx),
+            src.version_id_at(idx),
+        );
+    }
+
+    /// Compare two rows across two pages under `mode` with zero heap allocations.
+    /// Returns `true` when equal.
+    #[inline]
+    pub fn pair_is_equal(
+        mode: CompareMode,
+        left: &ObjectPage,
+        li: usize,
+        right: &ObjectPage,
+        ri: usize,
+    ) -> bool {
+        if left.sizes[li] != right.sizes[ri] {
+            return false;
+        }
+        if mode == CompareMode::Size {
+            return true;
+        }
+        match (left.etag_other_at(li), right.etag_other_at(ri)) {
+            (None, None) => {
+                let lm = left.etag_md5_at(li);
+                let rm = right.etag_md5_at(ri);
+                let lp = left.etag_parts[li];
+                let rp = right.etag_parts[ri];
+                if (u128::from_ne_bytes(*lm) == 0 && lp == 0)
+                    || (u128::from_ne_bytes(*rm) == 0 && rp == 0)
+                {
+                    return false;
+                }
+                lm == rm && lp == rp
+            }
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 
     pub fn truncate(&mut self, new_len: usize) {
-        if new_len >= self.props.len() {
+        if new_len >= self.sizes.len() {
             return;
         }
-        self.props.truncate(new_len);
+        self.sizes.truncate(new_len);
+        self.last_modified.truncate(new_len);
+        self.etag_md5.truncate(new_len * 16);
+        self.etag_parts.truncate(new_len);
+        self.storage_class.truncate(new_len);
+        self.row_flags.truncate(new_len);
         self.key_offsets.truncate(new_len + 1);
         let bytes = self.key_offsets[new_len] as usize;
         self.key_data.truncate(bytes);
+        if let Some(arena) = &mut self.etag_other {
+            arena.truncate(new_len);
+            if arena.is_empty() {
+                self.etag_other = None;
+            }
+        }
+        if let Some(arena) = &mut self.version_id {
+            arena.truncate(new_len);
+            if arena.is_empty() {
+                self.version_id = None;
+            }
+        }
     }
 
     pub fn append(&mut self, other: &mut ObjectPage) {
         if other.is_empty() {
             return;
         }
-        let base = u32::try_from(self.key_data.len()).expect("page key arena fits u32");
+        self.versioned |= other.versioned;
+        let row_offset = self.sizes.len();
+        let base = i32::try_from(self.key_data.len()).expect("page key arena fits i32");
         self.key_data.extend_from_slice(&other.key_data);
-        self.key_offsets.reserve(other.props.len());
+        self.key_offsets.reserve(other.sizes.len());
         for &off in &other.key_offsets[1..] {
             self.key_offsets.push(base + off);
         }
-        self.props.append(&mut other.props);
+        self.sizes.extend_from_slice(&other.sizes);
+        self.last_modified.extend_from_slice(&other.last_modified);
+        self.etag_md5.extend_from_slice(&other.etag_md5);
+        self.etag_parts.extend_from_slice(&other.etag_parts);
+        self.storage_class.extend_from_slice(&other.storage_class);
+        self.row_flags.extend_from_slice(&other.row_flags);
+        if let Some(src) = other.etag_other.take() {
+            self.etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .append(&src, row_offset);
+        }
+        if let Some(src) = other.version_id.take() {
+            self.version_id
+                .get_or_insert_with(SparseStringArena::default)
+                .append(&src, row_offset);
+        }
         other.key_data.clear();
         other.key_offsets.truncate(1);
+        other.sizes.clear();
+        other.last_modified.clear();
+        other.etag_md5.clear();
+        other.etag_parts.clear();
+        other.storage_class.clear();
+        other.row_flags.clear();
     }
 
     pub fn split_off(&mut self, at: usize) -> ObjectPage {
-        if at >= self.props.len() {
+        if at >= self.sizes.len() {
             return ObjectPage::new();
         }
-        let tail_props = self.props.split_off(at);
+        let tail_sizes = self.sizes.split_off(at);
+        let tail_lm = self.last_modified.split_off(at);
+        let tail_md5 = self.etag_md5.split_off(at * 16);
+        let tail_parts = self.etag_parts.split_off(at);
+        let tail_sc = self.storage_class.split_off(at);
+        let tail_rf = self.row_flags.split_off(at);
         let byte_split = self.key_offsets[at] as usize;
         let tail_data = self.key_data.split_off(byte_split);
-        let base = byte_split as u32;
-        let mut tail_offsets = Vec::with_capacity(tail_props.len() + 1);
+        let base = byte_split as i32;
+        let mut tail_offsets = Vec::with_capacity(tail_sizes.len() + 1);
         tail_offsets.push(0);
         for &off in &self.key_offsets[at + 1..] {
             tail_offsets.push(off - base);
         }
         self.key_offsets.truncate(at + 1);
+        let tail_etag_other = self.etag_other.as_mut().and_then(|a| a.split_off(at));
+        if self
+            .etag_other
+            .as_ref()
+            .is_some_and(SparseStringArena::is_empty)
+        {
+            self.etag_other = None;
+        }
+        let tail_version_id = self.version_id.as_mut().and_then(|a| a.split_off(at));
+        if self
+            .version_id
+            .as_ref()
+            .is_some_and(SparseStringArena::is_empty)
+        {
+            self.version_id = None;
+        }
         ObjectPage {
             key_data: tail_data,
             key_offsets: tail_offsets,
-            props: tail_props,
+            sizes: tail_sizes,
+            last_modified: tail_lm,
+            etag_md5: tail_md5,
+            etag_parts: tail_parts,
+            storage_class: tail_sc,
+            row_flags: tail_rf,
+            etag_other: tail_etag_other,
+            version_id: tail_version_id,
+            versioned: self.versioned,
+            page_hints: self.page_hints,
+            segment_id: self.segment_id,
         }
     }
 
-    /// Remove duplicate adjacent rows where `keep[i]` is false (in-place
-    /// compaction, only called on rare duplicate keys).
+    /// Keep only rows where `keep(i)` is true.
     pub fn retain_indices(&mut self, mut keep: impl FnMut(usize) -> bool) {
-        let n = self.props.len();
-        let mut new_data = Vec::with_capacity(self.key_data.len());
-        let mut new_offsets = Vec::with_capacity(n + 1);
-        new_offsets.push(0u32);
-        let mut new_props = Vec::with_capacity(n);
-        let old_props = std::mem::take(&mut self.props);
-        for (i, p) in old_props.into_iter().enumerate() {
+        let n = self.len();
+        let mut out = ObjectPage::with_capacity(n, self.key_data.len());
+        out.versioned = self.versioned;
+        for i in 0..n {
             if keep(i) {
-                let s = self.key_offsets[i] as usize;
-                let e = self.key_offsets[i + 1] as usize;
-                new_data.extend_from_slice(&self.key_data[s..e]);
-                new_offsets.push(new_data.len() as u32);
-                new_props.push(p);
+                out.copy_row_from(self, i);
             }
         }
-        self.key_data = new_data;
-        self.key_offsets = new_offsets;
-        self.props = new_props;
+        *self = out;
+    }
+
+    /// Reorder rows by an index permutation `order` (used by `--versions` sorting).
+    pub fn reorder_by(&self, order: &[usize]) -> ObjectPage {
+        let mut out = ObjectPage::with_capacity(order.len(), self.key_data.len());
+        out.versioned = self.versioned;
+        for &i in order {
+            out.copy_row_from(self, i);
+        }
+        out
     }
 
     /// Decode `encoding-type=url` keys in-place across the whole page. Fast
@@ -339,17 +891,17 @@ impl ObjectPage {
         if memchr::memchr2(b'%', b'+', &self.key_data).is_none() {
             return;
         }
-        let n = self.props.len();
+        let n = self.len();
         let mut new_data = Vec::with_capacity(self.key_data.len());
         let mut new_offsets = Vec::with_capacity(n + 1);
-        new_offsets.push(0u32);
+        new_offsets.push(0i32);
         for i in 0..n {
             let k = self.key(i);
-            match crate::list_page::url_decode_key(k) {
+            match crate::s3::url_decode_key(k) {
                 Some(decoded) => new_data.extend_from_slice(decoded.as_bytes()),
                 None => new_data.extend_from_slice(k.as_bytes()),
             }
-            new_offsets.push(new_data.len() as u32);
+            new_offsets.push(i32::try_from(new_data.len()).expect("page key arena fits i32"));
         }
         self.key_data = new_data;
         self.key_offsets = new_offsets;
@@ -360,7 +912,7 @@ impl ObjectPage {
         ObjectPageIter {
             page: self,
             front: 0,
-            back: self.props.len(),
+            back: self.len(),
         }
     }
 }
@@ -372,7 +924,7 @@ pub struct ObjectPageIter<'a> {
 }
 
 impl<'a> Iterator for ObjectPageIter<'a> {
-    type Item = (&'a str, &'a ObjectProps);
+    type Item = (&'a str, ObjectProps);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -381,7 +933,7 @@ impl<'a> Iterator for ObjectPageIter<'a> {
         }
         let idx = self.front;
         self.front += 1;
-        Some((self.page.key(idx), self.page.props(idx)))
+        Some((self.page.key(idx), self.page.props_at(idx)))
     }
 
     #[inline]
@@ -401,7 +953,7 @@ impl DoubleEndedIterator for ObjectPageIter<'_> {
         }
         self.back -= 1;
         let idx = self.back;
-        Some((self.page.key(idx), self.page.props(idx)))
+        Some((self.page.key(idx), self.page.props_at(idx)))
     }
 }
 
@@ -428,6 +980,386 @@ impl FromIterator<(ObjectKey, ObjectProps)> for ObjectPage {
     }
 }
 
+// ── DiffColumnBatch (zero-allocation SoA diff rows) ────────
+
+/// Status code inside `DiffColumnBatch::status` (maps 1:1 to Parquet `status`
+/// dictionary `["left_only", "right_only", "changed"]`).
+pub const DIFF_STATUS_LEFT_ONLY: u8 = 0;
+pub const DIFF_STATUS_RIGHT_ONLY: u8 = 1;
+pub const DIFF_STATUS_CHANGED: u8 = 2;
+
+/// Side presence bitflags in `DiffColumnBatch::side_mask`.
+pub(crate) const DIFF_SIDE_LEFT: u8 = 0b01;
+pub(crate) const DIFF_SIDE_RIGHT: u8 = 0b10;
+
+/// Full-SoA columnar batch of differing rows in Arrow-native buffer layout.
+/// Replaces `Vec<DiffRow>` (144B AoS + 1–3 heap allocs per row) with contiguous
+/// column buffers (0 heap allocations per differing row).
+#[derive(Debug, Clone)]
+pub struct DiffColumnBatch {
+    pub(crate) key_data: Vec<u8>,
+    pub(crate) key_offsets: Vec<i32>,
+    /// `DIFF_STATUS_LEFT_ONLY` (0), `DIFF_STATUS_RIGHT_ONLY` (1), `DIFF_STATUS_CHANGED` (2).
+    pub(crate) status: Vec<u8>,
+    /// Bit 0 = left present, bit 1 = right present.
+    pub(crate) side_mask: Vec<u8>,
+    pub(crate) left_size: Vec<u64>,
+    pub(crate) left_last_modified: Vec<i64>,
+    pub(crate) left_etag_md5: Vec<u8>,
+    pub(crate) left_etag_parts: Vec<u16>,
+    pub(crate) left_etag_other: Option<SparseStringArena>,
+    pub(crate) left_checksum_mask: Vec<u8>,
+    pub(crate) right_size: Vec<u64>,
+    pub(crate) right_last_modified: Vec<i64>,
+    pub(crate) right_etag_md5: Vec<u8>,
+    pub(crate) right_etag_parts: Vec<u16>,
+    pub(crate) right_etag_other: Option<SparseStringArena>,
+    pub(crate) right_checksum_mask: Vec<u8>,
+}
+
+impl Default for DiffColumnBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiffColumnBatch {
+    pub fn new() -> Self {
+        Self {
+            key_data: Vec::new(),
+            key_offsets: vec![0],
+            status: Vec::new(),
+            side_mask: Vec::new(),
+            left_size: Vec::new(),
+            left_last_modified: Vec::new(),
+            left_etag_md5: Vec::new(),
+            left_etag_parts: Vec::new(),
+            left_etag_other: None,
+            left_checksum_mask: Vec::new(),
+            right_size: Vec::new(),
+            right_last_modified: Vec::new(),
+            right_etag_md5: Vec::new(),
+            right_etag_parts: Vec::new(),
+            right_etag_other: None,
+            right_checksum_mask: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(rows: usize, key_bytes: usize) -> Self {
+        let mut key_offsets = Vec::with_capacity(rows.saturating_add(1));
+        key_offsets.push(0);
+        Self {
+            key_data: Vec::with_capacity(key_bytes),
+            key_offsets,
+            status: Vec::with_capacity(rows),
+            side_mask: Vec::with_capacity(rows),
+            left_size: Vec::with_capacity(rows),
+            left_last_modified: Vec::with_capacity(rows),
+            left_etag_md5: Vec::with_capacity(rows.saturating_mul(16)),
+            left_etag_parts: Vec::with_capacity(rows),
+            left_etag_other: None,
+            left_checksum_mask: Vec::with_capacity(rows),
+            right_size: Vec::with_capacity(rows),
+            right_last_modified: Vec::with_capacity(rows),
+            right_etag_md5: Vec::with_capacity(rows.saturating_mul(16)),
+            right_etag_parts: Vec::with_capacity(rows),
+            right_etag_other: None,
+            right_checksum_mask: Vec::with_capacity(rows),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.status.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.status.is_empty()
+    }
+
+    #[inline]
+    pub fn key(&self, idx: usize) -> &str {
+        let start = self.key_offsets[idx] as usize;
+        let end = self.key_offsets[idx + 1] as usize;
+        // SAFETY: only valid UTF-8 `&str` slices are ever pushed into `key_data`.
+        unsafe { std::str::from_utf8_unchecked(&self.key_data[start..end]) }
+    }
+
+    #[inline]
+    pub fn first_key(&self) -> Option<&str> {
+        (!self.is_empty()).then(|| self.key(0))
+    }
+
+    #[inline]
+    pub fn last_key(&self) -> Option<&str> {
+        let n = self.len();
+        (n > 0).then(|| self.key(n - 1))
+    }
+
+    #[inline]
+    pub fn status_at(&self, idx: usize) -> u8 {
+        self.status[idx]
+    }
+
+    #[inline]
+    pub fn row_size_at(&self, idx: usize) -> u64 {
+        if self.side_mask[idx] & DIFF_SIDE_LEFT != 0 {
+            self.left_size[idx]
+        } else {
+            self.right_size[idx]
+        }
+    }
+
+    /// Whether row `idx` is eligible for `HeadObject` checksum verification
+    /// (`changed`, equal sizes, and compatible `<ChecksumAlgorithm>` masks).
+    #[inline]
+    pub fn is_checksum_candidate(&self, idx: usize) -> bool {
+        if self.status[idx] != DIFF_STATUS_CHANGED || self.left_size[idx] != self.right_size[idx] {
+            return false;
+        }
+        let l = self.left_checksum_mask[idx];
+        let r = self.right_checksum_mask[idx];
+        l == 0 || r == 0 || (l & r) != 0
+    }
+
+    #[inline]
+    pub fn push_left_only(&mut self, left: &ObjectPage, li: usize, rel_key: &str) {
+        let idx = self.status.len();
+        self.key_data.extend_from_slice(rel_key.as_bytes());
+        self.key_offsets
+            .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
+        self.status.push(DIFF_STATUS_LEFT_ONLY);
+        self.side_mask.push(DIFF_SIDE_LEFT);
+        self.left_size.push(left.sizes[li]);
+        self.left_last_modified.push(left.last_modified[li]);
+        self.left_etag_md5.extend_from_slice(left.etag_md5_at(li));
+        self.left_etag_parts.push(left.etag_parts[li]);
+        if let Some(other) = left.etag_other_at(li) {
+            self.left_etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, other);
+        }
+        self.left_checksum_mask.push(left.checksum_alg_mask_at(li));
+        self.right_size.push(0);
+        self.right_last_modified.push(0);
+        self.right_etag_md5.extend_from_slice(&[0u8; 16]);
+        self.right_etag_parts.push(0);
+        self.right_checksum_mask.push(0);
+    }
+
+    #[inline]
+    pub fn push_right_only(&mut self, right: &ObjectPage, ri: usize, rel_key: &str) {
+        let idx = self.status.len();
+        self.key_data.extend_from_slice(rel_key.as_bytes());
+        self.key_offsets
+            .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
+        self.status.push(DIFF_STATUS_RIGHT_ONLY);
+        self.side_mask.push(DIFF_SIDE_RIGHT);
+        self.left_size.push(0);
+        self.left_last_modified.push(0);
+        self.left_etag_md5.extend_from_slice(&[0u8; 16]);
+        self.left_etag_parts.push(0);
+        self.left_checksum_mask.push(0);
+        self.right_size.push(right.sizes[ri]);
+        self.right_last_modified.push(right.last_modified[ri]);
+        self.right_etag_md5.extend_from_slice(right.etag_md5_at(ri));
+        self.right_etag_parts.push(right.etag_parts[ri]);
+        if let Some(other) = right.etag_other_at(ri) {
+            self.right_etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, other);
+        }
+        self.right_checksum_mask
+            .push(right.checksum_alg_mask_at(ri));
+    }
+
+    #[inline]
+    pub fn push_changed(
+        &mut self,
+        left: &ObjectPage,
+        li: usize,
+        right: &ObjectPage,
+        ri: usize,
+        rel_key: &str,
+    ) {
+        let idx = self.status.len();
+        self.key_data.extend_from_slice(rel_key.as_bytes());
+        self.key_offsets
+            .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
+        self.status.push(DIFF_STATUS_CHANGED);
+        self.side_mask.push(DIFF_SIDE_LEFT | DIFF_SIDE_RIGHT);
+        self.left_size.push(left.sizes[li]);
+        self.left_last_modified.push(left.last_modified[li]);
+        self.left_etag_md5.extend_from_slice(left.etag_md5_at(li));
+        self.left_etag_parts.push(left.etag_parts[li]);
+        if let Some(other) = left.etag_other_at(li) {
+            self.left_etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, other);
+        }
+        self.left_checksum_mask.push(left.checksum_alg_mask_at(li));
+        self.right_size.push(right.sizes[ri]);
+        self.right_last_modified.push(right.last_modified[ri]);
+        self.right_etag_md5.extend_from_slice(right.etag_md5_at(ri));
+        self.right_etag_parts.push(right.etag_parts[ri]);
+        if let Some(other) = right.etag_other_at(ri) {
+            self.right_etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, other);
+        }
+        self.right_checksum_mask
+            .push(right.checksum_alg_mask_at(ri));
+    }
+
+    pub fn append(&mut self, other: &DiffColumnBatch) {
+        if other.is_empty() {
+            return;
+        }
+        let row_offset = self.status.len();
+        let base = i32::try_from(self.key_data.len()).expect("diff key arena fits i32");
+        self.key_data.extend_from_slice(&other.key_data);
+        self.key_offsets.reserve(other.status.len());
+        for &off in &other.key_offsets[1..] {
+            self.key_offsets.push(base + off);
+        }
+        self.status.extend_from_slice(&other.status);
+        self.side_mask.extend_from_slice(&other.side_mask);
+        self.left_size.extend_from_slice(&other.left_size);
+        self.left_last_modified
+            .extend_from_slice(&other.left_last_modified);
+        self.left_etag_md5.extend_from_slice(&other.left_etag_md5);
+        self.left_etag_parts
+            .extend_from_slice(&other.left_etag_parts);
+        if let Some(src) = &other.left_etag_other {
+            self.left_etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .append(src, row_offset);
+        }
+        self.left_checksum_mask
+            .extend_from_slice(&other.left_checksum_mask);
+        self.right_size.extend_from_slice(&other.right_size);
+        self.right_last_modified
+            .extend_from_slice(&other.right_last_modified);
+        self.right_etag_md5.extend_from_slice(&other.right_etag_md5);
+        self.right_etag_parts
+            .extend_from_slice(&other.right_etag_parts);
+        if let Some(src) = &other.right_etag_other {
+            self.right_etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .append(src, row_offset);
+        }
+        self.right_checksum_mask
+            .extend_from_slice(&other.right_checksum_mask);
+    }
+
+    /// Return a compacted batch retaining only rows where `keep[i]` is true.
+    pub fn filter_mask(&self, keep: &[bool]) -> DiffColumnBatch {
+        let kept = keep.iter().filter(|&&b| b).count();
+        let mut out = DiffColumnBatch::with_capacity(kept, self.key_data.len());
+        for (i, &k) in keep.iter().enumerate() {
+            if !k {
+                continue;
+            }
+            let dst_idx = out.status.len();
+            let s = self.key_offsets[i] as usize;
+            let e = self.key_offsets[i + 1] as usize;
+            out.key_data.extend_from_slice(&self.key_data[s..e]);
+            out.key_offsets
+                .push(i32::try_from(out.key_data.len()).expect("diff key arena fits i32"));
+            out.status.push(self.status[i]);
+            out.side_mask.push(self.side_mask[i]);
+            out.left_size.push(self.left_size[i]);
+            out.left_last_modified.push(self.left_last_modified[i]);
+            out.left_etag_md5
+                .extend_from_slice(&self.left_etag_md5[i * 16..(i + 1) * 16]);
+            out.left_etag_parts.push(self.left_etag_parts[i]);
+            if let Some(other) = self.left_etag_other.as_ref().and_then(|a| a.get(i)) {
+                out.left_etag_other
+                    .get_or_insert_with(SparseStringArena::default)
+                    .push(dst_idx, other);
+            }
+            out.left_checksum_mask.push(self.left_checksum_mask[i]);
+            out.right_size.push(self.right_size[i]);
+            out.right_last_modified.push(self.right_last_modified[i]);
+            out.right_etag_md5
+                .extend_from_slice(&self.right_etag_md5[i * 16..(i + 1) * 16]);
+            out.right_etag_parts.push(self.right_etag_parts[i]);
+            if let Some(other) = self.right_etag_other.as_ref().and_then(|a| a.get(i)) {
+                out.right_etag_other
+                    .get_or_insert_with(SparseStringArena::default)
+                    .push(dst_idx, other);
+            }
+            out.right_checksum_mask.push(self.right_checksum_mask[i]);
+        }
+        out
+    }
+
+    pub fn split_off(&mut self, at: usize) -> DiffColumnBatch {
+        if at >= self.status.len() {
+            return DiffColumnBatch::new();
+        }
+        let tail_status = self.status.split_off(at);
+        let tail_side_mask = self.side_mask.split_off(at);
+        let tail_ls = self.left_size.split_off(at);
+        let tail_llm = self.left_last_modified.split_off(at);
+        let tail_lmd5 = self.left_etag_md5.split_off(at * 16);
+        let tail_lp = self.left_etag_parts.split_off(at);
+        let tail_lo = self.left_etag_other.as_mut().and_then(|a| a.split_off(at));
+        if self
+            .left_etag_other
+            .as_ref()
+            .is_some_and(SparseStringArena::is_empty)
+        {
+            self.left_etag_other = None;
+        }
+        let tail_lc = self.left_checksum_mask.split_off(at);
+
+        let tail_rs = self.right_size.split_off(at);
+        let tail_rlm = self.right_last_modified.split_off(at);
+        let tail_rmd5 = self.right_etag_md5.split_off(at * 16);
+        let tail_rp = self.right_etag_parts.split_off(at);
+        let tail_ro = self.right_etag_other.as_mut().and_then(|a| a.split_off(at));
+        if self
+            .right_etag_other
+            .as_ref()
+            .is_some_and(SparseStringArena::is_empty)
+        {
+            self.right_etag_other = None;
+        }
+        let tail_rc = self.right_checksum_mask.split_off(at);
+
+        let byte_split = self.key_offsets[at] as usize;
+        let tail_data = self.key_data.split_off(byte_split);
+        let base = byte_split as i32;
+        let mut tail_offsets = Vec::with_capacity(tail_status.len() + 1);
+        tail_offsets.push(0);
+        for &off in &self.key_offsets[at + 1..] {
+            tail_offsets.push(off - base);
+        }
+        self.key_offsets.truncate(at + 1);
+
+        DiffColumnBatch {
+            key_data: tail_data,
+            key_offsets: tail_offsets,
+            status: tail_status,
+            side_mask: tail_side_mask,
+            left_size: tail_ls,
+            left_last_modified: tail_llm,
+            left_etag_md5: tail_lmd5,
+            left_etag_parts: tail_lp,
+            left_etag_other: tail_lo,
+            left_checksum_mask: tail_lc,
+            right_size: tail_rs,
+            right_last_modified: tail_rlm,
+            right_etag_md5: tail_rmd5,
+            right_etag_parts: tail_rp,
+            right_etag_other: tail_ro,
+            right_checksum_mask: tail_rc,
+        }
+    }
+}
+
 // ── ObjectProps ────────────────────────────────────────────
 
 /// Compact object metadata.  Layout is carefully aligned for cache-line behaviour.
@@ -437,6 +1369,7 @@ pub struct ObjectProps {
     #[serde(skip)]
     pub(crate) flags: u8,
     #[serde(skip)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) status: u8,
     /// `storage_class_code` of the object's StorageClass (0: none).
     #[serde(skip)]
@@ -560,19 +1493,10 @@ impl ObjectProps {
         self.vflags & CFLAG_MASK
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn set_checksum_alg_mask(&mut self, mask: u8) {
         self.vflags = (self.vflags & !CFLAG_MASK) | (mask & CFLAG_MASK);
-    }
-
-    /// Whether `HeadObject` checksum comparison could possibly find a shared
-    /// algorithm: `false` only when BOTH objects reported non-empty known
-    /// `<ChecksumAlgorithm>` sets with zero overlap.
-    #[inline]
-    pub(crate) fn checksum_algorithms_compatible(&self, other: &Self) -> bool {
-        let l = self.checksum_alg_mask();
-        let r = other.checksum_alg_mask();
-        l == 0 || r == 0 || (l & r) != 0
     }
 
     pub fn is_etag_not_avail(&self) -> bool {
@@ -639,6 +1563,7 @@ impl ObjectProps {
 
     /// The ETag as written to outputs: hex MD5 (`-N` for multipart), another
     /// vendor's format verbatim, or `None` (unavailable, or a folder row).
+    #[cfg(test)]
     pub(crate) fn etag_text<'a>(&'a self, buf: &'a mut [u8; 43]) -> Option<&'a str> {
         if self.is_common_prefix() {
             return None;
@@ -665,54 +1590,15 @@ impl ObjectProps {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn write_etag_to_buffer<'a>(&self, buf: &'a mut [u8; 43]) -> &'a str {
-        const HEX_PAIRS: [[u8; 2]; 256] = {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let mut table = [[0u8; 2]; 256];
-            let mut i = 0;
-            while i < 256 {
-                table[i] = [HEX[i >> 4], HEX[i & 0x0f]];
-                i += 1;
-            }
-            table
-        };
         if self.is_common_prefix() {
             return "";
         }
-
-        let mut pos = 0usize;
-        for byte in self.etag_md5 {
-            let pair = HEX_PAIRS[byte as usize];
-            buf[pos] = pair[0];
-            buf[pos + 1] = pair[1];
-            pos += 2;
-        }
-
-        if self.etag_parts != 0 {
-            buf[pos] = b'-';
-            pos += 1;
-
-            let mut parts = self.etag_parts;
-            let mut digits = [0u8; 10];
-            let mut digit_count = 0usize;
-            while parts >= 10 {
-                digits[digit_count] = b'0' + (parts % 10) as u8;
-                parts /= 10;
-                digit_count += 1;
-            }
-            digits[digit_count] = b'0' + parts as u8;
-            digit_count += 1;
-
-            for digit in digits[..digit_count].iter().rev() {
-                buf[pos] = *digit;
-                pos += 1;
-            }
-        }
-
-        // SAFETY: every byte written above is ASCII hex (`0-9a-f`), `-`, or ASCII digit (`0-9`).
-        unsafe { std::str::from_utf8_unchecked(&buf[..pos]) }
+        format_md5_etag(&self.etag_md5, self.etag_parts, buf)
     }
 
+    #[cfg(test)]
     pub(crate) fn include_in_list_output(&self) -> bool {
         if self.is_diff_mode() {
             return false;
@@ -761,6 +1647,58 @@ impl ObjectProps {
     }
 }
 
+/// Format a 16-byte MD5 digest plus optional multipart part count (`-N`) into
+/// `buf` as lowercase ASCII hex without heap allocation.
+#[inline]
+pub(crate) fn format_md5_etag<'a>(
+    md5: &[u8; 16],
+    etag_parts: u32,
+    buf: &'a mut [u8; 43],
+) -> &'a str {
+    const HEX_PAIRS: [[u8; 2]; 256] = {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut table = [[0u8; 2]; 256];
+        let mut i = 0;
+        while i < 256 {
+            table[i] = [HEX[i >> 4], HEX[i & 0x0f]];
+            i += 1;
+        }
+        table
+    };
+
+    let mut pos = 0usize;
+    for &byte in md5 {
+        let pair = HEX_PAIRS[byte as usize];
+        buf[pos] = pair[0];
+        buf[pos + 1] = pair[1];
+        pos += 2;
+    }
+
+    if etag_parts != 0 {
+        buf[pos] = b'-';
+        pos += 1;
+
+        let mut parts = etag_parts;
+        let mut digits = [0u8; 10];
+        let mut digit_count = 0usize;
+        while parts >= 10 {
+            digits[digit_count] = b'0' + (parts % 10) as u8;
+            parts /= 10;
+            digit_count += 1;
+        }
+        digits[digit_count] = b'0' + parts as u8;
+        digit_count += 1;
+
+        for digit in digits[..digit_count].iter().rev() {
+            buf[pos] = *digit;
+            pos += 1;
+        }
+    }
+
+    // SAFETY: every byte written above is ASCII hex (`0-9a-f`), `-`, or ASCII digit (`0-9`).
+    unsafe { std::str::from_utf8_unchecked(&buf[..pos]) }
+}
+
 /// Milliseconds since the epoch as stored in `last_modified`. Timestamps
 /// before 1970 (Go-based stores send the zero time `0001-01-01T00:00:00Z`)
 /// clamp to 0 ("unknown") instead of wrapping around.
@@ -771,7 +1709,7 @@ pub(crate) fn epoch_millis_u64(ms: i64) -> u64 {
 // ── Storage classes ────────────────────────────────────────
 
 /// StorageClass values S3 defines; their code is index + 1.
-const KNOWN_STORAGE_CLASSES: [&str; 11] = [
+pub(crate) const KNOWN_STORAGE_CLASSES: [&str; 11] = [
     "STANDARD",
     "REDUCED_REDUNDANCY",
     "GLACIER",
@@ -786,13 +1724,18 @@ const KNOWN_STORAGE_CLASSES: [&str; 11] = [
 ];
 
 /// Code for every class beyond the interning limit.
-const OTHER_STORAGE_CLASS: u8 = u8::MAX;
+pub(crate) const OTHER_STORAGE_CLASS: u8 = u8::MAX;
 
 /// Vendor storage classes seen in this process (codes after the known
 /// ones). Names are leaked: a bucket uses a handful of classes at most, and
 /// the table is bounded by the code space.
 static EXTRA_STORAGE_CLASSES: std::sync::RwLock<Vec<&'static str>> =
     std::sync::RwLock::new(Vec::new());
+
+/// Snapshot of extra vendor storage classes (codes starting at `KNOWN_STORAGE_CLASSES.len() + 1`).
+pub(crate) fn extra_storage_classes_snapshot() -> Vec<&'static str> {
+    EXTRA_STORAGE_CLASSES.read().unwrap().clone()
+}
 
 /// The one-byte code of a StorageClass name (0: none).
 pub fn storage_class_code(name: &str) -> u8 {
@@ -923,6 +1866,7 @@ fn decode_hex16(hex: &[u8], out: &mut [u8; 16]) -> bool {
     bad & 0xF0 == 0
 }
 
+#[cfg(test)]
 impl From<&aws_sdk_s3::types::Object> for ObjectProps {
     fn from(item: &aws_sdk_s3::types::Object) -> Self {
         // The value is whatever the endpoint sent: `parse_etag` only ever
@@ -960,24 +1904,6 @@ impl From<&aws_sdk_s3::types::Object> for ObjectProps {
             etag_md5,
             extra,
         }
-    }
-}
-
-// ── Task rendezvous ────────────────────────────────────────
-
-#[derive(Clone)]
-pub(crate) struct TaskRendezvous {
-    barrier: Arc<Barrier>,
-}
-
-impl TaskRendezvous {
-    fn new(tasks_count: usize) -> Self {
-        Self {
-            barrier: Arc::new(Barrier::new(tasks_count)),
-        }
-    }
-    async fn wait(&self) {
-        let _ = self.barrier.wait().await;
     }
 }
 
@@ -1023,7 +1949,6 @@ pub struct GlobalState {
     /// An endpoint has answered a listing request (with any status): a
     /// connection failure after that is a transient, before it the setup.
     answered: Arc<AtomicBool>,
-    pub(crate) task_rendez: TaskRendezvous,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1111,7 +2036,7 @@ pub struct RunMetricsSnapshot {
 }
 
 impl GlobalState {
-    pub fn new(quit: Arc<AtomicBool>, tasks_count: usize) -> Self {
+    pub fn new(quit: Arc<AtomicBool>) -> Self {
         Self {
             state: Arc::new(AtomicUsize::new(0)),
             quit,
@@ -1130,12 +2055,7 @@ impl GlobalState {
             data: Arc::new(Mutex::new(DataSummary::default())),
             diff_merge_complete: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
-            task_rendez: TaskRendezvous::new(tasks_count),
         }
-    }
-
-    pub async fn wait_to_start(&self) {
-        self.task_rendez.wait().await;
     }
 
     pub fn inc_segments_started(&self) {
@@ -1331,24 +2251,16 @@ impl GlobalState {
     }
 }
 
-/// Build an S3 client from a shared SDK config plus per-run overrides.
+/// Build a direct S3 client from shared run state plus per-side overrides.
 pub fn build_s3_client(
-    sdk_config: &aws_config::SdkConfig,
+    shared: &crate::s3::S3Shared,
+    bucket: &str,
     region: Option<&str>,
     endpoint: Option<&str>,
     force_path_style: bool,
-) -> aws_sdk_s3::Client {
-    let mut builder = aws_sdk_s3::config::Builder::from(sdk_config);
-    if let Some(region_str) = region {
-        builder = builder.region(aws_sdk_s3::config::Region::new(region_str.to_owned()));
-    }
-    if let Some(endpoint_url) = endpoint {
-        builder = builder.endpoint_url(endpoint_url.to_owned());
-    }
-    if force_path_style {
-        builder = builder.force_path_style(true);
-    }
-    aws_sdk_s3::Client::from_conf(builder.build())
+) -> crate::s3::S3Client {
+    crate::s3::S3Client::new(shared, bucket, region, endpoint, force_path_style)
+        .expect("validated bucket and endpoint")
 }
 
 // ── S3TaskContext ──────────────────────────────────────────
@@ -1356,7 +2268,7 @@ pub fn build_s3_client(
 #[derive(Clone)]
 pub struct S3TaskContext {
     pub s3_bucket_name: String,
-    pub s3_client: aws_sdk_s3::Client,
+    pub s3_client: crate::s3::S3Client,
     pub data_map_channel: mpsc::Sender<ObjectPage>,
     pub dir: u8,
     pub g_state: GlobalState,
@@ -1373,9 +2285,7 @@ pub struct S3TaskContext {
     /// unused by summary metrics.
     pub summary_only: bool,
     pub max_attempts: u32,
-    /// Seed for the pause between consecutive retries of one segment. Shared
-    /// with the SDK's own backoff setting; the app layer owns the retry that
-    /// actually paces a rate-limited endpoint.
+    /// Seed for the pause between consecutive retries of one segment.
     pub initial_backoff_secs: u64,
     pub operation_timeout_secs: u64,
     /// Filled by the list reactor as it exits: the key ranges left unwritten,
@@ -1391,7 +2301,7 @@ pub struct TaskContextParams<'a> {
     pub region: Option<&'a str>,
     pub endpoint: Option<&'a str>,
     pub force_path_style: bool,
-    pub sdk_config: &'a aws_config::SdkConfig,
+    pub shared: &'a crate::s3::S3Shared,
     pub s3_config: &'a S3Config,
     pub data_map_channel: mpsc::Sender<ObjectPage>,
     pub dir: u8,
@@ -1405,48 +2315,16 @@ pub struct TaskContextParams<'a> {
 }
 
 impl S3TaskContext {
-    pub async fn load_sdk_config(s3_config: &S3Config) -> aws_config::SdkConfig {
-        aws_config::from_env()
-            // One attempt per SDK call: the segment loop owns retries, and two
-            // retry layers stacked here did more than duplicate work.
-            // `operation_timeout` (the whole call) and `operation_attempt_timeout`
-            // (one try) are both `operation_timeout_secs`, and the app's own
-            // per-page watchdog is the same value again — so the SDK's retry
-            // sequence was always cut short before it could return the
-            // `ServiceError` it had. A rate-limited bucket therefore surfaced as
-            // a stream timeout: the throttle counters, which increment where
-            // that error is handled, stayed at zero while the run spent its
-            // whole budget being told to slow down. With a single attempt the
-            // real error reaches the segment loop, which classifies it, counts
-            // it, and backs off.
-            .retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(1))
-            // The run's own timeouts (`window::Window::timeout`: ten typical
-            // latencies, at least `operation_timeout_secs`, at most a
-            // minute) decide when a request has taken too long; the SDK's
-            // are only a backstop at that ceiling.
-            .timeout_config({
-                let ceiling =
-                    std::time::Duration::from_secs(s3_config.operation_timeout_secs.max(60));
-                aws_config::timeout::TimeoutConfigBuilder::new()
-                    .connect_timeout(std::time::Duration::from_secs(
-                        s3_config.connect_timeout_secs,
-                    ))
-                    .operation_timeout(ceiling)
-                    .read_timeout(ceiling)
-                    .operation_attempt_timeout(ceiling)
-                    .build()
-            })
-            .http_client(crate::http_client::build_shared_http_client())
-            .app_name(
-                aws_sdk_s3::config::AppName::new("s3tl")
-                    .expect("static app name is a valid AppName"),
-            )
-            .load()
-            .await
+    pub async fn load_s3_shared(s3_config: &S3Config) -> crate::s3::S3Shared {
+        crate::s3::S3Shared::from_env(std::time::Duration::from_secs(
+            s3_config.connect_timeout_secs,
+        ))
+        .await
     }
 
     pub fn new(p: TaskContextParams<'_>) -> Self {
-        let s3_client = build_s3_client(p.sdk_config, p.region, p.endpoint, p.force_path_style);
+        let s3_client =
+            build_s3_client(p.shared, p.bucket, p.region, p.endpoint, p.force_path_style);
 
         Self {
             s3_bucket_name: p.bucket.to_string(),
@@ -1891,7 +2769,7 @@ mod tests {
 
     #[test]
     fn test_metrics_snapshot_reports_throttling() {
-        let g = GlobalState::new(Arc::new(AtomicBool::new(false)), 1);
+        let g = GlobalState::new(Arc::new(AtomicBool::new(false)));
         assert_eq!(g.metrics_snapshot().throttled_responses, 0);
         assert!(g.metrics_snapshot().http_error_statuses.is_empty());
 

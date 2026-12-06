@@ -786,17 +786,16 @@ where
 // by orders of magnitude.
 
 /// Page spans past a run's first key probed when sizing it (one concurrent
-/// round): steps of 4 up to 16,384 pages, with 2 added so the common small
-/// run (a page or two) is told apart from one of several pages.  Up to 1.11
-/// the round stopped at 4,096, and a run of 4-16M keys (5M is common) paid a
-/// second round only to learn it ends before 16,384.
-const SIZE_POINTS: [u64; 8] = [2, 4, 16, 64, 256, 1024, 4096, 16384];
-/// Further points, probed in a second round only for a run that reaches the
+/// round): 2x geometric steps from 2 up to 16,384 pages. Tightening from 4x
+/// to 2x guarantees `upto <= 2 * actual_pages`, so `scale_cuts` (`2 * target`
+/// candidates) lands >= `target` real keys inside the run in a single round
+/// instead of needing a second scale round.
+const SIZE_POINTS: [u64; 14] = [
+    2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+];
+/// Further 2x points, probed in a second round only for a run that reaches the
 /// last of `SIZE_POINTS`: up to about a million pages (a billion keys).
-/// Without them a run of 100M keys was sized as 16,384 pages, and startup cut
-/// only its first 16M keys (the rest left to runtime splitting).  Past the
-/// last point a run is sized as four times it.
-const SIZE_FAR_POINTS: [u64; 3] = [65536, 262_144, 1_048_576];
+const SIZE_FAR_POINTS: [u64; 6] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576];
 /// Positions a radix run is read over, past the first differing one.
 const SIZE_EXTRA_POSITIONS: usize = 4;
 /// Most positions a radix value spans (62^20 fits in a u128).
@@ -1529,7 +1528,7 @@ mod tests {
         let sized = size_run_pages("obj-000000000", "obj-000000999", "", &probe)
             .await
             .unwrap();
-        assert_eq!(sized, Some((16384, 65536)));
+        assert_eq!(sized, Some((16384, 32768)));
         // The last far point (about 1.05 billion keys) needs a tenth digit:
         // not probed.
         assert_eq!(
@@ -1548,7 +1547,7 @@ mod tests {
         let sized = size_run_pages("obj-000000000", "obj-000000999", "", &small)
             .await
             .unwrap();
-        assert_eq!(sized, Some((256, 1024)));
+        assert_eq!(sized, Some((256, 512)));
         assert_eq!(rounds.load(Ordering::Relaxed), SIZE_POINTS.len());
     }
 

@@ -47,7 +47,7 @@ pub async fn diff_side_boundaries(
     no_auto_hints: bool,
     delimiter: &str,
     max_keys: Option<i32>,
-    sdk_config: &aws_config::SdkConfig,
+    shared: &crate::s3::S3Shared,
     g_state: &core::GlobalState,
     window: &Arc<Window>,
     early: &crate::tasks_s3::EarlyBoundaries,
@@ -63,7 +63,7 @@ pub async fn diff_side_boundaries(
         no_auto_hints,
         delimiter,
         max_keys,
-        sdk_config,
+        shared,
         g_state,
         window,
         early,
@@ -85,7 +85,7 @@ pub async fn diff_side_boundaries_from(
     no_auto_hints: bool,
     delimiter: &str,
     max_keys: Option<i32>,
-    sdk_config: &aws_config::SdkConfig,
+    shared: &crate::s3::S3Shared,
     g_state: &core::GlobalState,
     window: &Arc<Window>,
     early: &crate::tasks_s3::EarlyBoundaries,
@@ -95,7 +95,7 @@ pub async fn diff_side_boundaries_from(
     }
 
     // The side's own addressing: the run's config carries the left side's.
-    let client = core::build_s3_client(sdk_config, region, endpoint, force_path_style);
+    let client = core::build_s3_client(shared, bucket, region, endpoint, force_path_style);
     // Sized as a listing is: a diff's ranges list and merge on their own,
     // so a side is cut as finely as it would be listed (the ranges are cut
     // at both sides' boundaries).
@@ -128,7 +128,7 @@ pub async fn diff_side_boundaries_from(
 /// — which ListObjectsV2 does not see — are partitioned too.
 #[allow(clippy::too_many_arguments)]
 pub async fn startup_boundaries(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     prefix: &str,
     cfg: &EngineConfig,
@@ -161,7 +161,7 @@ pub async fn startup_boundaries(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn startup_boundaries_from(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     prefix: &str,
     start_after: Option<&str>,
@@ -226,6 +226,7 @@ pub async fn startup_boundaries_from(
                         refine_target,
                         timeout_secs,
                         versions,
+                        &emit,
                     )
                     .await
                 } else {
@@ -240,6 +241,7 @@ pub async fn startup_boundaries_from(
                             refine_target,
                             timeout_secs,
                             versions,
+                            &emit,
                         ),
                         bisect_tails(
                             client,
@@ -323,14 +325,16 @@ pub async fn startup_boundaries_from(
 /// the runs with the flat partitioner, sharing the remaining budget by their
 /// estimated sizes, and merge their boundaries — all real keys inside each
 /// run — into the structural set.
+#[allow(clippy::too_many_arguments)]
 pub async fn refine_flat_leaves(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     window: &Arc<Window>,
     discovery: auto_hints::StartupDiscovery,
     flat_target: usize,
     timeout_secs: u64,
     versions: bool,
+    emit: &(dyn Fn(&[String]) + Sync),
 ) -> Vec<String> {
     let mut boundaries = discovery.boundaries;
     let runs = discovery.flat_runs;
@@ -344,17 +348,22 @@ pub async fn refine_flat_leaves(
     );
     let budget = flat_target - boundaries.len();
     boundaries.extend(
-        auto_hints::partition_flat_runs(&runs, budget, |prefix, start_after| {
-            single_key_probe(
-                client,
-                bucket,
-                window,
-                prefix,
-                start_after,
-                timeout_secs,
-                versions,
-            )
-        })
+        auto_hints::partition_flat_runs_emitting(
+            &runs,
+            budget,
+            |prefix, start_after| {
+                single_key_probe(
+                    client,
+                    bucket,
+                    window,
+                    prefix,
+                    start_after,
+                    timeout_secs,
+                    versions,
+                )
+            },
+            emit,
+        )
         .await,
     );
     boundaries.sort();
@@ -372,7 +381,7 @@ const MAX_TAIL_RUNS: usize = 16;
 /// namespace, anchored on its last seen entry, with an even share of
 /// `flat_target`; the tails run concurrently.
 pub async fn bisect_tails(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     window: &Arc<Window>,
     mut boundaries: Vec<String>,
@@ -420,7 +429,7 @@ pub async fn bisect_tails(
 /// probes on the given client. Shared by list-mode startup discovery and the
 /// per-side diff hints resolver.
 pub async fn discover_flat_boundaries_via_client(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     window: &Arc<Window>,
     prefix: &str,
@@ -446,7 +455,7 @@ pub async fn discover_flat_boundaries_via_client(
 /// The first key under `prefix` strictly after `start_after` (the first of
 /// all when `None`): one `max-keys=1` probe (`probe::first_key`).
 fn single_key_probe(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     window: &Arc<Window>,
     prefix: String,

@@ -65,39 +65,57 @@ impl LateBoundaries {
 
     /// The boundaries of both sides of a diff as left keys: a diff range is
     /// cut wherever either side has structure (a prefix only one side holds
-    /// is cut all the same). The right side's boundaries outside its prefix
-    /// are dropped.
+    /// is cut all the same), while redundant shifted flat cuts from the second
+    /// side inside intervals already partitioned by the first are suppressed
+    /// so near-identical flat runs do not split into tiny sliver segments.
+    /// The right side's boundaries outside its prefix are dropped.
     pub fn merged(mut left: LateBoundaries, mut right: LateBoundaries, keys: KeyMap) -> Self {
         Self::new(move |early| async move {
             let to_left = |bounds: Vec<String>| -> Vec<String> {
-                bounds
+                let mut mapped: Vec<String> = bounds
                     .iter()
                     .filter(|k| keys.holds_right(k))
                     .map(|k| keys.to_left(k))
-                    .collect()
+                    .collect();
+                mapped.sort();
+                mapped.dedup();
+                mapped
             };
-            let (mut left_done, mut right_done) = (None, None);
-            while left_done.is_none() || right_done.is_none() {
+            let mut emitted: Vec<String> = Vec::new();
+            let mut absorb = |incoming: Vec<String>, send_early: bool| {
+                let mut sorted = incoming;
+                sorted.sort();
+                sorted.dedup();
+                let added = filter_non_redundant_boundaries(&emitted, &sorted);
+                if !added.is_empty() {
+                    if send_early {
+                        let _ = early.send(added.clone());
+                    }
+                    emitted.extend(added);
+                    emitted.sort();
+                    emitted.dedup();
+                }
+            };
+            let (mut left_done, mut right_done) = (false, false);
+            while !left_done || !right_done {
                 tokio::select! {
-                    event = left.next(), if left_done.is_none() => match event {
-                        Discovered::Round(bounds) => {
-                            let _ = early.send(bounds);
+                    event = left.next(), if !left_done => match event {
+                        Discovered::Round(bounds) => absorb(bounds, true),
+                        Discovered::Done(bounds) => {
+                            absorb(bounds, !right_done);
+                            left_done = true;
                         }
-                        Discovered::Done(bounds) => left_done = Some(bounds),
                     },
-                    event = right.next(), if right_done.is_none() => match event {
-                        Discovered::Round(bounds) => {
-                            let _ = early.send(to_left(bounds));
+                    event = right.next(), if !right_done => match event {
+                        Discovered::Round(bounds) => absorb(to_left(bounds), true),
+                        Discovered::Done(bounds) => {
+                            absorb(to_left(bounds), !left_done);
+                            right_done = true;
                         }
-                        Discovered::Done(bounds) => right_done = Some(to_left(bounds)),
                     },
                 }
             }
-            let mut all: Vec<String> = left_done.unwrap_or_default();
-            all.extend(right_done.unwrap_or_default());
-            all.sort();
-            all.dedup();
-            all
+            emitted
         })
     }
 
@@ -215,7 +233,7 @@ pub async fn diff_ranges_task(
 }
 
 /// Longest runtime splitting waits for startup discovery's boundaries.
-const DISCOVERY_SPLIT_GATE: Duration = Duration::from_secs(2);
+const DISCOVERY_SPLIT_GATE: Duration = Duration::from_secs(1);
 
 // ── Reactor: controls concurrency via JoinSet ──────────────
 
@@ -240,7 +258,6 @@ async fn flat_reactor_task(
         pairs.as_ref().and_then(|p| p.progress.as_deref()),
     );
     ctx.start();
-    ctx.g_state.wait_to_start().await;
 
     info!("Flat List S3 Task — {} — started", ctx.s3_bucket_name);
     tokio::task::yield_now().await;
@@ -456,15 +473,62 @@ async fn flat_reactor_task(
         // would spin until the merge moved. It waits instead for what can
         // let them start: the merge moving (`merge_head`), a split or
         // discovery boundary, the tick, or the quit signal.
+        let try_steal_work = |late_active: bool,
+                              controls: &HashMap<usize, Arc<SegmentControl>>,
+                              set_len: usize,
+                              pending_children: &[(usize, SplitRange)],
+                              held_present: bool,
+                              hints_empty: bool,
+                              probes_at_start: &mut Option<u64>,
+                              probes: &mut tokio::task::JoinSet<()>| {
+            let cap = window.limit().min(flat_concurrency);
+            let discovering = late_active && tokio::time::Instant::now() < discovery_gate;
+            if !discovering && probes_at_start.is_none() {
+                *probes_at_start = Some(window.stats().probes);
+            }
+            let within_budget = probes_at_start.is_none_or(|start| {
+                let stats = window.stats();
+                stats.probes.saturating_sub(start) <= 2 * cap as u64 + stats.list_requests / 8
+            });
+            let active = busy(set_len, controls);
+            if allow_split
+                && !discovering
+                && within_budget
+                && active < cap
+                && !children_to_start(pending_children, admit)
+                && (held_present || hints_empty)
+            {
+                let idle = cap - active;
+                maybe_start_split_probes(
+                    ctx,
+                    start_prefix,
+                    controls,
+                    idle,
+                    in_key_order,
+                    &flat_high,
+                    &split_tx,
+                    probes,
+                );
+                if let Some(pairs) = pairs.as_ref() {
+                    maybe_start_right_split_probes(
+                        &pairs.right,
+                        &pairs.right_prefix,
+                        controls,
+                        idle,
+                        &right_flat_high,
+                        &split_tx,
+                        probes,
+                    );
+                }
+            }
+        };
+
         let wake = WakeOn::new(set.len(), held.is_some(), pending_children.len());
         tokio::select! {
             joined = set.join_next(), if wake.join => match joined {
                 Some(Ok(outcome)) => {
                     let control = controls.remove(&outcome.index);
                     if !outcome.completed {
-                        // An unfinished segment's range is not done; keep its
-                        // control for the resume ranges (not in `controls`,
-                        // which the split prober and governor treat as live).
                         if let Some(control) = control.clone() {
                             unfinished.insert(outcome.index, control);
                         }
@@ -475,14 +539,26 @@ async fn flat_reactor_task(
                     if outcome.completed && outcome.from_hints {
                         hints.finish(outcome.index);
                     }
-                    // Every split this segment sent is queued by now: link
-                    // them, then let the merge move past it.
                     if linked.is_some() {
                         while let Ok(range) = split_rx.try_recv() {
                             split_count += 1;
                             link_child(range, &mut pending_children);
                         }
                         linked.seal(outcome.index);
+                    }
+                    // Event-driven work stealing: a slot just freed up, so steal from
+                    // the busiest active segment immediately without waiting for the timer.
+                    if outcome.completed && !ctx.is_quit() {
+                        try_steal_work(
+                            late.is_some(),
+                            &controls,
+                            set.len(),
+                            &pending_children,
+                            held.is_some(),
+                            hints.is_empty(),
+                            &mut probes_at_start,
+                            &mut probes,
+                        );
                     }
                 }
                 Some(Err(e)) => {
@@ -513,8 +589,6 @@ async fn flat_reactor_task(
                     link_child(range, &mut pending_children);
                 }
             },
-            // The merge moved: a held static segment, or a split child
-            // past its reach, may start now.
             changed = async {
                 match merge_head.as_mut() {
                     Some(head) => head.changed().await,
@@ -522,7 +596,6 @@ async fn flat_reactor_task(
                 }
             }, if wake.merge => {
                 if changed.is_err() {
-                    // The merge is gone; stop gating (the sends will fail).
                     merge_head = None;
                 }
             },
@@ -532,16 +605,31 @@ async fn flat_reactor_task(
                     None => std::future::pending().await,
                 }
             }, if late.is_some() => {
+                let mut finished_discovery = false;
                 let bounds = match event {
                     Discovered::Round(bounds) => bounds,
                     Discovered::Done(bounds) => {
                         late = None;
+                        finished_discovery = true;
                         bounds
                     }
                 };
                 for child in hand_over(&bounds, &controls, allow_split) {
                     split_count += 1;
                     link_child(child, &mut pending_children);
+                }
+                // Discovery just finished: if slots are still idle, steal immediately.
+                if finished_discovery && !ctx.is_quit() {
+                    try_steal_work(
+                        false,
+                        &controls,
+                        set.len(),
+                        &pending_children,
+                        held.is_some(),
+                        hints.is_empty(),
+                        &mut probes_at_start,
+                        &mut probes,
+                    );
                 }
             },
             _ = ctx.g_state.quit_signalled(), if wake.quit => {}
@@ -558,64 +646,16 @@ async fn flat_reactor_task(
                     );
                     last_ts = now;
                 }
-
-                // Idle capacity and nothing queued: probe the longest-running
-                // candidates for split points, up to the request window (the
-                // concurrency the endpoint is currently taking), in one pass.
-                let cap = window.limit().min(flat_concurrency);
-                let discovering = late.is_some() && tokio::time::Instant::now() < discovery_gate;
-                if !discovering && probes_at_start.is_none() {
-                    probes_at_start = Some(window.stats().probes);
-                }
-                // Runtime probes stay a small share of the listing's own
-                // requests: about one per eight pages, past a base of two
-                // per slot (a segment stuck on a slow page must still be
-                // cut late in a run).
-                let within_budget = probes_at_start.is_none_or(|start| {
-                    let stats = window.stats();
-                    stats.probes.saturating_sub(start) <= 2 * cap as u64 + stats.list_requests / 8
-                });
-                // A diff side held back by the lookahead also splits: the
-                // segments it runs then include the one the merge waits on,
-                // and its children list that range in parallel.
-                // While startup discovery runs, its boundaries are the cuts
-                // to wait for: runtime probes would cut the same range blind.
-                // Children waiting to start take the idle slots first; those
-                // past a diff side's reach cannot, and do not hold splits
-                // back (they did, and the merge's own segment, never cut,
-                // listed a page per round trip: a 5M-key diff at 200 ms took
-                // 70 s).
-                let busy = busy(set.len(), &controls);
-                if allow_split
-                    && !discovering
-                    && within_budget
-                    && busy < cap
-                    && !children_to_start(&pending_children, admit)
-                    && (held.is_some() || hints.is_empty())
-                {
-                    let idle = cap - busy;
-                    maybe_start_split_probes(
-                        ctx,
-                        start_prefix,
-                        &controls,
-                        idle,
-                        in_key_order,
-                        &flat_high,
-                        &split_tx,
-                        &mut probes,
-                    );
-                    if let Some(pairs) = pairs.as_ref() {
-                        maybe_start_right_split_probes(
-                            &pairs.right,
-                            &pairs.right_prefix,
-                            &controls,
-                            idle,
-                            &right_flat_high,
-                            &split_tx,
-                            &mut probes,
-                        );
-                    }
-                }
+                try_steal_work(
+                    late.is_some(),
+                    &controls,
+                    set.len(),
+                    &pending_children,
+                    held.is_some(),
+                    hints.is_empty(),
+                    &mut probes_at_start,
+                    &mut probes,
+                );
             },
         }
 
@@ -722,7 +762,7 @@ struct RangeTask {
     control: Arc<SegmentControl>,
     twin: Arc<SegmentControl>,
     /// The range's channel in the writer's key order.
-    out: tokio::sync::mpsc::Sender<Vec<crate::utils::DiffRow>>,
+    out: tokio::sync::mpsc::Sender<crate::core::DiffColumnBatch>,
     split_tx: Option<super::split::SplitSender>,
 }
 
@@ -892,9 +932,10 @@ fn hand_over(
     let mut children = Vec::new();
     if allow_split {
         for (index, control) in controls {
-            if control.propose_cuts(bounds) {
+            let created = control.apply_cuts_now(bounds);
+            if !created.is_empty() {
                 cut += 1;
-                for mut child in control.accept_split_now() {
+                for mut child in created {
                     child.parent = *index;
                     children.push(child);
                 }
@@ -926,7 +967,7 @@ fn resume_progress(
     indices.sort_unstable();
     for index in indices {
         let control = &controls[&index];
-        let sent = control.sent.lock().unwrap().clone();
+        let sent = control.sent_cursor();
         if sent.is_some() {
             ranges_with_progress += 1;
         }
@@ -960,9 +1001,119 @@ fn resume_progress(
     }
 }
 
+/// Parent directory prefix of a non-directory key (everything up to and
+/// including the last `/`, or `""` at the bucket root).
+fn parent_dir(key: &str) -> &str {
+    match key.rfind('/') {
+        Some(pos) => &key[..=pos],
+        None => "",
+    }
+}
+
+/// Given already-adopted sorted boundaries `base` and new sorted boundaries
+/// `incoming` (e.g. from the second side of a diff), return the subset of
+/// `incoming` worth adding:
+/// - Exact duplicates of `base` are dropped.
+/// - Structural `CommonPrefix` boundaries (ending with `/`) are always kept.
+/// - Non-directory flat cuts are kept whenever `base` has fewer than 2 flat
+///   cuts in the same directory, OR whenever `incoming` places `>= 2` cuts
+///   inside a single `base` gap (meaning the second side is genuinely denser
+///   or extends well beyond `base` there).
+/// - A single shifted flat cut from `incoming` falling into a gap of a
+///   directory that `base` already partitioned (`>= 2` flat cuts) is dropped,
+///   preventing near-identical left/right flat cuts from creating 2x segments
+///   with tiny sliver ranges.
+fn filter_non_redundant_boundaries(base: &[String], incoming: &[String]) -> Vec<String> {
+    if base.is_empty() {
+        return incoming.to_vec();
+    }
+    // Count existing non-directory flat cuts per parent directory in `base`.
+    let mut flat_counts: HashMap<&str, usize> = HashMap::new();
+    for b in base {
+        if !b.ends_with('/') {
+            *flat_counts.entry(parent_dir(b)).or_insert(0) += 1;
+        }
+    }
+    // Group non-directory, non-duplicate incoming keys by `(base_gap_index, dir)`.
+    let mut gap_counts: HashMap<(usize, &str), usize> = HashMap::new();
+    for k in incoming {
+        if k.ends_with('/') || base.binary_search(k).is_ok() {
+            continue;
+        }
+        let gap = base.partition_point(|b| b.as_str() < k.as_str());
+        *gap_counts.entry((gap, parent_dir(k))).or_insert(0) += 1;
+    }
+    let mut out = Vec::new();
+    for k in incoming {
+        if base.binary_search(k).is_ok() {
+            continue;
+        }
+        if k.ends_with('/') {
+            out.push(k.clone());
+            continue;
+        }
+        let dir = parent_dir(k);
+        let base_in_dir = flat_counts.get(dir).copied().unwrap_or(0);
+        if base_in_dir < 2 {
+            out.push(k.clone());
+            continue;
+        }
+        let gap = base.partition_point(|b| b.as_str() < k.as_str());
+        let incoming_in_gap = gap_counts.get(&(gap, dir)).copied().unwrap_or(0);
+        if incoming_in_gap >= 2 {
+            out.push(k.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{SplitRange, WakeOn, children_to_start};
+    use super::{SplitRange, WakeOn, children_to_start, filter_non_redundant_boundaries};
+
+    #[test]
+    fn filter_non_redundant_boundaries_drops_shifted_slivers_but_keeps_unique_density() {
+        // Near-identical flat runs (e.g. flat vs flat-mod): right cuts shifted
+        // by a few keys land 1-per-gap inside left's already-partitioned dir.
+        let left: Vec<String> = (1..=10).map(|i| format!("obj-{:06}", i * 1000)).collect();
+        let right_shifted: Vec<String> = (1..=10)
+            .map(|i| format!("obj-{:06}", i * 1000 + 7))
+            .collect();
+        assert!(filter_non_redundant_boundaries(&left, &right_shifted).is_empty());
+
+        // Right-only flat bucket (left empty): all right cuts kept.
+        assert_eq!(
+            filter_non_redundant_boundaries(&[], &right_shifted),
+            right_shifted
+        );
+
+        // Right extends far beyond left's tail (>= 2 cuts in the trailing gap):
+        // all trailing tail cuts are preserved.
+        let right_long_tail: Vec<String> = (1..=15)
+            .map(|i| format!("obj-{:06}", i * 1000 + 7))
+            .collect();
+        let added = filter_non_redundant_boundaries(&left, &right_long_tail);
+        assert_eq!(
+            added,
+            (10..=15)
+                .map(|i| format!("obj-{:06}", i * 1000 + 7))
+                .collect::<Vec<_>>()
+        );
+
+        // Structural CommonPrefixes (ending in `/`) and right-heavy subdirs
+        // where left had no flat cuts are always kept.
+        let left_dirs = vec!["a/".to_string(), "b/".to_string()];
+        let right_mixed = vec![
+            "a/".to_string(),
+            "b/001".to_string(),
+            "b/002".to_string(),
+            "c/".to_string(),
+        ];
+        assert_eq!(
+            filter_non_redundant_boundaries(&left_dirs, &right_mixed),
+            vec!["b/001".to_string(), "b/002".to_string(), "c/".to_string()]
+        );
+    }
 
     #[test]
     fn children_past_the_merges_reach_do_not_hold_splits_back() {

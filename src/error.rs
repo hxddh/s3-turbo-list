@@ -1,93 +1,191 @@
 use crate::stats::HttpStatusCodeTracker;
 use std::sync::Arc;
 
-// ── Error codes ────────────────────────────────────────────
+// ── Typed error classification ─────────────────────────────
 
-/// Codes below 0x10 are client-side transients (timeout, connection).
-/// Codes from 0x10 are server-reported conditions, and the range mixes two
-/// kinds: 0x10-0x14 are permanent (no bucket, access denied, permanent
-/// redirect, bad signature) while 0x15-0x18 are the endpoint asking for less
-/// load or reporting a temporary fault. Retryability is decided by
-/// [`is_retryable`], never by comparing against `ERROR_NO_BUCKET` — that
-/// comparison put `SlowDown` on the fatal side of the line.
-pub const ERROR_S3_NEXT_STREAM_TIMEOUT: u8 = 0x1;
-pub const ERROR_S3_CLIENT_GENERIC: u8 = 0x2;
-pub const ERROR_S3_CLIENT_CONNECTION_TIMEOUT: u8 = 0x3;
-pub const ERROR_S3_MISSING_REGION: u8 = 0x4;
-pub const ERROR_S3_MISSING_CREDENTIALS: u8 = 0x5;
-pub const ERROR_NO_BUCKET: u8 = 0x10;
-pub const ERROR_ACCESS_DENIED: u8 = 0x11;
-pub const ERROR_PERMANENT_REDIRECT: u8 = 0x12;
-pub const ERROR_SIGNATURE_DOES_NOT_MATCH: u8 = 0x13;
-pub const ERROR_AUTH_HEADER_MALFORMED: u8 = 0x14;
-pub const ERROR_SLOW_DOWN: u8 = 0x15;
-pub const ERROR_TOO_MANY_REQUESTS: u8 = 0x16;
-pub const ERROR_INTERNAL_ERROR: u8 = 0x17;
-pub const ERROR_SERVICE_UNAVAILABLE: u8 = 0x18;
-/// Expired or invalid session credentials (`ExpiredToken`, `InvalidToken`,
-/// `TokenRefreshRequired`): refresh the credentials.
-pub const ERROR_EXPIRED_TOKEN: u8 = 0x19;
-/// The access key does not exist (`InvalidAccessKeyId`).
-pub const ERROR_INVALID_ACCESS_KEY: u8 = 0x1a;
-/// A listing that breaks the ListObjectsV2 contract (keys out of order).
-pub const ERROR_INCONSISTENT_LISTING: u8 = 0x1b;
-/// The endpoint could not be reached (connection refused, unknown host)
-/// before it ever answered: the run's setup, not a transient.
-pub const ERROR_ENDPOINT_UNREACHABLE: u8 = 0x1c;
-/// The endpoint does not implement the request (`NotImplemented`, HTTP
-/// 501/505): e.g. ListObjectVersions for `--versions`.
-pub const ERROR_NOT_IMPLEMENTED: u8 = 0x1d;
-/// The client's clock is too far from the endpoint's
-/// (`RequestTimeTooSkewed`): signatures are refused until it is fixed.
-pub const ERROR_CLOCK_SKEW: u8 = 0x1e;
-pub const ERROR_UNKNOWN: u8 = 0xff;
+/// Exhaustive classification of listing and protocol errors.
+///
+/// Replaces ad-hoc `u8` errno matching with compiler-checked exhaustive
+/// dispatch while preserving the numeric `u8` representation and stable
+/// `s3tl.result/1` JSON error codes.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    StreamTimeout = 0x01,
+    ClientGeneric = 0x02,
+    ClientConnectionTimeout = 0x03,
+    MissingRegion = 0x04,
+    MissingCredentials = 0x05,
+    NoSuchBucket = 0x10,
+    AccessDenied = 0x11,
+    PermanentRedirect = 0x12,
+    SignatureDoesNotMatch = 0x13,
+    AuthHeaderMalformed = 0x14,
+    SlowDown = 0x15,
+    TooManyRequests = 0x16,
+    InternalError = 0x17,
+    ServiceUnavailable = 0x18,
+    ExpiredToken = 0x19,
+    InvalidAccessKey = 0x1a,
+    InconsistentListing = 0x1b,
+    EndpointUnreachable = 0x1c,
+    NotImplemented = 0x1d,
+    ClockSkew = 0x1e,
+    Unknown = 0xff,
+}
+
+impl ErrorKind {
+    #[inline]
+    pub const fn as_errno(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_errno(errno: u8) -> Self {
+        match errno {
+            0x01 => Self::StreamTimeout,
+            0x02 => Self::ClientGeneric,
+            0x03 => Self::ClientConnectionTimeout,
+            0x04 => Self::MissingRegion,
+            0x05 => Self::MissingCredentials,
+            0x10 => Self::NoSuchBucket,
+            0x11 => Self::AccessDenied,
+            0x12 => Self::PermanentRedirect,
+            0x13 => Self::SignatureDoesNotMatch,
+            0x14 => Self::AuthHeaderMalformed,
+            0x15 => Self::SlowDown,
+            0x16 => Self::TooManyRequests,
+            0x17 => Self::InternalError,
+            0x18 => Self::ServiceUnavailable,
+            0x19 => Self::ExpiredToken,
+            0x1a => Self::InvalidAccessKey,
+            0x1b => Self::InconsistentListing,
+            0x1c => Self::EndpointUnreachable,
+            0x1d => Self::NotImplemented,
+            0x1e => Self::ClockSkew,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Whether a segment should retry after this error rather than fail the run.
+    pub const fn is_retryable(self) -> bool {
+        match self {
+            Self::StreamTimeout
+            | Self::ClientGeneric
+            | Self::ClientConnectionTimeout
+            | Self::SlowDown
+            | Self::TooManyRequests
+            | Self::InternalError
+            | Self::ServiceUnavailable => true,
+            Self::MissingRegion
+            | Self::MissingCredentials
+            | Self::NoSuchBucket
+            | Self::AccessDenied
+            | Self::PermanentRedirect
+            | Self::SignatureDoesNotMatch
+            | Self::AuthHeaderMalformed
+            | Self::ExpiredToken
+            | Self::InvalidAccessKey
+            | Self::InconsistentListing
+            | Self::EndpointUnreachable
+            | Self::NotImplemented
+            | Self::ClockSkew
+            | Self::Unknown => false,
+        }
+    }
+
+    /// Permanent errors that mean the run's setup is wrong rather than a
+    /// transient network or endpoint fault.
+    pub const fn is_setup_error(self) -> bool {
+        match self {
+            Self::MissingRegion
+            | Self::MissingCredentials
+            | Self::NoSuchBucket
+            | Self::AccessDenied
+            | Self::PermanentRedirect
+            | Self::SignatureDoesNotMatch
+            | Self::AuthHeaderMalformed
+            | Self::ExpiredToken
+            | Self::InvalidAccessKey
+            | Self::InconsistentListing
+            | Self::EndpointUnreachable
+            | Self::NotImplemented
+            | Self::ClockSkew => true,
+            Self::StreamTimeout
+            | Self::ClientGeneric
+            | Self::ClientConnectionTimeout
+            | Self::SlowDown
+            | Self::TooManyRequests
+            | Self::InternalError
+            | Self::ServiceUnavailable
+            | Self::Unknown => false,
+        }
+    }
+
+    /// Whether this error is the endpoint refusing load (back-pressure).
+    pub const fn is_throttle(self) -> bool {
+        matches!(self, Self::SlowDown | Self::TooManyRequests)
+    }
+
+    /// Human-readable classification name for logging and trace events.
+    pub const fn as_name(self) -> &'static str {
+        match self {
+            Self::StreamTimeout => "StreamTimeout",
+            Self::ClientGeneric => "ClientGeneric",
+            Self::ClientConnectionTimeout => "ClientConnectionTimeout",
+            Self::MissingRegion => "MissingRegion",
+            Self::MissingCredentials => "MissingCredentials",
+            Self::NoSuchBucket => "NoSuchBucket",
+            Self::AccessDenied => "AccessDenied",
+            Self::PermanentRedirect => "PermanentRedirect",
+            Self::SignatureDoesNotMatch => "SignatureDoesNotMatch",
+            Self::AuthHeaderMalformed => "AuthorizationHeaderMalformed",
+            Self::SlowDown => "SlowDown",
+            Self::TooManyRequests => "TooManyRequests",
+            Self::InternalError => "InternalError",
+            Self::ServiceUnavailable => "ServiceUnavailable",
+            Self::ExpiredToken => "ExpiredToken",
+            Self::InvalidAccessKey => "InvalidAccessKeyId",
+            Self::InconsistentListing => "InconsistentListing",
+            Self::EndpointUnreachable => "EndpointUnreachable",
+            Self::NotImplemented => "NotImplemented",
+            Self::ClockSkew => "RequestTimeTooSkewed",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+pub const ERROR_S3_NEXT_STREAM_TIMEOUT: u8 = ErrorKind::StreamTimeout.as_errno();
+pub const ERROR_S3_CLIENT_GENERIC: u8 = ErrorKind::ClientGeneric.as_errno();
+pub const ERROR_S3_CLIENT_CONNECTION_TIMEOUT: u8 = ErrorKind::ClientConnectionTimeout.as_errno();
+pub const ERROR_S3_MISSING_REGION: u8 = ErrorKind::MissingRegion.as_errno();
+pub const ERROR_S3_MISSING_CREDENTIALS: u8 = ErrorKind::MissingCredentials.as_errno();
+pub const ERROR_NO_BUCKET: u8 = ErrorKind::NoSuchBucket.as_errno();
+pub const ERROR_ACCESS_DENIED: u8 = ErrorKind::AccessDenied.as_errno();
+pub const ERROR_PERMANENT_REDIRECT: u8 = ErrorKind::PermanentRedirect.as_errno();
+pub const ERROR_SIGNATURE_DOES_NOT_MATCH: u8 = ErrorKind::SignatureDoesNotMatch.as_errno();
+pub const ERROR_AUTH_HEADER_MALFORMED: u8 = ErrorKind::AuthHeaderMalformed.as_errno();
+pub const ERROR_SLOW_DOWN: u8 = ErrorKind::SlowDown.as_errno();
+pub const ERROR_TOO_MANY_REQUESTS: u8 = ErrorKind::TooManyRequests.as_errno();
+pub const ERROR_INTERNAL_ERROR: u8 = ErrorKind::InternalError.as_errno();
+pub const ERROR_SERVICE_UNAVAILABLE: u8 = ErrorKind::ServiceUnavailable.as_errno();
+pub const ERROR_EXPIRED_TOKEN: u8 = ErrorKind::ExpiredToken.as_errno();
+pub const ERROR_INVALID_ACCESS_KEY: u8 = ErrorKind::InvalidAccessKey.as_errno();
+pub const ERROR_INCONSISTENT_LISTING: u8 = ErrorKind::InconsistentListing.as_errno();
+pub const ERROR_ENDPOINT_UNREACHABLE: u8 = ErrorKind::EndpointUnreachable.as_errno();
+pub const ERROR_NOT_IMPLEMENTED: u8 = ErrorKind::NotImplemented.as_errno();
+pub const ERROR_CLOCK_SKEW: u8 = ErrorKind::ClockSkew.as_errno();
+pub const ERROR_UNKNOWN: u8 = ErrorKind::Unknown.as_errno();
 
 /// Whether a segment should retry after this error rather than fail the run.
-///
-/// Client-side transients retry, and so do the four server conditions that S3
-/// defines as temporary: `SlowDown`, `TooManyRequests`/`ThrottlingException`,
-/// `InternalError`, and `ServiceUnavailable`. They sit above `ERROR_NO_BUCKET`
-/// numerically, so the old `errno < ERROR_NO_BUCKET` test classified a bucket
-/// asking for a lower request rate the same way it classified a bucket that
-/// does not exist — a listing large enough to be throttled could be killed by
-/// the endpoint's own back-pressure signal.
-///
-/// Everything else — missing bucket, denied access, permanent redirect, bad
-/// signature, malformed auth header, unrecognised codes — is permanent for
-/// this run: retrying re-sends a request that cannot start succeeding.
 pub fn is_retryable(errno: u8) -> bool {
-    (errno < ERROR_NO_BUCKET
-        && errno != ERROR_S3_MISSING_REGION
-        && errno != ERROR_S3_MISSING_CREDENTIALS)
-        || matches!(
-            errno,
-            ERROR_SLOW_DOWN
-                | ERROR_TOO_MANY_REQUESTS
-                | ERROR_INTERNAL_ERROR
-                | ERROR_SERVICE_UNAVAILABLE
-        )
+    ErrorKind::from_errno(errno).is_retryable()
 }
 
 /// Permanent errors that mean the run's setup is wrong — the bucket, the
 /// credentials, or the endpoint/region — rather than the network or the
-/// endpoint's health.  Retrying the whole run cannot fix these.
+/// endpoint's health. Retrying the whole run cannot fix these.
 pub fn is_setup_error(errno: u8) -> bool {
-    matches!(
-        errno,
-        ERROR_S3_MISSING_REGION
-            | ERROR_S3_MISSING_CREDENTIALS
-            | ERROR_NO_BUCKET
-            | ERROR_ACCESS_DENIED
-            | ERROR_PERMANENT_REDIRECT
-            | ERROR_SIGNATURE_DOES_NOT_MATCH
-            | ERROR_AUTH_HEADER_MALFORMED
-            | ERROR_EXPIRED_TOKEN
-            | ERROR_INVALID_ACCESS_KEY
-            | ERROR_INCONSISTENT_LISTING
-            | ERROR_ENDPOINT_UNREACHABLE
-            | ERROR_NOT_IMPLEMENTED
-            | ERROR_CLOCK_SKEW
-    )
+    ErrorKind::from_errno(errno).is_setup_error()
 }
 
 /// Error codes S3 and S3-compatible endpoints (and the gateways in front of
@@ -115,39 +213,15 @@ pub fn is_throttle_response(code: Option<&str>, http_status: Option<u16>) -> boo
 /// Retry pacing keys on this: back-pressure deserves a longer pause than a
 /// one-off internal error.
 pub fn is_throttle(errno: u8) -> bool {
-    matches!(errno, ERROR_SLOW_DOWN | ERROR_TOO_MANY_REQUESTS)
+    ErrorKind::from_errno(errno).is_throttle()
 }
 
-// ── SDK error formatting ───────────────────────────────────
+// ── S3 error formatting ────────────────────────────────────
 
-/// One-line summary of an SDK error: the S3 error code and message plus the
-/// HTTP status, rather than the `{:?}` dump of the whole error — which
-/// includes every response header and the raw body, and runs to kilobytes per
-/// failure. Startup discovery issues many probes, so a broken endpoint or a
-/// bad credential would otherwise flood the log.
-pub fn concise_sdk_error<E, R>(
-    err: &aws_smithy_runtime_api::client::result::SdkError<E, R>,
-) -> String
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata,
-{
-    use aws_sdk_s3::error::ProvideErrorMetadata;
-    use aws_smithy_runtime_api::client::result::SdkError;
-
-    let kind = match err {
-        SdkError::ConstructionFailure(_) => "construction failure",
-        SdkError::TimeoutError(_) => "timeout",
-        SdkError::DispatchFailure(_) => "dispatch failure",
-        SdkError::ResponseError(_) => "response error",
-        SdkError::ServiceError(_) => "service error",
-        _ => "error",
-    };
-    match (err.code(), err.message()) {
-        (Some(code), Some(message)) => format!("{}: {}: {}", kind, code, message),
-        (Some(code), None) => format!("{}: {}", kind, code),
-        (None, Some(message)) => format!("{}: {}", kind, message),
-        (None, None) => kind.to_string(),
-    }
+/// One-line summary of an [`S3Error`](crate::s3::S3Error): S3 error code,
+/// message, and HTTP status, keeping logs bounded during discovery/retries.
+pub fn concise_s3_error(err: &crate::s3::S3Error) -> String {
+    err.to_string()
 }
 
 /// The innermost cause of an error, one line: "Connection refused (os error
@@ -325,29 +399,7 @@ pub fn is_missing_credentials(err: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Return a human-readable S3 error classification for logging/trace.
 pub fn errno_to_name(errno: u8) -> &'static str {
-    match errno {
-        ERROR_S3_NEXT_STREAM_TIMEOUT => "StreamTimeout",
-        ERROR_S3_CLIENT_GENERIC => "ClientGeneric",
-        ERROR_S3_CLIENT_CONNECTION_TIMEOUT => "ClientConnectionTimeout",
-        ERROR_S3_MISSING_REGION => "MissingRegion",
-        ERROR_S3_MISSING_CREDENTIALS => "MissingCredentials",
-        ERROR_NO_BUCKET => "NoSuchBucket",
-        ERROR_ACCESS_DENIED => "AccessDenied",
-        ERROR_PERMANENT_REDIRECT => "PermanentRedirect",
-        ERROR_SIGNATURE_DOES_NOT_MATCH => "SignatureDoesNotMatch",
-        ERROR_AUTH_HEADER_MALFORMED => "AuthorizationHeaderMalformed",
-        ERROR_SLOW_DOWN => "SlowDown",
-        ERROR_TOO_MANY_REQUESTS => "TooManyRequests",
-        ERROR_INTERNAL_ERROR => "InternalError",
-        ERROR_SERVICE_UNAVAILABLE => "ServiceUnavailable",
-        ERROR_EXPIRED_TOKEN => "ExpiredToken",
-        ERROR_INVALID_ACCESS_KEY => "InvalidAccessKeyId",
-        ERROR_INCONSISTENT_LISTING => "InconsistentListing",
-        ERROR_ENDPOINT_UNREACHABLE => "EndpointUnreachable",
-        ERROR_NOT_IMPLEMENTED => "NotImplemented",
-        ERROR_CLOCK_SKEW => "RequestTimeTooSkewed",
-        _ => "Unknown",
-    }
+    ErrorKind::from_errno(errno).as_name()
 }
 
 /// Map an S3 error code string to the closest errno constant.

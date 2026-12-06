@@ -103,7 +103,10 @@ async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
         parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std_file).unwrap();
     let row_groups = builder.metadata().num_row_groups();
     let reader = builder.build().unwrap();
-    use arrow::array::{Array, StringArray, UInt64Array};
+    use arrow::array::{
+        Array, DictionaryArray, FixedSizeBinaryArray, StringArray, UInt16Array, UInt64Array,
+    };
+    use arrow::datatypes::UInt8Type;
     let mut rows = Vec::new();
     for batch in reader {
         let batch = batch.unwrap();
@@ -115,6 +118,19 @@ async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
                 .map(|i| (!a.is_null(i)).then(|| a.value(i).to_string()))
                 .collect::<Vec<_>>()
         };
+        let dict_strings = |name: &str| {
+            let c = col(name);
+            let a = c
+                .as_any()
+                .downcast_ref::<DictionaryArray<UInt8Type>>()
+                .unwrap();
+            let vals = a.values().as_any().downcast_ref::<StringArray>().unwrap();
+            (0..a.len())
+                .map(|i| {
+                    (!a.is_null(i)).then(|| vals.value(a.keys().value(i) as usize).to_string())
+                })
+                .collect::<Vec<_>>()
+        };
         let sizes = |name: &str| {
             let c = col(name);
             let a = c.as_any().downcast_ref::<UInt64Array>().unwrap().clone();
@@ -122,9 +138,37 @@ async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
                 .map(|i| (!a.is_null(i)).then(|| a.value(i)))
                 .collect::<Vec<_>>()
         };
-        let (keys, statuses) = (strings("key"), strings("status"));
+        let etags = |prefix: &str| {
+            let md5_c = col(&format!("{prefix}etag_md5"));
+            let md5 = md5_c
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            let parts_c = col(&format!("{prefix}etag_parts"));
+            let parts = parts_c.as_any().downcast_ref::<UInt16Array>().unwrap();
+            let other_c = col(&format!("{prefix}etag_other"));
+            let other = other_c.as_any().downcast_ref::<StringArray>().unwrap();
+            (0..batch.num_rows())
+                .map(|i| {
+                    if !other.is_null(i) {
+                        Some(other.value(i).to_string())
+                    } else if !md5.is_null(i) {
+                        let hex_md5 = hex::encode(md5.value(i));
+                        let p = if parts.is_null(i) { 0 } else { parts.value(i) };
+                        if p > 0 {
+                            Some(format!("{hex_md5}-{p}"))
+                        } else {
+                            Some(hex_md5)
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let (keys, statuses) = (strings("key"), dict_strings("status"));
         let (left_size, right_size) = (sizes("left_size"), sizes("right_size"));
-        let (left_etag, right_etag) = (strings("left_etag"), strings("right_etag"));
+        let (left_etag, right_etag) = (etags("left_"), etags("right_"));
         for i in 0..batch.num_rows() {
             rows.push(Row {
                 key: keys[i].clone().unwrap(),
@@ -504,7 +548,7 @@ async fn test_list_streaming_quit_drains_buffered_batches() {
 
     let quit = Arc::new(AtomicBool::new(false));
     // tasks_count = 1: only the data-map task participates in the barrier.
-    let g_state = GlobalState::new(quit, 1);
+    let g_state = GlobalState::new(quit);
     // Keep the list task "running" so the data map takes the quit branch,
     // not the all-tasks-done branch (which already drains).
     g_state.list_task_start(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);

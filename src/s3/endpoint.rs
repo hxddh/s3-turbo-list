@@ -1,0 +1,380 @@
+//! S3 endpoint, bucket addressing, and precomputed URI resolution.
+//!
+//! Computes the exact scheme, host, port, `Host` header, and bucket path prefix
+//! once per `S3Client` so hot-path requests construct their target URI with a
+//! single stack/buffer write.
+
+use std::fmt::Write as _;
+
+/// Precomputed bucket endpoint target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketEndpoint {
+    /// `"http"` or `"https"`.
+    pub scheme: &'static str,
+    /// Hostname (without brackets for IPv6) used for TCP/TLS connection.
+    pub host: String,
+    /// TCP port (80/443 when default).
+    pub port: u16,
+    /// Exact `Host` header value per RFC 9110 & AWS SigV4 (omits default ports
+    /// 80 for http and 443 for https; brackets IPv6 literals).
+    pub host_header: String,
+    /// Base path prefix before object keys:
+    /// - virtual-hosted: `""` or `"/custom/base"` (no trailing slash)
+    /// - path-style: `"/bucket"` or `"/custom/base/bucket"` (no trailing slash)
+    pub base_path: String,
+    /// Full bucket URL (for diagnostics and `s3tl check`).
+    pub request_url: String,
+    /// Signing region.
+    pub region: String,
+    /// Bucket name.
+    pub bucket: String,
+    /// Whether path-style addressing is in use.
+    pub path_style: bool,
+}
+
+impl BucketEndpoint {
+    /// Resolve the bucket endpoint for `bucket`, `region`, optional custom
+    /// `endpoint_url`, and `force_path_style`.
+    pub fn resolve(
+        bucket: &str,
+        region: &str,
+        endpoint_url: Option<&str>,
+        force_path_style: bool,
+    ) -> Result<Self, String> {
+        let region = if region.is_empty() {
+            "us-east-1"
+        } else {
+            region
+        };
+        if let Some(raw_ep) = endpoint_url.filter(|s| !s.is_empty()) {
+            Self::resolve_custom(bucket, region, raw_ep, force_path_style)
+        } else {
+            Self::resolve_aws(bucket, region, force_path_style)
+        }
+    }
+
+    fn resolve_aws(bucket: &str, region: &str, force_path_style: bool) -> Result<Self, String> {
+        let dns_suffix = aws_dns_suffix(region);
+        // Virtual-hosted style requires a DNS-compatible bucket name without dots
+        // (dots break the wildcard TLS certificate `*.s3.<region>.amazonaws.com`).
+        let use_path_style = force_path_style || !is_virtual_host_compatible(bucket);
+        let (host, base_path) = if use_path_style {
+            (
+                format!("s3.{region}.{dns_suffix}"),
+                format!("/{}", encode_path_segment(bucket)),
+            )
+        } else {
+            (format!("{bucket}.s3.{region}.{dns_suffix}"), String::new())
+        };
+        let request_url = if base_path.is_empty() {
+            format!("https://{host}/")
+        } else {
+            format!("https://{host}{base_path}")
+        };
+        Ok(Self {
+            scheme: "https",
+            host_header: host.clone(),
+            host,
+            port: 443,
+            base_path,
+            request_url,
+            region: region.to_string(),
+            bucket: bucket.to_string(),
+            path_style: use_path_style,
+        })
+    }
+
+    fn resolve_custom(
+        bucket: &str,
+        region: &str,
+        raw_ep: &str,
+        force_path_style: bool,
+    ) -> Result<Self, String> {
+        let uri: http::Uri = raw_ep
+            .parse()
+            .map_err(|e| format!("invalid endpoint URL '{}': {}", raw_ep, e))?;
+        let scheme: &'static str = match uri.scheme_str() {
+            Some("http") => "http",
+            Some("https") => "https",
+            Some(other) => {
+                return Err(format!(
+                    "unsupported endpoint scheme '{}' in '{}'",
+                    other, raw_ep
+                ));
+            }
+            None => return Err(format!("endpoint URL '{}' is missing a scheme", raw_ep)),
+        };
+        let authority = uri
+            .authority()
+            .ok_or_else(|| format!("endpoint URL '{}' is missing a host", raw_ep))?;
+        let raw_host = authority.host();
+        let is_ipv6 = raw_host.starts_with('[') && raw_host.ends_with(']');
+        let host_unbracketed = if is_ipv6 {
+            &raw_host[1..raw_host.len() - 1]
+        } else {
+            raw_host
+        };
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let port = authority.port_u16().unwrap_or(default_port);
+
+        let ep_path = uri.path().trim_end_matches('/');
+        let is_ip = host_unbracketed.parse::<std::net::IpAddr>().is_ok();
+        let use_path_style =
+            force_path_style || is_ip || !is_virtual_host_compatible_custom(bucket);
+
+        let (host, base_path) = if use_path_style {
+            let mut bp = String::with_capacity(ep_path.len() + 1 + bucket.len());
+            bp.push_str(ep_path);
+            bp.push('/');
+            bp.push_str(&encode_path_segment(bucket));
+            (host_unbracketed.to_string(), bp)
+        } else {
+            let vhost = format!("{bucket}.{host_unbracketed}");
+            (vhost, ep_path.to_string())
+        };
+
+        let host_for_header = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let host_header = if port == default_port {
+            host_for_header
+        } else {
+            format!("{host_for_header}:{port}")
+        };
+        let request_url = if base_path.is_empty() {
+            format!("{scheme}://{host_header}/")
+        } else {
+            format!("{scheme}://{host_header}{base_path}")
+        };
+
+        Ok(Self {
+            scheme,
+            host,
+            port,
+            host_header,
+            base_path,
+            request_url,
+            region: region.to_string(),
+            bucket: bucket.to_string(),
+            path_style: use_path_style,
+        })
+    }
+
+    /// Build the canonical request path for bucket-level operations
+    /// (`ListObjectsV2`, `ListObjectVersions`, `HeadBucket`).
+    #[inline]
+    pub fn bucket_path(&self) -> &str {
+        if self.base_path.is_empty() {
+            "/"
+        } else {
+            &self.base_path
+        }
+    }
+
+    /// Build the URI-encoded path for an object key under this bucket.
+    pub fn object_path(&self, key: &str) -> String {
+        let mut out = String::with_capacity(self.base_path.len() + 1 + key.len() + 16);
+        out.push_str(&self.base_path);
+        out.push('/');
+        encode_s3_path_into(key, &mut out);
+        out
+    }
+
+    /// Origin key for connection pooling `(scheme, host, port)`.
+    #[inline]
+    pub fn origin_key(&self) -> (&'static str, &str, u16) {
+        (self.scheme, &self.host, self.port)
+    }
+
+    /// Build an absolute-form URI (`http://host[:port]/path?query`) for plain
+    /// HTTP proxy requests.
+    pub fn absolute_uri(&self, path_and_query: &str) -> String {
+        let mut out = String::with_capacity(
+            self.scheme.len() + 3 + self.host_header.len() + path_and_query.len(),
+        );
+        let _ = write!(
+            out,
+            "{}://{}{}",
+            self.scheme, self.host_header, path_and_query
+        );
+        out
+    }
+}
+
+/// Resolve the display/check request URL for an optional bucket (used by `s3tl check`).
+pub fn resolve_request_url(
+    bucket: Option<&str>,
+    region: &str,
+    endpoint_url: Option<&str>,
+    force_path_style: bool,
+) -> Option<String> {
+    if let Some(b) = bucket {
+        BucketEndpoint::resolve(b, region, endpoint_url, force_path_style)
+            .ok()
+            .map(|ep| ep.request_url)
+    } else if let Some(raw_ep) = endpoint_url.filter(|s| !s.is_empty()) {
+        let uri: http::Uri = raw_ep.parse().ok()?;
+        let scheme = uri.scheme_str()?;
+        let authority = uri.authority()?;
+        let path = uri.path();
+        if path.is_empty() {
+            Some(format!("{scheme}://{authority}/"))
+        } else {
+            Some(format!("{scheme}://{authority}{path}"))
+        }
+    } else {
+        let region = if region.is_empty() {
+            "us-east-1"
+        } else {
+            region
+        };
+        let suffix = aws_dns_suffix(region);
+        Some(format!("https://s3.{region}.{suffix}/"))
+    }
+}
+
+fn aws_dns_suffix(region: &str) -> &'static str {
+    if region.starts_with("cn-") {
+        "amazonaws.com.cn"
+    } else if region.starts_with("us-iso-") {
+        "c2s.ic.gov"
+    } else if region.starts_with("us-isob-") {
+        "sc2s.sgov.gov"
+    } else if region.starts_with("eu-isoe-") {
+        "cloud.adc-e.uk"
+    } else if region.starts_with("us-isof-") {
+        "csp.hci.ic.gov"
+    } else {
+        "amazonaws.com"
+    }
+}
+
+fn is_virtual_host_compatible(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    if bytes.len() < 3 || bytes.len() > 63 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_virtual_host_compatible_custom(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// AWS SigV4 URI-encoding for a single segment (encodes `/`).
+pub(crate) fn encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    encode_uri_component_into(input, &mut out);
+    out
+}
+
+/// AWS SigV4 URI-encoding for S3 object paths (leaves `/` unencoded).
+pub(crate) fn encode_s3_path_into(input: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in input.as_bytes() {
+        if is_sigv4_unreserved(b) || b == b'/' {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+}
+
+/// AWS SigV4 URI-encoding for query parameter names/values (encodes everything
+/// except `A-Z a-z 0-9 - _ . ~`).
+#[inline]
+pub(crate) fn encode_uri_component_into(input: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in input.as_bytes() {
+        if is_sigv4_unreserved(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+}
+
+#[inline]
+fn is_sigv4_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_aws_virtual_and_path_style() {
+        let vh = BucketEndpoint::resolve("my-bucket", "us-west-2", None, false).unwrap();
+        assert_eq!(vh.host, "my-bucket.s3.us-west-2.amazonaws.com");
+        assert_eq!(vh.host_header, "my-bucket.s3.us-west-2.amazonaws.com");
+        assert_eq!(vh.base_path, "");
+        assert_eq!(vh.bucket_path(), "/");
+        assert_eq!(vh.object_path("a/b c.txt"), "/a/b%20c.txt");
+
+        let ps = BucketEndpoint::resolve("my-bucket", "us-west-2", None, true).unwrap();
+        assert_eq!(ps.host, "s3.us-west-2.amazonaws.com");
+        assert_eq!(ps.base_path, "/my-bucket");
+        assert_eq!(ps.bucket_path(), "/my-bucket");
+        assert_eq!(ps.object_path("a/b"), "/my-bucket/a/b");
+
+        let cn = BucketEndpoint::resolve("my-bucket", "cn-north-1", None, false).unwrap();
+        assert_eq!(cn.host, "my-bucket.s3.cn-north-1.amazonaws.com.cn");
+
+        // Dotted bucket falls back to path style on AWS HTTPS.
+        let dot = BucketEndpoint::resolve("a.b.c", "us-east-1", None, false).unwrap();
+        assert!(dot.path_style);
+        assert_eq!(dot.host, "s3.us-east-1.amazonaws.com");
+        assert_eq!(dot.base_path, "/a.b.c");
+    }
+
+    #[test]
+    fn resolves_custom_endpoint_with_port_and_base_path() {
+        let ep = BucketEndpoint::resolve(
+            "mock-bucket",
+            "us-east-1",
+            Some("http://127.0.0.1:9000"),
+            false,
+        )
+        .unwrap();
+        assert!(ep.path_style); // IP literal forces path style
+        assert_eq!(ep.host, "127.0.0.1");
+        assert_eq!(ep.port, 9000);
+        assert_eq!(ep.host_header, "127.0.0.1:9000");
+        assert_eq!(ep.base_path, "/mock-bucket");
+
+        let vh = BucketEndpoint::resolve("data", "bj", Some("https://s3.bj.bcebos.com:443"), false)
+            .unwrap();
+        assert!(!vh.path_style);
+        assert_eq!(vh.host, "data.s3.bj.bcebos.com");
+        assert_eq!(vh.host_header, "data.s3.bj.bcebos.com"); // default port omitted
+
+        let prefixed = BucketEndpoint::resolve(
+            "b",
+            "us-east-1",
+            Some("https://proxy.example.com:8443/s3gw/"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(prefixed.host_header, "proxy.example.com:8443");
+        assert_eq!(prefixed.base_path, "/s3gw/b");
+        assert_eq!(prefixed.object_path("k/1"), "/s3gw/b/k/1");
+    }
+}

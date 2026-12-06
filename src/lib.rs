@@ -25,12 +25,11 @@ pub mod data_map; // streaming list output + diff merge-join
 pub mod error; // FlatRuntimeError, error code constants
 mod flat_cut; // flat key-range cut search (startup bisection + runtime splits)
 mod hedge; // hedged listing requests (pages and probes)
-mod http_client; // shared tuned SDK HTTP client (DNS cache + adaptive multi-shard pool)
-mod list_page; // ListObjectsV2 <Contents> fast path used by tasks_s3::chain::flat_list
 pub mod mon;
 pub mod probe; // bounded, retried partitioning probes
 pub mod redact; // redact_url
-pub mod s3_output; // diff --compare checksum // CheckpointIdentity, CheckpointJournal, checkpoint_path
+pub mod s3; // direct hyper/h2/rustls/SigV4/streaming-XML S3 transport
+pub mod s3_output; // Parquet part output (local dir or S3 prefix)
 pub mod segment_order; // a diff side's segment order under runtime splits
 pub mod startup; // startup partitioning probes (drives auto_hints)
 pub mod stats;

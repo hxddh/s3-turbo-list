@@ -4,49 +4,25 @@
 use super::Outcome;
 use super::cli::{Cli, Command, S3Url};
 use super::result::{ExitCode, Failure, RunResult};
-use aws_credential_types::provider::ProvideCredentials;
 use s3tl::config::EngineConfig;
 use s3tl::core;
 use serde_json::json;
 
-/// The URL a request for `bucket` goes to, as the SDK resolves it.
+/// The URL a request for `bucket` goes to, as resolved by our S3 endpoint table.
 fn request_url(
     bucket: Option<&str>,
     region: &str,
     endpoint: Option<&str>,
     path_style: bool,
 ) -> Option<String> {
-    use aws_sdk_s3::config::endpoint::{DefaultResolver, Params, ResolveEndpoint};
-    let mut params = Params::builder()
-        .force_path_style(path_style)
-        .region(region);
-    if let Some(bucket) = bucket {
-        params = params.bucket(bucket);
-    }
-    if let Some(endpoint) = endpoint {
-        params = params.endpoint(endpoint);
-    }
-    let params = params.build().ok()?;
-    // The default resolver answers synchronously; its future is ready at once.
-    let endpoint =
-        futures::executor::block_on(DefaultResolver::new().resolve_endpoint(&params)).ok()?;
-    Some(endpoint.url().to_string())
+    s3tl::s3::resolve_request_url(bucket, region, endpoint, path_style)
 }
 
-/// The proxy the SDK's HTTP client routes `url` through: it builds its rules
-/// from HTTP(S)_PROXY / ALL_PROXY / NO_PROXY with hyper-util's
-/// `Matcher::from_env`, so asking that matcher gives the run's answer. Only
-/// scheme, host and port are returned, never credentials.
+/// The proxy our direct HTTP client routes `url` through: built from
+/// `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY`. Only scheme, host and port are
+/// returned, never credentials.
 fn proxy_for(url: &str) -> Option<String> {
-    let uri: http::Uri = url.parse().ok()?;
-    let intercept = hyper_util::client::proxy::matcher::Matcher::from_env().intercept(&uri)?;
-    let proxy = intercept.uri();
-    let host = proxy.host()?;
-    let scheme = proxy.scheme_str().unwrap_or("http");
-    Some(match proxy.port_u16() {
-        Some(port) => format!("{}://{}:{}", scheme, host, port),
-        None => format!("{}://{}", scheme, host),
-    })
+    s3tl::s3::S3Transport::proxy_display_for_url(url)
 }
 
 pub fn run(cli: &Cli) -> Outcome {
@@ -85,31 +61,29 @@ pub fn run(cli: &Cli) -> Outcome {
     };
     let dry_run = cli.global.dry_run;
     let report = rt.block_on(async {
-        let sdk = core::S3TaskContext::load_sdk_config(&cfg.s3).await;
-        let credentials = match sdk.credentials_provider() {
-            None => json!({"found": false, "error": "no credentials provider"}),
-            Some(provider) => match tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                provider.provide_credentials(),
-            )
-            .await
-            {
-                Ok(Ok(creds)) => json!({
-                    "found": true,
-                    "expires_at": creds.expiry().map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
-                }),
-                Ok(Err(e)) => json!({"found": false, "error": e.to_string()}),
-                Err(_) => json!({"found": false, "error": "timed out resolving credentials"}),
-            },
+        let shared = core::S3TaskContext::load_s3_shared(&cfg.s3).await;
+        let credentials = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            shared.credentials.get(),
+        )
+        .await
+        {
+            Ok(Ok(creds)) => json!({
+                "found": true,
+                "expires_at": creds.expiry.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
+            }),
+            Ok(Err(e)) => json!({"found": false, "error": e.to_string()}),
+            Err(_) => json!({"found": false, "error": "timed out resolving credentials"}),
         };
         let found = credentials["found"].as_bool().unwrap_or(false);
         let region = match (&url, dry_run) {
             (Some(_), false) if found => {
-                super::run::resolve_region(&sdk, &side, cfg.s3.operation_timeout_secs).await
+                super::run::resolve_region(&shared, &side, cfg.s3.operation_timeout_secs).await
             }
             _ => Ok(side.region.clone().unwrap_or_else(|| {
-                sdk.region()
-                    .map(|r| r.to_string())
+                shared
+                    .default_region
+                    .clone()
                     .unwrap_or_else(|| "us-east-1".to_string())
             })),
         };
@@ -140,7 +114,8 @@ pub fn run(cli: &Cli) -> Outcome {
         }
         if let (Some(u), false, true) = (&url, dry_run, found) {
             let client = core::build_s3_client(
-                &sdk,
+                &shared,
+                &u.bucket,
                 Some(&region),
                 side.endpoint.as_deref(),
                 side.path_style,

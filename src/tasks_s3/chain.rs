@@ -4,11 +4,9 @@
 use super::sdk_error::{TracedRequest, handle_sdk_error, write_trace};
 use super::split::{SegmentControl, SplitSender};
 use crate::core;
-use crate::core::{ObjectKey, ObjectPage, ObjectProps, S3TaskContext};
+use crate::core::{ObjectPage, S3TaskContext};
 use crate::error::*;
-use crate::list_page::{
-    FastContentsInterceptor, ParsedPageSlot, ParsedVersionsSlot, url_decode_key,
-};
+use crate::s3::{ListObjectsV2Request, ListVersionsRequest, S3Error};
 use crate::trace::S3CompatEvent;
 use log::{debug, error, info, warn};
 use std::time::Duration;
@@ -182,7 +180,38 @@ pub(super) async fn quit_signalled(ctx: &S3TaskContext) {
 /// all — at which point waiting longer neither helps it nor hurts a run that
 /// is going to fail anyway, while unbounded growth would stall the reactor's
 /// view of a segment that is still nominally alive.
-pub(crate) fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
+/// Lock-free xorshift64* jitter source (avoids global mutex & extra RNG deps).
+fn jitter_u64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut cur = STATE.load(Ordering::Relaxed);
+    loop {
+        let mut x = cur;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        match STATE.compare_exchange_weak(cur, x, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return x.wrapping_mul(0x2545_F491_4F6C_DD1D),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Equal-jitter scaling of a backoff ceiling `cap`: uniform in `[cap / 2, cap]`.
+/// Keeps a meaningful minimum pause while spreading concurrent segments across
+/// the window so throttled retries never land in synchronized waves.
+fn apply_equal_jitter(cap: Duration) -> Duration {
+    let cap_ms = cap.as_millis() as u64;
+    if cap_ms <= 1 {
+        return cap;
+    }
+    let half = cap_ms / 2;
+    let span = cap_ms - half + 1;
+    Duration::from_millis(half + (jitter_u64() % span))
+}
+
+/// Deterministic exponential backoff ceiling before jitter.
+pub(crate) fn retry_backoff_cap(initial_backoff_secs: u64, attempt: u32) -> Duration {
     if attempt == 0 || initial_backoff_secs == 0 {
         return Duration::ZERO;
     }
@@ -190,18 +219,24 @@ pub(crate) fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration
     Duration::from_secs(initial_backoff_secs.saturating_mul(factor)).min(RETRY_BACKOFF_CAP)
 }
 
-/// Pause before retrying a throttled page: 100 ms, doubling, never longer
-/// than the plain retry schedule. The request window has already shrunk the
-/// run's request rate (`crate::window`); this only spaces the segment's own
-/// retries, and the two-second first step of the plain schedule left
-/// throttled segments idle long after the endpoint had room again.
+pub(crate) fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
+    apply_equal_jitter(retry_backoff_cap(initial_backoff_secs, attempt))
+}
+
+/// Pause before retrying a throttled page: 100 ms doubling floor with upward
+/// jitter `[base, min(base * 1.5, RETRY_BACKOFF_CAP)]` so concurrent segments
+/// desynchronize without ever retrying sooner than the back-pressure floor.
 pub(crate) fn throttle_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
     if attempt == 0 || initial_backoff_secs == 0 {
         return Duration::ZERO;
     }
     let factor = 1u64 << (attempt - 1).min(RETRY_BACKOFF_MAX_SHIFT);
-    Duration::from_millis(100u64.saturating_mul(factor))
-        .min(retry_backoff(initial_backoff_secs, attempt))
+    let base = Duration::from_millis(100u64.saturating_mul(factor))
+        .min(retry_backoff_cap(initial_backoff_secs, attempt));
+    let base_ms = base.as_millis() as u64;
+    let extra = (base_ms / 2).max(1);
+    let jittered = Duration::from_millis(base_ms.saturating_add(jitter_u64() % (extra + 1)));
+    jittered.min(RETRY_BACKOFF_CAP)
 }
 
 // ── Single ListObjectsV2 continuation chain ────────────────
@@ -215,47 +250,17 @@ async fn flat_list(
     split_tx: Option<&SplitSender>,
     retry_attempt: u32,
 ) -> Result<(), FlatRuntimeError> {
-    // `encoding-type=url`: keys come back percent-encoded, so a key holding
-    // a character XML 1.0 cannot carry (U+0001..U+001F) still lists instead
-    // of failing every page that contains it. Keys are decoded below
-    // (`decode_url_keys`); an endpoint that ignores the parameter answers
-    // without `<EncodingType>` and is read as-is.
-    let mut request = ctx
-        .s3_client
-        .list_objects_v2()
-        .bucket(&ctx.s3_bucket_name)
-        .prefix(prefix)
-        .encoding_type(aws_sdk_s3::types::EncodingType::Url);
-
-    // Only set start_after when non-empty.
-    if !start_after.is_empty() {
-        request = request.start_after(start_after);
-    }
-    if let Some(delim) = ctx
+    let start_after_opt = (!start_after.is_empty()).then_some(start_after);
+    let delimiter_opt = ctx
         .delimiter
         .as_deref()
-        .filter(|delimiter| !delimiter.is_empty())
-    {
-        request = request.delimiter(delim);
-    }
-    if let Some(mk) = ctx.max_keys {
-        request = request.max_keys(mk);
-    }
+        .filter(|delimiter| !delimiter.is_empty());
 
     debug!(
         "S3 request: bucket={}, prefix={}, start_after={}",
         ctx.s3_bucket_name, prefix, start_after
     );
 
-    // Pages are requested one at a time rather than through the SDK
-    // paginator, for two reasons.  The paginator ends the stream — which read
-    // here as "segment complete" — whenever a page carries no
-    // NextContinuationToken or repeats the one it was sent, even when the page
-    // says IsTruncated=true; a non-compliant endpoint then ended the run with
-    // exit 0 and silently short output.  And each request carries its own
-    // `FastContentsInterceptor`, which parses the page's `<Contents>` directly
-    // (see `list_page`) instead of through the SDK's per-object deserializer.
-    // Later pages keep `start_after` alongside the token, as the paginator did.
     let mut page_token: Option<String> = None;
     let mut next_start = start_after.to_string();
     // The tokens followed since the chain last moved past a key: a token
@@ -273,30 +278,22 @@ async fn flat_list(
 
     let window = &ctx.window;
     loop {
-        // One slot of the run's request window per request (see `window`);
-        // a slow page is sent once more (`hedge`), with its own slot.
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
-        let mut page_request = request.clone();
-        if let Some(token) = page_token.as_deref() {
-            page_request = page_request.continuation_token(token);
-        }
+        let token_ref = page_token.as_deref();
         let sent = crate::hedge::send_page(
             window,
             crate::window::Kind::List,
             timeout_dur,
             || {
-                let slot = ParsedPageSlot::default();
-                let interceptor = if ctx.summary_only {
-                    FastContentsInterceptor::summary(slot.clone())
-                } else {
-                    FastContentsInterceptor::new(slot.clone())
+                let req = ListObjectsV2Request {
+                    prefix,
+                    start_after: start_after_opt,
+                    continuation_token: token_ref,
+                    delimiter: delimiter_opt,
+                    max_keys: ctx.max_keys,
+                    summary_only: ctx.summary_only,
                 };
-                let send = page_request
-                    .clone()
-                    .customize()
-                    .interceptor(interceptor)
-                    .send();
-                async move { (send.await, slot) }
+                async move { (ctx.s3_client.list_objects_v2(&req).await, ()) }
             },
             page_outcome,
             Result::is_ok,
@@ -312,17 +309,13 @@ async fn flat_list(
             hedged: sent.hedged,
         };
         record_discarded(ctx, sent.discarded, &next_start, traced);
-        let (res, parsed_slot) = match sent.answer {
-            Some((res, slot)) => (Some(res), slot),
-            None => (None, ParsedPageSlot::default()),
-        };
+        let res = sent.answer.map(|(r, ())| r);
 
         match res {
             None => {
                 debug!("flat_list timeout at next_start: {}", next_start);
                 ctx.g_state.inc_task_next_stream_timeout();
 
-                // Emit trace event for timeout.
                 write_trace(
                     ctx,
                     traced.failure(
@@ -340,91 +333,40 @@ async fn flat_list(
                     next_start,
                 ));
             }
-            Some(Err(sdk_err)) => {
-                return handle_sdk_error(sdk_err, &next_start, ctx, traced);
+            Some(Err(s3_err)) => {
+                return handle_sdk_error(s3_err, &next_start, ctx, traced);
             }
             Some(Ok(response)) => {
                 ctx.g_state.mark_answered();
-                let mut objects = response;
-                // Rows the fast path parsed; `None` means this page fell back
-                // to the SDK's own `Contents`.
-                let mut parsed = parsed_slot.take();
-                let url_encoded =
-                    objects.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-                if url_encoded {
-                    decode_page_keys(&mut objects, parsed.as_mut());
-                }
-
-                // Extract pagination metadata for trace.
-                let is_truncated_reported = objects.is_truncated();
-                let is_truncated = is_truncated_reported.unwrap_or(false);
-                let next_token = objects.next_continuation_token().map(|t| t.to_string());
-                let key_count_opt = objects.key_count();
-                let cp_count = objects.common_prefixes().len() as i32;
+                let page = response.page;
+                let is_truncated = page.is_truncated;
+                let is_truncated_reported = page.is_truncated_reported;
+                let next_token = page.next_continuation_token;
+                let key_count_opt = page.key_count;
+                let cp_count = page.common_prefixes.len() as i32;
                 common_prefixes_count =
-                    common_prefixes_count.saturating_add(objects.common_prefixes().len());
+                    common_prefixes_count.saturating_add(page.common_prefixes.len());
 
-                // Emit trace event for this page.
-                let emit_page = |contents_count: usize, first: Option<&str>, last: Option<&str>| {
-                    write_trace(
-                        ctx,
-                        traced.event(ctx, 200).map(|mut event| {
-                            event.is_truncated = is_truncated;
-                            event.next_continuation_token = next_token.clone();
-                            event.next_continuation_token_present = Some(next_token.is_some());
-                            event.key_count = key_count_opt;
-                            event.contents_count = Some(contents_count as i32);
-                            event.common_prefixes_count = Some(cp_count);
-                            event.first_key = first.map(str::to_string);
-                            event.last_key = last.map(str::to_string);
-                            event
-                        }),
-                    )
-                };
-                match &parsed {
-                    Some(rows) => emit_page(rows.len(), rows.first_key(), rows.last_key()),
-                    None => emit_page(
-                        objects.contents().len(),
-                        objects.contents().first().and_then(|o| o.key()),
-                        objects.contents().last().and_then(|o| o.key()),
-                    ),
-                }
+                write_trace(
+                    ctx,
+                    traced.event(ctx, response.status).map(|mut event| {
+                        event.is_truncated = is_truncated;
+                        event.next_continuation_token = next_token.clone();
+                        event.next_continuation_token_present = Some(next_token.is_some());
+                        event.key_count = key_count_opt;
+                        event.contents_count = Some(page.objects.len() as i32);
+                        event.common_prefixes_count = Some(cp_count);
+                        event.first_key = page.objects.first_key().map(str::to_string);
+                        event.last_key = page.objects.last_key().map(str::to_string);
+                        event.request_id = response.request_id;
+                        event
+                    }),
+                );
 
-                // The segment boundary is re-read each page so a runtime
-                // split (which shrinks end_before) takes effect immediately.
-                // Reading it, trimming the page to it and advancing the
-                // cursor happen under `shaping`, which a cut accepted from
-                // outside the task waits for.
                 let shaping = control.shaping();
                 let until = control.current_end();
-
-                // Fast path rows already live in an `ObjectPage`; SDK fallback
-                // builds one from `objects.contents`.
-                let batch: ObjectPage = match parsed {
-                    Some(rows) => rows,
-                    None => {
-                        let contents = objects.contents.take().unwrap_or_default();
-                        let mut page = ObjectPage::with_capacity(
-                            contents.len(),
-                            contents.len().saturating_mul(32),
-                        );
-                        for obj in contents {
-                            if let Some(key) = obj.key.as_deref() {
-                                let props: ObjectProps = (&obj).into();
-                                page.push(key, props);
-                            }
-                        }
-                        page
-                    }
-                };
-
-                let prefixes: Vec<String> = objects
-                    .common_prefixes
-                    .take()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|cp| cp.prefix)
-                    .collect();
+                let batch = page.objects;
+                let prefixes = page.common_prefixes;
                 let shaped = shape_page(
                     batch,
                     prefixes,
@@ -470,6 +412,8 @@ async fn flat_list(
 
                 // Send batch to data_map via bounded channel.
                 if !batch.is_empty() {
+                    let mut batch = batch;
+                    batch.segment_id = segment_index as u32;
                     if let Err(e) = send_batch(ctx, control, batch).await {
                         if !ctx.is_quit() {
                             error!("Failed to send data to data_map channel: {}", e);
@@ -647,19 +591,19 @@ fn merge_by_key(left: ObjectPage, right: ObjectPage) -> ObjectPage {
     let mut ri = 0usize;
     while li < left.len() && ri < right.len() {
         if left.key(li) <= right.key(ri) {
-            merged.push(left.key(li), left.props(li).clone());
+            merged.copy_row_from(&left, li);
             li += 1;
         } else {
-            merged.push(right.key(ri), right.props(ri).clone());
+            merged.copy_row_from(&right, ri);
             ri += 1;
         }
     }
     while li < left.len() {
-        merged.push(left.key(li), left.props(li).clone());
+        merged.copy_row_from(&left, li);
         li += 1;
     }
     while ri < right.len() {
-        merged.push(right.key(ri), right.props(ri).clone());
+        merged.copy_row_from(&right, ri);
         ri += 1;
     }
     merged
@@ -689,22 +633,20 @@ async fn send_batch(
 /// How decisive a failed page is, when every request of a hedged page
 /// failed: a setup error (credentials, permission, region) is the run's
 /// answer over a transient one, which a retry may get past.
-fn page_rank<T, E>(res: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> u8
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata,
-{
+fn page_rank<T>(res: &Result<T, S3Error>) -> u8 {
     match res {
         Ok(_) => 0,
         Err(err) => {
-            let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
-            let status = err.raw_response().map_or(0, |r| r.status().as_u16());
-            match err {
-                aws_sdk_s3::error::SdkError::ServiceError(_)
-                    if is_setup_error(service_error_errno(code, status)) =>
-                {
-                    2
-                }
-                _ => 1,
+            if err.is_missing_credentials() {
+                return 2;
+            }
+            let status = err.http_status().unwrap_or(0);
+            if matches!(err, S3Error::Service { .. })
+                && is_setup_error(service_error_errno(err.code(), status))
+            {
+                2
+            } else {
+                1
             }
         }
     }
@@ -713,14 +655,12 @@ where
 /// The answers of a hedged page's other requests, which the endpoint served
 /// and the page did not use: recorded like any failed page (throttle and
 /// error counts, a `--trace` event marked hedged), but not acted on.
-fn record_discarded<T, E>(
+fn record_discarded<T>(
     ctx: &S3TaskContext,
-    discarded: Vec<Result<T, aws_sdk_s3::error::SdkError<E>>>,
+    discarded: Vec<Result<T, S3Error>>,
     next_start: &str,
     traced: TracedRequest<'_>,
-) where
-    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
-{
+) {
     for err in discarded.into_iter().filter_map(Result::err) {
         let _ = handle_sdk_error(
             err,
@@ -734,27 +674,14 @@ fn record_discarded<T, E>(
     }
 }
 
-fn page_outcome<T, E>(
-    res: Option<&Result<T, aws_sdk_s3::error::SdkError<E>>>,
-    latency: Duration,
-) -> crate::window::Outcome
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata,
-{
+fn page_outcome<T>(res: Option<&Result<T, S3Error>>, latency: Duration) -> crate::window::Outcome {
     use crate::window::Outcome;
     match res {
         None => Outcome::TimedOut,
         Some(Err(err)) => {
-            let status = err.raw_response().map(|r| r.status().as_u16());
-            let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
-            if crate::error::is_throttle_response(code, status) {
+            if crate::error::is_throttle_response(err.code(), err.http_status()) {
                 Outcome::Throttled
-            } else if matches!(err, aws_sdk_s3::error::SdkError::TimeoutError(_))
-                || matches!(
-                    err,
-                    aws_sdk_s3::error::SdkError::DispatchFailure(d) if d.is_timeout()
-                )
-            {
+            } else if err.is_timeout() {
                 Outcome::TimedOut
             } else {
                 Outcome::Answered(latency)
@@ -766,17 +693,33 @@ where
 
 // ── ListObjectVersions chain (`list --versions`) ───────────
 
-/// Merge a page's versions and delete markers (two lists, each row with its
-/// LastModified in ms): by key, newest first within a key; on a timestamp
-/// tie the latest version (e.g. a delete marker written in the same
-/// millisecond) goes first.
-fn order_versions(rows: &mut [(ObjectKey, ObjectProps, i64)]) {
-    rows.sort_by(|a, b| {
-        a.0.as_str()
-            .cmp(b.0.as_str())
-            .then(b.2.cmp(&a.2))
-            .then(b.1.is_latest().cmp(&a.1.is_latest()))
+/// Sort a page's versions and delete markers in place: by key ascending,
+/// newest first within a key; on a timestamp tie the latest version (e.g. a
+/// delete marker written in the same millisecond) goes first.
+fn order_versions(page: &mut ObjectPage, raw_ms: &[i64]) {
+    let n = page.len();
+    if n <= 1 {
+        return;
+    }
+    let already_ordered = (1..n).all(|i| {
+        let prev = i - 1;
+        page.key(prev)
+            .cmp(page.key(i))
+            .then(raw_ms[i].cmp(&raw_ms[prev]))
+            .then(page.is_latest_at(i).cmp(&page.is_latest_at(prev)))
+            != std::cmp::Ordering::Greater
     });
+    if already_ordered {
+        return;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        page.key(a)
+            .cmp(page.key(b))
+            .then(raw_ms[b].cmp(&raw_ms[a]))
+            .then(page.is_latest_at(b).cmp(&page.is_latest_at(a)))
+    });
+    *page = page.reorder_by(&order);
 }
 
 /// One segment of a `--versions` listing: every version and delete marker
@@ -853,37 +796,23 @@ async fn versions_list(
     let (mut page_count, mut row_count) = (0u32, 0usize);
     let segment_start = Instant::now();
     loop {
-        let mut request = ctx
-            .s3_client
-            .list_object_versions()
-            .bucket(&ctx.s3_bucket_name)
-            .prefix(prefix)
-            .encoding_type(aws_sdk_s3::types::EncodingType::Url);
-        if !key_marker.is_empty() {
-            request = request.key_marker(key_marker.as_str());
-        }
-        if let Some(v) = &version_marker {
-            request = request.version_id_marker(v);
-        }
-        if let Some(mk) = ctx.max_keys {
-            request = request.max_keys(mk);
-        }
         let window = &ctx.window;
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
+        let key_marker_opt = (!key_marker.is_empty()).then_some(key_marker.as_str());
+        let version_marker_opt = version_marker.as_deref();
         let sent = crate::hedge::send_page(
             window,
             crate::window::Kind::List,
             timeout_dur,
             || {
-                // Each request parses its `<Version>` and `<DeleteMarker>`
-                // elements itself (`list_page`), as pages do `<Contents>`.
-                let slot = ParsedVersionsSlot::default();
-                let send = request
-                    .clone()
-                    .customize()
-                    .interceptor(FastContentsInterceptor::versions(slot.clone()))
-                    .send();
-                async move { (send.await, slot) }
+                let req = ListVersionsRequest {
+                    prefix,
+                    key_marker: key_marker_opt,
+                    version_id_marker: version_marker_opt,
+                    delimiter: None,
+                    max_keys: ctx.max_keys,
+                };
+                async move { (ctx.s3_client.list_object_versions(&req).await, ()) }
             },
             page_outcome,
             Result::is_ok,
@@ -899,11 +828,7 @@ async fn versions_list(
             hedged: sent.hedged,
         };
         record_discarded(ctx, sent.discarded, next_start, traced);
-        let (page, parsed) = match sent.answer {
-            Some((res, slot)) => (Some(res), slot.take()),
-            None => (None, None),
-        };
-        let page = match page {
+        let response = match sent.answer.map(|(r, ())| r) {
             None => {
                 ctx.g_state.inc_task_next_stream_timeout();
                 write_trace(
@@ -922,76 +847,36 @@ async fn versions_list(
                     next_start.clone(),
                 ));
             }
-            Some(Err(sdk_err)) => {
-                return handle_sdk_error(sdk_err, next_start, ctx, traced);
+            Some(Err(s3_err)) => {
+                return handle_sdk_error(s3_err, next_start, ctx, traced);
             }
-            Some(Ok(page)) => {
+            Some(Ok(resp)) => {
                 ctx.g_state.mark_answered();
-                page
+                resp
             }
         };
-        let url = page.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-        let decode = |k: &str| crate::list_page::response_key(url, k);
-        let truncated = page.is_truncated() == Some(true);
+        let mut page = response.page;
+        let truncated = page.is_truncated;
+        let next_key_marker = page.next_key_marker.take();
+        let next_version_id_marker = page.next_version_id_marker.take();
 
-        let mut rows: Vec<(ObjectKey, ObjectProps, i64)> = Vec::new();
-        if let Some(parsed) = parsed {
-            // The same rows as below, read off the bytes: versions, then
-            // delete markers.
-            rows.reserve(parsed.versions.len() + parsed.markers.len());
-            for (key, props, ms) in parsed.versions.into_iter().chain(parsed.markers) {
-                rows.push((ObjectKey::from(decode(&key)), props, ms));
-            }
+        let mut rows = page.versions;
+        let mut raw_ms = page.versions_raw_ms;
+        if !page.markers.is_empty() {
+            rows.append(&mut page.markers);
+            raw_ms.extend_from_slice(&page.markers_raw_ms);
         }
-        for v in page.versions() {
-            let Some(key) = v.key() else { continue };
-            let mut props =
-                ObjectProps::new_open(0, v.size().map_or(0, |s| s.max(0) as u64), [0; 16]);
-            if let Some(etag) = v.e_tag() {
-                props.set_etag(etag);
-            }
-            let ms = v
-                .last_modified()
-                .and_then(|t| t.to_millis().ok())
-                .unwrap_or(0);
-            props.set_last_modified_millis(core::epoch_millis_u64(ms));
-            if let Some(class) = v.storage_class() {
-                props.set_storage_class(class.as_str());
-            }
-            props.set_version(
-                v.version_id().map(str::to_string),
-                v.is_latest() == Some(true),
-                false,
-            );
-            rows.push((ObjectKey::from(decode(key)), props, ms));
-        }
-        for m in page.delete_markers() {
-            let Some(key) = m.key() else { continue };
-            let mut props = ObjectProps::new_open(0, 0, [0; 16]);
-            let ms = m
-                .last_modified()
-                .and_then(|t| t.to_millis().ok())
-                .unwrap_or(0);
-            props.set_last_modified_millis(core::epoch_millis_u64(ms));
-            props.set_version(
-                m.version_id().map(str::to_string),
-                m.is_latest() == Some(true),
-                true,
-            );
-            rows.push((ObjectKey::from(decode(key)), props, ms));
-        }
-        order_versions(&mut rows);
-        let mut rows: ObjectPage = rows.into_iter().map(|(k, p, _)| (k, p)).collect();
+        order_versions(&mut rows, &raw_ms);
         write_trace(
             ctx,
-            traced.event(ctx, 200).map(|mut event| {
+            traced.event(ctx, response.status).map(|mut event| {
                 event.is_truncated = truncated;
-                event.next_continuation_token = page.next_version_id_marker().map(str::to_string);
-                event.next_continuation_token_present =
-                    Some(page.next_version_id_marker().is_some());
+                event.next_continuation_token = next_version_id_marker.clone();
+                event.next_continuation_token_present = Some(next_version_id_marker.is_some());
                 event.contents_count = Some(rows.len() as i32);
                 event.first_key = rows.first_key().map(str::to_string);
                 event.last_key = rows.last_key().map(str::to_string);
+                event.request_id = response.request_id;
                 event
             }),
         );
@@ -1011,13 +896,6 @@ async fn versions_list(
                 next_start.clone(),
             ));
         }
-        if (1..rows.len()).any(|i| rows.key(i) < rows.key(i - 1)) {
-            return Err(FlatRuntimeError::new(
-                ERROR_INCONSISTENT_LISTING,
-                "ListObjectVersions returned keys out of order within a page".into(),
-                next_start.clone(),
-            ));
-        }
 
         let mut batch = std::mem::take(held);
         batch.append(&mut rows);
@@ -1025,11 +903,12 @@ async fn versions_list(
         let shaping = control.shaping();
         let until = control.current_end();
         let mut ended = false;
-        if let Some(end) = until.as_deref()
-            && let Some(cut) = (0..batch.len()).find(|&i| end < batch.key(i))
-        {
-            batch.truncate(cut);
-            ended = true;
+        if let Some(end) = until.as_deref() {
+            let cut = page_cut_after(&batch, end);
+            if cut < batch.len() {
+                batch.truncate(cut);
+                ended = true;
+            }
         }
         if truncated
             && !ended
@@ -1040,12 +919,6 @@ async fn versions_list(
                 .rposition(|i| batch.key(i) != last)
                 .map_or(0, |i| i + 1);
             *held = batch.split_off(split_at);
-        }
-        for props in batch.props_slice_mut() {
-            props.set_dir(ctx.dir);
-        }
-        for props in held.props_slice_mut() {
-            props.set_dir(ctx.dir);
         }
         // Splits may cut only past every key seen, held ones included.
         let seen = held
@@ -1070,6 +943,8 @@ async fn versions_list(
         drop(shaping);
         row_count = row_count.saturating_add(batch.len());
         if !batch.is_empty() {
+            let mut batch = batch;
+            batch.segment_id = segment_index as u32;
             if let Err(e) = send_batch(ctx, control, batch).await {
                 return Err(FlatRuntimeError::new(
                     ERROR_S3_CLIENT_GENERIC,
@@ -1099,8 +974,8 @@ async fn versions_list(
             );
             return Ok(());
         }
-        let next_key = page.next_key_marker().map(decode).unwrap_or_default();
-        let next_version = page.next_version_id_marker().map(str::to_string);
+        let next_key = next_key_marker.unwrap_or_default();
+        let next_version = next_version_id_marker;
         // Version ids have no order: within one key, a marker handed out
         // twice is a cycle (two markers alternating would pass the
         // pairwise check forever).
@@ -1180,6 +1055,21 @@ struct ShapedPage {
     objects: usize,
 }
 
+/// First row index whose key is strictly greater than `end` (O(log N), zero alloc).
+#[inline]
+fn page_cut_after(batch: &ObjectPage, end: &str) -> usize {
+    let (mut lo, mut hi) = (0usize, batch.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if batch.key(mid) <= end {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// Shape one page of a segment — no I/O, so every rule here is unit-tested
 /// directly:
 ///
@@ -1197,22 +1087,20 @@ fn shape_page(
     cursor: &mut String,
     start_after: &str,
     until: Option<&str>,
-    dir: u8,
+    _dir: u8,
     emit_common_prefixes: bool,
 ) -> Result<ShapedPage, String> {
     if let Some(violation) = order_violation(&batch, cursor) {
         return Err(violation);
     }
     let mut ended = false;
-    if let Some(end) = until
-        && let Some(cut) = (0..batch.len()).find(|&i| end < batch.key(i))
-    {
-        debug!("Segment boundary reached at key: {}", batch.key(cut));
-        batch.truncate(cut);
-        ended = true;
-    }
-    for props in batch.props_slice_mut() {
-        props.set_dir(dir);
+    if let Some(end) = until {
+        let cut = page_cut_after(&batch, end);
+        if cut < batch.len() {
+            debug!("Segment boundary reached at key: {}", batch.key(cut));
+            batch.truncate(cut);
+            ended = true;
+        }
     }
     let objects = batch.len();
     let last_prefix = prefixes.last().cloned();
@@ -1220,7 +1108,7 @@ fn shape_page(
         let mut folders = ObjectPage::new();
         for cp in prefixes {
             if cp.as_str() != start_after && !ended && until.is_none_or(|end| cp.as_str() <= end) {
-                folders.push(&cp, ObjectProps::new_common_prefix(dir));
+                folders.push_common_prefix(&cp);
             }
         }
         if !folders.is_empty() {
@@ -1259,32 +1147,11 @@ fn order_violation(batch: &ObjectPage, cursor: &str) -> Option<String> {
     None
 }
 
-/// Decode the `encoding-type=url` fields the run reads: object keys (fast
-/// path rows or SDK contents) and CommonPrefixes.
-fn decode_page_keys(
-    objects: &mut aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
-    parsed: Option<&mut ObjectPage>,
-) {
-    match parsed {
-        Some(rows) => rows.url_decode_in_place(),
-        None => {
-            for object in objects.contents.iter_mut().flatten() {
-                if let Some(decoded) = object.key.as_deref().and_then(url_decode_key) {
-                    object.key = Some(decoded);
-                }
-            }
-        }
-    }
-    for cp in objects.common_prefixes.iter_mut().flatten() {
-        if let Some(decoded) = cp.prefix.as_deref().and_then(url_decode_key) {
-            cp.prefix = Some(decoded);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{ObjectKey, ObjectProps};
+    use crate::s3::url_decode_key;
 
     fn rows(keys: &[&str]) -> ObjectPage {
         keys.iter()
@@ -1325,20 +1192,23 @@ mod tests {
 
     #[test]
     fn versions_order_newest_first_and_latest_wins_a_tie() {
-        let row = |key: &str, id: &str, ms: i64, latest: bool, marker: bool| {
+        let mut page = ObjectPage::new();
+        let mut raw_ms = Vec::new();
+        let mut add = |key: &str, id: &str, ms: i64, latest: bool, marker: bool| {
             let mut props = ObjectProps::default();
             props.set_version(Some(id.to_string()), latest, marker);
-            (ObjectKey::from(key), props, ms)
+            page.push(key, props);
+            raw_ms.push(ms);
         };
         // As parsed: every version first, then every delete marker.
-        let mut rows = vec![
-            row("a", "a-old", 100, false, false),
-            row("b", "b-1", 50, false, false),
-            row("a", "a-new", 200, false, false),
-            row("a", "a-dm", 200, true, true),
-        ];
-        order_versions(&mut rows);
-        let ids: Vec<_> = rows.iter().map(|r| r.1.version_id().unwrap()).collect();
+        add("a", "a-old", 100, false, false);
+        add("b", "b-1", 50, false, false);
+        add("a", "a-new", 200, false, false);
+        add("a", "a-dm", 200, true, true);
+        order_versions(&mut page, &raw_ms);
+        let ids: Vec<_> = (0..page.len())
+            .map(|i| page.version_id_at(i).unwrap())
+            .collect();
         assert_eq!(ids, ["a-dm", "a-new", "a-old", "b-1"]);
     }
 
@@ -1439,17 +1309,30 @@ mod tests {
 
     #[test]
     fn test_retry_backoff_grows_then_caps() {
-        // First retry waits the configured seed, then doubles.
+        // Deterministic ceiling doubles then caps at RETRY_BACKOFF_CAP.
         assert_eq!(
-            retry_backoff(1, 0),
+            retry_backoff_cap(1, 0),
             Duration::ZERO,
             "no pause before the first attempt"
         );
-        assert_eq!(retry_backoff(1, 1), Duration::from_secs(2));
-        assert_eq!(retry_backoff(1, 2), Duration::from_secs(4));
-        assert_eq!(retry_backoff(1, 3), Duration::from_secs(8));
-        // A segment that cannot advance must not park indefinitely.
-        assert_eq!(retry_backoff(1, 20), RETRY_BACKOFF_CAP);
+        assert_eq!(retry_backoff_cap(1, 1), Duration::from_secs(2));
+        assert_eq!(retry_backoff_cap(1, 2), Duration::from_secs(4));
+        assert_eq!(retry_backoff_cap(1, 3), Duration::from_secs(8));
+        assert_eq!(retry_backoff_cap(1, 20), RETRY_BACKOFF_CAP);
+        assert!(retry_backoff_cap(60, 4) <= RETRY_BACKOFF_CAP);
+
+        // Equal-jitter backoff stays strictly within [cap/2, cap] and spreads values.
+        assert_eq!(retry_backoff(1, 0), Duration::ZERO);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let d = retry_backoff(1, 2);
+            assert!(
+                d >= Duration::from_secs(2) && d <= Duration::from_secs(4),
+                "out of equal-jitter bounds: {d:?}"
+            );
+            seen.insert(d);
+        }
+        assert!(seen.len() > 1, "backoff should jitter across calls");
         assert!(retry_backoff(60, 4) <= RETRY_BACKOFF_CAP);
     }
 

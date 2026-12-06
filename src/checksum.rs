@@ -5,8 +5,8 @@
 
 use crate::core::GlobalState;
 use crate::data_map::ChecksumVerifier;
+use crate::s3::{HeadChecksumsResponse, ListObjectsV2Request, S3Client, S3Error};
 use crate::window::{Kind, Outcome, Window};
-use aws_sdk_s3::error::ProvideErrorMetadata;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -79,25 +79,18 @@ enum HeadError {
 /// Classify a HeadObject error. A HEAD response has no body, so it is read
 /// off its status (400/403: refused, see `Refused`; 404: the object is gone;
 /// 503: throttled).
-fn classify<E>(err: &aws_sdk_s3::error::SdkError<E>) -> HeadError
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
-{
+fn classify(err: &S3Error) -> HeadError {
     use crate::error::*;
-    use aws_sdk_s3::error::SdkError;
     match err {
-        SdkError::ServiceError(service) => {
-            let status = service.raw().status().as_u16();
-            let code = service.err().code();
+        S3Error::Service { status, code, .. } => {
+            let status = *status;
+            let code = code.as_deref();
             if status == 404 {
                 return HeadError::Inconclusive;
             }
             if code.is_none() && matches!(status, 400 | 401 | 403) {
                 return HeadError::Refused(status);
             }
-            // Without a body a throttled HEAD is a bare 503 (S3's `SlowDown`
-            // status): counted and paced as throttling, as a listing page
-            // naming `SlowDown` would be.
             let errno = match (code, status) {
                 (None, 503) => ERROR_SLOW_DOWN,
                 (code, status) => service_error_errno(code, status),
@@ -111,27 +104,18 @@ where
                 HeadError::Inconclusive
             }
         }
-        SdkError::DispatchFailure(dispatch) => {
-            if dispatch.is_timeout() {
-                return HeadError::Transient(
-                    ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
-                    "connection timed out".to_string(),
-                );
-            }
-            match dispatch.as_connector_error() {
-                Some(e) if is_missing_credentials(e) => HeadError::Setup(
-                    ERROR_S3_MISSING_CREDENTIALS,
-                    MISSING_CREDENTIALS_MESSAGE.to_string(),
-                ),
-                Some(e) => HeadError::Transient(ERROR_S3_CLIENT_GENERIC, root_cause(e)),
-                None => HeadError::Transient(ERROR_S3_CLIENT_GENERIC, format!("{:?}", dispatch)),
-            }
-        }
-        SdkError::TimeoutError(_) => HeadError::Transient(
-            ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
-            "request timed out".to_string(),
+        S3Error::MissingCredentials(_) => HeadError::Setup(
+            ERROR_S3_MISSING_CREDENTIALS,
+            MISSING_CREDENTIALS_MESSAGE.to_string(),
         ),
-        other => HeadError::Transient(ERROR_S3_CLIENT_GENERIC, root_cause(other)),
+        S3Error::Timeout(_) => HeadError::Transient(
+            ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
+            "connection timed out".to_string(),
+        ),
+        S3Error::Connect(m)
+        | S3Error::Credentials(m)
+        | S3Error::Transport(m)
+        | S3Error::XmlParse(m) => HeadError::Transient(ERROR_S3_CLIENT_GENERIC, m.clone()),
     }
 }
 
@@ -154,8 +138,7 @@ fn window_outcome(error: Option<&HeadError>, latency: Duration) -> Outcome {
     }
 }
 
-/// How HeadObject verifications retry: the listing's own policy (the SDK
-/// itself makes one attempt per request; see `core`).
+/// How HeadObject verifications retry: the listing's own policy.
 #[derive(Debug, Clone)]
 pub struct Retry {
     /// Attempts per object before a transient failure ends the run.
@@ -172,7 +155,7 @@ const REFUSAL_CHECK_TTL: Duration = Duration::from_secs(2);
 /// One diff side, for HeadObject requests.
 #[derive(Clone)]
 pub struct Side {
-    pub client: aws_sdk_s3::Client,
+    pub client: S3Client,
     pub bucket: String,
     pub prefix: String,
     /// The side's request window: a HeadObject takes a slot, like a listing
@@ -250,87 +233,87 @@ impl SideState {
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
-            let request = self
-                .side
-                .client
-                .list_objects_v2()
-                .bucket(&self.side.bucket)
-                .prefix(&self.side.prefix)
-                .max_keys(1)
-                .send();
+            let req = ListObjectsV2Request {
+                prefix: &self.side.prefix,
+                start_after: None,
+                continuation_token: None,
+                delimiter: None,
+                max_keys: Some(1),
+                summary_only: true,
+            };
             let permit = self.side.window.acquire(Kind::Head).await;
             let sent = Instant::now();
-            let (errno, message) = match tokio::time::timeout(retry.timeout, request).await {
-                Ok(Ok(_)) => {
-                    permit.finish(Outcome::Answered(sent.elapsed()));
-                    g_state.mark_answered();
-                    return Ok(());
-                }
-                // No answer from the endpoint (a reset connection, an SDK
-                // timeout): a transport failure, read as a HeadObject's is
-                // (`classify`) — retried, not an unknown error.
-                Ok(Err(err)) if !matches!(err, aws_sdk_s3::error::SdkError::ServiceError(_)) => {
-                    let (errno, cause) = match classify(&err) {
-                        HeadError::Setup(errno, message) => {
+            let (errno, message) =
+                match tokio::time::timeout(retry.timeout, self.side.client.list_objects_v2(&req))
+                    .await
+                {
+                    Ok(Ok(_)) => {
+                        permit.finish(Outcome::Answered(sent.elapsed()));
+                        g_state.mark_answered();
+                        return Ok(());
+                    }
+                    Ok(Err(err)) if !matches!(err, S3Error::Service { .. }) => {
+                        let (errno, cause) = match classify(&err) {
+                            HeadError::Setup(errno, message) => {
+                                permit.finish(Outcome::Answered(sent.elapsed()));
+                                return Err(Check::Setup(HeadFailure { errno, message }));
+                            }
+                            HeadError::Transient(errno, cause) => (errno, cause),
+                            _ => (crate::error::ERROR_S3_CLIENT_GENERIC, err.to_string()),
+                        };
+                        let timed_out = matches!(
+                            errno,
+                            crate::error::ERROR_S3_CLIENT_CONNECTION_TIMEOUT
+                                | crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT
+                        );
+                        if timed_out {
+                            permit.finish(Outcome::TimedOut);
+                            g_state.inc_s3_client_timeout();
+                        } else {
                             permit.finish(Outcome::Answered(sent.elapsed()));
-                            return Err(Check::Setup(HeadFailure { errno, message }));
                         }
-                        HeadError::Transient(errno, cause) => (errno, cause),
-                        _ => (crate::error::ERROR_S3_CLIENT_GENERIC, err.to_string()),
-                    };
-                    let timed_out = matches!(
-                        errno,
-                        crate::error::ERROR_S3_CLIENT_CONNECTION_TIMEOUT
-                            | crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT
-                    );
-                    if timed_out {
+                        (
+                            errno,
+                            format!(
+                                "HTTP {} on HeadObject; the listing that checks it failed: {}",
+                                status, cause
+                            ),
+                        )
+                    }
+                    Ok(Err(err)) => {
+                        let code = err.code().map(str::to_string);
+                        let http = err.http_status().unwrap_or(0);
+                        let errno = crate::error::service_error_errno(code.as_deref(), http);
+                        let message = format!(
+                            "HTTP {} on HeadObject; listing the bucket now fails with {} (HTTP {})",
+                            status,
+                            code.as_deref().unwrap_or("no error code"),
+                            http
+                        );
+                        if crate::error::is_throttle_response(code.as_deref(), Some(http)) {
+                            permit.finish(Outcome::Throttled);
+                            g_state.inc_throttled();
+                            (crate::error::ERROR_SLOW_DOWN, message)
+                        } else {
+                            permit.finish(Outcome::Answered(sent.elapsed()));
+                            if crate::error::is_setup_error(errno) {
+                                return Err(Check::Setup(HeadFailure { errno, message }));
+                            }
+                            (errno, message)
+                        }
+                    }
+                    Err(_) => {
                         permit.finish(Outcome::TimedOut);
                         g_state.inc_s3_client_timeout();
-                    } else {
-                        permit.finish(Outcome::Answered(sent.elapsed()));
+                        (
+                            crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT,
+                            format!(
+                                "HTTP {} on HeadObject; the listing that checks it timed out",
+                                status
+                            ),
+                        )
                     }
-                    (
-                        errno,
-                        format!(
-                            "HTTP {} on HeadObject; the listing that checks it failed: {}",
-                            status, cause
-                        ),
-                    )
-                }
-                Ok(Err(err)) => {
-                    let code = err.code().map(str::to_string);
-                    let http = err.raw_response().map_or(0, |r| r.status().as_u16());
-                    let errno = crate::error::service_error_errno(code.as_deref(), http);
-                    let message = format!(
-                        "HTTP {} on HeadObject; listing the bucket now fails with {} (HTTP {})",
-                        status,
-                        code.as_deref().unwrap_or("no error code"),
-                        http
-                    );
-                    if crate::error::is_throttle_response(code.as_deref(), Some(http)) {
-                        permit.finish(Outcome::Throttled);
-                        g_state.inc_throttled();
-                        (crate::error::ERROR_SLOW_DOWN, message)
-                    } else {
-                        permit.finish(Outcome::Answered(sent.elapsed()));
-                        if crate::error::is_setup_error(errno) {
-                            return Err(Check::Setup(HeadFailure { errno, message }));
-                        }
-                        (errno, message)
-                    }
-                }
-                Err(_) => {
-                    permit.finish(Outcome::TimedOut);
-                    g_state.inc_s3_client_timeout();
-                    (
-                        crate::error::ERROR_S3_NEXT_STREAM_TIMEOUT,
-                        format!(
-                            "HTTP {} on HeadObject; the listing that checks it timed out",
-                            status
-                        ),
-                    )
-                }
-            };
+                };
             let retryable = crate::error::is_retryable(errno);
             if !retryable || attempt >= retry.max_attempts.max(1) || g_state.is_quit() {
                 return Err(Check::Unsettled(HeadFailure {
@@ -389,26 +372,17 @@ async fn head_checksums(
         // A HEAD the endpoint holds long past its peers' latencies is sent
         // once more, like a listing page (`crate::hedge`): one slow answer
         // otherwise holds a verification slot and the writing of its batch.
-        let make = || {
-            let request = side
-                .client
-                .head_object()
-                .bucket(&side.bucket)
-                .key(key)
-                .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
-                .send();
-            async move {
-                let answer = match request.await {
-                    Ok(out) => Ok(checksums_of(&out)),
-                    Err(err) => {
-                        if matches!(err, aws_sdk_s3::error::SdkError::ServiceError(_)) {
-                            g_state.mark_answered();
-                        }
-                        Err(classify(&err))
+        let make = || async move {
+            let answer = match side.client.head_object_checksums(key).await {
+                Ok(out) => Ok(checksums_of(&out)),
+                Err(err) => {
+                    if matches!(err, S3Error::Service { .. }) {
+                        g_state.mark_answered();
                     }
-                };
-                (answer, ())
-            }
+                    Err(classify(&err))
+                }
+            };
+            (answer, ())
         };
         let sent = crate::hedge::send_page(
             &side.window,
@@ -510,14 +484,14 @@ fn count_transient(errno: u8, g_state: &GlobalState) {
     }
 }
 
-fn checksums_of(out: &aws_sdk_s3::operation::head_object::HeadObjectOutput) -> Checksums {
+fn checksums_of(out: &HeadChecksumsResponse) -> Checksums {
     let mut values = Vec::new();
     for (algorithm, value) in [
-        ("CRC64NVME", out.checksum_crc64_nvme()),
-        ("SHA256", out.checksum_sha256()),
-        ("SHA1", out.checksum_sha1()),
-        ("CRC32C", out.checksum_crc32_c()),
-        ("CRC32", out.checksum_crc32()),
+        ("CRC64NVME", out.crc64nvme.as_deref()),
+        ("SHA256", out.sha256.as_deref()),
+        ("SHA1", out.sha1.as_deref()),
+        ("CRC32C", out.crc32c.as_deref()),
+        ("CRC32", out.crc32.as_deref()),
     ] {
         if let Some(value) = value.filter(|v| !v.is_empty()) {
             values.push((algorithm, value.to_string()));
@@ -525,7 +499,7 @@ fn checksums_of(out: &aws_sdk_s3::operation::head_object::HeadObjectOutput) -> C
     }
     Checksums {
         values,
-        kind: out.checksum_type().map(|t| t.as_str().to_string()),
+        kind: out.checksum_type.clone(),
     }
 }
 

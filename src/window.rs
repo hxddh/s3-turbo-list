@@ -42,6 +42,7 @@
 //! (a hedge is load it asked to shed), and hedges stay a small share of the
 //! side's pages.
 
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -79,12 +80,14 @@ const QUIET_PAGES: usize = 4;
 const AUTO_SAMPLES: usize = 3;
 /// Pages after which the cap is set from whatever pages there were.
 const AUTO_FALLBACK_PAGES: usize = 32;
-/// Recent page latencies the hedge delay is read off.
+/// Decay cadence for the O(1) latency histogram (effective rolling window ~128-256 samples).
+#[cfg(test)]
 const HEDGE_SAMPLES: usize = 64;
+const HIST_DECAY_EVERY: u32 = 128;
 /// Page latencies needed before any page is hedged.
-const MIN_HEDGE_SAMPLES: usize = 8;
-/// Latencies recorded between two sorts of the recent ones.
-const PERCENTILE_EVERY: usize = 8;
+const MIN_HEDGE_SAMPLES: u32 = 8;
+/// Latencies recorded between two percentile cache publishes.
+const PERCENTILE_EVERY: u32 = 8;
 /// A page is hedged past this many median page latencies...
 const HEDGE_MEDIANS: f64 = 4.0;
 /// ...and this many 90th percentiles...
@@ -100,22 +103,167 @@ const MIN_HEDGE_QUIET: Duration = Duration::from_secs(1);
 const HEDGE_BASE: u64 = 4;
 const HEDGE_SHARE: f64 = 0.05;
 
+// ── O(1) Stack-Allocated Log-Linear Latency Histogram ──────
+//
+// 0..64 ms: exact 1 ms buckets (indices 0..64).
+// 64..65536 ms: 10 power-of-two octaves × 16 linear sub-buckets (indices 64..224).
+// >= 65536 ms: overflow bucket (index 224).
+// Total: 225 × u32 = 900 bytes inline, zero heap allocations, O(1) record,
+// O(1) quantile with <= 3.1% relative error and exact output for uniform latencies.
+
+const HIST_LINEAR: usize = 64;
+const HIST_SUB_BITS: u32 = 4; // 16 sub-buckets per octave
+const HIST_SUB: usize = 1 << HIST_SUB_BITS;
+const HIST_OCTAVES: usize = 10; // 2^6 (64ms) .. 2^16 (65536ms)
+const HIST_BUCKETS: usize = HIST_LINEAR + HIST_OCTAVES * HIST_SUB + 1;
+
+#[derive(Debug, Clone)]
+struct LatencyHist {
+    buckets: [u32; HIST_BUCKETS],
+    total: u32,
+    since_decay: u32,
+    /// Exact value when all observed samples since reset/start were identical
+    /// (preserves exactness for synthetic/uniform endpoints).
+    uniform_ms: Option<f64>,
+    is_uniform: bool,
+}
+
+impl Default for LatencyHist {
+    fn default() -> Self {
+        Self {
+            buckets: [0u32; HIST_BUCKETS],
+            total: 0,
+            since_decay: 0,
+            uniform_ms: None,
+            is_uniform: true,
+        }
+    }
+}
+
+impl LatencyHist {
+    #[inline]
+    fn bucket_of(ms: f64) -> usize {
+        let v = ms.max(0.0).round() as u64;
+        if v < HIST_LINEAR as u64 {
+            return v as usize;
+        }
+        let exp = (63 - v.leading_zeros()) as usize; // >= 6
+        let octave = exp - 6;
+        if octave >= HIST_OCTAVES {
+            return HIST_BUCKETS - 1;
+        }
+        let shift = exp - HIST_SUB_BITS as usize;
+        let sub = ((v >> shift) as usize) & (HIST_SUB - 1);
+        HIST_LINEAR + octave * HIST_SUB + sub
+    }
+
+    #[inline]
+    fn bucket_mid_ms(idx: usize) -> f64 {
+        if idx < HIST_LINEAR {
+            return idx as f64;
+        }
+        if idx >= HIST_BUCKETS - 1 {
+            return 65_536.0;
+        }
+        let rel = idx - HIST_LINEAR;
+        let octave = rel / HIST_SUB;
+        let sub = rel % HIST_SUB;
+        let exp = octave + 6;
+        let base = 1u64 << exp;
+        let step = 1u64 << (exp - HIST_SUB_BITS as usize);
+        (base + (sub as u64) * step + step / 2) as f64
+    }
+
+    #[inline]
+    fn record(&mut self, ms: f64) {
+        if self.is_uniform {
+            match self.uniform_ms {
+                None => self.uniform_ms = Some(ms),
+                Some(u) if (u - ms).abs() > 1e-6 => {
+                    self.is_uniform = false;
+                    self.uniform_ms = None;
+                }
+                Some(_) => {}
+            }
+        }
+        let idx = Self::bucket_of(ms);
+        self.buckets[idx] = self.buckets[idx].saturating_add(1);
+        self.total = self.total.saturating_add(1);
+        self.since_decay = self.since_decay.saturating_add(1);
+        if self.since_decay >= HIST_DECAY_EVERY {
+            self.since_decay = 0;
+            let mut sum = 0u32;
+            for b in &mut self.buckets {
+                *b >>= 1;
+                sum += *b;
+            }
+            self.total = sum;
+        }
+    }
+
+    fn percentiles(&self) -> Option<(f64, f64)> {
+        if self.total < MIN_HEDGE_SAMPLES {
+            return None;
+        }
+        if let Some(u) = self.uniform_ms {
+            return Some((u, u));
+        }
+        let t50 = ((self.total - 1) as f64 * 0.5).round() as u32 + 1;
+        let t90 = ((self.total - 1) as f64 * 0.9).round() as u32 + 1;
+        let mut acc = 0u32;
+        let mut p50 = 0.0;
+        let mut got50 = false;
+        let mut p90 = 0.0;
+        for (i, &c) in self.buckets.iter().enumerate() {
+            if c == 0 {
+                continue;
+            }
+            acc += c;
+            if !got50 && acc >= t50 {
+                p50 = Self::bucket_mid_ms(i);
+                got50 = true;
+            }
+            if acc >= t90 {
+                p90 = Self::bucket_mid_ms(i);
+                break;
+            }
+        }
+        Some((p50, p90))
+    }
+}
+
+#[inline]
+fn pack_percentiles(p50_ms: f64, p90_ms: f64) -> u64 {
+    let a = (p50_ms.max(0.0) * 1000.0).min(u32::MAX as f64) as u32;
+    let b = (p90_ms.max(0.0) * 1000.0).min(u32::MAX as f64) as u32;
+    // Shift by +1 on p50_us so 0 remains the `None` sentinel even for 0ms latencies.
+    ((u64::from(a.saturating_add(1))) << 32) | u64::from(b)
+}
+
+#[inline]
+fn unpack_percentiles(packed: u64) -> Option<(f64, f64)> {
+    if packed == 0 {
+        return None;
+    }
+    let a = ((packed >> 32) as u32).saturating_sub(1);
+    let b = packed as u32;
+    Some((f64::from(a) / 1000.0, f64::from(b) / 1000.0))
+}
+
+const NO_DECREASE_SENTINEL: i64 = i64::MIN;
+
 #[derive(Debug)]
 struct State {
     max: usize,
     limit: f64,
-    /// Slot units in flight (a page 3, a probe 1); the window holds
-    /// `3 x limit`.
-    units: usize,
-    /// Requests in flight.
-    in_flight: usize,
+    /// Previous sustainable window before the most recent decrease (for smooth
+    /// CUBIC-like concave recovery back toward the knee).
+    w_max: f64,
     /// Answers since the last change of `limit`.
     answered: usize,
     last_decrease: Option<Instant>,
     /// Smoothed latency of answered requests, ms (`None`: none yet).
     latency_ms: Option<f64>,
-    /// Listing pages in flight.
-    pages_in_flight: usize,
     /// Automatic cap still to set (no `-c`): up to this ceiling.
     auto_ceiling: Option<usize>,
     /// The automatic ceiling, for good (no `-c`).
@@ -126,115 +274,63 @@ struct State {
     /// Latencies of quiet pages, and of all pages, until it is set, ms.
     quiet_ms: Vec<f64>,
     pages_ms: Vec<f64>,
-    /// Latencies of the latest answered pages, ms (a ring of
-    /// `HEDGE_SAMPLES`), and where the next one goes.
-    recent_ms: Vec<f64>,
-    recent_next: usize,
-    /// The same for HeadObject answers, which hedge by their own latencies.
-    recent_head_ms: Vec<f64>,
-    recent_head_next: usize,
-    /// Their median and 90th percentile, ms, kept as samples come in
-    /// (pages', HEADs'): read for every request, sorted only every
-    /// `PERCENTILE_EVERY` samples.
+    /// O(1) log-linear latency histograms for pages and HEADs.
+    page_hist: LatencyHist,
+    head_hist: LatencyHist,
+    page_hist_updates: u32,
+    head_hist_updates: u32,
     page_percentiles: Option<(f64, f64)>,
     head_percentiles: Option<(f64, f64)>,
-    // Statistics.
-    peak: usize,
-    started: Instant,
-    last_change: Instant,
-    in_flight_ms: f64,
-    list_requests: u64,
-    probes: u64,
-    hedged: u64,
-    head_hedged: u64,
-    head_requests: u64,
-    probes_throttled: u64,
 }
 
 impl State {
     fn new(max: usize) -> Self {
-        let now = Instant::now();
+        let m = max.max(1);
         Self {
-            max: max.max(1),
-            limit: max.max(1) as f64,
-            units: 0,
-            in_flight: 0,
+            max: m,
+            limit: m as f64,
+            w_max: m as f64,
             answered: 0,
             last_decrease: None,
             latency_ms: None,
-            pages_in_flight: 0,
             auto_ceiling: None,
             auto_max: None,
             head_ceiling: None,
             quiet_ms: Vec::new(),
             pages_ms: Vec::new(),
-            recent_ms: Vec::with_capacity(HEDGE_SAMPLES),
-            recent_next: 0,
-            recent_head_ms: Vec::with_capacity(HEDGE_SAMPLES),
-            recent_head_next: 0,
+            page_hist: LatencyHist::default(),
+            head_hist: LatencyHist::default(),
+            page_hist_updates: 0,
+            head_hist_updates: 0,
             page_percentiles: None,
             head_percentiles: None,
-            peak: 0,
-            started: now,
-            last_change: now,
-            in_flight_ms: 0.0,
-            list_requests: 0,
-            probes: 0,
-            hedged: 0,
-            head_hedged: 0,
-            head_requests: 0,
-            probes_throttled: 0,
         }
     }
 
-    /// An answered page's latency, for the hedge delay.
-    fn record_recent(&mut self, kind: Kind, ms: f64) {
-        let (recent, next, percentiles) = match kind {
+    /// An answered or censored page's latency, for the hedge delay.
+    /// Returns updated `(p50, p90)` when the cache should be republished.
+    fn record_recent(&mut self, kind: Kind, ms: f64) -> Option<(f64, f64)> {
+        let (hist, updates, percentiles) = match kind {
             Kind::Head => (
-                &mut self.recent_head_ms,
-                &mut self.recent_head_next,
+                &mut self.head_hist,
+                &mut self.head_hist_updates,
                 &mut self.head_percentiles,
             ),
             Kind::List | Kind::Probe => (
-                &mut self.recent_ms,
-                &mut self.recent_next,
+                &mut self.page_hist,
+                &mut self.page_hist_updates,
                 &mut self.page_percentiles,
             ),
         };
-        if recent.len() < HEDGE_SAMPLES {
-            recent.push(ms);
-        } else {
-            recent[*next] = ms;
-        }
-        *next = (*next + 1) % HEDGE_SAMPLES;
-        if recent.len() >= MIN_HEDGE_SAMPLES
-            && (percentiles.is_none() || *next % PERCENTILE_EVERY == 0)
+        hist.record(ms);
+        *updates = updates.wrapping_add(1);
+        if hist.total >= MIN_HEDGE_SAMPLES
+            && (percentiles.is_none() || *updates % PERCENTILE_EVERY == 0)
         {
-            let mut sorted = recent.clone();
-            sorted.sort_by(f64::total_cmp);
-            let at = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
-            *percentiles = Some((at(0.5), at(0.9)));
+            *percentiles = hist.percentiles();
+            return *percentiles;
         }
-    }
-
-    /// Whether the window shrank lately: within 20 median page latencies,
-    /// at least `MIN_HEDGE_QUIET`. No hedge is sent then — the first of a
-    /// request (`hedge_delay`) or a later one (`claim_hedge`).
-    fn pushed_back_recently(&self, kind: Kind) -> bool {
-        let median = self
-            .recent_percentiles(kind)
-            .map_or(0.0, |(median, _)| median);
-        let quiet =
-            Duration::from_secs_f64(median * HEDGE_QUIET_MEDIANS / 1000.0).max(MIN_HEDGE_QUIET);
-        self.last_decrease.is_some_and(|t| t.elapsed() < quiet)
-    }
-
-    /// The median and 90th percentile of the recent page latencies, ms.
-    fn recent_percentiles(&self, kind: Kind) -> Option<(f64, f64)> {
-        match kind {
-            Kind::Head => self.head_percentiles,
-            Kind::List | Kind::Probe => self.page_percentiles,
-        }
+        None
     }
 
     /// A listing page's latency, while the automatic cap is still to set.
@@ -262,6 +358,7 @@ impl State {
         let target = latency_cap(latency_ms).clamp(self.max, ceiling);
         if target > self.max {
             self.max = target;
+            self.w_max = self.w_max.max(target as f64);
             // Unless the endpoint already pushed back, open to it at once.
             if self.last_decrease.is_none() {
                 self.limit = target as f64;
@@ -285,15 +382,13 @@ impl State {
         Some(latency_cap(self.latency_ms?).clamp(self.max, ceiling))
     }
 
-    /// Without `-c`, HeadObject requests may fill the automatic ceiling: a
-    /// bodiless answer costs the client a small share of a page's work, so
-    /// the cap that keeps its cores busy with pages leaves them idle with
-    /// HEADs. The window still shrinks when the endpoint pushes back.
+    /// Without `-c`, HeadObject requests may fill the automatic ceiling.
     fn open_for_heads(&mut self, ceiling: usize) {
         if ceiling <= self.max {
             return;
         }
         self.max = ceiling;
+        self.w_max = self.w_max.max(ceiling as f64);
         self.auto_ceiling = None;
         if self.last_decrease.is_none() {
             self.limit = ceiling as f64;
@@ -302,14 +397,6 @@ impl State {
             "Request window: HeadObject requests, concurrency up to {}",
             ceiling
         );
-    }
-
-    /// Account the time spent at the current occupancy (in slot units).
-    fn tick(&mut self) {
-        let now = Instant::now();
-        self.in_flight_ms +=
-            self.units as f64 * now.duration_since(self.last_change).as_secs_f64() * 1000.0;
-        self.last_change = now;
     }
 }
 
@@ -321,10 +408,58 @@ fn latency_cap(latency_ms: f64) -> usize {
 }
 
 /// The window of one listing side (see `open`).
+///
+/// Hot-path slot acquisition (`try_acquire` / `acquire`), limit checks,
+/// timeouts, and hedge delay reads are 100% lock-free atomics. The cold
+/// `Mutex<State>` is only taken on request completion (`release`) or one-time
+/// auto-cap adjustments.
 #[derive(Debug)]
 pub struct Window {
+    /// Current slot units in flight (page/head = 3, probe = 1).
+    units: AtomicUsize,
+    /// Current window capacity in slot units (`floor(limit).max(1) * PAGE_UNITS`).
+    cap_units: AtomicUsize,
+    /// Total requests in flight.
+    in_flight: AtomicUsize,
+    /// Listing pages in flight (for `QUIET_PAGES` check).
+    pages_in_flight: AtomicUsize,
+    /// High-water mark of `units` in flight.
+    peak_units: AtomicUsize,
+    /// Fast guard so `try_acquire(Kind::Head)` only locks on the first HEAD in auto mode.
+    has_head_ceiling: AtomicBool,
+    /// Monotonic epoch of window creation.
+    started: Instant,
+    /// Last occupancy accounting timestamp (ns since `started`) and accumulated `units * ns`.
+    last_tick_ns: AtomicU64,
+    unit_ns_accum: AtomicU64,
+    /// Lock-free request & hedge counters.
+    list_requests: AtomicU64,
+    probes: AtomicU64,
+    head_requests: AtomicU64,
+    hedged: AtomicU64,
+    head_hedged: AtomicU64,
+    probes_throttled: AtomicU64,
+    /// Cached EMA latency in microseconds (`0` = none yet).
+    cached_latency_us: AtomicU64,
+    /// Cached packed `(p50_us+1 << 32) | p90_us` for pages and HEADs (`0` = none yet).
+    cached_page_pcts: AtomicU64,
+    cached_head_pcts: AtomicU64,
+    /// Signed nanoseconds relative to `started` of last decrease (`NO_DECREASE_SENTINEL` = none).
+    last_decrease_rel_ns: AtomicI64,
+    /// Cold congestion/histogram state.
     state: Mutex<State>,
     freed: Notify,
+    /// Per-run probe trace writer (replaces process-global `probe::TRACE`).
+    trace: TraceSlot,
+}
+
+#[derive(Default)]
+struct TraceSlot(Option<Arc<dyn crate::trace::S3TraceWriter>>);
+
+impl std::fmt::Debug for TraceSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TraceSlot").field(&self.0.is_some()).finish()
+    }
 }
 
 /// What a request's answer tells the window.
@@ -343,23 +478,13 @@ pub enum Outcome {
 /// What a request is: its share of the window, and what it tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// A listing page: a slot; its latency is the side's page latency
-    /// (request timeout, hedge delay, the automatic cap).
     List,
-    /// A partitioning probe: a third of a slot.
     Probe,
-    /// A `diff --compare checksum` HeadObject (or the one-key listing that
-    /// checks a refused one): a slot, held to `-c` and shrinking the window
-    /// when throttled or timed out, but no page: its latency (a bodiless
-    /// answer) sets no page timeout or hedge delay, and it counts neither
-    /// in `list_requests`. It is hedged by HEAD latencies, within a budget
-    /// of its own. Without `-c`, a side's first one opens the window to the
-    /// automatic ceiling.
     Head,
 }
 
 impl Kind {
-    /// Slot units the request holds (a slot is `PAGE_UNITS`).
+    #[inline]
     fn units(self) -> usize {
         match self {
             Kind::List | Kind::Head => PAGE_UNITS,
@@ -373,7 +498,6 @@ impl Kind {
 pub struct Permit<'a> {
     window: &'a Window,
     kind: Kind,
-    /// A listing page sent with few pages in flight (see `QUIET_PAGES`).
     quiet: bool,
     done: bool,
 }
@@ -399,43 +523,141 @@ impl Drop for Permit<'_> {
 pub struct WindowStats {
     pub list_requests: u64,
     pub probes: u64,
-    /// Requests sent again because the first went unanswered for long (see
-    /// `hedge_delay`); counted in `list_requests`, `probes` or
-    /// `head_requests` too.
     pub hedged: u64,
-    /// `Kind::Head` requests (not in `list_requests`).
     pub head_requests: u64,
-    /// Probes the endpoint throttled (pages and HEADs are counted by their
-    /// callers, which classify the error).
     pub probes_throttled: u64,
-    /// Most of the window in use at once, in slots (a page one, a probe a
-    /// third): at most `-c` per side (a diff adds its sides' peaks).
     pub peak_concurrency: usize,
-    /// Time-weighted mean of the window in use, in slots.
     pub avg_concurrency: f64,
-    /// The window at the end of the run.
     pub final_limit: usize,
 }
 
 impl Window {
     pub fn new(max: usize) -> Self {
+        let m = max.max(1);
         Self {
-            state: Mutex::new(State::new(max)),
+            units: AtomicUsize::new(0),
+            cap_units: AtomicUsize::new(m * PAGE_UNITS),
+            in_flight: AtomicUsize::new(0),
+            pages_in_flight: AtomicUsize::new(0),
+            peak_units: AtomicUsize::new(0),
+            has_head_ceiling: AtomicBool::new(false),
+            started: Instant::now(),
+            last_tick_ns: AtomicU64::new(0),
+            unit_ns_accum: AtomicU64::new(0),
+            list_requests: AtomicU64::new(0),
+            probes: AtomicU64::new(0),
+            head_requests: AtomicU64::new(0),
+            hedged: AtomicU64::new(0),
+            head_hedged: AtomicU64::new(0),
+            probes_throttled: AtomicU64::new(0),
+            cached_latency_us: AtomicU64::new(0),
+            cached_page_pcts: AtomicU64::new(0),
+            cached_head_pcts: AtomicU64::new(0),
+            last_decrease_rel_ns: AtomicI64::new(NO_DECREASE_SENTINEL),
+            state: Mutex::new(State::new(m)),
             freed: Notify::new(),
+            trace: TraceSlot::default(),
         }
+    }
+
+    /// Attach a per-run trace writer for `Probe` events on this window.
+    pub fn with_trace(mut self, writer: Option<Arc<dyn crate::trace::S3TraceWriter>>) -> Self {
+        self.trace = TraceSlot(writer);
+        self
+    }
+
+    /// Record a `Probe` trace event on this window's trace writer, if any.
+    pub(crate) fn trace_probe(&self, latency: Duration, status: u16, error: Option<String>) {
+        if let Some(writer) = &self.trace.0 {
+            let mut event = crate::trace::S3CompatEvent::new("Probe", "", "", "");
+            event.addressing_style.clear();
+            event.latency_ms = latency.as_millis() as u64;
+            event.http_status = status;
+            event.s3_error_code = error;
+            writer.write_event(event);
+        }
+    }
+
+    #[inline]
+    fn now_ns(&self) -> u64 {
+        self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    /// Lock-free time-weighted occupancy accumulation (`units * dt_ns`).
+    #[inline]
+    fn tick_occupancy(&self, current_units: usize) {
+        let now = self.now_ns();
+        let prev = self.last_tick_ns.swap(now, Ordering::Relaxed);
+        if now > prev && current_units > 0 {
+            let dt = now - prev;
+            self.unit_ns_accum
+                .fetch_add(dt.saturating_mul(current_units as u64), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn sync_cap_units(&self, limit: f64) {
+        let cap = (limit.floor() as usize).max(1) * PAGE_UNITS;
+        self.cap_units.store(cap, Ordering::Release);
+    }
+
+    #[inline]
+    fn sync_last_decrease(&self, at: Option<Instant>) {
+        let val = match at {
+            None => NO_DECREASE_SENTINEL,
+            Some(t) => {
+                if t >= self.started {
+                    t.duration_since(self.started)
+                        .as_nanos()
+                        .min(i64::MAX as u128) as i64
+                } else {
+                    -(self
+                        .started
+                        .duration_since(t)
+                        .as_nanos()
+                        .min((i64::MAX - 1) as u128) as i64)
+                }
+            }
+        };
+        self.last_decrease_rel_ns.store(val, Ordering::Release);
+    }
+
+    #[inline]
+    fn recent_percentiles_fast(&self, kind: Kind) -> Option<(f64, f64)> {
+        let packed = match kind {
+            Kind::Head => self.cached_head_pcts.load(Ordering::Acquire),
+            Kind::List | Kind::Probe => self.cached_page_pcts.load(Ordering::Acquire),
+        };
+        unpack_percentiles(packed)
+    }
+
+    #[inline]
+    fn pushed_back_recently_fast(&self, kind: Kind) -> bool {
+        let rel = self.last_decrease_rel_ns.load(Ordering::Acquire);
+        if rel == NO_DECREASE_SENTINEL {
+            return false;
+        }
+        let median = self
+            .recent_percentiles_fast(kind)
+            .map_or(0.0, |(median, _)| median);
+        let quiet_ns = ((median * HEDGE_QUIET_MEDIANS * 1_000_000.0) as i128)
+            .max(MIN_HEDGE_QUIET.as_nanos() as i128);
+        let now_ns = self.started.elapsed().as_nanos() as i128;
+        let elapsed_ns = now_ns - i128::from(rel);
+        elapsed_ns < quiet_ns
     }
 
     /// Wait for a slot.
     pub async fn acquire(&self, kind: Kind) -> Permit<'_> {
+        // Fast path: try lock-free acquire before touching Notify.
+        if let Some(permit) = self.try_acquire(kind) {
+            return permit;
+        }
         loop {
             let notified = self.freed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(permit) = self.try_acquire(kind) {
-                // One release can free room for several waiters (a page's
-                // units fit three probes): pass the wake-up on while room
-                // is left, rather than leave the rest to the next release
-                // or the recheck.
                 if self.has_room() {
                     self.freed.notify_one();
                 }
@@ -448,40 +670,43 @@ impl Window {
         }
     }
 
-    /// A slot now, if the window has one free (a hedge is never worth
-    /// waiting for: a full window means the side is busy).
+    /// Lock-free fast-path slot acquisition (zero mutex on steady state).
     pub fn try_acquire(&self, kind: Kind) -> Option<Permit<'_>> {
-        let mut s = self.state.lock().unwrap();
+        if kind == Kind::Head && self.has_head_ceiling.load(Ordering::Acquire) {
+            self.maybe_open_head_ceiling();
+        }
         let cost = kind.units();
-        // The first HEAD opens the window before it is counted: pages that
-        // fill the window as it was do not hold it back.
-        if kind == Kind::Head
-            && let Some(ceiling) = s.head_ceiling.take()
-        {
-            let before = s.limit;
-            s.open_for_heads(ceiling);
-            if s.limit > before {
-                // Every request waiting for a slot may now have one.
-                self.freed.notify_waiters();
+        let cap = self.cap_units.load(Ordering::Acquire);
+        let mut cur = self.units.load(Ordering::Relaxed);
+        loop {
+            if cur + cost > cap {
+                return None;
+            }
+            match self.units.compare_exchange_weak(
+                cur,
+                cur + cost,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
             }
         }
-        let capacity = (s.limit.floor() as usize).max(1) * PAGE_UNITS;
-        if s.units + cost > capacity {
-            return None;
-        }
-        s.tick();
-        let quiet = s.pages_in_flight <= QUIET_PAGES;
-        s.units += cost;
-        s.in_flight += 1;
-        if kind == Kind::List {
-            s.pages_in_flight += 1;
-        }
-        s.peak = s.peak.max(s.units);
+        self.tick_occupancy(cur);
+        let new_units = cur + cost;
+        self.peak_units.fetch_max(new_units, Ordering::Relaxed);
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let quiet = if kind == Kind::List {
+            let prev_pages = self.pages_in_flight.fetch_add(1, Ordering::Relaxed);
+            prev_pages <= QUIET_PAGES
+        } else {
+            self.pages_in_flight.load(Ordering::Relaxed) <= QUIET_PAGES
+        };
         match kind {
-            Kind::List => s.list_requests += 1,
-            Kind::Probe => s.probes += 1,
-            Kind::Head => s.head_requests += 1,
-        }
+            Kind::List => self.list_requests.fetch_add(1, Ordering::Relaxed),
+            Kind::Probe => self.probes.fetch_add(1, Ordering::Relaxed),
+            Kind::Head => self.head_requests.fetch_add(1, Ordering::Relaxed),
+        };
         Some(Permit {
             window: self,
             kind,
@@ -490,57 +715,120 @@ impl Window {
         })
     }
 
-    /// Whether the window has room for one more probe now.
+    #[cold]
+    fn maybe_open_head_ceiling(&self) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(ceiling) = s.head_ceiling.take() {
+            self.has_head_ceiling.store(false, Ordering::Release);
+            let before = s.limit;
+            s.open_for_heads(ceiling);
+            self.sync_cap_units(s.limit);
+            if s.limit > before {
+                drop(s);
+                self.freed.notify_waiters();
+            }
+        } else {
+            self.has_head_ceiling.store(false, Ordering::Release);
+        }
+    }
+
+    /// Whether the window has room for one more probe now (lock-free).
+    #[inline]
     fn has_room(&self) -> bool {
-        let s = self.state.lock().unwrap();
-        s.units < (s.limit.floor() as usize).max(1) * PAGE_UNITS
+        self.units.load(Ordering::Relaxed) < self.cap_units.load(Ordering::Acquire)
+    }
+
+    /// Record a censored lower-bound latency from a slow attempt that was
+    /// beaten by a hedge (prevents survivor bias under sustained slowdowns).
+    pub fn record_censored(&self, kind: Kind, elapsed: Duration) {
+        if kind == Kind::Probe {
+            return;
+        }
+        let ms = elapsed.as_secs_f64() * 1000.0;
+        let mut s = self.state.lock().unwrap();
+        if let Some((p50, p90)) = s.record_recent(kind, ms) {
+            let packed = pack_percentiles(p50, p90);
+            match kind {
+                Kind::Head => self.cached_head_pcts.store(packed, Ordering::Release),
+                Kind::List | Kind::Probe => self.cached_page_pcts.store(packed, Ordering::Release),
+            }
+        }
     }
 
     fn release(&self, kind: Kind, quiet: bool, outcome: Option<Outcome>) {
+        let cost = kind.units();
+        let prev_units = self.units.fetch_sub(cost, Ordering::AcqRel);
+        self.tick_occupancy(prev_units);
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        if kind == Kind::List {
+            self.pages_in_flight.fetch_sub(1, Ordering::Relaxed);
+        }
+        if kind == Kind::Probe && outcome == Some(Outcome::Throttled) {
+            self.probes_throttled.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Fast exit for abandoned/dropped permits with no congestion signal.
+        let Some(outcome) = outcome else {
+            self.freed.notify_one();
+            return;
+        };
+        if outcome == Outcome::Abandoned {
+            self.freed.notify_one();
+            return;
+        }
+
         let grew = {
             let mut s = self.state.lock().unwrap();
             let before = s.limit;
-            s.tick();
-            s.units = s.units.saturating_sub(kind.units());
-            s.in_flight = s.in_flight.saturating_sub(1);
-            if kind == Kind::List {
-                s.pages_in_flight = s.pages_in_flight.saturating_sub(1);
-            }
-            if kind == Kind::Probe && outcome == Some(Outcome::Throttled) {
-                s.probes_throttled += 1;
-            }
             match outcome {
-                Some(Outcome::Answered(latency)) => {
+                Outcome::Answered(latency) => {
                     let ms = latency.as_secs_f64() * 1000.0;
                     if kind == Kind::List {
                         s.record_page(ms, quiet);
                     }
-                    if kind != Kind::Probe {
-                        s.record_recent(kind, ms);
+                    if kind != Kind::Probe
+                        && let Some((p50, p90)) = s.record_recent(kind, ms)
+                    {
+                        let packed = pack_percentiles(p50, p90);
+                        match kind {
+                            Kind::Head => self.cached_head_pcts.store(packed, Ordering::Release),
+                            Kind::List | Kind::Probe => {
+                                self.cached_page_pcts.store(packed, Ordering::Release);
+                            }
+                        }
                     }
-                    // A HEAD's latency is no listing request's.
                     if kind != Kind::Head {
-                        s.latency_ms = Some(match s.latency_ms {
+                        let new_avg = match s.latency_ms {
                             Some(avg) => avg * 0.9 + ms * 0.1,
                             None => ms,
-                        });
+                        };
+                        s.latency_ms = Some(new_avg);
+                        let us = ((new_avg.max(0.0) * 1000.0).round() as u64).max(1);
+                        self.cached_latency_us.store(us, Ordering::Release);
                     }
                     s.answered += 1;
                     if s.answered >= (s.limit as usize).max(1) && s.limit < s.max as f64 {
-                        s.limit = (s.limit + 1.0).min(s.max as f64);
+                        // CUBIC-inspired concave recovery toward `w_max` when well below the
+                        // previous sustainable ceiling, smoothly tapering to +1 near the knee.
+                        let step = if s.limit < s.w_max * 0.9 {
+                            ((s.w_max - s.limit) * 0.25).clamp(1.0, 8.0)
+                        } else {
+                            1.0
+                        };
+                        s.limit = (s.limit + step).min(s.max as f64);
                         s.answered = 0;
                     }
                 }
-                Some(Outcome::Throttled | Outcome::TimedOut) => {
-                    // Once per round trip: the requests already in flight
-                    // were sent under the old window, and their rejections
-                    // are the same signal.
+                Outcome::Throttled | Outcome::TimedOut => {
                     let round = Duration::from_secs_f64(
                         (s.latency_ms.unwrap_or(100.0) * 2.0 / 1000.0).max(0.1),
                     );
                     if s.last_decrease.is_none_or(|t| t.elapsed() >= round) {
+                        s.w_max = s.limit;
                         s.limit = (s.limit * DECREASE).max(1.0);
-                        s.last_decrease = Some(Instant::now());
+                        let now = Instant::now();
+                        s.last_decrease = Some(now);
+                        self.sync_last_decrease(Some(now));
                         s.answered = 0;
                         log::info!(
                             "Request window: endpoint pushed back, window now {}",
@@ -548,17 +836,17 @@ impl Window {
                         );
                     }
                 }
-                Some(Outcome::Abandoned) | None => {}
+                Outcome::Abandoned => {}
+            }
+            if (s.limit - before).abs() > f64::EPSILON {
+                self.sync_cap_units(s.limit);
             }
             s.limit - before
         };
+
         if grew > 1.0 {
-            // The window jumped open (cap set from page latency): wake every
-            // waiter so all newly opened slots fill immediately.
             self.freed.notify_waiters();
         } else if grew > 0.0 {
-            // AIMD +1 slot: wake one extra waiter (acquire relays if more room
-            // remains) instead of stampeding all waiters onto the Mutex.
             self.freed.notify_one();
         }
         self.freed.notify_one();
@@ -570,30 +858,30 @@ impl Window {
         self.state.lock().unwrap().latency_target()
     }
 
-    /// The window (requests the run may have in flight now).
+    /// The window (requests the run may have in flight now) — lock-free.
+    #[inline]
     pub fn limit(&self) -> usize {
-        (self.state.lock().unwrap().limit.floor() as usize).max(1)
+        (self.cap_units.load(Ordering::Acquire) / PAGE_UNITS).max(1)
     }
 
     /// How long one request may take: ten typical latencies, at least
-    /// `floor`, at most a minute.
+    /// `floor`, at most a minute — lock-free.
+    #[inline]
     pub fn timeout(&self, floor: Duration) -> Duration {
-        let latency = self.state.lock().unwrap().latency_ms;
-        let adaptive = latency.map_or(Duration::ZERO, |ms| {
-            Duration::from_secs_f64(ms * TIMEOUT_LATENCIES / 1000.0)
-        });
+        let us = self.cached_latency_us.load(Ordering::Acquire);
+        let adaptive = if us == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((us as f64 / 1_000_000.0) * TIMEOUT_LATENCIES)
+        };
         adaptive.max(floor).min(MAX_TIMEOUT.max(floor))
     }
 
-    /// How long a request may go unanswered before it is hedged (sent once
-    /// more): the larger of four median and two 90th-percentile recent
-    /// latencies of its kind (pages and probes by pages', HeadObject by
-    /// HEADs'), at least `MIN_HEDGE_DELAY`. `None` when none is hedged now:
-    /// too few answered yet, or the endpoint pushed back recently.
+    /// How long a request may go unanswered before it is hedged — lock-free.
+    #[inline]
     pub fn hedge_delay(&self, kind: Kind) -> Option<Duration> {
-        let s = self.state.lock().unwrap();
-        let (median, p90) = s.recent_percentiles(kind)?;
-        if s.pushed_back_recently(kind) {
+        let (median, p90) = self.recent_percentiles_fast(kind)?;
+        if self.pushed_back_recently_fast(kind) {
             return None;
         }
         Some(
@@ -602,110 +890,128 @@ impl Window {
         )
     }
 
-    /// Take one hedge from the side's budget (a base plus a share of its
-    /// pages; HeadObject requests have a budget of their own, from HEADs);
-    /// `false` when it is spent, or the endpoint pushed back since
-    /// `hedge_delay` was read.
+    /// Take one hedge from the side's budget — lock-free CAS.
     pub fn claim_hedge(&self, kind: Kind) -> bool {
-        let mut s = self.state.lock().unwrap();
-        let (requests, hedged) = match kind {
-            Kind::Head => (s.head_requests as f64, s.head_hedged),
-            // Probes count at their share of a slot.
+        if self.pushed_back_recently_fast(kind) {
+            return false;
+        }
+        let (requests, counter) = match kind {
+            Kind::Head => (
+                self.head_requests.load(Ordering::Relaxed) as f64,
+                &self.head_hedged,
+            ),
             Kind::List | Kind::Probe => (
-                s.list_requests as f64 + s.probes as f64 * PROBE_UNITS as f64 / PAGE_UNITS as f64,
-                s.hedged,
+                self.list_requests.load(Ordering::Relaxed) as f64
+                    + self.probes.load(Ordering::Relaxed) as f64 * PROBE_UNITS as f64
+                        / PAGE_UNITS as f64,
+                &self.hedged,
             ),
         };
         let budget = HEDGE_BASE + (requests * HEDGE_SHARE) as u64;
-        // The quiet period `hedge_delay` keeps (20 median latencies, at
-        // least a second): a later hedge of the same request asks here only.
-        if s.pushed_back_recently(kind) || hedged >= budget {
-            return false;
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= budget {
+                return false;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        match kind {
-            Kind::Head => s.head_hedged += 1,
-            Kind::List | Kind::Probe => s.hedged += 1,
-        }
-        true
     }
 
-    /// Give back a hedge claimed but never sent (the first request answered
-    /// while the hedge waited for a slot).
+    /// Give back a hedge claimed but never sent — lock-free.
     pub fn unclaim_hedge(&self, kind: Kind) {
-        let mut s = self.state.lock().unwrap();
-        match kind {
-            Kind::Head => s.head_hedged = s.head_hedged.saturating_sub(1),
-            Kind::List | Kind::Probe => s.hedged = s.hedged.saturating_sub(1),
+        let counter = match kind {
+            Kind::Head => &self.head_hedged,
+            Kind::List | Kind::Probe => &self.hedged,
+        };
+        let mut cur = counter.load(Ordering::Relaxed);
+        while cur > 0 {
+            match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
     /// How long a probe waits for its answer before the caller goes on
-    /// without it: four typical latencies (at least a second), never past the
-    /// request timeout. Before any latency is known, the request timeout.
+    /// without it — lock-free.
+    #[inline]
     pub fn probe_deadline(&self, floor: Duration) -> Duration {
         let timeout = self.timeout(floor);
-        match self.state.lock().unwrap().latency_ms {
-            Some(ms) => Duration::from_secs_f64(ms * PROBE_LATENCIES / 1000.0)
+        let us = self.cached_latency_us.load(Ordering::Acquire);
+        if us == 0 {
+            timeout
+        } else {
+            Duration::from_secs_f64((us as f64 / 1_000_000.0) * PROBE_LATENCIES)
                 .max(MIN_PROBE_DEADLINE)
-                .min(timeout),
-            None => timeout,
+                .min(timeout)
         }
     }
 
     pub fn stats(&self) -> WindowStats {
-        let mut s = self.state.lock().unwrap();
-        s.tick();
-        let elapsed_ms = s.started.elapsed().as_secs_f64() * 1000.0;
+        let cur_units = self.units.load(Ordering::Relaxed);
+        self.tick_occupancy(cur_units);
+        let elapsed_ns = self.started.elapsed().as_nanos() as f64;
+        let unit_ns = self.unit_ns_accum.load(Ordering::Relaxed) as f64;
         WindowStats {
-            list_requests: s.list_requests,
-            probes: s.probes,
-            hedged: s.hedged + s.head_hedged,
-            head_requests: s.head_requests,
-            probes_throttled: s.probes_throttled,
-            peak_concurrency: s.peak.div_ceil(PAGE_UNITS),
-            avg_concurrency: if elapsed_ms > 0.0 {
-                s.in_flight_ms / elapsed_ms / PAGE_UNITS as f64
+            list_requests: self.list_requests.load(Ordering::Relaxed),
+            probes: self.probes.load(Ordering::Relaxed),
+            hedged: self.hedged.load(Ordering::Relaxed) + self.head_hedged.load(Ordering::Relaxed),
+            head_requests: self.head_requests.load(Ordering::Relaxed),
+            probes_throttled: self.probes_throttled.load(Ordering::Relaxed),
+            peak_concurrency: self.peak_units.load(Ordering::Relaxed).div_ceil(PAGE_UNITS),
+            avg_concurrency: if elapsed_ns > 0.0 {
+                unit_ns / elapsed_ns / PAGE_UNITS as f64
             } else {
                 0.0
             },
-            final_limit: (s.limit.floor() as usize).max(1),
+            final_limit: self.limit(),
         }
     }
 }
 
-static OPENED: Mutex<Vec<Arc<Window>>> = Mutex::new(Vec::new());
-
-/// A new window capped at `max` (`-c`), for one listing side. Every window
-/// opened in the process counts in `run_stats`.
+/// A new window capped at `max` (`-c`), for one listing side.
 pub fn open(max: usize) -> Arc<Window> {
-    let window = Arc::new(Window::new(max));
-    OPENED.lock().unwrap().push(Arc::clone(&window));
-    window
+    Arc::new(Window::new(max))
+}
+
+/// Like [`open`], attaching a per-run probe trace writer.
+pub fn open_with_trace(
+    max: usize,
+    trace: Option<Arc<dyn crate::trace::S3TraceWriter>>,
+) -> Arc<Window> {
+    Arc::new(Window::new(max).with_trace(trace))
 }
 
 /// A window for a run without `-c`: it opens at `AUTO_START`, and once the
 /// side's first quiet pages give the endpoint's latency, its cap rises to
-/// what keeps the client's cores busy at that latency, up to `ceiling`. A
-/// 30 ms endpoint stays near the start; at 200 ms, 100 requests in flight
-/// listed half as fast as 256.
+/// what keeps the client's cores busy at that latency, up to `ceiling`.
 pub fn open_auto(ceiling: usize) -> Arc<Window> {
-    let window = Window::new(AUTO_START.min(ceiling));
+    open_auto_with_trace(ceiling, None)
+}
+
+/// Like [`open_auto`], attaching a per-run probe trace writer.
+pub fn open_auto_with_trace(
+    ceiling: usize,
+    trace: Option<Arc<dyn crate::trace::S3TraceWriter>>,
+) -> Arc<Window> {
+    let window = Window::new(AUTO_START.min(ceiling)).with_trace(trace);
     {
         let mut s = window.state.lock().unwrap();
         s.auto_ceiling = Some(ceiling.max(AUTO_START));
         s.auto_max = Some(ceiling.max(AUTO_START));
         s.head_ceiling = Some(ceiling.max(AUTO_START));
     }
-    let window = Arc::new(window);
-    OPENED.lock().unwrap().push(Arc::clone(&window));
-    window
+    window.has_head_ceiling.store(true, Ordering::Release);
+    Arc::new(window)
 }
 
-/// The run's statistics: every window's, added (a diff's two sides).
-pub fn run_stats() -> WindowStats {
-    let opened = OPENED.lock().unwrap();
+/// Aggregate statistics across a run's windows (one for `list`, two for `diff`).
+pub fn aggregate_stats(windows: &[Arc<Window>]) -> WindowStats {
     let mut total = WindowStats::default();
-    for w in opened.iter() {
+    for w in windows {
         let s = w.stats();
         total.list_requests += s.list_requests;
         total.probes += s.probes;
@@ -767,13 +1073,17 @@ mod tests {
                 .await
                 .finish(Outcome::Answered(Duration::from_millis(100)));
         }
-        w.state.lock().unwrap().last_decrease = Some(Instant::now() - Duration::from_millis(1500));
+        let t1 = Instant::now() - Duration::from_millis(1500);
+        w.state.lock().unwrap().last_decrease = Some(t1);
+        w.sync_last_decrease(Some(t1));
         assert_eq!(w.hedge_delay(Kind::List), None);
         assert!(
             !w.claim_hedge(Kind::List),
             "1.7.0 checked only the 1 s floor here"
         );
-        w.state.lock().unwrap().last_decrease = Some(Instant::now() - Duration::from_secs(3));
+        let t2 = Instant::now() - Duration::from_secs(3);
+        w.state.lock().unwrap().last_decrease = Some(t2);
+        w.sync_last_decrease(Some(t2));
         assert!(w.hedge_delay(Kind::List).is_some());
         assert!(w.claim_hedge(Kind::List));
     }
@@ -843,12 +1153,26 @@ mod tests {
         let w = Window::new(8);
         let floor = Duration::from_secs(10);
         assert_eq!(w.timeout(floor), floor);
-        w.state.lock().unwrap().latency_ms = Some(3000.0);
+        w.cached_latency_us.store(3_000_000, Ordering::Release);
         assert_eq!(w.timeout(floor), Duration::from_secs(30));
-        w.state.lock().unwrap().latency_ms = Some(30_000.0);
+        w.cached_latency_us.store(30_000_000, Ordering::Release);
         assert_eq!(w.timeout(floor), MAX_TIMEOUT);
-        w.state.lock().unwrap().latency_ms = Some(30.0);
+        w.cached_latency_us.store(30_000, Ordering::Release);
         assert_eq!(w.probe_deadline(floor), MIN_PROBE_DEADLINE);
+    }
+
+    #[test]
+    fn latency_hist_tracks_skewed_percentiles_in_constant_memory() {
+        let mut h = LatencyHist::default();
+        for _ in 0..90 {
+            h.record(20.0);
+        }
+        for _ in 0..10 {
+            h.record(400.0);
+        }
+        let (p50, p90) = h.percentiles().unwrap();
+        assert!((p50 - 20.0).abs() <= 1.0, "p50={p50}");
+        assert!((20.0..=450.0).contains(&p90), "p90={p90}");
     }
 
     #[tokio::test]
@@ -865,8 +1189,9 @@ mod tests {
             .acquire(Kind::List)
             .await
             .finish(Outcome::Answered(Duration::from_millis(5)));
-        let total = run_stats();
-        assert!(total.list_requests >= 2 && total.final_limit >= 17);
+        let total = aggregate_stats(&[left, right]);
+        assert_eq!(total.list_requests, 2);
+        assert_eq!(total.final_limit, 17);
     }
 
     #[tokio::test]

@@ -359,7 +359,8 @@ fn check_fresh_dir(dir: &Path) -> Result<bool, Failure> {
         ))),
         Ok(mut entries) => {
             if entries.next().is_some() {
-                let has_checkpoint = Checkpoint::path(dir).exists();
+                let has_checkpoint = Checkpoint::path(dir).exists()
+                    || s3tl::checkpoint::ManifestWal::path(dir).exists();
                 let failure = Failure::usage(
                     "usage.output_not_empty",
                     format!("output directory '{}' is not empty", dir.display()),

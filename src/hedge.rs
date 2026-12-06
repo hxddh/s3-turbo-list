@@ -220,7 +220,13 @@ where
                     permit.finish(outcome(Some(&out.0), attempt.sent.elapsed()));
                 }
                 if is_ok(&out.0) {
-                    // Requests still out are dropped with their slots.
+                    // Requests still out are dropped with their slots. Feed the
+                    // stalled original request's elapsed time as a censored
+                    // lower bound so sustained slowdowns raise P90 instead of
+                    // causing survivor-bias hedge storms.
+                    if which > 0 && first_permit.is_some() {
+                        window.record_censored(kind, started.elapsed());
+                    }
                     discarded.extend(fallback.map(|(a, _)| a));
                     return Sent {
                         answer: Some(out),
