@@ -226,6 +226,7 @@ pub async fn startup_boundaries_from(
                         refine_target,
                         timeout_secs,
                         versions,
+                        &emit,
                     )
                     .await
                 } else {
@@ -240,6 +241,7 @@ pub async fn startup_boundaries_from(
                             refine_target,
                             timeout_secs,
                             versions,
+                            &emit,
                         ),
                         bisect_tails(
                             client,
@@ -323,6 +325,7 @@ pub async fn startup_boundaries_from(
 /// the runs with the flat partitioner, sharing the remaining budget by their
 /// estimated sizes, and merge their boundaries — all real keys inside each
 /// run — into the structural set.
+#[allow(clippy::too_many_arguments)]
 pub async fn refine_flat_leaves(
     client: &crate::s3::S3Client,
     bucket: &str,
@@ -331,6 +334,7 @@ pub async fn refine_flat_leaves(
     flat_target: usize,
     timeout_secs: u64,
     versions: bool,
+    emit: &(dyn Fn(&[String]) + Sync),
 ) -> Vec<String> {
     let mut boundaries = discovery.boundaries;
     let runs = discovery.flat_runs;
@@ -344,17 +348,22 @@ pub async fn refine_flat_leaves(
     );
     let budget = flat_target - boundaries.len();
     boundaries.extend(
-        auto_hints::partition_flat_runs(&runs, budget, |prefix, start_after| {
-            single_key_probe(
-                client,
-                bucket,
-                window,
-                prefix,
-                start_after,
-                timeout_secs,
-                versions,
-            )
-        })
+        auto_hints::partition_flat_runs_emitting(
+            &runs,
+            budget,
+            |prefix, start_after| {
+                single_key_probe(
+                    client,
+                    bucket,
+                    window,
+                    prefix,
+                    start_after,
+                    timeout_secs,
+                    versions,
+                )
+            },
+            emit,
+        )
         .await,
     );
     boundaries.sort();

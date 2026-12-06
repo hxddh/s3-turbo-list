@@ -166,17 +166,31 @@ fn output_grow_by(workers: usize, cap: usize) -> usize {
     workers.max(1).min(cap.saturating_sub(workers))
 }
 
-/// Route one batch to a worker, round-robin. Prefers a worker with buffer space
-/// (non-blocking `try_send`); if all are full, blocks on the round-robin target.
-/// Returns `Err` only if a worker is gone.
+/// Route one batch to a worker, preferring the batch's segment-affinity worker
+/// (`segment_id % k`) so contiguous sorted keys from each listing segment land
+/// in the same Parquet part and row group (tighter `DELTA_BYTE_ARRAY`
+/// compression and min/max pruning). Falls back to round-robin if the affinity
+/// worker's channel is full.
 async fn route_batch(
     senders: &[tokio::sync::mpsc::Sender<ObjectPage>],
     rr: &mut usize,
     mut batch: ObjectPage,
 ) -> Result<(), ()> {
     let k = senders.len();
+    if k == 1 {
+        return senders[0].send(batch).await.map_err(|_| ());
+    }
+    let preferred = (batch.segment_id as usize) % k;
+    match senders[preferred].try_send(batch) {
+        Ok(()) => return Ok(()),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(b)) => batch = b,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Err(()),
+    }
     for off in 0..k {
         let i = (*rr + off) % k;
+        if i == preferred {
+            continue;
+        }
         match senders[i].try_send(batch) {
             Ok(()) => {
                 *rr = (i + 1) % k;
@@ -186,9 +200,7 @@ async fn route_batch(
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Err(()),
         }
     }
-    let i = *rr % k;
-    *rr = (i + 1) % k;
-    senders[i].send(batch).await.map_err(|_| ())
+    senders[preferred].send(batch).await.map_err(|_| ())
 }
 
 /// Merge worker-local prefix aggregates into one summary sketch at finalize.
@@ -2200,13 +2212,20 @@ pub async fn data_map_task_diff_streaming(
     let mut parquet = match &sink {
         None => None,
         Some(sink) => match sink.open(part).await {
-            Ok(writer) => Some(crate::utils::AsyncParquetOutput::with_settings(
-                writer,
-                crate::utils::Layout::Diff,
-                output_config.row_group_size,
-                &output_config.compression,
-                output_config.compression_level,
-            )),
+            Ok(writer) => Some(
+                crate::utils::AsyncParquetOutput::with_settings(
+                    writer,
+                    crate::utils::Layout::Diff,
+                    output_config.row_group_size,
+                    &output_config.compression,
+                    output_config.compression_level,
+                )
+                .with_max_in_flight(
+                    std::thread::available_parallelism()
+                        .map_or(2, |n| n.get())
+                        .clamp(2, 8),
+                ),
+            ),
             Err(e) => {
                 g_state.note_output_error(e);
                 g_state.inc_output_error();
@@ -2672,7 +2691,6 @@ async fn emit_ranges(
     let _close = Close(&order);
     let mut current = order.first();
     let mut rx = current.and_then(|id| order.take_receiver(id));
-    let mut buf: DiffWriteBatch = DiffColumnBatch::new();
     let mut last: Option<String> = None;
     while let Some(id) = current {
         if aborted() {
@@ -2685,14 +2703,7 @@ async fn emit_ranges(
             Some(rx) => match rx.try_recv() {
                 Ok(batch) => Some(batch),
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    let writer_idle = writer_tx.capacity() == writer_tx.max_capacity();
-                    if progress.is_some() && !buf.is_empty() && writer_idle {
-                        let held = std::mem::take(&mut buf);
-                        send(&mut writer_tx, progress, held).await?;
-                    }
-                    rx.recv().await
-                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => rx.recv().await,
             },
             None => None,
         };
@@ -2708,7 +2719,7 @@ async fn emit_ranges(
             if let (Some(progress), Some(next)) = (progress, current)
                 && let Some(start) = progress.range_start(next)
             {
-                progress.moved_to(start, !buf.is_empty());
+                progress.moved_to(start, false);
             }
             continue;
         };
@@ -2730,22 +2741,11 @@ async fn emit_ranges(
                 None => last = Some(tail.to_string()),
             }
         }
-        if buf.is_empty() && batch.len() >= DIFF_SINK_FLUSH_ROWS {
+        // Zero-copy forward: `AsyncParquetOutput` already coalesces batches up to
+        // `row_group_size` without copying, so re-chunking here only wasted CPU/RAM.
+        if !batch.is_empty() {
             send(&mut writer_tx, progress, batch).await?;
-            continue;
         }
-        buf.append(&batch);
-        if buf.len() >= DIFF_SINK_FLUSH_ROWS {
-            let key_cap = buf.key_data.len();
-            let full = std::mem::replace(
-                &mut buf,
-                DiffColumnBatch::with_capacity(DIFF_SINK_FLUSH_ROWS, key_cap),
-            );
-            send(&mut writer_tx, progress, full).await?;
-        }
-    }
-    if !buf.is_empty() {
-        send(&mut writer_tx, progress, buf).await?;
     }
     if aborted() {
         return Err("run aborted before every range of the diff was merged".to_string());

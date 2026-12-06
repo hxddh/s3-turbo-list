@@ -180,7 +180,38 @@ pub(super) async fn quit_signalled(ctx: &S3TaskContext) {
 /// all — at which point waiting longer neither helps it nor hurts a run that
 /// is going to fail anyway, while unbounded growth would stall the reactor's
 /// view of a segment that is still nominally alive.
-pub(crate) fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
+/// Lock-free xorshift64* jitter source (avoids global mutex & extra RNG deps).
+fn jitter_u64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let mut cur = STATE.load(Ordering::Relaxed);
+    loop {
+        let mut x = cur;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        match STATE.compare_exchange_weak(cur, x, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return x.wrapping_mul(0x2545_F491_4F6C_DD1D),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Equal-jitter scaling of a backoff ceiling `cap`: uniform in `[cap / 2, cap]`.
+/// Keeps a meaningful minimum pause while spreading concurrent segments across
+/// the window so throttled retries never land in synchronized waves.
+fn apply_equal_jitter(cap: Duration) -> Duration {
+    let cap_ms = cap.as_millis() as u64;
+    if cap_ms <= 1 {
+        return cap;
+    }
+    let half = cap_ms / 2;
+    let span = cap_ms - half + 1;
+    Duration::from_millis(half + (jitter_u64() % span))
+}
+
+/// Deterministic exponential backoff ceiling before jitter.
+pub(crate) fn retry_backoff_cap(initial_backoff_secs: u64, attempt: u32) -> Duration {
     if attempt == 0 || initial_backoff_secs == 0 {
         return Duration::ZERO;
     }
@@ -188,18 +219,24 @@ pub(crate) fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration
     Duration::from_secs(initial_backoff_secs.saturating_mul(factor)).min(RETRY_BACKOFF_CAP)
 }
 
-/// Pause before retrying a throttled page: 100 ms, doubling, never longer
-/// than the plain retry schedule. The request window has already shrunk the
-/// run's request rate (`crate::window`); this only spaces the segment's own
-/// retries, and the two-second first step of the plain schedule left
-/// throttled segments idle long after the endpoint had room again.
+pub(crate) fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
+    apply_equal_jitter(retry_backoff_cap(initial_backoff_secs, attempt))
+}
+
+/// Pause before retrying a throttled page: 100 ms doubling floor with upward
+/// jitter `[base, min(base * 1.5, RETRY_BACKOFF_CAP)]` so concurrent segments
+/// desynchronize without ever retrying sooner than the back-pressure floor.
 pub(crate) fn throttle_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
     if attempt == 0 || initial_backoff_secs == 0 {
         return Duration::ZERO;
     }
     let factor = 1u64 << (attempt - 1).min(RETRY_BACKOFF_MAX_SHIFT);
-    Duration::from_millis(100u64.saturating_mul(factor))
-        .min(retry_backoff(initial_backoff_secs, attempt))
+    let base = Duration::from_millis(100u64.saturating_mul(factor))
+        .min(retry_backoff_cap(initial_backoff_secs, attempt));
+    let base_ms = base.as_millis() as u64;
+    let extra = (base_ms / 2).max(1);
+    let jittered = Duration::from_millis(base_ms.saturating_add(jitter_u64() % (extra + 1)));
+    jittered.min(RETRY_BACKOFF_CAP)
 }
 
 // ── Single ListObjectsV2 continuation chain ────────────────
@@ -375,6 +412,8 @@ async fn flat_list(
 
                 // Send batch to data_map via bounded channel.
                 if !batch.is_empty() {
+                    let mut batch = batch;
+                    batch.segment_id = segment_index as u32;
                     if let Err(e) = send_batch(ctx, control, batch).await {
                         if !ctx.is_quit() {
                             error!("Failed to send data to data_map channel: {}", e);
@@ -904,6 +943,8 @@ async fn versions_list(
         drop(shaping);
         row_count = row_count.saturating_add(batch.len());
         if !batch.is_empty() {
+            let mut batch = batch;
+            batch.segment_id = segment_index as u32;
             if let Err(e) = send_batch(ctx, control, batch).await {
                 return Err(FlatRuntimeError::new(
                     ERROR_S3_CLIENT_GENERIC,
@@ -1268,17 +1309,30 @@ mod tests {
 
     #[test]
     fn test_retry_backoff_grows_then_caps() {
-        // First retry waits the configured seed, then doubles.
+        // Deterministic ceiling doubles then caps at RETRY_BACKOFF_CAP.
         assert_eq!(
-            retry_backoff(1, 0),
+            retry_backoff_cap(1, 0),
             Duration::ZERO,
             "no pause before the first attempt"
         );
-        assert_eq!(retry_backoff(1, 1), Duration::from_secs(2));
-        assert_eq!(retry_backoff(1, 2), Duration::from_secs(4));
-        assert_eq!(retry_backoff(1, 3), Duration::from_secs(8));
-        // A segment that cannot advance must not park indefinitely.
-        assert_eq!(retry_backoff(1, 20), RETRY_BACKOFF_CAP);
+        assert_eq!(retry_backoff_cap(1, 1), Duration::from_secs(2));
+        assert_eq!(retry_backoff_cap(1, 2), Duration::from_secs(4));
+        assert_eq!(retry_backoff_cap(1, 3), Duration::from_secs(8));
+        assert_eq!(retry_backoff_cap(1, 20), RETRY_BACKOFF_CAP);
+        assert!(retry_backoff_cap(60, 4) <= RETRY_BACKOFF_CAP);
+
+        // Equal-jitter backoff stays strictly within [cap/2, cap] and spreads values.
+        assert_eq!(retry_backoff(1, 0), Duration::ZERO);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let d = retry_backoff(1, 2);
+            assert!(
+                d >= Duration::from_secs(2) && d <= Duration::from_secs(4),
+                "out of equal-jitter bounds: {d:?}"
+            );
+            seen.insert(d);
+        }
+        assert!(seen.len() > 1, "backoff should jitter across calls");
         assert!(retry_backoff(60, 4) <= RETRY_BACKOFF_CAP);
     }
 

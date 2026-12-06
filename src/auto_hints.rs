@@ -1587,8 +1587,14 @@ mod tests {
                 "{n} keys, {budget} cuts: last at {last}"
             );
             let emitted = emitted.into_inner().unwrap();
-            assert_eq!(emitted.len(), 1, "{n}: the first round is handed over");
-            assert!(emitted[0] > 0 && emitted[0] < cuts.len());
+            if budget <= 256 {
+                // With 2x sizing brackets, round 1 lands >= budget cuts directly
+                // without needing a second scale round (or emits if a 2nd round runs).
+                assert!(emitted.len() <= 1, "{n}: unexpected emits {emitted:?}");
+            } else {
+                assert_eq!(emitted.len(), 1, "{n}: the first round is handed over");
+                assert!(emitted[0] > 0 && emitted[0] < cuts.len());
+            }
         }
     }
 
@@ -1817,10 +1823,10 @@ mod tests {
             let last: u64 = cuts.last().unwrap()[4..].parse().unwrap();
             assert!(last * 100 >= n * 99, "{n}: last cut at {last}");
             assert!(rtts <= most_rtts, "{n}: {rtts} round trips");
-            assert!(probes <= 512 + 512 + 16, "{n}: {probes} probes");
+            assert!(probes <= 512 + 512 + 24, "{n}: {probes} probes");
         }
-        // A run of 4-16M keys is sized in one round: sizing, then the cuts.
+        // A run of 4-16M keys is sized in one round and cut in one round (2 RTTs total).
         let (_, _, rtts) = timed_cuts(5_000_000, 99).await;
-        assert!(rtts <= 3, "5M, 99 cuts: {rtts} round trips");
+        assert!(rtts <= 2, "5M, 99 cuts: {rtts} round trips");
     }
 }

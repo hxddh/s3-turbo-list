@@ -298,6 +298,8 @@ pub struct ObjectPage {
     pub(crate) versioned: bool,
     /// Conservative superset of `PAGE_HINT_*` bits for rows in this page.
     pub(crate) page_hints: u8,
+    /// Listing segment ID that produced this page (for key-coherent Parquet writer affinity).
+    pub segment_id: u32,
 }
 
 impl Default for ObjectPage {
@@ -321,6 +323,7 @@ impl ObjectPage {
             version_id: None,
             versioned: false,
             page_hints: 0,
+            segment_id: 0,
         }
     }
 
@@ -340,6 +343,7 @@ impl ObjectPage {
             version_id: None,
             versioned: false,
             page_hints: 0,
+            segment_id: 0,
         }
     }
 
@@ -854,6 +858,7 @@ impl ObjectPage {
             version_id: tail_version_id,
             versioned: self.versioned,
             page_hints: self.page_hints,
+            segment_id: self.segment_id,
         }
     }
 

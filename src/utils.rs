@@ -327,6 +327,7 @@ fn build_list_record_batch(
             version_id: p.version_id,
             versioned: p.versioned,
             page_hints: p.page_hints,
+            segment_id: p.segment_id,
         });
         (
             key_data,

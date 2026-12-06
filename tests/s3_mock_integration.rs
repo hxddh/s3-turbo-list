@@ -1609,8 +1609,9 @@ fn local_mock_single_page_flat_listing_skips_bisection() {
         "a single-page listing must not pay bisection probes, got {:?}",
         requests
     );
-    // One structural probe plus one listing request.
-    assert_eq!(requests.len(), 2, "{:?}", requests);
+    // At most one structural probe plus one listing request (a fast single-page
+    // listing may finish before the concurrent discovery probe even fires).
+    assert!((1..=2).contains(&requests.len()), "{:?}", requests);
 }
 
 // The discovery probe uses the provider's default page size, so an

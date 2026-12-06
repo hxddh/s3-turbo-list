@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 // results in no split.
 
 /// Pages a segment must have processed before it is a split candidate.
-const SPLIT_MIN_PAGES: u32 = 5;
+const SPLIT_MIN_PAGES: u32 = 4;
 /// Pages a split child must list before it is a candidate itself: it was
 /// cut from a range known to be large, so one page (which gives it a cursor)
 /// is enough.  Waiting `SPLIT_MIN_PAGES` made fan-out double only every
@@ -31,13 +31,9 @@ const SPLIT_CHILD_MIN_PAGES: u32 = 1;
 const SPLIT_CHILD_MIN_SPAN_PAGES: f64 = 2.0;
 /// Most cuts one split probe proposes (children one segment adds at once).
 const SPLIT_MAX_CUTS: usize = 15;
-/// Reactor split-probe cadence. Sub-second so cold-start fan-out on flat
-/// namespaces — where startup discovery finds no structure and runtime
-/// splitting is the only mechanism that fans out — ramps toward full
-/// concurrency in a few page-latencies instead of one segment per second.
-/// (Checking every 50 ms was measured: it probed segments that were about
-/// to finish, multiplying probes for no gain.)
-pub(super) const SPLIT_CHECK_INTERVAL_MS: u64 = 200;
+/// Reactor split-probe fallback cadence (event-driven stealing also triggers
+/// immediately on segment completion and startup-discovery completion).
+pub(super) const SPLIT_CHECK_INTERVAL_MS: u64 = 80;
 /// Maximum ancestor-directory probe rungs per split attempt.
 const SPLIT_PROBE_MAX_RUNGS: usize = 4;
 /// Consecutive failed split probes (errors or timeouts, not "no boundary")
@@ -105,22 +101,39 @@ struct Twin {
     keys: KeyMap,
 }
 
-/// Shared state between the reactor and one running segment.
-pub(super) struct SegmentControl {
+/// Cold per-segment state protected by a single lock (replaces 5 separate
+/// mutexes per segment and makes snapshot / split decisions atomic).
+///
+/// Lock order across twin diff controls is strictly:
+/// `self.shaping -> twin.shaping -> self.inner -> twin.inner`.
+struct SegmentInner {
     /// Last fully processed key; written by the segment task once per page.
     /// Starts at the segment's start, so a cut can never land before it.
-    cursor: Mutex<String>,
-    /// Held by the segment task while it reads its end, trims a page to it
-    /// and advances its cursor, and by anyone accepting a cut from outside
-    /// the task (`accept_split_now`): a cut accepted in between would leave
-    /// the page trimmed at the old end, its rows past the cut listed again
-    /// by the child.
-    shaping: Mutex<()>,
+    cursor: String,
     /// Upper boundary (exclusive start of the next segment); shrunk on split.
-    end_before: Mutex<Option<String>>,
+    end_before: Option<String>,
     /// Cuts proposed by the reactor's probe (ascending), awaiting the
     /// segment's decision.
-    pending_split: Mutex<Option<Vec<String>>>,
+    pending_split: Option<Vec<String>>,
+    /// Last key whose page reached the output channel (`None`: nothing yet).
+    /// Unlike `cursor` — recorded before the send, for split decisions — it
+    /// only ever covers rows the data map will write, so an interrupted run
+    /// can checkpoint "resume after this key" without losing a page.
+    sent: Option<String>,
+    /// The first and last key of the segment's latest page, and how many it
+    /// held: where the keys run, read off for cuts without a probe.
+    sample: Option<(String, String, usize)>,
+}
+
+/// Shared state between the reactor and one running segment.
+pub(super) struct SegmentControl {
+    /// Held by the segment task while it reads its end, trims a page to it
+    /// and advances its cursor, and by anyone accepting a cut from outside
+    /// the task (`accept_split_now` / `apply_cuts_now`): a cut accepted in
+    /// between would leave the page trimmed at the old end, its rows past the
+    /// cut listed again by the child.
+    shaping: Mutex<()>,
+    inner: Mutex<SegmentInner>,
     pub(super) pages: AtomicU32,
     /// A probe or pending decision is in flight.
     splitting: AtomicBool,
@@ -134,18 +147,10 @@ pub(super) struct SegmentControl {
     next_probe_page: AtomicU32,
     /// Consecutive probes that failed (as opposed to finding no boundary).
     probe_failures: AtomicU32,
-    /// Last key whose page reached the output channel (`None`: nothing yet).
-    /// Unlike `cursor` — recorded before the send, for split decisions — it
-    /// only ever covers rows the data map will write, so an interrupted run
-    /// can checkpoint "resume after this key" without losing a page.
-    pub(super) sent: Mutex<Option<String>>,
     /// Waiting for room in its output: a list segment whose channel is
     /// full, or a diff range waiting for the output budget. It sends no
     /// requests meanwhile, so it takes no concurrency slot.
     waiting: AtomicBool,
-    /// The first and last key of the segment's latest page, and how many it
-    /// held: where the keys run, read off for cuts without a probe.
-    sample: Mutex<Option<(String, String, usize)>>,
     /// The segment listed its range to the end: no cut is accepted any
     /// more (a probe answering after that would add an empty child, and in
     /// a diff link it after a parent the merge already moved past).
@@ -166,7 +171,7 @@ impl SegmentControl {
     /// The control of a segment whose range starts after `start`: its cursor
     /// starts there.
     pub(super) fn starting_at(self, start: &str) -> Self {
-        start.clone_into(&mut self.cursor.lock().unwrap());
+        start.clone_into(&mut self.inner.lock().unwrap().cursor);
         self
     }
 
@@ -177,6 +182,7 @@ impl SegmentControl {
 
     /// `try_accept_split` from outside the segment task: waits while the
     /// task is shaping a page, so the cut applies to the next one whole.
+    #[cfg(test)]
     pub(super) fn accept_split_now(&self) -> Vec<SplitRange> {
         let _shaping = self.shaping();
         self.try_accept_split()
@@ -210,19 +216,21 @@ impl SegmentControl {
 
     fn with_min_pages(end: Option<String>, min_pages: u32) -> Self {
         Self {
-            cursor: Mutex::new(String::new()),
             shaping: Mutex::new(()),
-            end_before: Mutex::new(end),
-            pending_split: Mutex::new(None),
+            inner: Mutex::new(SegmentInner {
+                cursor: String::new(),
+                end_before: end,
+                pending_split: None,
+                sent: None,
+                sample: None,
+            }),
             pages: AtomicU32::new(0),
             splitting: AtomicBool::new(false),
             reserved: AtomicU32::new(0),
             unsplittable: AtomicBool::new(false),
             next_probe_page: AtomicU32::new(min_pages),
             probe_failures: AtomicU32::new(0),
-            sent: Mutex::new(None),
             waiting: AtomicBool::new(false),
-            sample: Mutex::new(None),
             finished: AtomicBool::new(false),
             twin: None,
             waits_on_channel: true,
@@ -259,7 +267,8 @@ impl SegmentControl {
         if let (Some(first), Some(last), true) =
             (rows.first_key(), rows.last_key(), rows.len() >= 2)
         {
-            *self.sample.lock().unwrap() = Some((first.to_string(), last.to_string(), rows.len()));
+            self.inner.lock().unwrap().sample =
+                Some((first.to_string(), last.to_string(), rows.len()));
         }
     }
 
@@ -273,16 +282,26 @@ impl SegmentControl {
         self.waiting.load(Ordering::Relaxed)
     }
 
+    /// Last key whose page reached the output channel (for resume checkpoints).
+    pub(super) fn sent_cursor(&self) -> Option<String> {
+        self.inner.lock().unwrap().sent.clone()
+    }
+
+    /// Latest page sample (first key, last key, key count).
+    fn latest_sample(&self) -> Option<(String, String, usize)> {
+        self.inner.lock().unwrap().sample.clone()
+    }
+
     /// Every key up to `cursor` in this segment has been handed to the data
     /// map (or filtered out): a resume may start after it.
     pub(super) fn record_sent(&self, cursor: &str) {
-        let mut guard = self.sent.lock().unwrap();
-        match guard.as_mut() {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.sent.as_mut() {
             Some(sent) => {
                 sent.clear();
                 sent.push_str(cursor);
             }
-            None => *guard = Some(cursor.to_string()),
+            None => inner.sent = Some(cursor.to_string()),
         }
     }
 
@@ -310,14 +329,14 @@ impl SegmentControl {
     }
 
     pub(super) fn current_end(&self) -> Option<String> {
-        self.end_before.lock().unwrap().clone()
+        self.inner.lock().unwrap().end_before.clone()
     }
 
     pub(super) fn record_page(&self, cursor: &str) {
-        let mut guard = self.cursor.lock().unwrap();
-        guard.clear();
-        guard.push_str(cursor);
-        drop(guard);
+        let mut inner = self.inner.lock().unwrap();
+        inner.cursor.clear();
+        inner.cursor.push_str(cursor);
+        drop(inner);
         self.pages.fetch_add(1, Ordering::Release);
     }
 
@@ -325,14 +344,17 @@ impl SegmentControl {
     /// remaining range starts past what either side has listed: cuts
     /// behind the other side's cursor would be refused.
     fn snapshot(&self) -> (String, Option<String>) {
-        let mut cursor = self.cursor.lock().unwrap().clone();
+        let inner = self.inner.lock().unwrap();
+        let mut cursor = inner.cursor.clone();
+        let end = inner.end_before.clone();
+        drop(inner);
         if let Some(t) = &self.twin {
-            let other = t.keys.to_left(&t.control.cursor.lock().unwrap());
+            let other = t.keys.to_left(&t.control.inner.lock().unwrap().cursor);
             if other > cursor {
                 cursor = other;
             }
         }
-        (cursor, self.current_end())
+        (cursor, end)
     }
 
     /// Snapshot for right-side splitting of a diff range whose left side has
@@ -340,15 +362,18 @@ impl SegmentControl {
     /// is strictly past both the right cursor and the left side's final cursor.
     fn right_snapshot(&self) -> Option<(String, Option<String>)> {
         let twin = self.twin.as_ref()?;
-        let mut cursor = twin.control.cursor.lock().unwrap().clone();
-        let left_done = self.cursor.lock().unwrap().clone();
+        let left_done = self.inner.lock().unwrap().cursor.clone();
+        let right_inner = twin.control.inner.lock().unwrap();
+        let mut cursor = right_inner.cursor.clone();
+        let right_end = right_inner.end_before.clone();
+        drop(right_inner);
         if !left_done.is_empty() {
             let left_as_right = twin.keys.to_right(&left_done);
             if left_as_right > cursor {
                 cursor = left_as_right;
             }
         }
-        Some((cursor, twin.control.current_end()))
+        Some((cursor, right_end))
     }
 
     fn is_split_candidate(&self) -> bool {
@@ -370,28 +395,46 @@ impl SegmentControl {
                 .is_some_and(|t| t.control.is_split_candidate())
     }
 
-    /// Hand the segment cuts found outside its own probes (startup discovery
-    /// that finished after the segment started): accepted at its next page
-    /// boundary like a probe's, those behind its cursor dropped.  Returns
-    /// whether any cut lies inside the current range.  A segment with a
-    /// probe in flight keeps that probe's proposal.
+    /// Apply external cuts (from startup discovery) directly under `shaping`
+    /// without being blocked by an in-flight runtime split probe. If a runtime
+    /// probe is concurrently running, its later `try_accept_split()` filters
+    /// against the already-shrunk `end_before` and cleanly discards obsolete
+    /// cuts. Returns the created children last-first.
+    pub(super) fn apply_cuts_now(&self, cuts: &[String]) -> Vec<SplitRange> {
+        if cuts.is_empty() || self.finished.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let _shaping = self.shaping();
+        let twin = self.twin.as_ref();
+        let _twin_shaping = twin.map(|t| t.control.shaping());
+        if self.finished.load(Ordering::Acquire)
+            || twin.is_some_and(|t| t.control.finished.load(Ordering::Acquire))
+        {
+            return Vec::new();
+        }
+        self.apply_cuts_locked(cuts.iter().cloned())
+    }
+
+    /// Hand the segment cuts found outside its own probes (used by unit tests).
+    #[cfg(test)]
     pub(super) fn propose_cuts(&self, cuts: &[String]) -> bool {
         if self.splitting.load(Ordering::Acquire) {
             return false;
         }
-        let cursor = self.cursor.lock().unwrap().clone();
-        let end = self.current_end();
+        let inner = self.inner.lock().unwrap();
         let inside: Vec<String> = cuts
             .iter()
             .filter(|c| {
-                c.as_str() > cursor.as_str() && end.as_deref().is_none_or(|e| c.as_str() < e)
+                c.as_str() > inner.cursor.as_str()
+                    && inner.end_before.as_deref().is_none_or(|e| c.as_str() < e)
             })
             .cloned()
             .collect();
+        drop(inner);
         if inside.is_empty() || self.splitting.swap(true, Ordering::AcqRel) {
             return false;
         }
-        *self.pending_split.lock().unwrap() = Some(inside);
+        self.inner.lock().unwrap().pending_split = Some(inside);
         true
     }
 
@@ -402,7 +445,7 @@ impl SegmentControl {
     /// the old end).  The children come back last-first, so linking each
     /// right after the parent leaves them in key order.
     pub(super) fn try_accept_split(&self) -> Vec<SplitRange> {
-        let Some(proposed) = self.pending_split.lock().unwrap().take() else {
+        let Some(proposed) = self.inner.lock().unwrap().pending_split.take() else {
             return Vec::new();
         };
         // A diff range's right side is shaped under its own lock, taken
@@ -416,27 +459,38 @@ impl SegmentControl {
             self.splitting.store(false, Ordering::Release);
             return Vec::new();
         }
-        let twin_cursor = twin.map(|t| t.keys.to_left(&t.control.cursor.lock().unwrap()));
-        let cursor = self.cursor.lock().unwrap();
-        let mut end = self.end_before.lock().unwrap();
+        let children = self.apply_cuts_locked(proposed);
+        self.splitting.store(false, Ordering::Release);
+        children
+    }
+
+    /// Shared core of `try_accept_split` and `apply_cuts_now`. Caller must hold
+    /// `self.shaping` (and `twin.control.shaping` if `self.twin.is_some()`) and
+    /// have verified neither side is finished.
+    fn apply_cuts_locked(&self, proposed: impl IntoIterator<Item = String>) -> Vec<SplitRange> {
+        let twin = self.twin.as_ref();
+        let mut inner = self.inner.lock().unwrap();
+        let mut twin_inner = twin.map(|t| t.control.inner.lock().unwrap());
+        let twin_cursor = twin
+            .zip(twin_inner.as_ref())
+            .map(|(t, ti)| t.keys.to_left(&ti.cursor));
         let mut cuts: Vec<String> = proposed
             .into_iter()
             .filter(|c| {
-                c.as_str() > cursor.as_str()
+                c.as_str() > inner.cursor.as_str()
                     && twin_cursor.as_deref().is_none_or(|t| c.as_str() > t)
-                    && end.as_deref().is_none_or(|e| c.as_str() < e)
+                    && inner.end_before.as_deref().is_none_or(|e| c.as_str() < e)
             })
             .collect();
         cuts.sort();
         cuts.dedup();
-        self.splitting.store(false, Ordering::Release);
         let Some(first) = cuts.first().cloned() else {
             return Vec::new();
         };
-        if let Some(t) = twin {
-            *t.control.end_before.lock().unwrap() = Some(t.keys.to_right(&first));
+        if let (Some(t), Some(ti)) = (twin, twin_inner.as_mut()) {
+            ti.end_before = Some(t.keys.to_right(&first));
         }
-        let old_end = end.replace(first);
+        let old_end = inner.end_before.replace(first);
         let mut children = Vec::with_capacity(cuts.len());
         for (i, start) in cuts.iter().enumerate() {
             children.push(SplitRange {
@@ -471,15 +525,17 @@ impl SegmentControl {
             twin.control.splitting.store(false, Ordering::Release);
             return 0;
         }
-        let left_final_cursor = self.cursor.lock().unwrap().clone();
-        let right_cursor = twin.control.cursor.lock().unwrap();
-        let mut right_end = twin.control.end_before.lock().unwrap();
+        let mut left_inner = self.inner.lock().unwrap();
+        let mut right_inner = twin.control.inner.lock().unwrap();
+        let left_final_cursor = left_inner.cursor.as_str();
+        let right_cursor = right_inner.cursor.as_str();
+        let right_end = right_inner.end_before.as_deref();
         let mut cuts_right: Vec<String> = proposed_right
             .into_iter()
             .filter(|c| {
-                c.as_str() > right_cursor.as_str()
-                    && right_end.as_deref().is_none_or(|e| c.as_str() < e)
-                    && twin.keys.to_left(c).as_str() > left_final_cursor.as_str()
+                c.as_str() > right_cursor
+                    && right_end.is_none_or(|e| c.as_str() < e)
+                    && twin.keys.to_left(c).as_str() > left_final_cursor
             })
             .collect();
         cuts_right.sort();
@@ -489,8 +545,10 @@ impl SegmentControl {
             return 0;
         };
         let first_left = twin.keys.to_left(&first_right);
-        *right_end = Some(first_right);
-        let old_left_end = self.end_before.lock().unwrap().replace(first_left);
+        right_inner.end_before = Some(first_right);
+        let old_left_end = left_inner.end_before.replace(first_left);
+        drop(right_inner);
+        drop(left_inner);
         let cuts_left: Vec<String> = cuts_right.iter().map(|c| twin.keys.to_left(c)).collect();
         let mut children = Vec::with_capacity(cuts_left.len());
         for (i, start) in cuts_left.iter().enumerate() {
@@ -1060,7 +1118,7 @@ pub(super) fn maybe_start_split_probes(
                 control.splitting.store(false, Ordering::Release);
                 return;
             }
-            let sample = control.sample.lock().unwrap().clone();
+            let sample = control.latest_sample();
             let page = probe_ctx
                 .max_keys
                 .filter(|m| *m > 0)
@@ -1103,7 +1161,7 @@ pub(super) fn maybe_start_split_probes(
                         cuts[0]
                     );
                     control.probe_failures.store(0, Ordering::Relaxed);
-                    *control.pending_split.lock().unwrap() = Some(cuts);
+                    control.inner.lock().unwrap().pending_split = Some(cuts);
                     // Accepted at once, not at the segment's next page
                     // boundary: a segment waiting on a slow page hands its
                     // remaining range to the children now. Its page in flight
@@ -1193,7 +1251,7 @@ pub(super) fn maybe_start_right_split_probes(
                 twin_control.splitting.store(false, Ordering::Release);
                 return;
             }
-            let sample = twin_control.sample.lock().unwrap().clone();
+            let sample = twin_control.latest_sample();
             let page = probe_ctx
                 .max_keys
                 .filter(|m| *m > 0)
@@ -1287,6 +1345,27 @@ mod tests {
     }
 
     #[test]
+    fn test_apply_cuts_now_succeeds_during_inflight_runtime_probe() {
+        // Simulate a runtime split probe currently in flight (`splitting = true`).
+        let control = SegmentControl::new(Some("z/".to_string())).starting_at("a/0");
+        control.record_page("a/1");
+        control.splitting.store(true, Ordering::Release);
+
+        // Startup hand_over applies cuts directly without being blocked.
+        let children = control.apply_cuts_now(&["b/".to_string(), "m/".to_string()]);
+        assert_eq!(children.len(), 2);
+        assert_eq!(control.current_end().as_deref(), Some("b/"));
+        assert!(control.splitting.load(Ordering::Acquire));
+
+        // When the in-flight runtime probe later finishes with a stale cut past
+        // the newly shrunk end ("b/"), try_accept_split cleanly discards it.
+        control.inner.lock().unwrap().pending_split = Some(vec!["f/".to_string()]);
+        assert!(control.try_accept_split().is_empty());
+        assert!(!control.splitting.load(Ordering::Acquire));
+        assert_eq!(control.current_end().as_deref(), Some("b/"));
+    }
+
+    #[test]
     fn test_local_cuts_read_the_range_off_the_latest_page() {
         // A page of 1000 keys spans obj-000001000..obj-000001999; the range
         // (obj-000001999, obj-000011000) holds about nine pages.
@@ -1316,7 +1395,7 @@ mod tests {
         control.record_page("b");
         control.splitting.store(true, Ordering::Relaxed);
         // Unordered, with one cut behind the cursor and one past the end.
-        *control.pending_split.lock().unwrap() = Some(vec![
+        control.inner.lock().unwrap().pending_split = Some(vec![
             "m".into(),
             "a".into(),
             "f".into(),
@@ -1362,7 +1441,8 @@ mod tests {
         // its start would re-list its parent's range.
         let control = SegmentControl::new_child(Some("z".into())).starting_at("m");
         control.splitting.store(true, Ordering::Relaxed);
-        *control.pending_split.lock().unwrap() = Some(vec!["b".into(), "f".into(), "p".into()]);
+        control.inner.lock().unwrap().pending_split =
+            Some(vec!["b".into(), "f".into(), "p".into()]);
         let children = control.accept_split_now();
         let starts: Vec<&str> = children.iter().map(|c| c.start.as_str()).collect();
         assert_eq!(starts, ["p"]);
@@ -1373,7 +1453,7 @@ mod tests {
     fn test_outside_cuts_wait_for_the_page_being_shaped() {
         let control = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
         control.splitting.store(true, Ordering::Relaxed);
-        *control.pending_split.lock().unwrap() = Some(vec!["m".into()]);
+        control.inner.lock().unwrap().pending_split = Some(vec!["m".into()]);
         let shaping = control.shaping();
         let accepter = {
             let control = Arc::clone(&control);
@@ -1399,7 +1479,7 @@ mod tests {
         for _ in 0..20_000 {
             let control = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
             control.splitting.store(true, Ordering::Relaxed);
-            *control.pending_split.lock().unwrap() = Some(vec!["m".into()]);
+            control.inner.lock().unwrap().pending_split = Some(vec!["m".into()]);
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let probe = {
                 let control = Arc::clone(&control);
@@ -1507,7 +1587,7 @@ mod tests {
     fn test_segment_control_accepts_valid_split() {
         let control = SegmentControl::new(Some("small/".to_string()));
         control.record_page("big/a/05");
-        *control.pending_split.lock().unwrap() = Some(vec!["big/b/".to_string()]);
+        control.inner.lock().unwrap().pending_split = Some(vec!["big/b/".to_string()]);
         control.splitting.store(true, Ordering::Relaxed);
 
         let child = control.try_accept_split().pop().expect("split accepted");
@@ -1522,7 +1602,7 @@ mod tests {
         // The cursor has already passed the proposed cut.
         let control = SegmentControl::new(None);
         control.record_page("big/c/99");
-        *control.pending_split.lock().unwrap() = Some(vec!["big/b/".to_string()]);
+        control.inner.lock().unwrap().pending_split = Some(vec!["big/b/".to_string()]);
         control.splitting.store(true, Ordering::Relaxed);
 
         assert!(control.try_accept_split().is_empty());
@@ -1535,13 +1615,13 @@ mod tests {
         // The proposed cut is at or beyond the current end boundary.
         let control = SegmentControl::new(Some("d/".to_string()));
         control.record_page("a/1");
-        *control.pending_split.lock().unwrap() = Some(vec!["d/".to_string()]);
+        control.inner.lock().unwrap().pending_split = Some(vec!["d/".to_string()]);
         assert!(control.try_accept_split().is_empty());
 
         // Unbounded segment accepts any cut ahead of the cursor.
         let control = SegmentControl::new(None);
         control.record_page("a/1");
-        *control.pending_split.lock().unwrap() = Some(vec!["z/".to_string()]);
+        control.inner.lock().unwrap().pending_split = Some(vec!["z/".to_string()]);
         assert!(!control.try_accept_split().is_empty());
     }
 
