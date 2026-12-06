@@ -258,7 +258,6 @@ async fn flat_reactor_task(
         pairs.as_ref().and_then(|p| p.progress.as_deref()),
     );
     ctx.start();
-    ctx.g_state.wait_to_start().await;
 
     info!("Flat List S3 Task — {} — started", ctx.s3_bucket_name);
     tokio::task::yield_now().await;

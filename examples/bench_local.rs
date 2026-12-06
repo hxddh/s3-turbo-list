@@ -107,7 +107,7 @@ fn main() {
     let bytes = rt.block_on(async {
         match scenario.as_str() {
             "parquet" | "ndjson" => {
-                let g_state = core::GlobalState::new(Arc::new(AtomicBool::new(false)), 2);
+                let g_state = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
                 let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(64);
                 let ctx = core::DataMapContext::new(rx, g_state.clone());
                 let path = out.path().to_path_buf();
@@ -133,7 +133,6 @@ fn main() {
                     }
                 });
                 g_state.list_task_start(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
-                g_state.wait_to_start().await;
                 for b in input {
                     tx.send(b).await.unwrap();
                 }

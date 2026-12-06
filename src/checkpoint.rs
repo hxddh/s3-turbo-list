@@ -13,6 +13,177 @@ use std::path::Path;
 
 /// File name of the checkpoint inside the output directory.
 pub const CHECKPOINT_FILE: &str = "_checkpoint.json";
+/// File name of the append-only crash-recovery WAL inside the output directory.
+pub const MANIFEST_WAL_FILE: &str = "_manifest.jsonl";
+/// Schema version of `_manifest.jsonl` records.
+pub const MANIFEST_WAL_SCHEMA: &str = "s3tl.wal/2";
+
+/// One line in the append-only crash-recovery WAL (`_manifest.jsonl`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WalRecord {
+    Header {
+        schema: String,
+        identity: CheckpointIdentity,
+        started_at: String,
+    },
+    Commit {
+        parts: Vec<String>,
+        remaining: Vec<ResumeRange>,
+        committed_at: String,
+    },
+}
+
+/// Append-only crash-safe write-ahead log (`DIR/_manifest.jsonl`) backing
+/// `_checkpoint.json`. Each record is a single `\n`-terminated JSON line
+/// flushed with `sync_data()`. If `SIGKILL` or power loss truncates the final
+/// line or interrupts a checkpoint rewrite, replay recovers cleanly up to the
+/// last complete `Commit` record.
+pub struct ManifestWal;
+
+impl ManifestWal {
+    pub fn path(dir: &Path) -> std::path::PathBuf {
+        dir.join(MANIFEST_WAL_FILE)
+    }
+
+    /// Append a `Commit` record (writing the `Header` first if the WAL does
+    /// not yet exist) and sync the file to disk.
+    pub fn append_commit(
+        dir: &Path,
+        identity: &CheckpointIdentity,
+        parts: &[String],
+        remaining: &[ResumeRange],
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        let path = Self::path(dir);
+        let existed = path.exists();
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        if !existed {
+            let header = WalRecord::Header {
+                schema: MANIFEST_WAL_SCHEMA.to_string(),
+                identity: identity.clone(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+            };
+            let mut line = serde_json::to_vec(&header).map_err(std::io::Error::other)?;
+            line.push(b'\n');
+            file.write_all(&line)?;
+        }
+        let commit = WalRecord::Commit {
+            parts: parts.to_vec(),
+            remaining: remaining.to_vec(),
+            committed_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let mut line = serde_json::to_vec(&commit).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+        file.sync_data()?;
+        if !existed {
+            crate::utils::sync_dir(dir)?;
+        }
+        Ok(())
+    }
+
+    /// Recover a [`Checkpoint`] from `_manifest.jsonl`, ignoring any partial
+    /// or torn final line left by a hard crash (`SIGKILL` / power loss).
+    pub fn recover(
+        dir: &Path,
+        expected: &CheckpointIdentity,
+    ) -> Result<Checkpoint, CheckpointError> {
+        let path = Self::path(dir);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CheckpointError::Missing);
+            }
+            Err(e) => return Err(CheckpointError::Unreadable(e.to_string())),
+        };
+        let mut header_identity: Option<CheckpointIdentity> = None;
+        let mut latest_commit: Option<(Vec<String>, Vec<ResumeRange>, String)> = None;
+        let lines: Vec<&str> = raw.split_inclusive('\n').collect();
+        let last_idx = lines.len().saturating_sub(1);
+
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let is_complete_line = raw_line.ends_with('\n');
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: Result<WalRecord, _> = serde_json::from_str(trimmed);
+            match parsed {
+                Ok(WalRecord::Header {
+                    schema, identity, ..
+                }) => {
+                    if schema != MANIFEST_WAL_SCHEMA {
+                        return Err(CheckpointError::Unreadable(format!(
+                            "unsupported WAL schema '{}'",
+                            schema
+                        )));
+                    }
+                    let mismatch = identity.differences(expected);
+                    if !mismatch.is_empty() {
+                        return Err(CheckpointError::Mismatch(
+                            mismatch
+                                .into_iter()
+                                .map(|(field, values)| format!("{} ({})", field, values))
+                                .collect(),
+                        ));
+                    }
+                    header_identity = Some(identity);
+                }
+                Ok(WalRecord::Commit {
+                    parts,
+                    remaining,
+                    committed_at,
+                }) => {
+                    if header_identity.is_none() {
+                        return Err(CheckpointError::Unreadable(
+                            "WAL commit record appeared before header".to_string(),
+                        ));
+                    }
+                    latest_commit = Some((parts, remaining, committed_at));
+                }
+                Err(_) if idx == last_idx && (!is_complete_line || latest_commit.is_some()) => {
+                    // Torn trailing write from SIGKILL/OOM: ignore and stop at
+                    // the last complete commit.
+                    break;
+                }
+                Err(e) => {
+                    return Err(CheckpointError::Unreadable(format!(
+                        "corrupt WAL record at line {}: {}",
+                        idx + 1,
+                        e
+                    )));
+                }
+            }
+        }
+
+        let Some(identity) = header_identity else {
+            return Err(CheckpointError::Missing);
+        };
+        let Some((parts, remaining, updated_at)) = latest_commit else {
+            return Err(CheckpointError::Missing);
+        };
+        Ok(Checkpoint {
+            schema: CHECKPOINT_SCHEMA.to_string(),
+            identity,
+            remaining,
+            updated_at,
+            parts: Some(parts),
+        })
+    }
+
+    /// Remove `_manifest.jsonl` if present.
+    pub fn remove(dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(Self::path(dir)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
 
 /// Fields that must match between a checkpoint and the resuming run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,19 +408,35 @@ impl Checkpoint {
     }
 
     /// Remove the committed parts of `dir` this checkpoint does not account
-    /// for (see `parts`); returns how many. A checkpoint without the list
-    /// (written before 1.13) removes nothing.
+    /// for (see `parts`) and any orphaned `.part-*.parquet.tmp` files left
+    /// behind by a hard crash; returns how many committed parts were removed.
+    /// A checkpoint without the list (written before 1.13) removes no committed parts.
     pub fn remove_unaccounted_parts(&self, dir: &Path) -> usize {
+        let mut touched = false;
+        // Clean up any torn `.part-*.parquet.tmp` files left by SIGKILL/OOM.
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if let Ok(name) = entry.file_name().into_string()
+                && name.starts_with(".part-")
+                && name.ends_with(".parquet.tmp")
+                && std::fs::remove_file(entry.path()).is_ok()
+            {
+                touched = true;
+            }
+        }
         let Some(parts) = &self.parts else {
+            if touched {
+                let _ = crate::utils::sync_dir(dir);
+            }
             return 0;
         };
         let mut removed = 0;
         for (path, name) in part_files(dir) {
             if !parts.contains(&name) && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
+                touched = true;
             }
         }
-        if removed > 0 {
+        if touched {
             let _ = crate::utils::sync_dir(dir);
         }
         removed
@@ -260,12 +447,14 @@ impl Checkpoint {
     }
 
     /// Load the checkpoint of `dir` and check it belongs to `identity`.
+    /// Falls back to replaying `_manifest.jsonl` (`ManifestWal`) if
+    /// `_checkpoint.json` is missing after an abrupt crash (`SIGKILL`/OOM).
     pub fn load(dir: &Path, identity: &CheckpointIdentity) -> Result<Self, CheckpointError> {
         let path = Self::path(dir);
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(CheckpointError::Missing);
+                return ManifestWal::recover(dir, identity);
             }
             Err(e) => return Err(CheckpointError::Unreadable(e.to_string())),
         };
@@ -289,9 +478,13 @@ impl Checkpoint {
         Ok(cp)
     }
 
-    /// Write atomically and durably: temp file, fsync, rename, fsync of the
-    /// directory. A crash leaves the previous checkpoint (or none) intact.
+    /// Write atomically and durably: append commit to `_manifest.jsonl` WAL,
+    /// then write `_checkpoint.json` via temp file + fsync + rename + dir sync.
+    /// A crash at any point leaves either the previous checkpoint or the WAL intact.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        if let Some(parts) = &self.parts {
+            let _ = ManifestWal::append_commit(dir, &self.identity, parts, &self.remaining);
+        }
         let path = Self::path(dir);
         let tmp = dir.join(format!("{}.tmp", CHECKPOINT_FILE));
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
@@ -309,13 +502,22 @@ impl Checkpoint {
         })
     }
 
-    /// Remove the checkpoint of `dir` (a finished run). Missing is fine.
+    /// Remove the checkpoint and WAL of `dir` (a finished run). Missing is fine.
     pub fn remove(dir: &Path) -> Result<(), String> {
+        let mut removed_any = false;
         match std::fs::remove_file(Self::path(dir)) {
-            Ok(()) => crate::utils::sync_dir(dir).map_err(|e| e.to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Ok(()) => removed_any = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
         }
+        if ManifestWal::path(dir).exists() {
+            ManifestWal::remove(dir).map_err(|e| e.to_string())?;
+            removed_any = true;
+        }
+        if removed_any {
+            crate::utils::sync_dir(dir).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -512,9 +714,72 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         Checkpoint::remove(dir.path()).unwrap();
         Checkpoint::new(identity(), vec![])
+            .with_parts_of(dir.path())
             .save(dir.path())
             .unwrap();
+        assert!(ManifestWal::path(dir.path()).exists());
         Checkpoint::remove(dir.path()).unwrap();
         assert!(!Checkpoint::path(dir.path()).exists());
+        assert!(!ManifestWal::path(dir.path()).exists());
+    }
+
+    #[test]
+    fn wal_recovers_after_sigkill_and_ignores_torn_trailing_line() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("part-00000.parquet"), b"p0").unwrap();
+        std::fs::write(dir.path().join("part-00001.parquet"), b"p1").unwrap();
+        // Orphan uncommitted part and torn .tmp file from SIGKILL mid-write.
+        std::fs::write(dir.path().join("part-00002.parquet"), b"orphan").unwrap();
+        std::fs::write(dir.path().join(".part-00003.parquet.tmp"), b"torn").unwrap();
+
+        ManifestWal::append_commit(
+            dir.path(),
+            &identity(),
+            &["part-00000.parquet".into()],
+            &[range("m", None)],
+        )
+        .unwrap();
+        ManifestWal::append_commit(
+            dir.path(),
+            &identity(),
+            &["part-00000.parquet".into(), "part-00001.parquet".into()],
+            &[range("q", None)],
+        )
+        .unwrap();
+        // Simulate SIGKILL truncating a 3rd WAL line mid-write.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(ManifestWal::path(dir.path()))
+            .unwrap();
+        f.write_all(b"{\"type\":\"commit\",\"parts\":[\"part-00002")
+            .unwrap();
+        drop(f);
+
+        // No `_checkpoint.json` exists, yet `Checkpoint::load` recovers commit #2.
+        assert!(!Checkpoint::path(dir.path()).exists());
+        let recovered = Checkpoint::load(dir.path(), &identity()).unwrap();
+        assert_eq!(recovered.remaining, vec![range("q", None)]);
+        assert_eq!(
+            recovered.parts,
+            Some(vec![
+                "part-00000.parquet".into(),
+                "part-00001.parquet".into()
+            ])
+        );
+
+        // Unaccounted part AND torn .tmp file are cleaned up on resume.
+        assert_eq!(recovered.remove_unaccounted_parts(dir.path()), 1);
+        assert!(dir.path().join("part-00001.parquet").exists());
+        assert!(!dir.path().join("part-00002.parquet").exists());
+        assert!(!dir.path().join(".part-00003.parquet.tmp").exists());
+
+        // Mismatched identity is still refused.
+        let mut wrong = identity();
+        wrong.bucket = "other".into();
+        assert!(matches!(
+            Checkpoint::load(dir.path(), &wrong),
+            Err(CheckpointError::Mismatch(_))
+        ));
     }
 }

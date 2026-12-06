@@ -548,7 +548,7 @@ async fn test_list_streaming_quit_drains_buffered_batches() {
 
     let quit = Arc::new(AtomicBool::new(false));
     // tasks_count = 1: only the data-map task participates in the barrier.
-    let g_state = GlobalState::new(quit, 1);
+    let g_state = GlobalState::new(quit);
     // Keep the list task "running" so the data map takes the quit branch,
     // not the all-tasks-done branch (which already drains).
     g_state.list_task_start(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);

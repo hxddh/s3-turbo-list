@@ -11,7 +11,6 @@ const MON_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub async fn mon_task(ctx: MonContext) {
     ctx.start();
-    ctx.g_state.wait_to_start().await;
 
     info!("Mon Task — started");
     let mut last_heartbeat: Option<Instant> = None;

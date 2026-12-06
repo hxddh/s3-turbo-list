@@ -12,33 +12,14 @@
 //! never correctness).
 
 use crate::s3::{ListObjectsV2Request, ListVersionsRequest, S3Client, S3Error};
-use crate::window::{Kind, Outcome};
+use crate::window::{Kind, Outcome, Window};
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Pause before retrying a throttled probe: as short as a throttled page's
 /// first retry, so a round of discovery does not stall on its throttled
 /// probes (the window has already shrunk for them).
 const THROTTLE_RETRY_DELAY: Duration = Duration::from_millis(100);
-
-static TRACE: OnceLock<Arc<dyn crate::trace::S3TraceWriter>> = OnceLock::new();
-
-/// Record probes in the run's trace (`--trace`) as `Probe` events.
-pub fn set_trace(writer: Arc<dyn crate::trace::S3TraceWriter>) {
-    let _ = TRACE.set(writer);
-}
-
-fn trace(latency: Duration, status: u16, error: Option<String>) {
-    if let Some(writer) = TRACE.get() {
-        let mut event = crate::trace::S3CompatEvent::new("Probe", "", "", "");
-        event.addressing_style.clear();
-        event.latency_ms = latency.as_millis() as u64;
-        event.http_status = status;
-        event.s3_error_code = error;
-        writer.write_event(event);
-    }
-}
 
 /// The HTTP status of a failed probe (0: no response, e.g. a transport error).
 fn http_status(err: &S3Error) -> u16 {
@@ -67,18 +48,14 @@ fn rank<T>(answer: &Result<T, S3Error>) -> u8 {
     }
 }
 
-/// Trace a probe's error answer.
-fn trace_error(latency: Duration, err: &S3Error) {
-    trace(latency, http_status(err), err.code().map(str::to_string));
+/// Trace a probe's error answer through the run's window.
+fn trace_error(window: &Window, latency: Duration, err: &S3Error) {
+    window.trace_probe(latency, http_status(err), err.code().map(str::to_string));
 }
 
 /// Send one probe request (`make` builds and sends it) under the shared
 /// limit, with a `timeout_secs` watchdog and one retry when throttled.
-pub async fn send<T, F, Fut>(
-    window: &crate::window::Window,
-    timeout_secs: u64,
-    mut make: F,
-) -> Result<T, String>
+pub async fn send<T, F, Fut>(window: &Window, timeout_secs: u64, mut make: F) -> Result<T, String>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, S3Error>>,
@@ -94,7 +71,7 @@ where
 /// Like [`send`], but each attempt (initial, hedge, or retry) carries its own
 /// companion value `X` so concurrent hedged attempts stay isolated.
 pub async fn send_with<T, X, F, Fut>(
-    window: &crate::window::Window,
+    window: &Window,
     timeout_secs: u64,
     mut make: F,
 ) -> Result<(T, X), String>
@@ -127,19 +104,19 @@ where
         .await;
         let latency = sent.latency;
         for err in sent.discarded.iter().filter_map(|a| a.as_ref().err()) {
-            trace_error(latency, err);
+            trace_error(window, latency, err);
         }
         match sent.answer {
             None => {
-                trace(latency, 0, Some("ProbeDeadline".into()));
+                window.trace_probe(latency, 0, Some("ProbeDeadline".into()));
                 return Err("probe gave up waiting".to_string());
             }
             Some((Ok(value), companion)) => {
-                trace(latency, 200, None);
+                window.trace_probe(latency, 200, None);
                 return Ok((value, companion));
             }
             Some((Err(err), _)) if is_throttle(&err) => {
-                trace_error(latency, &err);
+                trace_error(window, latency, &err);
                 if attempt == 0 {
                     tokio::time::sleep(THROTTLE_RETRY_DELAY).await;
                     continue;
@@ -147,7 +124,7 @@ where
                 return Err(crate::error::concise_s3_error(&err));
             }
             Some((Err(err), _)) => {
-                trace_error(latency, &err);
+                trace_error(window, latency, &err);
                 return Err(crate::error::concise_s3_error(&err));
             }
         }
@@ -270,6 +247,7 @@ pub async fn versions_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test(start_paused = true)]

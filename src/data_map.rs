@@ -344,7 +344,6 @@ pub async fn data_map_task_list_streaming(
     output_config: OutputConfig,
 ) {
     ctx.start();
-    ctx.g_state.wait_to_start().await;
 
     info!("Data Map Task — list streaming started");
 
@@ -578,7 +577,6 @@ async fn coordinator_finalize(
 
 pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
     ctx.start();
-    ctx.g_state.wait_to_start().await;
 
     info!("Data Map Task — list summary-only started");
 
@@ -676,7 +674,6 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send,
 {
     ctx.start();
-    ctx.g_state.wait_to_start().await;
 
     info!("Data Map Task — list stdout started");
 
@@ -2205,7 +2202,6 @@ pub async fn data_map_task_diff_streaming(
     resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
 ) {
     g_state.data_map_task_start();
-    g_state.wait_to_start().await;
 
     info!("Data Map Task — diff streaming started");
 

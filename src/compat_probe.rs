@@ -130,7 +130,6 @@ pub async fn run_compat_probe_with_timeout(
     timeout: std::time::Duration,
 ) -> CompatProbeReport {
     let addressing_style = if path_style { "path" } else { "virtual" };
-    let mut results: Vec<ProbeTestResult> = Vec::new();
     let target = ProbeTarget {
         endpoint_url,
         region,
@@ -140,18 +139,18 @@ pub async fn run_compat_probe_with_timeout(
         timeout,
     };
 
-    let (res, evt) = timed_s3_call_annotated(
+    // All four initial probes are independent: run them concurrently (1 RTT
+    // instead of 4), then follow pagination page 2 when page 1 is truncated
+    // (2 RTTs total instead of 5).
+    let head_fut = timed_s3_call_annotated(
         || async { client.head_bucket().await },
         "HeadBucket",
         &target,
         trace_writer,
         None,
         annotate_head_event,
-    )
-    .await;
-    results.push(probe_result_from("HeadBucket", res, evt));
-
-    let (res, evt) = timed_s3_call_annotated(
+    );
+    let max1_fut = timed_s3_call_annotated(
         || async {
             client
                 .list_objects_v2(&ListObjectsV2Request {
@@ -166,11 +165,8 @@ pub async fn run_compat_probe_with_timeout(
         trace_writer,
         None,
         annotate_list_event,
-    )
-    .await;
-    results.push(probe_result_from("ListObjectsV2 (max-keys=1)", res, evt));
-
-    let (res, evt) = timed_s3_call_annotated(
+    );
+    let delim_fut = timed_s3_call_annotated(
         || async {
             client
                 .list_objects_v2(&ListObjectsV2Request {
@@ -186,11 +182,8 @@ pub async fn run_compat_probe_with_timeout(
         trace_writer,
         None,
         annotate_list_event,
-    )
-    .await;
-    results.push(probe_result_from("ListObjectsV2 with delimiter", res, evt));
-
-    let (res, evt) = timed_s3_call_annotated(
+    );
+    let page1_fut = timed_s3_call_annotated(
         || async {
             client
                 .list_objects_v2(&ListObjectsV2Request {
@@ -205,9 +198,18 @@ pub async fn run_compat_probe_with_timeout(
         trace_writer,
         None,
         annotate_list_event,
-    )
-    .await;
-    results.push(pagination_probe_result(client, &target, trace_writer, res, &evt).await);
+    );
+
+    let ((head_res, head_evt), (max1_res, max1_evt), (delim_res, delim_evt), (p1_res, p1_evt)) =
+        tokio::join!(head_fut, max1_fut, delim_fut, page1_fut);
+
+    let pagination = pagination_probe_result(client, &target, trace_writer, p1_res, &p1_evt).await;
+    let results = vec![
+        probe_result_from("HeadBucket", head_res, head_evt),
+        probe_result_from("ListObjectsV2 (max-keys=1)", max1_res, max1_evt),
+        probe_result_from("ListObjectsV2 with delimiter", delim_res, delim_evt),
+        pagination,
+    ];
 
     let overall = CompatProbeReport::overall_status_for(&results);
     CompatProbeReport {

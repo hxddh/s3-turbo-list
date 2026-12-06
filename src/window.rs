@@ -449,6 +449,17 @@ pub struct Window {
     /// Cold congestion/histogram state.
     state: Mutex<State>,
     freed: Notify,
+    /// Per-run probe trace writer (replaces process-global `probe::TRACE`).
+    trace: TraceSlot,
+}
+
+#[derive(Default)]
+struct TraceSlot(Option<Arc<dyn crate::trace::S3TraceWriter>>);
+
+impl std::fmt::Debug for TraceSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TraceSlot").field(&self.0.is_some()).finish()
+    }
 }
 
 /// What a request's answer tells the window.
@@ -545,6 +556,25 @@ impl Window {
             last_decrease_rel_ns: AtomicI64::new(NO_DECREASE_SENTINEL),
             state: Mutex::new(State::new(m)),
             freed: Notify::new(),
+            trace: TraceSlot::default(),
+        }
+    }
+
+    /// Attach a per-run trace writer for `Probe` events on this window.
+    pub fn with_trace(mut self, writer: Option<Arc<dyn crate::trace::S3TraceWriter>>) -> Self {
+        self.trace = TraceSlot(writer);
+        self
+    }
+
+    /// Record a `Probe` trace event on this window's trace writer, if any.
+    pub(crate) fn trace_probe(&self, latency: Duration, status: u16, error: Option<String>) {
+        if let Some(writer) = &self.trace.0 {
+            let mut event = crate::trace::S3CompatEvent::new("Probe", "", "", "");
+            event.addressing_style.clear();
+            event.latency_ms = latency.as_millis() as u64;
+            event.http_status = status;
+            event.s3_error_code = error;
+            writer.write_event(event);
         }
     }
 
@@ -942,21 +972,32 @@ impl Window {
     }
 }
 
-static OPENED: Mutex<Vec<Arc<Window>>> = Mutex::new(Vec::new());
-
-/// A new window capped at `max` (`-c`), for one listing side. Every window
-/// opened in the process counts in `run_stats`.
+/// A new window capped at `max` (`-c`), for one listing side.
 pub fn open(max: usize) -> Arc<Window> {
-    let window = Arc::new(Window::new(max));
-    OPENED.lock().unwrap().push(Arc::clone(&window));
-    window
+    Arc::new(Window::new(max))
+}
+
+/// Like [`open`], attaching a per-run probe trace writer.
+pub fn open_with_trace(
+    max: usize,
+    trace: Option<Arc<dyn crate::trace::S3TraceWriter>>,
+) -> Arc<Window> {
+    Arc::new(Window::new(max).with_trace(trace))
 }
 
 /// A window for a run without `-c`: it opens at `AUTO_START`, and once the
 /// side's first quiet pages give the endpoint's latency, its cap rises to
 /// what keeps the client's cores busy at that latency, up to `ceiling`.
 pub fn open_auto(ceiling: usize) -> Arc<Window> {
-    let window = Window::new(AUTO_START.min(ceiling));
+    open_auto_with_trace(ceiling, None)
+}
+
+/// Like [`open_auto`], attaching a per-run probe trace writer.
+pub fn open_auto_with_trace(
+    ceiling: usize,
+    trace: Option<Arc<dyn crate::trace::S3TraceWriter>>,
+) -> Arc<Window> {
+    let window = Window::new(AUTO_START.min(ceiling)).with_trace(trace);
     {
         let mut s = window.state.lock().unwrap();
         s.auto_ceiling = Some(ceiling.max(AUTO_START));
@@ -964,16 +1005,13 @@ pub fn open_auto(ceiling: usize) -> Arc<Window> {
         s.head_ceiling = Some(ceiling.max(AUTO_START));
     }
     window.has_head_ceiling.store(true, Ordering::Release);
-    let window = Arc::new(window);
-    OPENED.lock().unwrap().push(Arc::clone(&window));
-    window
+    Arc::new(window)
 }
 
-/// The run's statistics: every window's, added (a diff's two sides).
-pub fn run_stats() -> WindowStats {
-    let opened = OPENED.lock().unwrap();
+/// Aggregate statistics across a run's windows (one for `list`, two for `diff`).
+pub fn aggregate_stats(windows: &[Arc<Window>]) -> WindowStats {
     let mut total = WindowStats::default();
-    for w in opened.iter() {
+    for w in windows {
         let s = w.stats();
         total.list_requests += s.list_requests;
         total.probes += s.probes;
@@ -1151,8 +1189,9 @@ mod tests {
             .acquire(Kind::List)
             .await
             .finish(Outcome::Answered(Duration::from_millis(5)));
-        let total = run_stats();
-        assert!(total.list_requests >= 2 && total.final_limit >= 17);
+        let total = aggregate_stats(&[left, right]);
+        assert_eq!(total.list_requests, 2);
+        assert_eq!(total.final_limit, 17);
     }
 
     #[tokio::test]

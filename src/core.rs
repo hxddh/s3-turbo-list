@@ -6,7 +6,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use tokio::sync::Barrier;
 use tokio::sync::mpsc;
 
 // ── Constants ──────────────────────────────────────────────
@@ -1908,24 +1907,6 @@ impl From<&aws_sdk_s3::types::Object> for ObjectProps {
     }
 }
 
-// ── Task rendezvous ────────────────────────────────────────
-
-#[derive(Clone)]
-pub(crate) struct TaskRendezvous {
-    barrier: Arc<Barrier>,
-}
-
-impl TaskRendezvous {
-    fn new(tasks_count: usize) -> Self {
-        Self {
-            barrier: Arc::new(Barrier::new(tasks_count)),
-        }
-    }
-    async fn wait(&self) {
-        let _ = self.barrier.wait().await;
-    }
-}
-
 // ── GlobalState ────────────────────────────────────────────
 
 const TASK_STATUS_BIT_LEFT: usize = 0x1;
@@ -1968,7 +1949,6 @@ pub struct GlobalState {
     /// An endpoint has answered a listing request (with any status): a
     /// connection failure after that is a transient, before it the setup.
     answered: Arc<AtomicBool>,
-    pub(crate) task_rendez: TaskRendezvous,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2056,7 +2036,7 @@ pub struct RunMetricsSnapshot {
 }
 
 impl GlobalState {
-    pub fn new(quit: Arc<AtomicBool>, tasks_count: usize) -> Self {
+    pub fn new(quit: Arc<AtomicBool>) -> Self {
         Self {
             state: Arc::new(AtomicUsize::new(0)),
             quit,
@@ -2075,12 +2055,7 @@ impl GlobalState {
             data: Arc::new(Mutex::new(DataSummary::default())),
             diff_merge_complete: Arc::new(AtomicBool::new(false)),
             answered: Arc::new(AtomicBool::new(false)),
-            task_rendez: TaskRendezvous::new(tasks_count),
         }
-    }
-
-    pub async fn wait_to_start(&self) {
-        self.task_rendez.wait().await;
     }
 
     pub fn inc_segments_started(&self) {
@@ -2794,7 +2769,7 @@ mod tests {
 
     #[test]
     fn test_metrics_snapshot_reports_throttling() {
-        let g = GlobalState::new(Arc::new(AtomicBool::new(false)), 1);
+        let g = GlobalState::new(Arc::new(AtomicBool::new(false)));
         assert_eq!(g.metrics_snapshot().throttled_responses, 0);
         assert!(g.metrics_snapshot().http_error_statuses.is_empty());
 

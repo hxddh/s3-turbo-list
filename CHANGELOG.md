@@ -5,6 +5,52 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Direct S3 protocol stack (`src/s3/`)**: removed `aws-sdk-s3` from production
+  dependencies (kept only in `[dev-dependencies]` for differential parity tests)
+  while retaining `aws-config` for the full AWS credential chain. Added
+  cached SigV4 `SigningKey` + `ArcSwap` credentials, a shared rustls + ALPN
+  HTTP/2 and HTTP/1.1 multi-shard connection pool with cached multi-IP DNS
+  rotation, and a single-pass streaming XML parser (SWAR 8-byte ASCII fast
+  path, zero-copy inline leaf extraction, XML 1.1 control-ref and leap-second
+  parity). Release binary size reduced by ~10.7%.
+- **Full-SoA columnar data model & Parquet v2 (`src/core.rs`, `src/utils.rs`,
+  `src/data_map.rs`)**: replaced AoS `ObjectProps` arrays with Arrow-native
+  columnar `ObjectPage` and `DiffColumnBatch`, zero-builder `PARQUET_2_0`
+  (`DELTA_BYTE_ARRAY`/`DELTA_BINARY_PACKED` + `zstd(1)`), bounded Space-Saving
+  `PrefixStats`, `DirectLocalFileWriter`, single-RTT `PutObject` fast path for
+  small S3 parts, segment-affinity Parquet writer routing, zero-copy
+  `emit_ranges`, and multi-core `AsyncParquetOutput` for `diff` (2.0× faster
+  `diff-heavy`, 15%–42% smaller Parquet files).
+- **Lock-free adaptive window & faster partitioning (`src/window.rs`,
+  `src/flat_cut.rs`, `src/auto_hints.rs`, `src/tasks_s3/`)**: rewrote `Window`
+  with lock-free atomic CAS permits, stack-allocated O(1) log-linear
+  `LatencyHist`, CUBIC-inspired recovery, and censored-latency tracking for
+  hedged requests; added lock-free xorshift64* retry/throttle jitter;
+  consolidated `SegmentControl`'s 5 cold mutexes and added `apply_cuts_now` so
+  startup boundaries are never dropped by an in-flight runtime probe; tightened
+  flat-run sizing from 4× to 2× steps (cutting startup probes by 30%–40% and
+  eliminating the second scale round); streamed `refine_flat_leaves` cuts early
+  and deduplicated shifted interleaved flat boundaries in
+  `LateBoundaries::merged`; added event-driven work stealing.
+- **Concurrent `s3tl check` (`src/compat_probe.rs`)**: executes `HeadBucket`,
+  `ListObjectsV2 (max-keys=1)`, `ListObjectsV2 with delimiter`, and pagination
+  page 1 concurrently via `tokio::join!` (5 RTTs → 2 RTTs, ~2.4× faster).
+- **Zero run globals & exhaustive error typing (`src/window.rs`, `src/probe.rs`,
+  `src/core.rs`, `src/error.rs`, `src/app/`)**: eliminated process-global
+  `probe::TRACE`, `window::OPENED`, and the `TaskRendezvous` startup barrier;
+  introduced exhaustive `#[repr(u8)] ErrorKind` replacing wildcard `u8` errno
+  matching.
+
+### Added
+- **Crash-safe append-only WAL (`src/checkpoint.rs`, `_manifest.jsonl`)**:
+  durable newline-delimited WAL backing `_checkpoint.json` with torn-line
+  tolerance and automatic orphan `.tmp` cleanup so `--resume` recovers cleanly
+  even after `SIGKILL` or OOM. See
+  `docs/validation-results/v2-clean-slate-rewrite-20261206.md`.
+
 ## [1.14.0] - 2026-12-06
 
 ### Changed

@@ -81,6 +81,8 @@ struct Listing {
     resume_slot: Option<ResumeSlot>,
     /// The S3 prefix of `-o s3://` (its uploads await commit or abort).
     s3_output: Option<Arc<S3Output>>,
+    /// This run's request windows (one for `list`, two for `diff`).
+    windows: Vec<Arc<s3tl::window::Window>>,
     /// The run's runtime, for the S3 commit.
     rt: tokio::runtime::Handle,
 }
@@ -101,10 +103,7 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
         }
     };
 
-    // A listing (a diff lists both sides in one task), the data map and the
-    // monitor meet before they start.
-    let tasks = 3;
-    let g_state = core::GlobalState::new(Arc::new(AtomicBool::new(false)), tasks);
+    let g_state = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
     let interrupted = match install_interrupt_handler(&g_state) {
         Ok(interrupted) => interrupted,
         Err(f) => return fail(result, f),
@@ -295,9 +294,6 @@ async fn run_listing(
         _ => None,
     };
     let trace = open_trace(job)?;
-    if let Some(writer) = &trace {
-        s3tl::probe::set_trace(writer.clone());
-    }
     let contexts = Contexts {
         job,
         cfg,
@@ -321,14 +317,17 @@ async fn run_listing(
 
     let mut set = tokio::task::JoinSet::new();
     let mut refused_heads = None;
-    let resume_slot = match (&job.target, &target_region) {
+    let (resume_slot, windows) = match (&job.target, &target_region) {
         (Some(target), Some(t_region)) => {
-            let (refused, slot) =
+            let (refused, slot, windows) =
                 spawn_diff(&mut set, &contexts, &source_region, target, t_region).await;
             refused_heads = refused;
-            slot
+            (slot, windows)
         }
-        _ => Some(spawn_list(&mut set, &contexts, &source_region).await),
+        _ => {
+            let (slot, windows) = spawn_list(&mut set, &contexts, &source_region).await;
+            (Some(slot), windows)
+        }
     };
     let mon_ctx = core::MonContext::new(g_state.clone());
     set.spawn(async move { mon::mon_task(mon_ctx).await });
@@ -339,6 +338,7 @@ async fn run_listing(
         refused_heads,
         resume_slot,
         s3_output,
+        windows,
         rt: tokio::runtime::Handle::current(),
     })
 }
@@ -442,12 +442,15 @@ fn list_partition(
 }
 
 /// A side's request window: capped at `-c`, or, without it, raised to the
-/// endpoint's latency (`window::open_auto`).
-fn open_window(job: &Job) -> Arc<s3tl::window::Window> {
+/// endpoint's latency (`window::open_auto_with_trace`).
+fn open_window(
+    job: &Job,
+    trace: Option<Arc<dyn trace::S3TraceWriter>>,
+) -> Arc<s3tl::window::Window> {
     if job.auto_concurrency {
-        s3tl::window::open_auto(s3tl::window::AUTO_CEILING)
+        s3tl::window::open_auto_with_trace(s3tl::window::AUTO_CEILING, trace)
     } else {
-        s3tl::window::open(job.concurrency)
+        s3tl::window::open_with_trace(job.concurrency, trace)
     }
 }
 
@@ -465,9 +468,9 @@ async fn spawn_list(
     set: &mut tokio::task::JoinSet<()>,
     contexts: &Contexts<'_>,
     region: &str,
-) -> ResumeSlot {
+) -> (ResumeSlot, Vec<Arc<s3tl::window::Window>>) {
     let job = contexts.job;
-    let window = open_window(job);
+    let window = open_window(job, contexts.trace.clone());
     let (hints, late) = list_partition(contexts, region, &window);
     let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(contexts.cfg.channel.capacity);
     let task_ctx = contexts.side(
@@ -480,11 +483,15 @@ async fn spawn_list(
     let resume_slot = task_ctx.resume_progress.clone();
     let prefix = job.source.url.prefix.clone();
     let concurrency = concurrency_ceiling(job);
+    // Mark worker tasks active before spawning monitor so mon_task never
+    // observes an empty running mask without needing a startup barrier.
+    task_ctx.start();
+    let data_ctx = core::DataMapContext::new(rx, contexts.g_state.clone());
+    data_ctx.start();
     set.spawn(async move {
         tasks_s3::flat_list_main_task(&task_ctx, &prefix, concurrency, hints, late).await
     });
 
-    let data_ctx = core::DataMapContext::new(rx, contexts.g_state.clone());
     match &job.output {
         Output::None => {
             set.spawn(async move { data_map::data_map_task_list_summary_only(data_ctx).await });
@@ -502,7 +509,7 @@ async fn spawn_list(
             });
         }
     }
-    resume_slot
+    (resume_slot, vec![window])
 }
 
 async fn spawn_diff(
@@ -514,6 +521,7 @@ async fn spawn_diff(
 ) -> (
     Option<Arc<std::sync::atomic::AtomicUsize>>,
     Option<ResumeSlot>,
+    Vec<Arc<s3tl::window::Window>>,
 ) {
     let job = contexts.job;
     // A resume continues after its checkpoint's key (a diff checkpoint
@@ -534,8 +542,8 @@ async fn spawn_diff(
     // returns (the children are linked in key order, as runtime splits are).
     // Each side has its own request window: one endpoint throttling (a
     // diff may compare two providers) does not slow the other.
-    let left_window = open_window(job);
-    let right_window = open_window(job);
+    let left_window = open_window(job, contexts.trace.clone());
+    let right_window = open_window(job, contexts.trace.clone());
     let (left_prefix, right_prefix) = (job.source.url.prefix.clone(), target.url.prefix.clone());
     let key_map = tasks_s3::KeyMap::new(&left_prefix, &right_prefix);
     let left_start = (!start.is_empty()).then(|| start.clone());
@@ -615,6 +623,11 @@ async fn spawn_diff(
             progress: progress.clone(),
         },
     };
+    let g_state = contexts.g_state.clone();
+    // Mark diff tasks active before spawning monitor (eliminates barrier).
+    left_ctx.start();
+    right.ctx.start();
+    g_state.data_map_task_start();
     set.spawn(async move {
         tasks_s3::diff_ranges_task(
             &left_ctx,
@@ -633,7 +646,6 @@ async fn spawn_diff(
         tally,
         progress,
     });
-    let g_state = contexts.g_state.clone();
     let sink = contexts.sink.clone();
     let output = contexts.cfg.output.clone();
     let verifier = (job.compare == core::CompareMode::Checksum).then(|| {
@@ -672,7 +684,7 @@ async fn spawn_diff(
         data_map::data_map_task_diff_streaming(g_state, input, sink, output, options, part, slot)
             .await
     });
-    (refused, resume_slot)
+    (refused, resume_slot, vec![left_window, right_window])
 }
 
 /// Wait for every task. A panicking task is a fatal error (reported as an
@@ -940,7 +952,7 @@ fn finish(
             .collect();
     }
     result.output = Some(output);
-    let window = s3tl::window::run_stats();
+    let window = s3tl::window::aggregate_stats(&listing.windows);
     result.stats = Some(Stats {
         objects: data.objects,
         folders: data.folders,
