@@ -24,7 +24,8 @@
 //! through it.)
 
 use crate::core::{ObjectKey, ObjectProps};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -310,7 +311,17 @@ impl<T> SegmentOrder<T> {
     /// The receiver of `id` (once).
     pub fn take_receiver(&self, id: usize) -> Option<Receiver<T>> {
         let mut inner = self.inner.lock().unwrap();
-        inner.reached = Some(id);
+        if let Some(prev) = inner.reached.replace(id)
+            && prev != id
+            && inner.next.get(&prev) == Some(&id)
+        {
+            // The writer has moved strictly past `prev` to its successor `id`:
+            // prune `prev` so maps stay O(active segments) on large runs.
+            inner.next.remove(&prev);
+            inner.sealed.remove(&prev);
+            inner.root.remove(&prev);
+            inner.waiting_keys.remove(&prev);
+        }
         // The merge moved: its new segment never waits, and segments may
         // have come near it.
         if let Some(key) = inner.waiting_keys.get(&id)
@@ -349,9 +360,11 @@ impl<T> SegmentOrder<T> {
                     .keys()
                     .next()
                     .is_none_or(|(k, w)| *w == id || k.as_str() > key);
+                // Check the O(1) conditions before walking the segment list
+                // (`within` can visit up to NEAR_SEGMENTS * WITHIN_STEPS nodes).
                 let grant = inner.reached.or(inner.first) == Some(id)
-                    || (inner.pages < self.budget && inner.within(id, NEAR_SEGMENTS))
-                    || (inner.pages < self.budget / 2 && lowest);
+                    || (inner.pages < self.budget / 2 && lowest)
+                    || (inner.pages < self.budget && inner.within(id, NEAR_SEGMENTS));
                 if grant {
                     inner.pages += 1;
                     let was_queued = queued.as_mut().is_some_and(|q| {

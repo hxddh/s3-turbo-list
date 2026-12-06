@@ -179,11 +179,21 @@ pub async fn discover_startup_boundaries(
                     .collect();
                 let truncated = response.is_truncated().unwrap_or(false);
                 let more = !page_prefixes.is_empty();
-                prefixes.extend(page_prefixes);
                 token = response.next_continuation_token().map(str::to_string);
+                let will_continue = truncated && more && pages < max_pages && token.is_some();
+                if will_continue && pages == 1 {
+                    // Stream the first root page's boundaries right away so
+                    // the listing reactor fans out after 1 RTT instead of
+                    // waiting for all `max_pages` (8) root pages.
+                    let mut early_bounds = page_prefixes.clone();
+                    early_bounds.sort();
+                    early_bounds.dedup();
+                    emit(&cap_boundaries(early_bounds, target_boundaries));
+                }
+                prefixes.extend(page_prefixes);
                 // Follow pages only while they bring CommonPrefixes (structure);
                 // a page of plain keys is a flat run, bisected instead.
-                if truncated && more && pages < max_pages && token.is_some() {
+                if will_continue {
                     continue;
                 }
                 break Ok(ProbePage {

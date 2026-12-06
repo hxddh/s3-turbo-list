@@ -138,13 +138,46 @@ pub async fn startup_boundaries(
                 let refine_target = structural_target
                     .max(flat_target)
                     .max(discovery.boundaries.len() + discovery.flat_runs.len());
-                let boundaries =
-                    refine_flat_leaves(client, bucket, window, discovery, refine_target, timeout_secs, versions)
-                        .await;
-                if !tails.is_empty() {
-                    emit(&boundaries);
+                if tails.is_empty() {
+                    refine_flat_leaves(
+                        client,
+                        bucket,
+                        window,
+                        discovery,
+                        refine_target,
+                        timeout_secs,
+                        versions,
+                    )
+                    .await
+                } else {
+                    // Flat leaves and truncated tails probe disjoint key
+                    // spaces: run them concurrently to cut startup RTTs.
+                    let (mut boundaries, tail_cuts) = tokio::join!(
+                        refine_flat_leaves(
+                            client,
+                            bucket,
+                            window,
+                            discovery,
+                            refine_target,
+                            timeout_secs,
+                            versions,
+                        ),
+                        bisect_tails(
+                            client,
+                            bucket,
+                            window,
+                            Vec::new(),
+                            &tails,
+                            flat_target,
+                            timeout_secs,
+                            versions,
+                        ),
+                    );
+                    boundaries.extend(tail_cuts);
+                    boundaries.sort();
+                    boundaries.dedup();
+                    boundaries
                 }
-                bisect_tails(client, bucket, window, boundaries, &tails, flat_target, timeout_secs, versions).await
             } else if discovery.is_single_page_listing(max_keys) {
                 // The probe's page was not truncated and held no
                 // CommonPrefixes, and this run's page size returns those keys

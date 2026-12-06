@@ -77,13 +77,7 @@ where
 {
     let permit = window.acquire(kind).await;
     let started = Instant::now();
-    let mut discarded: Vec<A> = Vec::new();
     let deadline = started + timeout;
-    let mut attempts = vec![Attempt {
-        request: Box::pin(make()),
-        permit: Some(permit),
-        sent: started,
-    }];
     // When a hedge is due, read off the latest request's age: a page sent
     // before the delay was known is hedged as soon as it is.
     let schedule = |since: Instant| match window.hedge_delay(kind) {
@@ -91,87 +85,77 @@ where
         None => Next::Check(Instant::now() + RECHECK),
     };
     let mut next = schedule(started);
-    // The first error answer, used when no request succeeds.
-    let mut fallback: Option<(A, X)> = None;
+    let first_fut = make();
+    tokio::pin!(first_fut);
+    let mut first_permit = Some(permit);
 
-    loop {
-        let live: Vec<usize> = (0..attempts.len())
-            .filter(|&i| attempts[i].permit.is_some())
-            .collect();
-        if live.is_empty() {
-            break;
+    // Zero-allocation fast path: 99% of requests succeed before the first
+    // hedge/check timer fires, avoiding Box::pin, Vec, and select_all.
+    let first_until = match next {
+        Next::Check(at) | Next::Hedge(at, _) => at.min(deadline),
+        Next::Done => deadline,
+    };
+    let mut fallback: Option<(A, X)> = None;
+    let mut discarded: Vec<A> = Vec::new();
+    let mut hedges: [Option<Attempt<'_, Fut>>; MAX_HEDGES] = std::array::from_fn(|_| None);
+    let mut sent_count: usize = 1;
+    let mut latest_sent = started;
+
+    match timeout_at(first_until, first_fut.as_mut()).await {
+        Ok(out) => {
+            if let Some(p) = first_permit.take() {
+                p.finish(outcome(Some(&out.0), started.elapsed()));
+            }
+            return Sent {
+                answer: Some(out),
+                latency: started.elapsed(),
+                hedged: false,
+                discarded,
+            };
         }
-        let until = match next {
-            Next::Check(at) | Next::Hedge(at, _) => at.min(deadline),
-            Next::Done => deadline,
-        };
-        let any = futures::future::select_all(
-            attempts
-                .iter_mut()
-                .filter(|a| a.permit.is_some())
-                .map(|a| a.request.as_mut()),
-        );
-        match timeout_at(until, any).await {
-            Ok((out, position, _)) => {
-                let attempt = &mut attempts[live[position]];
-                let permit = attempt
-                    .permit
-                    .take()
-                    .expect("a live request holds its slot");
-                permit.finish(outcome(Some(&out.0), attempt.sent.elapsed()));
-                if is_ok(&out.0) {
-                    // Requests still out are dropped with their slots.
-                    discarded.extend(fallback.map(|(a, _)| a));
-                    return Sent {
-                        answer: Some(out),
-                        latency: started.elapsed(),
-                        hedged: attempts.len() > 1,
-                        discarded,
-                    };
-                }
-                fallback = match fallback {
-                    Some(kept) if rank(&out.0) > rank(&kept.0) => {
-                        discarded.push(kept.0);
-                        Some(out)
-                    }
-                    Some(kept) => {
-                        discarded.push(out.0);
-                        Some(kept)
-                    }
-                    None => Some(out),
-                };
+        Err(_) if Instant::now() >= deadline => {
+            if let Some(p) = first_permit.take() {
+                p.finish(outcome(None, started.elapsed()));
             }
-            Err(_) if Instant::now() >= deadline => {
-                for attempt in &mut attempts {
-                    if let Some(permit) = attempt.permit.take() {
-                        permit.finish(outcome(None, attempt.sent.elapsed()));
+            return Sent {
+                answer: None,
+                latency: started.elapsed(),
+                hedged: false,
+                discarded,
+            };
+        }
+        Err(_) => {}
+    }
+
+    let mut trigger_hedge = true;
+    loop {
+        if trigger_hedge {
+            trigger_hedge = false;
+            let delay = match next {
+                Next::Hedge(_, delay) => Some(delay),
+                _ => match schedule(latest_sent) {
+                    // Known now: due already, or later.
+                    Next::Hedge(at, delay) if at <= Instant::now() => Some(delay),
+                    later => {
+                        next = later;
+                        None
                     }
-                }
-                break;
-            }
-            Err(_) => {
-                let latest = attempts.last().expect("a page has a request").sent;
-                let delay = match next {
-                    Next::Hedge(_, delay) => delay,
-                    _ => match schedule(latest) {
-                        // Known now: due already, or later.
-                        Next::Hedge(at, delay) if at <= Instant::now() => delay,
-                        later => {
-                            next = later;
-                            continue;
-                        }
-                    },
-                };
+                },
+            };
+            if let Some(delay) = delay {
                 let permit = window.claim_hedge(kind).then(|| window.try_acquire(kind));
                 next = match permit {
                     Some(Some(permit)) => {
                         let now = Instant::now();
-                        attempts.push(Attempt {
+                        latest_sent = now;
+                        let slot = sent_count - 1;
+                        hedges[slot] = Some(Attempt {
                             request: Box::pin(make()),
                             permit: Some(permit),
                             sent: now,
                         });
-                        if attempts.len() > MAX_HEDGES {
+                        sent_count += 1;
+                        if sent_count > MAX_HEDGES {
                             Next::Done
                         } else {
                             Next::Hedge(now + delay, delay)
@@ -190,11 +174,93 @@ where
                 };
             }
         }
+
+        let any_live = first_permit.is_some()
+            || hedges
+                .iter()
+                .any(|h| h.as_ref().is_some_and(|a| a.permit.is_some()));
+        if !any_live {
+            break;
+        }
+
+        let until = match next {
+            Next::Check(at) | Next::Hedge(at, _) => at.min(deadline),
+            Next::Done => deadline,
+        };
+
+        // Poll whichever of the 1..=3 live attempts is ready without allocating.
+        let poll_any = std::future::poll_fn(|cx| {
+            if first_permit.is_some()
+                && let std::task::Poll::Ready(out) = first_fut.as_mut().poll(cx)
+            {
+                return std::task::Poll::Ready((0usize, out));
+            }
+            for (idx, slot) in hedges.iter_mut().enumerate() {
+                if let Some(attempt) = slot.as_mut()
+                    && attempt.permit.is_some()
+                    && let std::task::Poll::Ready(out) = attempt.request.as_mut().poll(cx)
+                {
+                    return std::task::Poll::Ready((idx + 1, out));
+                }
+            }
+            std::task::Poll::Pending
+        });
+
+        match timeout_at(until, poll_any).await {
+            Ok((which, out)) => {
+                if which == 0 {
+                    let permit = first_permit.take().expect("a live request holds its slot");
+                    permit.finish(outcome(Some(&out.0), started.elapsed()));
+                } else {
+                    let attempt = hedges[which - 1].as_mut().expect("a live hedge exists");
+                    let permit = attempt
+                        .permit
+                        .take()
+                        .expect("a live request holds its slot");
+                    permit.finish(outcome(Some(&out.0), attempt.sent.elapsed()));
+                }
+                if is_ok(&out.0) {
+                    // Requests still out are dropped with their slots.
+                    discarded.extend(fallback.map(|(a, _)| a));
+                    return Sent {
+                        answer: Some(out),
+                        latency: started.elapsed(),
+                        hedged: sent_count > 1,
+                        discarded,
+                    };
+                }
+                fallback = match fallback {
+                    Some(kept) if rank(&out.0) > rank(&kept.0) => {
+                        discarded.push(kept.0);
+                        Some(out)
+                    }
+                    Some(kept) => {
+                        discarded.push(out.0);
+                        Some(kept)
+                    }
+                    None => Some(out),
+                };
+            }
+            Err(_) if Instant::now() >= deadline => {
+                if let Some(permit) = first_permit.take() {
+                    permit.finish(outcome(None, started.elapsed()));
+                }
+                for attempt in hedges.iter_mut().flatten() {
+                    if let Some(permit) = attempt.permit.take() {
+                        permit.finish(outcome(None, attempt.sent.elapsed()));
+                    }
+                }
+                break;
+            }
+            Err(_) => {
+                trigger_hedge = true;
+            }
+        }
     }
     Sent {
         answer: fallback,
         latency: started.elapsed(),
-        hedged: attempts.len() > 1,
+        hedged: sent_count > 1,
         discarded,
     }
 }

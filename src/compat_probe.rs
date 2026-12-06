@@ -158,7 +158,7 @@ pub async fn run_compat_probe(
     .await;
     results.push(probe_result_from("ListObjectsV2 with delimiter", res, evt));
 
-    let (res, mut evt) = timed_s3_call(
+    let (res, evt) = timed_s3_call_annotated(
         || async {
             let resp = client
                 .list_objects_v2()
@@ -179,9 +179,10 @@ pub async fn run_compat_probe(
         &target,
         trace_writer,
         None,
+        annotate_list_event,
     )
     .await;
-    results.push(pagination_probe_result(client, &target, trace_writer, res, &mut evt).await);
+    results.push(pagination_probe_result(client, &target, trace_writer, res, &evt).await);
 
     let overall = CompatProbeReport::overall_status_for(&results);
     CompatProbeReport {
@@ -194,6 +195,21 @@ pub async fn run_compat_probe(
     }
 }
 
+fn annotate_list_event(
+    resp: &aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
+    evt: &mut S3CompatEvent,
+) {
+    let key_count = resp.key_count().unwrap_or(0);
+    let is_truncated = resp.is_truncated().unwrap_or(false);
+    let content_count = resp.contents().len() as i32;
+    let next_token = resp.next_continuation_token().map(|t| t.to_string());
+    evt.key_count = Some(key_count);
+    evt.contents_count = Some(content_count);
+    evt.is_truncated = is_truncated;
+    evt.next_continuation_token = next_token.clone();
+    evt.next_continuation_token_present = Some(next_token.is_some());
+}
+
 async fn pagination_probe_result(
     client: &aws_sdk_s3::Client,
     target: &ProbeTarget<'_>,
@@ -202,7 +218,7 @@ async fn pagination_probe_result(
         aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
         aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error>,
     >,
-    evt: &mut S3CompatEvent,
+    evt: &S3CompatEvent,
 ) -> ProbeTestResult {
     match &res {
         Ok(resp) => {
@@ -210,11 +226,6 @@ async fn pagination_probe_result(
             let is_truncated = resp.is_truncated().unwrap_or(false);
             let content_count = resp.contents().len() as i32;
             let next_token = resp.next_continuation_token().map(|t| t.to_string());
-            evt.key_count = Some(key_count);
-            evt.contents_count = Some(content_count);
-            evt.is_truncated = is_truncated;
-            evt.next_continuation_token = next_token.clone();
-            evt.next_continuation_token_present = Some(next_token.is_some());
             if !is_truncated && content_count < 3 {
                 ProbeTestResult {
                     test: "ListObjectsV2 pagination check".to_string(),
@@ -278,7 +289,7 @@ async fn pagination_second_page_result(
     let is_truncated = evt.is_truncated;
     match next_token {
         Some(token) => {
-            let (second_res, second_evt) = timed_s3_call(
+            let (second_res, second_evt) = timed_s3_call_annotated(
                 || {
                     let token_for_request = token.clone();
                     async move {
@@ -297,6 +308,7 @@ async fn pagination_second_page_result(
                 target,
                 trace_writer,
                 Some(&token),
+                annotate_list_event,
             )
             .await;
 
@@ -387,6 +399,30 @@ where
     Fut: std::future::Future<Output = Result<T, E>>,
     E: ProbeErrorMetadata + std::fmt::Debug,
 {
+    timed_s3_call_annotated(
+        f,
+        test_name,
+        target,
+        trace_writer,
+        continuation_token,
+        |_, _| {},
+    )
+    .await
+}
+
+async fn timed_s3_call_annotated<F, Fut, T, E>(
+    f: F,
+    test_name: &str,
+    target: &ProbeTarget<'_>,
+    trace_writer: &dyn S3TraceWriter,
+    continuation_token: Option<&str>,
+    annotate: impl FnOnce(&T, &mut S3CompatEvent),
+) -> (Result<T, E>, S3CompatEvent)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: ProbeErrorMetadata + std::fmt::Debug,
+{
     let start = Instant::now();
     let result = f().await;
     let latency_ms = start.elapsed().as_millis() as u64;
@@ -399,8 +435,9 @@ where
     event.continuation_token = continuation_token.map(|token| token.to_string());
 
     match &result {
-        Ok(_) => {
+        Ok(resp) => {
             event.http_status = 200;
+            annotate(resp, &mut event);
         }
         Err(e) => {
             event.http_status = 0;
