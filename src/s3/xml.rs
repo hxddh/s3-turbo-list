@@ -1,0 +1,2579 @@
+//! True single-pass streaming XML scanner for S3 responses.
+//!
+//! Consumes `hyper` / HTTP body chunks incrementally without buffering the
+//! full response page, without allocating a stripped XML copy, and without
+//! `aws-sdk-s3` DOM/event deserialization:
+//! - Handles `<ListBucketResult>` (`ListObjectsV2`), `<ListVersionsResult>`
+//!   (`ListObjectVersions`), `<Error>`, and `<InitiateMultipartUploadResult>`.
+//! - Supports XML declarations, UTF-8 BOM, optional namespace prefixes
+//!   (`s3:Contents`), element attributes, XML comments, CDATA sections,
+//!   self-closing tags, all XML entities & numeric character references,
+//!   nested unknown elements, and strict UTF-8 validation.
+//! - Writes `<Contents>`, `<Version>`, and `<DeleteMarker>` rows directly into
+//!   columnar [`ObjectPage`] buffers with zero per-row heap allocations.
+//! - Fuses `encoding-type=url` decoding cleanly (inline when `<EncodingType>`
+//!   precedes rows, or on `finish()` if an endpoint emits it at the end).
+
+use crate::core::{
+    ObjectPage, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, checksum_algorithm_bit, epoch_millis_u64,
+    parse_etag, parse_etag_inner, storage_class_code,
+};
+use memchr::{memchr, memchr2, memmem};
+
+/// Parsed `ListObjectsV2` page.
+#[derive(Debug, Clone)]
+pub struct ListV2Page {
+    pub objects: ObjectPage,
+    pub common_prefixes: Vec<String>,
+    pub is_truncated: bool,
+    pub is_truncated_reported: Option<bool>,
+    pub next_continuation_token: Option<String>,
+    pub key_count: Option<i32>,
+    pub encoding_type_url: bool,
+}
+
+/// Parsed `ListObjectVersions` page.
+#[derive(Debug, Clone)]
+pub struct ListVersionsPage {
+    pub versions: ObjectPage,
+    pub versions_raw_ms: Vec<i64>,
+    pub markers: ObjectPage,
+    pub markers_raw_ms: Vec<i64>,
+    pub common_prefixes: Vec<String>,
+    pub is_truncated: bool,
+    pub next_key_marker: Option<String>,
+    pub next_version_id_marker: Option<String>,
+    pub encoding_type_url: bool,
+}
+
+/// Parsed S3 `<Error>` XML body.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct S3ErrorXml {
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub request_id: Option<String>,
+    pub host_id: Option<String>,
+}
+
+/// Parse an S3 XML error response body (best-effort; empty/non-XML bodies
+/// return empty fields so HTTP status classification still succeeds).
+pub fn parse_error_xml(body: &[u8]) -> S3ErrorXml {
+    let mut sink = ErrorSink::default();
+    let mut parser = StreamingXml::new(&mut sink);
+    let _ = parser.feed(body);
+    let _ = parser.finish();
+    sink.out
+}
+
+/// Parse `<InitiateMultipartUploadResult><UploadId>...</UploadId></InitiateMultipartUploadResult>`.
+pub fn parse_upload_id_xml(body: &[u8]) -> Result<String, String> {
+    let mut sink = UploadIdSink::default();
+    let mut parser = StreamingXml::new(&mut sink);
+    parser.feed(body)?;
+    parser.finish()?;
+    sink.upload_id
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "InitiateMultipartUploadResult missing UploadId".to_string())
+}
+
+// ── Public streaming parsers for ListV2 & ListVersions ─────
+
+/// Incremental chunk-by-chunk parser for `ListObjectsV2` XML responses.
+pub struct ListV2StreamParser {
+    sink: ListV2Sink,
+    xml: XmlState,
+}
+
+impl ListV2StreamParser {
+    pub fn new(summary_only: bool, max_keys_hint: Option<i32>) -> Self {
+        let cap = max_keys_hint
+            .map(|m| (m.max(0) as usize).min(1024))
+            .unwrap_or(1000);
+        Self {
+            sink: ListV2Sink::new(summary_only, cap),
+            xml: XmlState::new(),
+        }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<(), String> {
+        self.xml.feed(chunk, &mut self.sink)
+    }
+
+    pub fn finish(mut self) -> Result<ListV2Page, String> {
+        self.xml.finish(&mut self.sink)?;
+        self.sink.into_page()
+    }
+}
+
+/// Incremental chunk-by-chunk parser for `ListObjectVersions` XML responses.
+pub struct ListVersionsStreamParser {
+    sink: ListVersionsSink,
+    xml: XmlState,
+}
+
+impl ListVersionsStreamParser {
+    pub fn new(max_keys_hint: Option<i32>) -> Self {
+        let cap = max_keys_hint
+            .map(|m| (m.max(0) as usize).min(1024))
+            .unwrap_or(1000);
+        Self {
+            sink: ListVersionsSink::new(cap),
+            xml: XmlState::new(),
+        }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<(), String> {
+        self.xml.feed(chunk, &mut self.sink)
+    }
+
+    pub fn finish(mut self) -> Result<ListVersionsPage, String> {
+        self.xml.finish(&mut self.sink)?;
+        self.sink.into_page()
+    }
+}
+
+// ── Low-level streaming XML tokenizer ──────────────────────
+
+/// Strip optional XML namespace prefix (`s3:Contents` -> `Contents`).
+#[inline]
+fn local_name(name: &[u8]) -> &[u8] {
+    match memchr(b':', name) {
+        Some(pos) => &name[pos + 1..],
+        None => name,
+    }
+}
+
+trait XmlSink {
+    /// Called on `<name ...>` (not self-closing). Return `true` if this
+    /// element's text content should be collected for `on_text`.
+    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String>;
+
+    /// Called on `<name .../>` (self-closing empty element).
+    fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String>;
+
+    /// Called on `</name>` with the raw (possibly entity-escaped or CDATA-expanded)
+    /// text accumulated if `on_start` returned `true`. `has_cdata` indicates
+    /// CDATA sections were already expanded into `text` (so entity unescaping
+    /// was already applied to non-CDATA parts).
+    fn on_end(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        text: &str,
+        already_unescaped: bool,
+    ) -> Result<(), String>;
+}
+
+struct XmlState {
+    carry: Vec<u8>,
+    saw_bom: bool,
+    depth: usize,
+    /// Depth at which we are currently collecting text (`None` if not collecting).
+    collect_depth: Option<usize>,
+    /// Text buffer for the active leaf element.
+    text_buf: Vec<u8>,
+    /// True if the active leaf element contained CDATA or mixed chunks already unescaped.
+    text_unescaped: bool,
+    /// True once we've seen at least one root element.
+    saw_root: bool,
+}
+
+impl XmlState {
+    fn new() -> Self {
+        Self {
+            carry: Vec::new(),
+            saw_bom: false,
+            depth: 0,
+            collect_depth: None,
+            text_buf: Vec::with_capacity(256),
+            text_unescaped: false,
+            saw_root: false,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8], sink: &mut impl XmlSink) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let mut rest = chunk;
+        if !self.carry.is_empty() {
+            // Stitch only enough of `chunk` to finish the split construct in `carry`
+            // (up to the next `>`), then parse the remainder of `chunk` zero-copy
+            // without copying whole 8-64 KiB socket buffers.
+            if self.saw_bom && chunk.len() > 256 {
+                let stitch = match memchr(b'>', chunk) {
+                    Some(gt) if gt < 256 => gt + 1,
+                    _ => chunk.len(),
+                };
+                self.carry.extend_from_slice(&chunk[..stitch]);
+                rest = &chunk[stitch..];
+            } else {
+                self.carry.extend_from_slice(chunk);
+                rest = &[];
+            }
+            if !self.saw_bom {
+                if self.carry.len() < 3 {
+                    return Ok(());
+                }
+                self.saw_bom = true;
+                if self.carry.starts_with(b"\xEF\xBB\xBF") {
+                    self.carry.drain(..3);
+                }
+            }
+            let mut buf = std::mem::take(&mut self.carry);
+            let consumed = self.parse_available(&buf, false, sink)?;
+            if consumed < buf.len() {
+                let rem = buf.len() - consumed;
+                buf.copy_within(consumed.., 0);
+                buf.truncate(rem);
+                self.carry = buf;
+                if !rest.is_empty() {
+                    self.carry.extend_from_slice(rest);
+                    let mut buf2 = std::mem::take(&mut self.carry);
+                    let consumed2 = self.parse_available(&buf2, false, sink)?;
+                    if consumed2 < buf2.len() {
+                        let rem2 = buf2.len() - consumed2;
+                        buf2.copy_within(consumed2.., 0);
+                        buf2.truncate(rem2);
+                    } else {
+                        buf2.clear();
+                    }
+                    self.carry = buf2;
+                }
+                return Ok(());
+            }
+            buf.clear();
+            self.carry = buf;
+            if rest.is_empty() {
+                return Ok(());
+            }
+        }
+
+        let mut slice = rest;
+        if !self.saw_bom {
+            if slice.len() >= 3 {
+                self.saw_bom = true;
+                if slice.starts_with(b"\xEF\xBB\xBF") {
+                    slice = &slice[3..];
+                }
+            } else {
+                self.carry.extend_from_slice(slice);
+                return Ok(());
+            }
+        }
+        let consumed = self.parse_available(slice, false, sink)?;
+        if consumed < slice.len() {
+            self.carry.extend_from_slice(&slice[consumed..]);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, sink: &mut impl XmlSink) -> Result<(), String> {
+        if !self.saw_bom {
+            self.saw_bom = true;
+            if self.carry.starts_with(b"\xEF\xBB\xBF") {
+                self.carry.drain(..3);
+            }
+        }
+        let buf = std::mem::take(&mut self.carry);
+        let consumed = self.parse_available(&buf, true, sink)?;
+        let tail = &buf[consumed..];
+        if !tail.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err("truncated or malformed trailing XML".to_string());
+        }
+        if self.depth != 0 {
+            return Err(format!(
+                "unclosed XML elements at EOF (depth={})",
+                self.depth
+            ));
+        }
+        if !self.saw_root {
+            return Err("empty XML document".to_string());
+        }
+        Ok(())
+    }
+
+    /// Scan as many complete XML constructs from `data` as possible.
+    /// Returns the number of bytes consumed.
+    fn parse_available(
+        &mut self,
+        data: &[u8],
+        eof: bool,
+        sink: &mut impl XmlSink,
+    ) -> Result<usize, String> {
+        let mut pos = 0usize;
+        let len = data.len();
+
+        while pos < len {
+            let collecting = self.collect_depth == Some(self.depth);
+
+            if data[pos] != b'<' {
+                let next_lt = memchr(b'<', &data[pos..]).map(|o| pos + o);
+                let end = match next_lt {
+                    Some(i) => i,
+                    None => {
+                        if eof {
+                            len
+                        } else {
+                            let safe_end = safe_text_flush_end(&data[pos..]);
+                            if safe_end == 0 {
+                                break;
+                            }
+                            pos + safe_end
+                        }
+                    }
+                };
+                let slice = &data[pos..end];
+                if collecting {
+                    let s = validate_xml_text_str(slice)?;
+                    if self.text_unescaped {
+                        append_unescaped_bytes(s, &mut self.text_buf)?;
+                    } else {
+                        self.text_buf.extend_from_slice(slice);
+                    }
+                } else {
+                    validate_xml_bytes_no_cdata(slice)?;
+                }
+                pos = end;
+                continue;
+            }
+
+            // data[pos] == b'<'
+            if pos + 1 >= len {
+                break;
+            }
+            match data[pos + 1] {
+                b'/' => {
+                    let Some(gt_rel) = memchr(b'>', &data[pos + 2..]) else {
+                        break;
+                    };
+                    let gt = pos + 2 + gt_rel;
+                    if self.depth == 0 {
+                        return Err("unexpected closing XML tag at depth 0".to_string());
+                    }
+                    let raw_name = trim_xml_ws(&data[pos + 2..gt]);
+                    if raw_name.is_empty() {
+                        return Err("empty closing XML tag".to_string());
+                    }
+                    let name = local_name(raw_name);
+                    let was_collecting = self.collect_depth == Some(self.depth);
+                    if was_collecting {
+                        let text = std::str::from_utf8(&self.text_buf)
+                            .map_err(|_| "invalid UTF-8 in XML text".to_string())?;
+                        if !self.text_unescaped && contains_cdata_end(text.as_bytes()) {
+                            return Err("unexpected ']]>' in XML text".to_string());
+                        }
+                        sink.on_end(self.depth, name, text, self.text_unescaped)?;
+                        self.text_buf.clear();
+                        self.text_unescaped = false;
+                        self.collect_depth = None;
+                    } else {
+                        sink.on_end(self.depth, name, "", false)?;
+                    }
+                    self.depth -= 1;
+                    pos = gt + 1;
+                }
+                b'!' => {
+                    if data[pos..].starts_with(b"<!--") {
+                        let Some(end_rel) = memmem::find(&data[pos + 4..], b"-->") else {
+                            break;
+                        };
+                        let comment_body = &data[pos + 4..pos + 4 + end_rel];
+                        if memmem::find(comment_body, b"--").is_some() {
+                            return Err("illegal '--' inside XML comment".to_string());
+                        }
+                        validate_xml_bytes(comment_body)?;
+                        pos = pos + 4 + end_rel + 3;
+                    } else if data[pos..].starts_with(b"<![CDATA[") {
+                        let Some(end_rel) = memmem::find(&data[pos + 9..], b"]]>") else {
+                            break;
+                        };
+                        let cdata = &data[pos + 9..pos + 9 + end_rel];
+                        validate_xml_bytes(cdata)?;
+                        if collecting {
+                            if !self.text_unescaped {
+                                let prev = std::mem::take(&mut self.text_buf);
+                                let prev_s = std::str::from_utf8(&prev)
+                                    .map_err(|_| "invalid UTF-8 before CDATA".to_string())?;
+                                append_unescaped_bytes(prev_s, &mut self.text_buf)?;
+                                self.text_unescaped = true;
+                            }
+                            self.text_buf.extend_from_slice(cdata);
+                        }
+                        pos = pos + 9 + end_rel + 3;
+                    } else if pos + 9 > len && !eof {
+                        break;
+                    } else {
+                        return Err("unsupported XML declaration or DOCTYPE".to_string());
+                    }
+                }
+                b'?' => {
+                    let Some(end_rel) = memmem::find(&data[pos + 2..], b"?>") else {
+                        break;
+                    };
+                    validate_xml_bytes(&data[pos + 2..pos + 2 + end_rel])?;
+                    pos = pos + 2 + end_rel + 2;
+                }
+                _ => {
+                    // Single-pass fast path for plain ASCII `<TagName>` (99.9% of S3 tags).
+                    let mut fast_gt = None;
+                    let mut i = pos + 1;
+                    while i < len {
+                        let c = data[i];
+                        if c == b'>' {
+                            fast_gt = Some(i);
+                            break;
+                        }
+                        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+                            break;
+                        }
+                        i += 1;
+                    }
+
+                    let (gt, name, self_closing) = if let Some(gt) = fast_gt {
+                        let raw_name = &data[pos + 1..gt];
+                        if raw_name.is_empty() {
+                            return Err("empty XML start tag".to_string());
+                        }
+                        (gt, raw_name, false)
+                    } else {
+                        let Some(gt) = find_tag_end(data, pos + 1) else {
+                            break;
+                        };
+                        let tag_inner = &data[pos + 1..gt];
+                        validate_xml_bytes(tag_inner)?;
+                        let (tag_body, self_closing) = match tag_inner.last() {
+                            Some(&b'/') => (&tag_inner[..tag_inner.len() - 1], true),
+                            _ => (tag_inner, false),
+                        };
+                        let name_end = tag_body
+                            .iter()
+                            .position(|b| b.is_ascii_whitespace())
+                            .unwrap_or(tag_body.len());
+                        let raw_name = &tag_body[..name_end];
+                        if raw_name.is_empty() {
+                            return Err("empty XML start tag".to_string());
+                        }
+                        (gt, local_name(raw_name), self_closing)
+                    };
+
+                    self.saw_root = true;
+                    let next_depth = self.depth + 1;
+                    if self_closing {
+                        sink.on_empty(next_depth, name)?;
+                        pos = gt + 1;
+                        continue;
+                    }
+
+                    let want_collect =
+                        self.collect_depth.is_none() && sink.on_start(next_depth, name)?;
+                    let body_start = gt + 1;
+
+                    // Zero-copy inline leaf fast path: `<Name>text</Name>` entirely inside `data`.
+                    if want_collect {
+                        if let Some(lt_rel) = memchr(b'<', &data[body_start..]) {
+                            let lt = body_start + lt_rel;
+                            let close_start = lt + 2;
+                            if close_start < len && data[lt + 1] == b'/' {
+                                let expect_gt = close_start + name.len();
+                                if expect_gt < len
+                                    && data[expect_gt] == b'>'
+                                    && &data[close_start..expect_gt] == name
+                                {
+                                    let text =
+                                        validate_xml_text_no_cdata_str(&data[body_start..lt])?;
+                                    sink.on_end(next_depth, name, text, false)?;
+                                    pos = expect_gt + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        self.depth = next_depth;
+                        self.collect_depth = Some(next_depth);
+                        self.text_buf.clear();
+                        self.text_unescaped = false;
+                        pos = body_start;
+                        continue;
+                    }
+
+                    // Fast skip for uncollected leaf tags (e.g. `<LastModified>`/`<ETag>` in
+                    // `summary_only` mode or `<ChecksumType>`).
+                    if self.collect_depth.is_none()
+                        && next_depth >= 3
+                        && let Some(lt_rel) = memchr(b'<', &data[body_start..])
+                    {
+                        let lt = body_start + lt_rel;
+                        let close_start = lt + 2;
+                        if close_start < len && data[lt + 1] == b'/' {
+                            let expect_gt = close_start + name.len();
+                            if expect_gt < len
+                                && data[expect_gt] == b'>'
+                                && &data[close_start..expect_gt] == name
+                            {
+                                validate_xml_bytes_no_cdata(&data[body_start..lt])?;
+                                pos = expect_gt + 1;
+                                continue;
+                            }
+                        }
+                    }
+
+                    self.depth = next_depth;
+                    pos = body_start;
+                }
+            }
+        }
+        Ok(pos)
+    }
+}
+
+struct StreamingXml<'a, S: XmlSink> {
+    state: XmlState,
+    sink: &'a mut S,
+}
+
+impl<'a, S: XmlSink> StreamingXml<'a, S> {
+    fn new(sink: &'a mut S) -> Self {
+        Self {
+            state: XmlState::new(),
+            sink,
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Result<(), String> {
+        self.state.feed(chunk, self.sink)
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        self.state.finish(self.sink)
+    }
+}
+
+/// Find the closing `>` of a start tag, respecting single/double quoted attribute values.
+#[inline]
+fn find_tag_end(data: &[u8], start: usize) -> Option<usize> {
+    // Fast path: no quotes before `>` (99% of tags in S3 XML).
+    let mut i = start;
+    let len = data.len();
+    let mut quote: u8 = 0;
+    while i < len {
+        let b = data[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'>' {
+            return Some(i);
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn trim_xml_ws(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+/// Safe prefix length of `slice` that doesn't split a UTF-8 codepoint, an
+/// `&...;` entity reference, or a `]]>` sequence across chunk boundaries.
+fn safe_text_flush_end(slice: &[u8]) -> usize {
+    let mut end = slice.len();
+    // 1. Back up past any incomplete UTF-8 sequence at the tail (max 3 bytes).
+    let back = end.min(4);
+    for k in 1..=back {
+        let b = slice[end - k];
+        if b & 0xC0 != 0x80 {
+            let expected = if b < 0x80 {
+                1
+            } else if b & 0xE0 == 0xC0 {
+                2
+            } else if b & 0xF0 == 0xE0 {
+                3
+            } else {
+                4
+            };
+            if k < expected {
+                end -= k;
+            }
+            break;
+        }
+    }
+    // 2. Back up past an incomplete `&...` entity (up to 16 bytes) or trailing `]`.
+    let scan_start = end.saturating_sub(16);
+    if let Some(amp_rel) = slice[scan_start..end].iter().rposition(|&b| b == b'&') {
+        let amp = scan_start + amp_rel;
+        if memchr(b';', &slice[amp..end]).is_none() {
+            end = amp;
+        }
+    }
+    while end > 0 && slice[end - 1] == b']' {
+        end -= 1;
+    }
+    end
+}
+
+#[inline]
+fn contains_cdata_end(mut bytes: &[u8]) -> bool {
+    while let Some(i) = memchr(b']', bytes) {
+        if bytes.get(i + 1) == Some(&b']') && bytes.get(i + 2) == Some(&b'>') {
+            return true;
+        }
+        bytes = &bytes[i + 1..];
+    }
+    false
+}
+
+/// Fast SWAR check: returns `true` iff every byte is in `0x20..=0x7F` (clean printable ASCII,
+/// guaranteed valid UTF-8 and free of illegal control chars).
+#[inline]
+fn is_clean_ascii_32_127(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &ch in chunks {
+        let w = u64::from_ne_bytes(ch);
+        if (w | w.wrapping_sub(0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+    }
+    remainder.iter().all(|&b| (0x20..0x80).contains(&b))
+}
+
+/// Reject illegal XML 1.0 control bytes (< 0x20 except tab/LF/CR) and U+FFFE/FFFF.
+#[inline]
+fn validate_xml_bytes(bytes: &[u8]) -> Result<(), String> {
+    if is_clean_ascii_32_127(bytes) {
+        return Ok(());
+    }
+    validate_xml_bytes_slow(bytes)
+}
+
+#[inline]
+fn validate_xml_bytes_no_cdata(bytes: &[u8]) -> Result<(), String> {
+    if is_clean_ascii_32_127(bytes) {
+        if contains_cdata_end(bytes) {
+            return Err("unexpected ']]>' outside CDATA".to_string());
+        }
+        return Ok(());
+    }
+    validate_xml_bytes_slow(bytes)?;
+    if contains_cdata_end(bytes) {
+        return Err("unexpected ']]>' outside CDATA".to_string());
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_xml_text_str(bytes: &[u8]) -> Result<&str, String> {
+    if is_clean_ascii_32_127(bytes) {
+        return Ok(std::str::from_utf8(bytes).expect("verified ASCII"));
+    }
+    validate_xml_bytes_slow(bytes)?;
+    std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 in XML body".to_string())
+}
+
+#[inline]
+fn validate_xml_text_no_cdata_str(bytes: &[u8]) -> Result<&str, String> {
+    let s = validate_xml_text_str(bytes)?;
+    if contains_cdata_end(bytes) {
+        return Err("unexpected ']]>' in XML text".to_string());
+    }
+    Ok(s)
+}
+
+#[cold]
+fn validate_xml_bytes_slow(bytes: &[u8]) -> Result<(), String> {
+    let mut high = false;
+    for &b in bytes {
+        if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+            return Err(format!("illegal XML control character 0x{b:02x}"));
+        }
+        high |= b >= 0x80;
+    }
+    if high {
+        if std::str::from_utf8(bytes).is_err() {
+            return Err("invalid UTF-8 in XML body".to_string());
+        }
+        if memmem::find_iter(bytes, b"\xEF\xBF")
+            .any(|i| matches!(bytes.get(i + 2), Some(0xBE | 0xBF)))
+        {
+            return Err("illegal XML non-character U+FFFE/U+FFFF".to_string());
+        }
+    }
+    Ok(())
+}
+
+// ── Entity & URL decoding ──────────────────────────────────
+
+fn append_unescaped_bytes(s: &str, out: &mut Vec<u8>) -> Result<(), String> {
+    let bytes = s.as_bytes();
+    let Some(mut amp) = memchr(b'&', bytes) else {
+        out.extend_from_slice(bytes);
+        return Ok(());
+    };
+    out.extend_from_slice(&bytes[..amp]);
+    loop {
+        let rest = &s[amp + 1..];
+        let semi = memchr(b';', rest.as_bytes())
+            .ok_or_else(|| "unterminated XML entity reference".to_string())?;
+        let entity = &rest[..semi];
+        match entity {
+            "amp" => out.push(b'&'),
+            "lt" => out.push(b'<'),
+            "gt" => out.push(b'>'),
+            "quot" => out.push(b'"'),
+            "apos" => out.push(b'\''),
+            _ => {
+                let code = if let Some(hex) = entity.strip_prefix("#x") {
+                    u32::from_str_radix(hex, 16)
+                        .map_err(|_| format!("invalid hex XML char ref '&{entity};'"))?
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>()
+                        .map_err(|_| format!("invalid decimal XML char ref '&{entity};'"))?
+                } else {
+                    return Err(format!("unknown XML entity '&{entity};'"));
+                };
+                if !is_xml_char(code) {
+                    return Err(format!("illegal XML character U+{code:04X}"));
+                }
+                let ch =
+                    char::from_u32(code).ok_or_else(|| "invalid Unicode scalar".to_string())?;
+                let mut tmp = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            }
+        }
+        let after = &rest[semi + 1..];
+        match memchr(b'&', after.as_bytes()) {
+            Some(next) => {
+                out.extend_from_slice(&after.as_bytes()[..next]);
+                amp = amp + 1 + semi + 1 + next;
+            }
+            None => {
+                out.extend_from_slice(after.as_bytes());
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_xml_char(code: u32) -> bool {
+    matches!(code, 0x01..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+#[inline]
+fn unescape_into_scratch<'a>(
+    raw: &'a str,
+    already_unescaped: bool,
+    scratch: &'a mut String,
+) -> Result<&'a str, String> {
+    if already_unescaped || memchr(b'&', raw.as_bytes()).is_none() {
+        return Ok(raw);
+    }
+    scratch.clear();
+    let mut buf = std::mem::take(scratch).into_bytes();
+    buf.clear();
+    let res = append_unescaped_bytes(raw, &mut buf);
+    *scratch = String::from_utf8(buf).expect("unescaped XML is valid UTF-8");
+    res?;
+    Ok(scratch.as_str())
+}
+
+/// Decode an S3 `encoding-type=url` form-encoded key (`+` -> space, `%XX` -> byte).
+/// Returns `None` when no decoding is needed or if the bytes are not valid UTF-8.
+pub fn url_decode_key(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    memchr2(b'%', b'+', bytes)?;
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => match (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            ) {
+                (Some(hi), Some(lo)) => {
+                    out.push(hi << 4 | lo);
+                    i += 3;
+                }
+                _ => {
+                    out.push(b'%');
+                    i += 1;
+                }
+            },
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Decode `encoded` into `dst` (for zero-alloc direct append into `ObjectPage::key_data`).
+#[inline]
+fn push_key_decoded(dst: &mut Vec<u8>, text: &str, url_encoded: bool) {
+    if url_encoded && let Some(decoded) = url_decode_key(text) {
+        dst.extend_from_slice(decoded.as_bytes());
+        return;
+    }
+    dst.extend_from_slice(text.as_bytes());
+}
+
+#[inline]
+fn decode_string_if_url(text: &str, url_encoded: bool) -> String {
+    if url_encoded {
+        url_decode_key(text).unwrap_or_else(|| text.to_string())
+    } else {
+        text.to_string()
+    }
+}
+
+/// Apply `url_decode_key` across all keys of an `ObjectPage` (only called in the
+/// ultra-rare case where an endpoint emits `<EncodingType>url</EncodingType>`
+/// *after* `<Contents>`/`<Version>`/`<DeleteMarker>`).
+fn url_decode_page_keys(page: &mut ObjectPage) {
+    if page.is_empty() || memchr2(b'%', b'+', page.key_data()).is_none() {
+        return;
+    }
+    let n = page.len();
+    let mut new_data = Vec::with_capacity(page.key_data().len());
+    let mut new_offsets = Vec::with_capacity(n + 1);
+    new_offsets.push(0i32);
+    for i in 0..n {
+        let k = page.key(i);
+        push_key_decoded(&mut new_data, k, true);
+        new_offsets.push(i32::try_from(new_data.len()).expect("key arena fits i32"));
+    }
+    page.key_data = new_data;
+    page.key_offsets = new_offsets;
+}
+
+// ── Timestamp & ETag field parsers ─────────────────────────
+
+#[derive(Default)]
+struct DateCache {
+    ymd: [u8; 10],
+    day_ms: i64,
+    valid: bool,
+}
+
+/// Parse RFC 3339 / ISO-8601 S3 timestamp to signed epoch milliseconds
+/// (matching `aws-sdk-s3` / `chrono` semantics, including pre-1970 and leap seconds).
+fn parse_timestamp_millis(s: &str, cache: &mut DateCache) -> Result<i64, String> {
+    if let Some(ms) = parse_canonical_timestamp(s.as_bytes(), cache) {
+        return Ok(ms);
+    }
+    // Fallback for pre-1970, timezone offsets (`+00:00`), or leap second (`:60`).
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        if dt.timestamp_subsec_nanos() >= 1_000_000_000 {
+            return Ok(dt.timestamp() * 1000 + 999);
+        }
+        return Ok(dt.timestamp_millis());
+    }
+    Err(format!("invalid LastModified timestamp '{s}'"))
+}
+
+fn parse_canonical_timestamp(b: &[u8], cache: &mut DateCache) -> Option<i64> {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || *b.last()? != b'Z'
+    {
+        return None;
+    }
+    let fraction = &b[19..b.len() - 1];
+    let mut millis = 0i64;
+    if !fraction.is_empty() {
+        let digits = &fraction[1..];
+        if fraction[0] != b'.'
+            || digits.is_empty()
+            || digits.len() > 9
+            || !digits.iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        for i in 0..3 {
+            millis = millis * 10 + digits.get(i).map_or(0, |d| i64::from(d - b'0'));
+        }
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> {
+        let mut value = 0i64;
+        for &c in &b[range] {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            value = value * 10 + i64::from(c - b'0');
+        }
+        Some(value)
+    };
+    let hour = num(11..13)?;
+    let minute = num(14..16)?;
+    let second = num(17..19)?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let day_ms = if cache.valid && b[..10] == cache.ymd {
+        cache.day_ms
+    } else {
+        let year = num(0..4)?;
+        let month = num(5..7)?;
+        let day = num(8..10)?;
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        let days_in_month = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => return None,
+        };
+        if year < 1970 || day < 1 || day > days_in_month {
+            return None;
+        }
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = (month + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let day_ms = days * 86_400_000;
+        cache.ymd.copy_from_slice(&b[..10]);
+        cache.day_ms = day_ms;
+        cache.valid = true;
+        day_ms
+    };
+    Some(day_ms + (hour * 3_600 + minute * 60 + second) * 1_000 + millis)
+}
+
+#[inline]
+fn parse_etag_fast(
+    raw: &str,
+    already_unescaped: bool,
+    scratch: &mut String,
+) -> Result<([u8; 16], u16, Option<String>), String> {
+    if !already_unescaped
+        && let Some(inner) = raw
+            .strip_prefix("&quot;")
+            .and_then(|r| r.strip_suffix("&quot;"))
+            .filter(|inner| memchr(b'&', inner.as_bytes()).is_none())
+    {
+        let (md5, parts) = parse_etag_inner(inner.as_bytes());
+        let other =
+            (parts == 0 && md5 == [0u8; 16] && !inner.is_empty()).then(|| inner.to_string());
+        return Ok((md5, parts.min(u16::MAX as u32) as u16, other));
+    }
+    let text = unescape_into_scratch(raw, already_unescaped, scratch)?;
+    let (md5, parts, other) = parse_etag(text);
+    Ok((md5, parts.min(u16::MAX as u32) as u16, other))
+}
+
+#[inline]
+fn parse_i64_trimmed(s: &str) -> Result<i64, String> {
+    let b = s.as_bytes();
+    if !b.is_empty() && b.len() <= 18 {
+        let mut n: i64 = 0;
+        let mut ok = true;
+        for &c in b {
+            let d = c.wrapping_sub(b'0');
+            if d > 9 {
+                ok = false;
+                break;
+            }
+            n = n * 10 + i64::from(d);
+        }
+        if ok {
+            return Ok(n);
+        }
+    }
+    s.trim()
+        .parse::<i64>()
+        .map_err(|_| format!("invalid integer '{s}'"))
+}
+
+// ── ListObjectsV2 Sink ─────────────────────────────────────
+
+#[derive(Default)]
+struct ActiveObject {
+    has_key: bool,
+    size: u64,
+    last_modified: i64,
+    etag_md5: [u8; 16],
+    etag_parts: u16,
+    etag_other: Option<String>,
+    storage_class: u8,
+    checksum_mask: u8,
+    checksum_unknown: bool,
+}
+
+impl ActiveObject {
+    #[inline]
+    fn reset(&mut self) {
+        self.has_key = false;
+        self.size = 0;
+        self.last_modified = 0;
+        self.etag_md5 = [0u8; 16];
+        self.etag_parts = 0;
+        self.etag_other = None;
+        self.storage_class = 0;
+        self.checksum_mask = 0;
+        self.checksum_unknown = false;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListV2Container {
+    None,
+    Contents,
+    CommonPrefixes,
+}
+
+struct ListV2Sink {
+    summary_only: bool,
+    objects: ObjectPage,
+    common_prefixes: Vec<String>,
+    is_truncated: bool,
+    is_truncated_reported: Option<bool>,
+    next_continuation_token: Option<String>,
+    key_count: Option<i32>,
+    encoding_type_url: bool,
+    saw_rows_before_encoding: bool,
+    container: ListV2Container,
+    active: ActiveObject,
+    date_cache: DateCache,
+    scratch: String,
+    key_scratch: String,
+}
+
+impl ListV2Sink {
+    fn new(summary_only: bool, cap: usize) -> Self {
+        Self {
+            summary_only,
+            objects: ObjectPage::with_capacity(cap, cap * 48),
+            common_prefixes: Vec::new(),
+            is_truncated: false,
+            is_truncated_reported: None,
+            next_continuation_token: None,
+            key_count: None,
+            encoding_type_url: false,
+            saw_rows_before_encoding: false,
+            container: ListV2Container::None,
+            active: ActiveObject::default(),
+            date_cache: DateCache::default(),
+            scratch: String::with_capacity(128),
+            key_scratch: String::with_capacity(128),
+        }
+    }
+
+    fn into_page(mut self) -> Result<ListV2Page, String> {
+        if self.encoding_type_url && self.saw_rows_before_encoding {
+            url_decode_page_keys(&mut self.objects);
+            for p in &mut self.common_prefixes {
+                if let Some(d) = url_decode_key(p) {
+                    *p = d;
+                }
+            }
+        }
+        Ok(ListV2Page {
+            objects: self.objects,
+            common_prefixes: self.common_prefixes,
+            is_truncated: self.is_truncated,
+            is_truncated_reported: self.is_truncated_reported,
+            next_continuation_token: self.next_continuation_token,
+            key_count: self.key_count,
+            encoding_type_url: self.encoding_type_url,
+        })
+    }
+}
+
+impl XmlSink for ListV2Sink {
+    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
+        match depth {
+            1 => {
+                if name != b"ListBucketResult" {
+                    return Err(format!(
+                        "unexpected root element <{}> for ListObjectsV2",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                Ok(false)
+            }
+            2 => match name {
+                b"Contents" => {
+                    self.container = ListV2Container::Contents;
+                    self.active.reset();
+                    Ok(false)
+                }
+                b"CommonPrefixes" => {
+                    self.container = ListV2Container::CommonPrefixes;
+                    Ok(false)
+                }
+                b"IsTruncated" | b"NextContinuationToken" | b"KeyCount" | b"EncodingType" => {
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            3 => match self.container {
+                ListV2Container::Contents => {
+                    if self.summary_only {
+                        Ok(matches!(name, b"Key" | b"Size"))
+                    } else {
+                        Ok(matches!(
+                            name,
+                            b"Key"
+                                | b"Size"
+                                | b"LastModified"
+                                | b"ETag"
+                                | b"StorageClass"
+                                | b"ChecksumAlgorithm"
+                        ))
+                    }
+                }
+                ListV2Container::CommonPrefixes => Ok(name == b"Prefix"),
+                ListV2Container::None => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
+        if depth == 2 && name == b"NextContinuationToken" {
+            self.next_continuation_token = Some(String::new());
+        } else if depth == 3 {
+            match self.container {
+                ListV2Container::Contents if name == b"Key" => {
+                    self.active.has_key = true;
+                    self.key_scratch.clear();
+                }
+                ListV2Container::Contents if name == b"StorageClass" => {
+                    self.active.storage_class = 0;
+                }
+                ListV2Container::Contents if name == b"ETag" => {
+                    self.active.etag_md5 = [0u8; 16];
+                    self.active.etag_parts = 0;
+                    self.active.etag_other = None;
+                }
+                ListV2Container::CommonPrefixes if name == b"Prefix" => {
+                    if !self.encoding_type_url {
+                        self.saw_rows_before_encoding = true;
+                    }
+                    self.common_prefixes.push(String::new());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn on_end(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        text: &str,
+        already_unescaped: bool,
+    ) -> Result<(), String> {
+        match depth {
+            2 => match name {
+                b"Contents" => {
+                    if self.active.has_key {
+                        if !self.encoding_type_url {
+                            self.saw_rows_before_encoding = true;
+                        }
+                        push_key_decoded(
+                            self.objects.key_buf_mut(),
+                            &self.key_scratch,
+                            self.encoding_type_url,
+                        );
+                        self.objects.commit_columns(
+                            self.active.size,
+                            self.active.last_modified,
+                            self.active.etag_md5,
+                            self.active.etag_parts,
+                            self.active.storage_class,
+                            self.active.checksum_mask,
+                            self.active.etag_other.as_deref(),
+                            None,
+                        );
+                    }
+                    self.container = ListV2Container::None;
+                }
+                b"CommonPrefixes" => {
+                    self.container = ListV2Container::None;
+                }
+                b"IsTruncated" => {
+                    let v = text.trim();
+                    let val = v.eq_ignore_ascii_case("true");
+                    self.is_truncated = val;
+                    self.is_truncated_reported = Some(val);
+                }
+                b"NextContinuationToken" => {
+                    let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                    // Continuation tokens are opaque and never URL-decoded per S3 spec.
+                    self.next_continuation_token = Some(s.to_string());
+                }
+                b"KeyCount" => {
+                    let v = text.trim();
+                    if !v.is_empty() {
+                        self.key_count = v.parse::<i32>().ok();
+                    }
+                }
+                b"EncodingType" => {
+                    self.encoding_type_url = text.trim().eq_ignore_ascii_case("url");
+                }
+                _ => {}
+            },
+            3 => match self.container {
+                ListV2Container::Contents => match name {
+                    b"Key" => {
+                        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                        self.key_scratch.clear();
+                        self.key_scratch.push_str(s);
+                        self.active.has_key = true;
+                    }
+                    b"Size" => {
+                        let n = parse_i64_trimmed(text)?;
+                        self.active.size = n.max(0) as u64;
+                    }
+                    b"LastModified" if !self.summary_only => {
+                        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                        let ms = parse_timestamp_millis(s.trim(), &mut self.date_cache)?;
+                        self.active.last_modified = epoch_millis_u64(ms) as i64;
+                    }
+                    b"ETag" if !self.summary_only => {
+                        let (md5, parts, other) =
+                            parse_etag_fast(text, already_unescaped, &mut self.scratch)?;
+                        self.active.etag_md5 = md5;
+                        self.active.etag_parts = parts;
+                        self.active.etag_other = other;
+                    }
+                    b"StorageClass" if !self.summary_only => {
+                        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                        self.active.storage_class = if s.is_empty() {
+                            0
+                        } else {
+                            storage_class_code(s)
+                        };
+                    }
+                    b"ChecksumAlgorithm" if !self.summary_only => {
+                        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                        let bit = checksum_algorithm_bit(s.trim());
+                        if bit == 0 {
+                            self.active.checksum_unknown = true;
+                            self.active.checksum_mask = 0;
+                        } else if !self.active.checksum_unknown {
+                            self.active.checksum_mask |= bit;
+                        }
+                    }
+                    _ => {}
+                },
+                ListV2Container::CommonPrefixes if name == b"Prefix" => {
+                    let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                    if !self.encoding_type_url {
+                        self.saw_rows_before_encoding = true;
+                    }
+                    self.common_prefixes
+                        .push(decode_string_if_url(s, self.encoding_type_url));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+// ── ListObjectVersions Sink ────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VersionsContainer {
+    None,
+    Version,
+    DeleteMarker,
+    CommonPrefixes,
+}
+
+#[derive(Default)]
+struct ActiveVersion {
+    has_key: bool,
+    size: u64,
+    last_modified: i64,
+    raw_ms: i64,
+    etag_md5: [u8; 16],
+    etag_parts: u16,
+    etag_other: Option<String>,
+    storage_class: u8,
+    is_latest: bool,
+    version_id: Option<String>,
+}
+
+impl ActiveVersion {
+    #[inline]
+    fn reset(&mut self) {
+        self.has_key = false;
+        self.size = 0;
+        self.last_modified = 0;
+        self.raw_ms = 0;
+        self.etag_md5 = [0u8; 16];
+        self.etag_parts = 0;
+        self.etag_other = None;
+        self.storage_class = 0;
+        self.is_latest = false;
+        self.version_id = None;
+    }
+}
+
+struct ListVersionsSink {
+    versions: ObjectPage,
+    versions_raw_ms: Vec<i64>,
+    markers: ObjectPage,
+    markers_raw_ms: Vec<i64>,
+    common_prefixes: Vec<String>,
+    is_truncated: bool,
+    next_key_marker: Option<String>,
+    next_version_id_marker: Option<String>,
+    encoding_type_url: bool,
+    saw_rows_before_encoding: bool,
+    container: VersionsContainer,
+    active: ActiveVersion,
+    date_cache: DateCache,
+    scratch: String,
+    key_scratch: String,
+}
+
+impl ListVersionsSink {
+    fn new(cap: usize) -> Self {
+        let mut versions = ObjectPage::with_capacity(cap, cap * 48);
+        versions.versioned = true;
+        let mut markers = ObjectPage::with_capacity(cap / 8, cap * 6);
+        markers.versioned = true;
+        Self {
+            versions,
+            versions_raw_ms: Vec::with_capacity(cap),
+            markers,
+            markers_raw_ms: Vec::with_capacity(cap / 8),
+            common_prefixes: Vec::new(),
+            is_truncated: false,
+            next_key_marker: None,
+            next_version_id_marker: None,
+            encoding_type_url: false,
+            saw_rows_before_encoding: false,
+            container: VersionsContainer::None,
+            active: ActiveVersion::default(),
+            date_cache: DateCache::default(),
+            scratch: String::with_capacity(128),
+            key_scratch: String::with_capacity(128),
+        }
+    }
+
+    fn into_page(mut self) -> Result<ListVersionsPage, String> {
+        if self.encoding_type_url && self.saw_rows_before_encoding {
+            url_decode_page_keys(&mut self.versions);
+            url_decode_page_keys(&mut self.markers);
+            for p in &mut self.common_prefixes {
+                if let Some(d) = url_decode_key(p) {
+                    *p = d;
+                }
+            }
+            if let Some(km) = self.next_key_marker.as_deref()
+                && let Some(d) = url_decode_key(km)
+            {
+                self.next_key_marker = Some(d);
+            }
+        }
+        Ok(ListVersionsPage {
+            versions: self.versions,
+            versions_raw_ms: self.versions_raw_ms,
+            markers: self.markers,
+            markers_raw_ms: self.markers_raw_ms,
+            common_prefixes: self.common_prefixes,
+            is_truncated: self.is_truncated,
+            next_key_marker: self.next_key_marker,
+            next_version_id_marker: self.next_version_id_marker,
+            encoding_type_url: self.encoding_type_url,
+        })
+    }
+}
+
+impl XmlSink for ListVersionsSink {
+    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
+        match depth {
+            1 => {
+                if name != b"ListVersionsResult" {
+                    return Err(format!(
+                        "unexpected root element <{}> for ListObjectVersions",
+                        String::from_utf8_lossy(name)
+                    ));
+                }
+                Ok(false)
+            }
+            2 => match name {
+                b"Version" => {
+                    self.container = VersionsContainer::Version;
+                    self.active.reset();
+                    Ok(false)
+                }
+                b"DeleteMarker" => {
+                    self.container = VersionsContainer::DeleteMarker;
+                    self.active.reset();
+                    Ok(false)
+                }
+                b"CommonPrefixes" => {
+                    self.container = VersionsContainer::CommonPrefixes;
+                    Ok(false)
+                }
+                b"IsTruncated" | b"NextKeyMarker" | b"NextVersionIdMarker" | b"EncodingType" => {
+                    Ok(true)
+                }
+                _ => Ok(false),
+            },
+            3 => match self.container {
+                VersionsContainer::Version => Ok(matches!(
+                    name,
+                    b"Key"
+                        | b"VersionId"
+                        | b"IsLatest"
+                        | b"LastModified"
+                        | b"ETag"
+                        | b"Size"
+                        | b"StorageClass"
+                )),
+                VersionsContainer::DeleteMarker => Ok(matches!(
+                    name,
+                    b"Key" | b"VersionId" | b"IsLatest" | b"LastModified"
+                )),
+                VersionsContainer::CommonPrefixes => Ok(name == b"Prefix"),
+                VersionsContainer::None => Ok(false),
+            },
+            _ => Ok(false),
+        }
+    }
+
+    fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
+        if depth == 2 {
+            match name {
+                b"NextKeyMarker" => self.next_key_marker = Some(String::new()),
+                b"NextVersionIdMarker" => self.next_version_id_marker = Some(String::new()),
+                _ => {}
+            }
+        } else if depth == 3 {
+            match self.container {
+                VersionsContainer::Version | VersionsContainer::DeleteMarker => match name {
+                    b"Key" => {
+                        self.active.has_key = true;
+                        self.key_scratch.clear();
+                    }
+                    b"VersionId" => self.active.version_id = Some(String::new()),
+                    b"StorageClass" => self.active.storage_class = 0,
+                    _ => {}
+                },
+                VersionsContainer::CommonPrefixes if name == b"Prefix" => {
+                    if !self.encoding_type_url {
+                        self.saw_rows_before_encoding = true;
+                    }
+                    self.common_prefixes.push(String::new());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn on_end(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        text: &str,
+        already_unescaped: bool,
+    ) -> Result<(), String> {
+        match depth {
+            2 => match name {
+                b"Version" => {
+                    if self.active.has_key {
+                        if !self.encoding_type_url {
+                            self.saw_rows_before_encoding = true;
+                        }
+                        let rf = if self.active.is_latest {
+                            ROW_FLAG_LATEST
+                        } else {
+                            0
+                        };
+                        push_key_decoded(
+                            self.versions.key_buf_mut(),
+                            &self.key_scratch,
+                            self.encoding_type_url,
+                        );
+                        self.versions.commit_columns(
+                            self.active.size,
+                            self.active.last_modified,
+                            self.active.etag_md5,
+                            self.active.etag_parts,
+                            self.active.storage_class,
+                            rf,
+                            self.active.etag_other.as_deref(),
+                            self.active.version_id.as_deref(),
+                        );
+                        self.versions_raw_ms.push(self.active.raw_ms);
+                    }
+                    self.container = VersionsContainer::None;
+                }
+                b"DeleteMarker" => {
+                    if self.active.has_key {
+                        if !self.encoding_type_url {
+                            self.saw_rows_before_encoding = true;
+                        }
+                        let rf = ROW_FLAG_DELETE_MARKER
+                            | if self.active.is_latest {
+                                ROW_FLAG_LATEST
+                            } else {
+                                0
+                            };
+                        push_key_decoded(
+                            self.markers.key_buf_mut(),
+                            &self.key_scratch,
+                            self.encoding_type_url,
+                        );
+                        self.markers.commit_columns(
+                            0,
+                            self.active.last_modified,
+                            [0u8; 16],
+                            0,
+                            0,
+                            rf,
+                            None,
+                            self.active.version_id.as_deref(),
+                        );
+                        self.markers_raw_ms.push(self.active.raw_ms);
+                    }
+                    self.container = VersionsContainer::None;
+                }
+                b"CommonPrefixes" => self.container = VersionsContainer::None,
+                b"IsTruncated" => {
+                    self.is_truncated = text.trim().eq_ignore_ascii_case("true");
+                }
+                b"NextKeyMarker" => {
+                    let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                    if !self.encoding_type_url {
+                        self.saw_rows_before_encoding = true;
+                    }
+                    self.next_key_marker = Some(decode_string_if_url(s, self.encoding_type_url));
+                }
+                b"NextVersionIdMarker" => {
+                    let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                    self.next_version_id_marker = Some(s.to_string());
+                }
+                b"EncodingType" => {
+                    self.encoding_type_url = text.trim().eq_ignore_ascii_case("url");
+                }
+                _ => {}
+            },
+            3 => match self.container {
+                VersionsContainer::Version | VersionsContainer::DeleteMarker => match name {
+                    b"Key" => {
+                        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                        self.key_scratch.clear();
+                        self.key_scratch.push_str(s);
+                        self.active.has_key = true;
+                    }
+                    b"VersionId" => {
+                        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                        self.active.version_id = Some(s.to_string());
+                    }
+                    b"IsLatest" => {
+                        self.active.is_latest = text.trim().eq_ignore_ascii_case("true");
+                    }
+                    b"LastModified" => {
+                        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                        let ms = parse_timestamp_millis(s.trim(), &mut self.date_cache)?;
+                        self.active.raw_ms = ms;
+                        self.active.last_modified = epoch_millis_u64(ms) as i64;
+                    }
+                    b"Size" => {
+                        let n = parse_i64_trimmed(text)?;
+                        self.active.size = n.max(0) as u64;
+                    }
+                    b"ETag" => {
+                        let (md5, parts, other) =
+                            parse_etag_fast(text, already_unescaped, &mut self.scratch)?;
+                        self.active.etag_md5 = md5;
+                        self.active.etag_parts = parts;
+                        self.active.etag_other = other;
+                    }
+                    b"StorageClass" => {
+                        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                        self.active.storage_class = if s.is_empty() {
+                            0
+                        } else {
+                            storage_class_code(s)
+                        };
+                    }
+                    _ => {}
+                },
+                VersionsContainer::CommonPrefixes if name == b"Prefix" => {
+                    let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                    if !self.encoding_type_url {
+                        self.saw_rows_before_encoding = true;
+                    }
+                    self.common_prefixes
+                        .push(decode_string_if_url(s, self.encoding_type_url));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+// ── Error & InitiateMultipartUpload Sinks ──────────────────
+
+#[derive(Default)]
+struct ErrorSink {
+    out: S3ErrorXml,
+    scratch: String,
+}
+
+impl XmlSink for ErrorSink {
+    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
+        Ok(depth == 2 && matches!(name, b"Code" | b"Message" | b"RequestId" | b"HostId"))
+    }
+
+    fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn on_end(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        text: &str,
+        already_unescaped: bool,
+    ) -> Result<(), String> {
+        if depth != 2 {
+            return Ok(());
+        }
+        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+        match name {
+            b"Code" => self.out.code = Some(s.to_string()),
+            b"Message" => self.out.message = Some(s.to_string()),
+            b"RequestId" => self.out.request_id = Some(s.to_string()),
+            b"HostId" => self.out.host_id = Some(s.to_string()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct UploadIdSink {
+    upload_id: Option<String>,
+    scratch: String,
+}
+
+impl XmlSink for UploadIdSink {
+    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
+        Ok(depth == 2 && name == b"UploadId")
+    }
+
+    fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn on_end(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        text: &str,
+        already_unescaped: bool,
+    ) -> Result<(), String> {
+        if depth == 2 && name == b"UploadId" {
+            let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+            self.upload_id = Some(s.to_string());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_v2_chunks(xml: &[u8], chunk_size: usize) -> ListV2Page {
+        let mut p = ListV2StreamParser::new(false, Some(100));
+        for ch in xml.chunks(chunk_size) {
+            p.feed(ch).unwrap();
+        }
+        p.finish().unwrap()
+    }
+
+    fn parse_versions_chunks(xml: &[u8], chunk_size: usize) -> ListVersionsPage {
+        let mut p = ListVersionsStreamParser::new(Some(100));
+        for ch in xml.chunks(chunk_size) {
+            p.feed(ch).unwrap();
+        }
+        p.finish().unwrap()
+    }
+
+    #[test]
+    fn chunk_boundary_invariance_with_namespaces_comments_cdata_and_unicode() {
+        let xml = concat!(
+            "\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<!-- leading comment -->",
+            "<s3:ListBucketResult xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+            "<s3:Name>bucket</s3:Name>",
+            "<s3:EncodingType>url</s3:EncodingType>",
+            "<s3:KeyCount>3</s3:KeyCount>",
+            "<s3:IsTruncated>true</s3:IsTruncated>",
+            "<s3:NextContinuationToken>tok+1%2F&amp;x</s3:NextContinuationToken>",
+            "<s3:Contents attr=\"x>y\">",
+            "<s3:Key xml:space=\"preserve\">a+b%20%E6%97%A5&amp;c</s3:Key>",
+            "<s3:LastModified>2026-05-17T01:02:03.456Z</s3:LastModified>",
+            "<s3:ETag>&quot;0123456789abcdef0123456789abcdef-4&quot;</s3:ETag>",
+            "<s3:Size>42</s3:Size>",
+            "<s3:StorageClass>GLACIER</s3:StorageClass>",
+            "<s3:ChecksumAlgorithm>CRC64NVME</s3:ChecksumAlgorithm>",
+            "<s3:Owner><s3:ID>1</s3:ID><s3:DisplayName>u</s3:DisplayName></s3:Owner>",
+            "</s3:Contents>",
+            "<!-- middle comment -->",
+            "<s3:Contents>",
+            "<s3:Key><![CDATA[dir/cdata&raw]]>+%21</s3:Key>",
+            "<s3:LastModified>1969-12-31T23:59:59Z</s3:LastModified>",
+            "<s3:ETag>\"vendor-non-md5\"</s3:ETag>",
+            "<s3:Size>0</s3:Size>",
+            "<s3:StorageClass/>",
+            "</s3:Contents>",
+            "<s3:CommonPrefixes><s3:Prefix>sub+dir/</s3:Prefix></s3:CommonPrefixes>",
+            "</s3:ListBucketResult>"
+        );
+
+        let full = parse_v2_chunks(xml.as_bytes(), xml.len());
+        assert!(full.is_truncated);
+        assert_eq!(full.next_continuation_token.as_deref(), Some("tok+1%2F&x"));
+        assert_eq!(full.key_count, Some(3));
+        assert_eq!(full.common_prefixes, vec!["sub dir/"]);
+        assert_eq!(full.objects.len(), 2);
+        assert_eq!(full.objects.key(0), "a b 日&c");
+        assert_eq!(full.objects.size(0), 42);
+        assert_eq!(full.objects.etag_parts_at(0), 4);
+        assert_eq!(full.objects.storage_class_name_at(0), Some("GLACIER"));
+        assert_eq!(full.objects.key(1), "dir/cdata&raw !");
+        assert_eq!(full.objects.etag_other_at(1), Some("vendor-non-md5"));
+        assert_eq!(full.objects.last_modified_millis(1), 0); // pre-1970 clamped
+
+        // Verify byte-for-byte identical result at every pathological chunk size.
+        for chunk_size in [1, 2, 3, 5, 7, 13, 19, 64] {
+            let streamed = parse_v2_chunks(xml.as_bytes(), chunk_size);
+            assert_eq!(
+                streamed.is_truncated, full.is_truncated,
+                "chunk={chunk_size}"
+            );
+            assert_eq!(
+                streamed.next_continuation_token, full.next_continuation_token,
+                "chunk={chunk_size}"
+            );
+            assert_eq!(
+                streamed.common_prefixes, full.common_prefixes,
+                "chunk={chunk_size}"
+            );
+            assert_eq!(
+                streamed.objects.len(),
+                full.objects.len(),
+                "chunk={chunk_size}"
+            );
+            for i in 0..full.objects.len() {
+                assert_eq!(
+                    streamed.objects.key(i),
+                    full.objects.key(i),
+                    "chunk={chunk_size} row={i}"
+                );
+                assert_eq!(
+                    streamed.objects.size(i),
+                    full.objects.size(i),
+                    "chunk={chunk_size} row={i}"
+                );
+                assert_eq!(
+                    streamed.objects.etag_md5_at(i),
+                    full.objects.etag_md5_at(i),
+                    "chunk={chunk_size} row={i}"
+                );
+                assert_eq!(
+                    streamed.objects.etag_other_at(i),
+                    full.objects.etag_other_at(i),
+                    "chunk={chunk_size} row={i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn versions_chunk_boundary_invariance_and_error_xml() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<ListVersionsResult>",
+            "<EncodingType>url</EncodingType>",
+            "<IsTruncated>true</IsTruncated>",
+            "<NextKeyMarker>k+1</NextKeyMarker>",
+            "<NextVersionIdMarker>v1</NextVersionIdMarker>",
+            "<Version><Key>k+1</Key><VersionId>v2</VersionId><IsLatest>true</IsLatest>",
+            "<LastModified>2026-01-01T00:00:00Z</LastModified>",
+            "<ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag><Size>9</Size>",
+            "<StorageClass>STANDARD</StorageClass></Version>",
+            "<DeleteMarker><Key>k+2</Key><VersionId>dm1</VersionId><IsLatest>false</IsLatest>",
+            "<LastModified>1965-01-01T00:00:00Z</LastModified></DeleteMarker>",
+            "</ListVersionsResult>"
+        );
+        let full = parse_versions_chunks(xml.as_bytes(), xml.len());
+        assert!(full.is_truncated);
+        assert_eq!(full.next_key_marker.as_deref(), Some("k 1"));
+        assert_eq!(full.next_version_id_marker.as_deref(), Some("v1"));
+        assert_eq!(full.versions.len(), 1);
+        assert_eq!(full.versions.key(0), "k 1");
+        assert_eq!(full.versions.version_id_at(0), Some("v2"));
+        assert!(full.versions.is_latest_at(0));
+        assert_eq!(full.markers.len(), 1);
+        assert_eq!(full.markers.key(0), "k 2");
+        assert!(full.markers.is_delete_marker_at(0));
+        assert!(full.markers_raw_ms[0] < 0);
+
+        for chunk_size in [1, 3, 7, 17] {
+            let s = parse_versions_chunks(xml.as_bytes(), chunk_size);
+            assert_eq!(s.next_key_marker, full.next_key_marker);
+            assert_eq!(s.versions.key(0), full.versions.key(0));
+            assert_eq!(s.markers.key(0), full.markers.key(0));
+            assert_eq!(s.markers_raw_ms, full.markers_raw_ms);
+        }
+
+        let err = parse_error_xml(
+            b"<Error><Code>SlowDown</Code><Message>Please reduce &amp; retry</Message><RequestId>R1</RequestId><HostId>H1</HostId></Error>",
+        );
+        assert_eq!(err.code.as_deref(), Some("SlowDown"));
+        assert_eq!(err.message.as_deref(), Some("Please reduce & retry"));
+        assert_eq!(err.request_id.as_deref(), Some("R1"));
+        assert_eq!(err.host_id.as_deref(), Some("H1"));
+
+        let uid = parse_upload_id_xml(
+            b"<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>up-123</UploadId></InitiateMultipartUploadResult>",
+        )
+        .unwrap();
+        assert_eq!(uid, "up-123");
+    }
+
+    // ── Differential tests against dev-dependency aws-sdk-s3 ──
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len() as u64) as usize]
+        }
+    }
+
+    type PropsView = (u8, u8, u16, u32, u64, u64, [u8; 16]);
+
+    fn props_view(p: &crate::core::ObjectProps) -> PropsView {
+        (
+            p.flags,
+            p.status,
+            (u16::from(p.storage_class) << 8) | u16::from(p.vflags),
+            p.etag_parts,
+            p.last_modified,
+            p.size,
+            p.etag_md5,
+        )
+    }
+
+    fn page_rows_view(page: &ObjectPage) -> Vec<(String, PropsView)> {
+        page.iter()
+            .map(|(k, p)| (k.to_string(), props_view(&p)))
+            .collect()
+    }
+
+    fn other_etags(page: &ObjectPage) -> Vec<Option<String>> {
+        page.iter()
+            .map(|(_, p)| p.etag_other().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn timestamps_match_sdk_parser_differential() {
+        use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
+        let mut samples: Vec<String> = vec![
+            "2026-05-17T00:00:00.000Z".into(),
+            "2026-05-17T00:00:00Z".into(),
+            "2026-05-17T23:59:59.999999999Z".into(),
+            "2024-02-29T12:34:56.5Z".into(),
+            "2000-02-29T00:00:00Z".into(),
+            "1970-01-01T00:00:00Z".into(),
+            "1969-12-31T23:59:59.500Z".into(),
+            "1900-01-01T00:00:00Z".into(),
+            "0001-01-01T00:00:00Z".into(),
+            "9999-12-31T23:59:59.999Z".into(),
+            "2026-05-17T00:00:00+02:00".into(),
+            "2026-05-17T00:00:00.123-07:30".into(),
+            "2026-05-17t00:00:00z".into(),
+            "2016-12-31T23:59:60Z".into(),
+            "2026-05-17T00:00:00.1234567891Z".into(),
+        ];
+        let mut rng = Rng(0x5eed);
+        for _ in 0..2000 {
+            let frac = match rng.below(4) {
+                0 => String::new(),
+                1 => ".000".into(),
+                2 => format!(".{}", rng.below(1_000_000)),
+                _ => format!(".{:09}", rng.below(1_000_000_000)),
+            };
+            samples.push(format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{frac}Z",
+                1900 + rng.below(250),
+                1 + rng.below(12),
+                1 + rng.below(28),
+                rng.below(24),
+                rng.below(60),
+                rng.below(60)
+            ));
+        }
+        let mut cache = DateCache::default();
+        for s in &samples {
+            let sdk = DateTime::from_str(s, DateTimeFormat::DateTimeWithOffset)
+                .ok()
+                .map(|d| d.to_millis().unwrap_or(0));
+            let ours = parse_timestamp_millis(s, &mut cache).ok();
+            assert_eq!(ours, sdk, "{s}");
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct PageServer {
+        pages: std::sync::Arc<Vec<(u16, String)>>,
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpClient for PageServer {
+        fn http_connector(
+            &self,
+            _settings: &aws_smithy_runtime_api::client::http::HttpConnectorSettings,
+            _components: &aws_sdk_s3::config::RuntimeComponents,
+        ) -> aws_smithy_runtime_api::client::http::SharedHttpConnector {
+            aws_smithy_runtime_api::client::http::SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    impl aws_smithy_runtime_api::client::http::HttpConnector for PageServer {
+        fn call(
+            &self,
+            request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
+        ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
+            let uri = request.uri().to_string();
+            let index: usize = uri
+                .split(['?', '&'])
+                .find_map(|part| {
+                    part.strip_prefix("continuation-token=")
+                        .or_else(|| part.strip_prefix("key-marker="))
+                })
+                .and_then(|n| n.parse().ok())
+                .expect("page index in continuation token");
+            let (status, body) = &self.pages[index];
+            let sdk_body = aws_sdk_s3::primitives::SdkBody::from(body.as_bytes().to_vec());
+            let response = aws_smithy_runtime_api::client::orchestrator::HttpResponse::new(
+                aws_smithy_runtime_api::http::StatusCode::try_from(*status).unwrap(),
+                sdk_body,
+            );
+            aws_smithy_runtime_api::client::http::HttpConnectorFuture::ready(Ok(response))
+        }
+    }
+
+    fn sdk_test_client(pages: Vec<(u16, String)>) -> aws_sdk_s3::Client {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "AKIDTEST", "secret", None, None, "test",
+            ))
+            .endpoint_url("http://127.0.0.1:9")
+            .force_path_style(true)
+            .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
+            .http_client(PageServer {
+                pages: std::sync::Arc::new(pages),
+            })
+            .build();
+        aws_sdk_s3::Client::from_conf(config)
+    }
+
+    const KEY_CHARS: &[char] = &[
+        'a', 'b', 'z', 'A', 'Z', '0', '9', '/', '/', '-', '_', '.', ' ', '=', '+', '%', '&', '<',
+        '>', '"', '\'', ';', '#', 'é', 'ß', '中', '日', '🍕', '\u{1}', '\u{1f}', '\u{7f}', '\t',
+        '\n', '\r', '\u{a0}', '\u{fffd}',
+    ];
+
+    fn escape_key_char(rng: &mut Rng, c: char, out: &mut String) {
+        let numeric = |rng: &mut Rng, out: &mut String| {
+            if rng.chance(50) {
+                out.push_str(&format!("&#{};", c as u32));
+            } else if rng.chance(50) {
+                out.push_str(&format!("&#x{:x};", c as u32));
+            } else {
+                out.push_str(&format!("&#x{:X};", c as u32));
+            }
+        };
+        match c {
+            '&' => match rng.below(3) {
+                0 => out.push_str("&amp;"),
+                _ => numeric(rng, out),
+            },
+            '<' => match rng.below(3) {
+                0 => out.push_str("&lt;"),
+                _ => numeric(rng, out),
+            },
+            '>' if rng.chance(50) => out.push_str("&gt;"),
+            '"' if rng.chance(50) => out.push_str("&quot;"),
+            '\'' if rng.chance(50) => out.push_str("&apos;"),
+            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => numeric(rng, out),
+            _ if rng.chance(8) => numeric(rng, out),
+            c => out.push(c),
+        }
+    }
+
+    fn gen_key(rng: &mut Rng) -> String {
+        let len = if rng.chance(2) { 0 } else { 1 + rng.below(40) };
+        let mut xml = String::new();
+        for _ in 0..len {
+            let c = *rng.pick(KEY_CHARS);
+            escape_key_char(rng, c, &mut xml);
+        }
+        xml
+    }
+
+    fn gen_hex(rng: &mut Rng, len: usize) -> String {
+        let digits = if rng.chance(20) {
+            "0123456789ABCDEF"
+        } else {
+            "0123456789abcdef"
+        };
+        (0..len)
+            .map(|_| digits.as_bytes()[rng.below(16) as usize] as char)
+            .collect()
+    }
+
+    fn gen_etag(rng: &mut Rng) -> Option<String> {
+        let hex = gen_hex(rng, 32);
+        Some(match rng.below(12) {
+            0 => return None,
+            1 => format!("\"{hex}\""),
+            2 => format!("&quot;{hex}-{}&quot;", 1 + rng.below(10_000)),
+            3 => format!("&#34;{hex}&#x22;"),
+            4 => format!("&quot;{}g&quot;", &hex[..31]),
+            5 => format!("&quot;{hex}-x&quot;"),
+            6 => format!("&quot;{hex}-&quot;"),
+            7 => String::new(),
+            8 => format!("\"é{}\"", &hex[..30]),
+            _ => format!("&quot;{hex}&quot;"),
+        })
+    }
+
+    fn gen_timestamp(rng: &mut Rng) -> Option<String> {
+        let frac = match rng.below(5) {
+            0 => String::new(),
+            1 => ".000".into(),
+            2 => format!(".{}", rng.below(10)),
+            3 => format!(".{:06}", rng.below(1_000_000)),
+            _ => format!(".{:09}", rng.below(1_000_000_000)),
+        };
+        let base = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{frac}",
+            1960 + rng.below(80),
+            1 + rng.below(12),
+            1 + rng.below(28),
+            rng.below(24),
+            rng.below(60),
+            rng.below(60)
+        );
+        Some(match rng.below(20) {
+            0 => return None,
+            1 => format!("{base}+05:30"),
+            2 => format!("{base}-08:00"),
+            3 => base.replace('T', "t") + "z",
+            4 => "2016-12-31T23:59:60Z".into(),
+            _ => format!("{base}Z"),
+        })
+    }
+
+    fn gen_size(rng: &mut Rng) -> Option<String> {
+        Some(match rng.below(20) {
+            0 => return None,
+            1 => format!("+{}", rng.below(1000)),
+            2 => format!("-{}", rng.below(1000)),
+            3 => format!("{:05}", rng.below(1000)),
+            4 => (i64::MAX).to_string(),
+            _ => (rng.next() >> (1 + rng.below(63))).to_string(),
+        })
+    }
+
+    fn gen_contents(rng: &mut Rng, pretty: bool) -> String {
+        let mut children: Vec<String> = Vec::new();
+        children.push(format!("<Key>{}</Key>", gen_key(rng)));
+        if let Some(ts) = gen_timestamp(rng) {
+            children.push(format!("<LastModified>{ts}</LastModified>"));
+        }
+        if let Some(etag) = gen_etag(rng) {
+            children.push(if etag.is_empty() && rng.chance(50) {
+                "<ETag/>".into()
+            } else {
+                format!("<ETag>{etag}</ETag>")
+            });
+        }
+        if let Some(size) = gen_size(rng) {
+            children.push(format!("<Size>{size}</Size>"));
+        }
+        if rng.chance(60) {
+            children.push(format!(
+                "<StorageClass>{}</StorageClass>",
+                rng.pick(&["STANDARD", "GLACIER", "INTELLIGENT_TIERING", "X&amp;Y"])
+            ));
+        }
+        if rng.chance(20) {
+            children.push("<StorageClass/>".into());
+        }
+        for _ in 0..rng.below(3) {
+            children.push(format!(
+                "<ChecksumAlgorithm>{}</ChecksumAlgorithm>",
+                rng.pick(&["CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"])
+            ));
+        }
+        if rng.chance(30) {
+            children.push("<ChecksumType>FULL_OBJECT</ChecksumType>".into());
+        }
+        if rng.chance(20) {
+            children.push(format!(
+                "<Owner><ID>{}</ID><DisplayName>{}</DisplayName></Owner>",
+                gen_hex(rng, 16),
+                gen_key(rng)
+            ));
+        }
+        if rng.chance(15) {
+            children.push(format!("<FutureField>{}</FutureField>", gen_key(rng)));
+        }
+        if rng.chance(10) {
+            children.push("<!-- note -->".into());
+        }
+        for i in (1..children.len()).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            children.swap(i, j);
+        }
+        let sep = if pretty { "\n    " } else { "" };
+        let mut xml = String::from("<Contents>");
+        for child in children {
+            xml.push_str(sep);
+            xml.push_str(&child);
+        }
+        xml.push_str(if pretty {
+            "\n  </Contents>"
+        } else {
+            "</Contents>"
+        });
+        xml
+    }
+
+    fn gen_v2_page(rng: &mut Rng) -> String {
+        let pretty = rng.chance(30);
+        let nl = if pretty { "\n  " } else { "" };
+        let mut parts: Vec<String> = Vec::new();
+        for _ in 0..rng.below(25) {
+            parts.push(gen_contents(rng, pretty));
+        }
+        for _ in 0..rng.below(4) {
+            let at = rng.below(parts.len() as u64 + 1) as usize;
+            parts.insert(
+                at,
+                format!(
+                    "<CommonPrefixes><Prefix>{}/</Prefix></CommonPrefixes>",
+                    gen_key(rng)
+                ),
+            );
+        }
+        let mut body = String::new();
+        if rng.chance(80) {
+            body.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        }
+        body.push_str(if rng.chance(80) {
+            "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+        } else {
+            "<ListBucketResult>"
+        });
+        body.push_str(&format!("{nl}<Name>bucket</Name>{nl}<Prefix></Prefix>"));
+        body.push_str(&format!("{nl}<KeyCount>{}</KeyCount>", parts.len()));
+        body.push_str(&format!("{nl}<MaxKeys>1000</MaxKeys>"));
+        match rng.below(3) {
+            0 => body.push_str(&format!("{nl}<IsTruncated>true</IsTruncated>")),
+            1 => body.push_str(&format!("{nl}<IsTruncated>false</IsTruncated>")),
+            _ => {}
+        }
+        if rng.chance(50) {
+            body.push_str(&format!(
+                "{nl}<NextContinuationToken>{}</NextContinuationToken>",
+                gen_key(rng)
+            ));
+        }
+        for part in parts {
+            body.push_str(nl);
+            body.push_str(&part);
+        }
+        body.push_str(if pretty {
+            "\n</ListBucketResult>\n"
+        } else {
+            "</ListBucketResult>"
+        });
+        body
+    }
+
+    #[tokio::test]
+    async fn list_v2_differential_against_sdk_deserializer() {
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        let generated: Vec<String> = (0..600).map(|_| gen_v2_page(&mut rng)).collect();
+        let client = sdk_test_client(generated.iter().map(|b| (200u16, b.clone())).collect());
+
+        let mut rows_compared = 0usize;
+        for (index, body) in generated.iter().enumerate() {
+            let sdk = client
+                .list_objects_v2()
+                .bucket("bucket")
+                .continuation_token(index.to_string())
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("SDK rejected page {index}: {e}\n{body}"));
+
+            // Feed through streaming parser in variable pseudo-random chunk sizes.
+            let mut parser = ListV2StreamParser::new(false, Some(100));
+            let bytes = body.as_bytes();
+            let mut at = 0;
+            let mut step = (index % 7) * 97 + 13;
+            while at < bytes.len() {
+                let end = (at + step).min(bytes.len());
+                parser
+                    .feed(&bytes[at..end])
+                    .unwrap_or_else(|e| panic!("page {index} feed failed: {e}\n{body}"));
+                at = end;
+                step = step * 3 % 4093 + 1;
+            }
+            let page = parser
+                .finish()
+                .unwrap_or_else(|e| panic!("page {index} finish failed: {e}\n{body}"));
+
+            let expected_rows: Vec<(String, PropsView)> = sdk
+                .contents()
+                .iter()
+                .filter_map(|o| {
+                    Some((
+                        o.key()?.to_string(),
+                        props_view(&crate::core::ObjectProps::from(o)),
+                    ))
+                })
+                .collect();
+            let sdk_page: ObjectPage = sdk
+                .contents()
+                .iter()
+                .filter_map(|o| {
+                    Some((
+                        crate::core::ObjectKey::from(o.key()?),
+                        crate::core::ObjectProps::from(o),
+                    ))
+                })
+                .collect();
+
+            rows_compared += expected_rows.len();
+            assert_eq!(
+                page_rows_view(&page.objects),
+                expected_rows,
+                "page {index}: {body}"
+            );
+            assert_eq!(
+                other_etags(&page.objects),
+                other_etags(&sdk_page),
+                "page {index}: {body}"
+            );
+            assert_eq!(
+                page.is_truncated,
+                sdk.is_truncated().unwrap_or(false),
+                "page {index}"
+            );
+            assert_eq!(
+                page.next_continuation_token.as_deref(),
+                sdk.next_continuation_token(),
+                "page {index}"
+            );
+            assert_eq!(page.key_count, sdk.key_count(), "page {index}");
+            let expected_cps: Vec<String> = sdk
+                .common_prefixes()
+                .iter()
+                .filter_map(|cp| cp.prefix().map(str::to_string))
+                .collect();
+            assert_eq!(page.common_prefixes, expected_cps, "page {index}");
+        }
+        assert!(rows_compared > 5_000, "rows_compared={rows_compared}");
+    }
+
+    fn gen_version(rng: &mut Rng, marker: bool, pretty: bool) -> String {
+        let mut children: Vec<String> = Vec::new();
+        children.push(format!("<Key>{}</Key>", gen_key(rng)));
+        if rng.chance(95) {
+            children.push(if rng.chance(3) {
+                "<VersionId/>".into()
+            } else {
+                format!("<VersionId>{}</VersionId>", gen_key(rng))
+            });
+        }
+        if rng.chance(95) {
+            let latest = if rng.chance(50) { "true" } else { "false" };
+            children.push(format!("<IsLatest>{latest}</IsLatest>"));
+        }
+        if let Some(ts) = gen_timestamp(rng) {
+            children.push(format!("<LastModified>{ts}</LastModified>"));
+        }
+        if rng.chance(20) {
+            children.push(format!(
+                "<Owner><ID>{}</ID><DisplayName>{}</DisplayName></Owner>",
+                gen_hex(rng, 16),
+                gen_key(rng)
+            ));
+        }
+        if !marker {
+            if let Some(etag) = gen_etag(rng) {
+                children.push(if etag.is_empty() && rng.chance(50) {
+                    "<ETag/>".into()
+                } else {
+                    format!("<ETag>{etag}</ETag>")
+                });
+            }
+            if let Some(size) = gen_size(rng) {
+                children.push(format!("<Size>{size}</Size>"));
+            }
+            if rng.chance(60) {
+                children.push(format!(
+                    "<StorageClass>{}</StorageClass>",
+                    rng.pick(&["STANDARD", "GLACIER", "DEEP_ARCHIVE", "X&amp;Y"])
+                ));
+            }
+        }
+        if rng.chance(15) {
+            children.push(format!("<FutureField>{}</FutureField>", gen_key(rng)));
+        }
+        for i in (1..children.len()).rev() {
+            let j = rng.below(i as u64 + 1) as usize;
+            children.swap(i, j);
+        }
+        let name = if marker { "DeleteMarker" } else { "Version" };
+        let sep = if pretty { "\n    " } else { "" };
+        let mut xml = format!("<{name}>");
+        for child in children {
+            xml.push_str(sep);
+            xml.push_str(&child);
+        }
+        xml.push_str(&format!("{}</{name}>", if pretty { "\n  " } else { "" }));
+        xml
+    }
+
+    fn gen_versions_page(rng: &mut Rng) -> String {
+        let pretty = rng.chance(30);
+        let nl = if pretty { "\n  " } else { "" };
+        let mut body = String::new();
+        if rng.chance(80) {
+            body.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        }
+        body.push_str("<ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
+        body.push_str(&format!(
+            "{nl}<Name>bucket</Name>{nl}<Prefix></Prefix>{nl}<KeyMarker></KeyMarker>{nl}<VersionIdMarker></VersionIdMarker>{nl}<MaxKeys>1000</MaxKeys>"
+        ));
+        match rng.below(3) {
+            0 => body.push_str(&format!("{nl}<IsTruncated>true</IsTruncated>")),
+            1 => body.push_str(&format!("{nl}<IsTruncated>false</IsTruncated>")),
+            _ => {}
+        }
+        for _ in 0..rng.below(25) {
+            let marker = rng.chance(25);
+            body.push_str(nl);
+            body.push_str(&gen_version(rng, marker, pretty));
+        }
+        if rng.chance(20) {
+            body.push_str(&format!(
+                "{nl}<CommonPrefixes><Prefix>{}/</Prefix></CommonPrefixes>",
+                gen_key(rng)
+            ));
+        }
+        if rng.chance(50) {
+            body.push_str(&format!(
+                "{nl}<NextKeyMarker>{}</NextKeyMarker>{nl}<NextVersionIdMarker>{}</NextVersionIdMarker>",
+                gen_key(rng),
+                gen_key(rng)
+            ));
+        }
+        body.push_str(if pretty {
+            "\n</ListVersionsResult>\n"
+        } else {
+            "</ListVersionsResult>"
+        });
+        body
+    }
+
+    #[tokio::test]
+    async fn list_versions_differential_against_sdk_deserializer() {
+        let mut rng = Rng(0x0fed_cba9_8765_4321);
+        let generated: Vec<String> = (0..600).map(|_| gen_versions_page(&mut rng)).collect();
+        let client = sdk_test_client(generated.iter().map(|b| (200u16, b.clone())).collect());
+
+        let mut rows_compared = 0usize;
+        for (index, body) in generated.iter().enumerate() {
+            let sdk = client
+                .list_object_versions()
+                .bucket("bucket")
+                .key_marker(index.to_string())
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("SDK rejected versions page {index}: {e}\n{body}"));
+
+            let mut parser = ListVersionsStreamParser::new(Some(100));
+            let bytes = body.as_bytes();
+            let mut at = 0;
+            let mut step = (index % 5) * 89 + 11;
+            while at < bytes.len() {
+                let end = (at + step).min(bytes.len());
+                parser
+                    .feed(&bytes[at..end])
+                    .unwrap_or_else(|e| panic!("versions page {index} feed failed: {e}\n{body}"));
+                at = end;
+                step = step * 3 % 4093 + 1;
+            }
+            let page = parser
+                .finish()
+                .unwrap_or_else(|e| panic!("versions page {index} finish failed: {e}\n{body}"));
+
+            let mut expected = Vec::new();
+            for v in sdk.versions() {
+                let Some(key) = v.key() else { continue };
+                let mut props = crate::core::ObjectProps::new_open(
+                    0,
+                    v.size().map_or(0, |s| s.max(0) as u64),
+                    [0; 16],
+                );
+                if let Some(etag) = v.e_tag() {
+                    props.set_etag(etag);
+                }
+                let ms = v
+                    .last_modified()
+                    .and_then(|t| t.to_millis().ok())
+                    .unwrap_or(0);
+                props.set_last_modified_millis(crate::core::epoch_millis_u64(ms));
+                if let Some(class) = v.storage_class() {
+                    props.set_storage_class(class.as_str());
+                }
+                props.set_version(
+                    v.version_id().map(str::to_string),
+                    v.is_latest() == Some(true),
+                    false,
+                );
+                expected.push((
+                    key.to_string(),
+                    props_view(&props),
+                    props.version_id().map(str::to_string),
+                    props.etag_other().map(str::to_string),
+                    ms,
+                ));
+            }
+            for m in sdk.delete_markers() {
+                let Some(key) = m.key() else { continue };
+                let mut props = crate::core::ObjectProps::new_open(0, 0, [0; 16]);
+                let ms = m
+                    .last_modified()
+                    .and_then(|t| t.to_millis().ok())
+                    .unwrap_or(0);
+                props.set_last_modified_millis(crate::core::epoch_millis_u64(ms));
+                props.set_version(
+                    m.version_id().map(str::to_string),
+                    m.is_latest() == Some(true),
+                    true,
+                );
+                expected.push((
+                    key.to_string(),
+                    props_view(&props),
+                    props.version_id().map(str::to_string),
+                    props.etag_other().map(str::to_string),
+                    ms,
+                ));
+            }
+
+            let actual: Vec<_> = page
+                .versions
+                .iter()
+                .zip(page.versions_raw_ms.iter())
+                .chain(page.markers.iter().zip(page.markers_raw_ms.iter()))
+                .map(|((k, p), ms)| {
+                    (
+                        k.to_string(),
+                        props_view(&p),
+                        p.version_id().map(str::to_string),
+                        p.etag_other().map(str::to_string),
+                        *ms,
+                    )
+                })
+                .collect();
+
+            rows_compared += expected.len();
+            assert_eq!(actual, expected, "versions page {index}: {body}");
+            assert_eq!(
+                page.is_truncated,
+                sdk.is_truncated().unwrap_or(false),
+                "page {index}"
+            );
+            assert_eq!(
+                page.next_key_marker.as_deref(),
+                sdk.next_key_marker(),
+                "page {index}"
+            );
+            assert_eq!(
+                page.next_version_id_marker.as_deref(),
+                sdk.next_version_id_marker(),
+                "page {index}"
+            );
+            assert_eq!(
+                page.common_prefixes.len(),
+                sdk.common_prefixes().len(),
+                "page {index}"
+            );
+        }
+        assert!(rows_compared > 5_000, "rows_compared={rows_compared}");
+    }
+}

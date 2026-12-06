@@ -1,6 +1,7 @@
+use crate::s3::{
+    HeadBucketResponse, ListObjectsV2Request, ListObjectsV2Response, S3Client, S3Error,
+};
 use crate::trace::{S3CompatEvent, S3TraceWriter};
-use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_smithy_runtime_api::client::result::SdkError;
 use serde::Serialize;
 use std::time::Instant;
 
@@ -23,7 +24,7 @@ impl CompatProbeReport {
         let mut errors = self.tests.iter().filter(|t| t.status == "error").peekable();
         errors.peek().is_some()
             && errors.all(|t| match (t.s3_error_code.as_deref(), t.http_status) {
-                // No credentials: the request never left the SDK.
+                // No credentials: the request never left the client.
                 _ if t.diagnostic_code.as_deref() == Some("credentials_missing") => true,
                 // HEAD responses carry no body, so HeadBucket's refusal has a
                 // status and no code: 401/403 is access, 404 is the bucket.
@@ -95,7 +96,7 @@ struct ProbeTarget<'a> {
 /// ListObjectsV2, a delimiter listing and a two-page pagination check.
 /// Every request is traced to `trace_writer`.
 pub async fn run_compat_probe(
-    client: &aws_sdk_s3::Client,
+    client: &S3Client,
     endpoint_url: &str,
     region: &str,
     bucket: &str,
@@ -119,7 +120,7 @@ pub async fn run_compat_probe(
 /// Same as [`run_compat_probe`], with an explicit per-request `timeout`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_compat_probe_with_timeout(
-    client: &aws_sdk_s3::Client,
+    client: &S3Client,
     endpoint_url: &str,
     region: &str,
     bucket: &str,
@@ -139,71 +140,65 @@ pub async fn run_compat_probe_with_timeout(
         timeout,
     };
 
-    let (res, evt) = timed_s3_call(
-        || async { client.head_bucket().bucket(bucket).send().await },
+    let (res, evt) = timed_s3_call_annotated(
+        || async { client.head_bucket().await },
         "HeadBucket",
         &target,
         trace_writer,
         None,
+        annotate_head_event,
     )
     .await;
     results.push(probe_result_from("HeadBucket", res, evt));
 
-    let (res, evt) = timed_s3_call(
+    let (res, evt) = timed_s3_call_annotated(
         || async {
             client
-                .list_objects_v2()
-                .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-                .bucket(bucket)
-                .prefix(prefix)
-                .max_keys(1)
-                .send()
+                .list_objects_v2(&ListObjectsV2Request {
+                    prefix,
+                    max_keys: Some(1),
+                    ..Default::default()
+                })
                 .await
         },
         "ListObjectsV2 (max-keys=1)",
         &target,
         trace_writer,
         None,
+        annotate_list_event,
     )
     .await;
     results.push(probe_result_from("ListObjectsV2 (max-keys=1)", res, evt));
 
-    let (res, evt) = timed_s3_call(
+    let (res, evt) = timed_s3_call_annotated(
         || async {
             client
-                .list_objects_v2()
-                .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-                .bucket(bucket)
-                .prefix(prefix)
-                .delimiter("/")
-                .max_keys(1)
-                .send()
+                .list_objects_v2(&ListObjectsV2Request {
+                    prefix,
+                    delimiter: Some("/"),
+                    max_keys: Some(1),
+                    ..Default::default()
+                })
                 .await
         },
         "ListObjectsV2 with delimiter",
         &target,
         trace_writer,
         None,
+        annotate_list_event,
     )
     .await;
     results.push(probe_result_from("ListObjectsV2 with delimiter", res, evt));
 
     let (res, evt) = timed_s3_call_annotated(
         || async {
-            let resp = client
-                .list_objects_v2()
-                .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-                .bucket(bucket)
-                .prefix(prefix)
-                .max_keys(3)
-                .send()
-                .await?;
-            Ok::<
-                _,
-                aws_sdk_s3::error::SdkError<
-                    aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error,
-                >,
-            >(resp)
+            client
+                .list_objects_v2(&ListObjectsV2Request {
+                    prefix,
+                    max_keys: Some(3),
+                    ..Default::default()
+                })
+                .await
         },
         "ListObjectsV2 pagination check",
         &target,
@@ -225,14 +220,20 @@ pub async fn run_compat_probe_with_timeout(
     }
 }
 
-fn annotate_list_event(
-    resp: &aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
-    evt: &mut S3CompatEvent,
-) {
-    let key_count = resp.key_count().unwrap_or(0);
-    let is_truncated = resp.is_truncated().unwrap_or(false);
-    let content_count = resp.contents().len() as i32;
-    let next_token = resp.next_continuation_token().map(|t| t.to_string());
+fn annotate_head_event(resp: &HeadBucketResponse, evt: &mut S3CompatEvent) {
+    evt.http_status = resp.status;
+    evt.request_id = resp.request_id.clone();
+    evt.request_id_2 = resp.request_id_2.clone();
+}
+
+fn annotate_list_event(resp: &ListObjectsV2Response, evt: &mut S3CompatEvent) {
+    let key_count = resp.page.key_count.unwrap_or(0);
+    let is_truncated = resp.page.is_truncated;
+    let content_count = resp.page.objects.len() as i32;
+    let next_token = resp.page.next_continuation_token.clone();
+    evt.http_status = resp.status;
+    evt.request_id = resp.request_id.clone();
+    evt.request_id_2 = resp.request_id_2.clone();
     evt.key_count = Some(key_count);
     evt.contents_count = Some(content_count);
     evt.is_truncated = is_truncated;
@@ -241,15 +242,31 @@ fn annotate_list_event(
 }
 
 #[derive(Debug)]
-enum ProbeCallError<E> {
-    Sdk(E),
+enum ProbeCallError {
+    S3(S3Error),
     Timeout(std::time::Duration),
 }
 
-impl<E: ProbeErrorMetadata> ProbeErrorMetadata for ProbeCallError<E> {
+impl ProbeCallError {
     fn apply_to_event(&self, event: &mut S3CompatEvent) {
         match self {
-            Self::Sdk(e) => e.apply_to_event(event),
+            Self::S3(S3Error::Service {
+                status,
+                code,
+                message,
+                request_id,
+                request_id_2,
+                ..
+            }) => {
+                event.http_status = *status;
+                event.s3_error_code = code.clone();
+                event.s3_error_message = message.clone();
+                event.request_id = request_id.clone();
+                event.request_id_2 = request_id_2.clone();
+            }
+            Self::S3(e) => {
+                event.s3_error_message = Some(e.to_string());
+            }
             Self::Timeout(_) => {
                 event.s3_error_code = Some("Timeout".to_string());
                 event.s3_error_message = Some(self.concise());
@@ -259,37 +276,37 @@ impl<E: ProbeErrorMetadata> ProbeErrorMetadata for ProbeCallError<E> {
 
     fn error_kind(&self) -> Option<&'static str> {
         match self {
-            Self::Sdk(e) => e.error_kind(),
-            Self::Timeout(_) => Some("timeout"),
+            Self::S3(S3Error::Service { .. }) => Some("service"),
+            Self::S3(S3Error::MissingCredentials(_) | S3Error::Credentials(_)) => {
+                Some("credentials")
+            }
+            Self::S3(S3Error::Timeout(_)) | Self::Timeout(_) => Some("timeout"),
+            Self::S3(S3Error::Connect(_) | S3Error::Transport(_)) => Some("dispatch"),
+            Self::S3(S3Error::XmlParse(_)) => Some("response"),
         }
     }
 
     fn concise(&self) -> String {
         match self {
-            Self::Sdk(e) => e.concise(),
+            Self::S3(e) => e.to_string(),
             Self::Timeout(dur) => format!("request timed out after {}s", dur.as_secs()),
         }
     }
 }
 
 async fn pagination_probe_result(
-    client: &aws_sdk_s3::Client,
+    client: &S3Client,
     target: &ProbeTarget<'_>,
     trace_writer: &dyn S3TraceWriter,
-    res: Result<
-        aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
-        ProbeCallError<
-            aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error>,
-        >,
-    >,
+    res: Result<ListObjectsV2Response, ProbeCallError>,
     evt: &S3CompatEvent,
 ) -> ProbeTestResult {
     match &res {
         Ok(resp) => {
-            let key_count = resp.key_count().unwrap_or(0);
-            let is_truncated = resp.is_truncated().unwrap_or(false);
-            let content_count = resp.contents().len() as i32;
-            let next_token = resp.next_continuation_token().map(|t| t.to_string());
+            let key_count = resp.page.key_count.unwrap_or(0);
+            let is_truncated = resp.page.is_truncated;
+            let content_count = resp.page.objects.len() as i32;
+            let next_token = resp.page.next_continuation_token.clone();
             if !is_truncated && content_count < 3 {
                 ProbeTestResult {
                     test: "ListObjectsV2 pagination check".to_string(),
@@ -324,12 +341,7 @@ async fn pagination_probe_result(
                 .await
             } else {
                 let mut result =
-                    probe_result_from::<
-                        (),
-                        aws_sdk_s3::error::SdkError<
-                            aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error,
-                        >,
-                    >("ListObjectsV2 pagination check", Ok(()), evt.clone());
+                    probe_result_from::<()>("ListObjectsV2 pagination check", Ok(()), evt.clone());
                 result.is_truncated = Some(is_truncated);
                 result.key_count = Some(key_count);
                 result.contents_count = Some(content_count);
@@ -342,7 +354,7 @@ async fn pagination_probe_result(
 }
 
 async fn pagination_second_page_result(
-    client: &aws_sdk_s3::Client,
+    client: &S3Client,
     target: &ProbeTarget<'_>,
     trace_writer: &dyn S3TraceWriter,
     evt: &S3CompatEvent,
@@ -358,13 +370,12 @@ async fn pagination_second_page_result(
                     let token_for_request = token.clone();
                     async move {
                         client
-                            .list_objects_v2()
-                            .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-                            .bucket(target.bucket)
-                            .prefix(target.prefix)
-                            .max_keys(3)
-                            .continuation_token(token_for_request)
-                            .send()
+                            .list_objects_v2(&ListObjectsV2Request {
+                                prefix: target.prefix,
+                                continuation_token: Some(token_for_request.as_str()),
+                                max_keys: Some(3),
+                                ..Default::default()
+                            })
                             .await
                     }
                 },
@@ -378,8 +389,8 @@ async fn pagination_second_page_result(
 
             match second_res {
                 Ok(second_resp) => {
-                    let second_key_count = second_resp.key_count().unwrap_or(0);
-                    let second_content_count = second_resp.contents().len() as i32;
+                    let second_key_count = second_resp.page.key_count.unwrap_or(0);
+                    let second_content_count = second_resp.page.objects.len() as i32;
                     ProbeTestResult {
                         test: "ListObjectsV2 pagination check".to_string(),
                         status: "ok".to_string(),
@@ -451,46 +462,22 @@ async fn pagination_second_page_result(
     }
 }
 
-async fn timed_s3_call<F, Fut, T, E>(
-    f: F,
-    test_name: &str,
-    target: &ProbeTarget<'_>,
-    trace_writer: &dyn S3TraceWriter,
-    continuation_token: Option<&str>,
-) -> (Result<T, ProbeCallError<E>>, S3CompatEvent)
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<T, E>>,
-    E: ProbeErrorMetadata + std::fmt::Debug,
-{
-    timed_s3_call_annotated(
-        f,
-        test_name,
-        target,
-        trace_writer,
-        continuation_token,
-        |_, _| {},
-    )
-    .await
-}
-
-async fn timed_s3_call_annotated<F, Fut, T, E>(
+async fn timed_s3_call_annotated<F, Fut, T>(
     f: F,
     test_name: &str,
     target: &ProbeTarget<'_>,
     trace_writer: &dyn S3TraceWriter,
     continuation_token: Option<&str>,
     annotate: impl FnOnce(&T, &mut S3CompatEvent),
-) -> (Result<T, ProbeCallError<E>>, S3CompatEvent)
+) -> (Result<T, ProbeCallError>, S3CompatEvent)
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<T, E>>,
-    E: ProbeErrorMetadata + std::fmt::Debug,
+    Fut: std::future::Future<Output = Result<T, S3Error>>,
 {
     let start = Instant::now();
     let result = match tokio::time::timeout(target.timeout, f()).await {
         Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => Err(ProbeCallError::Sdk(e)),
+        Ok(Err(e)) => Err(ProbeCallError::S3(e)),
         Err(_) => Err(ProbeCallError::Timeout(target.timeout)),
     };
     let latency_ms = start.elapsed().as_millis() as u64;
@@ -518,9 +505,9 @@ where
     (result, event)
 }
 
-fn probe_result_from<T, E: ProbeErrorMetadata + std::fmt::Debug>(
+fn probe_result_from<T>(
     test_name: &str,
-    result: Result<T, E>,
+    result: Result<T, ProbeCallError>,
     event: S3CompatEvent,
 ) -> ProbeTestResult {
     match result {
@@ -651,7 +638,7 @@ fn diagnostic_for(
             ),
             Some("response") => (
                 "invalid_response",
-                "Endpoint responded with data the S3 SDK could not parse; check S3 compatibility and error body format",
+                "Endpoint responded with data the S3 client could not parse; check S3 compatibility and error body format",
             ),
             Some("construction") => (
                 "request_construction",
@@ -663,92 +650,6 @@ fn diagnostic_for(
             ),
         },
     }
-}
-
-/// One line for a failed probe request: the S3 error code and message, or
-/// the innermost transport cause ("Connection refused"), not the Debug dump
-/// of the SDK error with every header and the raw body.
-fn probe_error_message<E: ProvideErrorMetadata>(
-    e: &SdkError<E, aws_smithy_runtime_api::client::orchestrator::HttpResponse>,
-) -> String {
-    let message = crate::error::concise_sdk_error(e);
-    let status = match e {
-        SdkError::ServiceError(err) => Some(err.raw().status().as_u16()),
-        _ => None,
-    };
-    let message = match status {
-        Some(status) => format!("{} (HTTP {})", message, status),
-        None => message,
-    };
-    match e {
-        SdkError::DispatchFailure(d) => match d.as_connector_error() {
-            Some(c) => format!("{}: {}", message, crate::error::root_cause(c)),
-            None => message,
-        },
-        _ => message,
-    }
-}
-
-trait ProbeErrorMetadata {
-    fn apply_to_event(&self, event: &mut S3CompatEvent);
-    fn error_kind(&self) -> Option<&'static str>;
-    /// One line for the error (`probe_error_message`).
-    fn concise(&self) -> String;
-}
-
-impl<E> ProbeErrorMetadata
-    for SdkError<E, aws_smithy_runtime_api::client::orchestrator::HttpResponse>
-where
-    E: ProvideErrorMetadata,
-{
-    fn concise(&self) -> String {
-        probe_error_message(self)
-    }
-
-    fn apply_to_event(&self, event: &mut S3CompatEvent) {
-        event.s3_error_code = self.code().map(str::to_string);
-        event.s3_error_message = self.message().map(str::to_string);
-
-        match self {
-            SdkError::ServiceError(err) => {
-                event.http_status = err.raw().status().as_u16();
-                apply_response_headers(event, err.raw().headers());
-            }
-            SdkError::ResponseError(err) => {
-                event.http_status = err.raw().status().as_u16();
-                apply_response_headers(event, err.raw().headers());
-            }
-            _ => {}
-        }
-    }
-
-    fn error_kind(&self) -> Option<&'static str> {
-        Some(match self {
-            SdkError::ConstructionFailure(_) => "construction",
-            SdkError::TimeoutError(_) => "timeout",
-            SdkError::DispatchFailure(e)
-                if e.as_connector_error()
-                    .is_some_and(|c| crate::error::is_missing_credentials(c)) =>
-            {
-                "credentials"
-            }
-            SdkError::DispatchFailure(_) => "dispatch",
-            SdkError::ResponseError(_) => "response",
-            SdkError::ServiceError(_) => "service",
-            _ => "unknown",
-        })
-    }
-}
-
-fn apply_response_headers(
-    event: &mut S3CompatEvent,
-    headers: &aws_smithy_runtime_api::http::Headers,
-) {
-    event.request_id = headers
-        .get("x-amz-request-id")
-        .or_else(|| headers.get("x-amzn-requestid"))
-        .map(str::to_string);
-    event.request_id_2 = headers.get("x-amz-id-2").map(str::to_string);
 }
 
 #[cfg(test)]

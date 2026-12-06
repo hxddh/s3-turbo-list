@@ -16,16 +16,22 @@ mimalloc = { version = "0.1", default-features = false }
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net"] }
+# AWS credential chain and region discovery only (no S3 SDK on the hot path).
 aws-config = { version = "1", features = ["behavior-version-latest"] }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "sigv4a", "http-1x"] }
-aws-smithy-http-client = { version = "1", default-features = false, features = ["default-client", "rustls-aws-lc", "rt-tokio"] }
-aws-smithy-runtime-api = "1"
 aws-credential-types = "1"
-# ListObjectsV2 fast path (src/list_page.rs): wraps the response body
-# (`SdkBody::from_body_1_x`) and scans it with memchr.
-aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
+# Direct S3 HTTP/1.1 + HTTP/2 transport (shared rustls, pooled H2/H1, cached SigV4).
+arc-swap = "1.9"
+hmac = "0.13"
+http = "1"
 http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-proxy", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 bytes = "1"
 memchr = "2"
 arrow-array = "60"
@@ -41,14 +47,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 itoa = "1"
 foldhash = "0.2"
-# Proxy-decision reporting in `check`: the same env matcher the SDK's
-# HTTP client builds from HTTP(S)_PROXY / ALL_PROXY / NO_PROXY.
-hyper-util = { version = "0.1", features = ["client-proxy"] }
-http = "1"
 
 [dev-dependencies]
 # Integration tests read Parquet outputs back through `arrow::array`.
 arrow = "60"
+# Differential tests verify our streaming XML parser against aws-sdk-s3
+# and our cached SigV4 signer byte-for-byte against aws-sigv4.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio"] }
+aws-sigv4 = "1.6"
+aws-smithy-runtime-api = "1"
+aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
 tempfile = "3"
 # A paused clock for timing tests (`#[tokio::test(start_paused = true)]`).
 tokio = { version = "1", features = ["test-util"] }

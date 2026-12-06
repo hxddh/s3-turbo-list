@@ -4,11 +4,9 @@
 use super::sdk_error::{TracedRequest, handle_sdk_error, write_trace};
 use super::split::{SegmentControl, SplitSender};
 use crate::core;
-use crate::core::{ObjectPage, ObjectProps, S3TaskContext};
+use crate::core::{ObjectPage, S3TaskContext};
 use crate::error::*;
-use crate::list_page::{
-    FastContentsInterceptor, ParsedPageSlot, ParsedVersionsSlot, url_decode_key,
-};
+use crate::s3::{ListObjectsV2Request, ListVersionsRequest, S3Error};
 use crate::trace::S3CompatEvent;
 use log::{debug, error, info, warn};
 use std::time::Duration;
@@ -215,47 +213,17 @@ async fn flat_list(
     split_tx: Option<&SplitSender>,
     retry_attempt: u32,
 ) -> Result<(), FlatRuntimeError> {
-    // `encoding-type=url`: keys come back percent-encoded, so a key holding
-    // a character XML 1.0 cannot carry (U+0001..U+001F) still lists instead
-    // of failing every page that contains it. Keys are decoded below
-    // (`decode_url_keys`); an endpoint that ignores the parameter answers
-    // without `<EncodingType>` and is read as-is.
-    let mut request = ctx
-        .s3_client
-        .list_objects_v2()
-        .bucket(&ctx.s3_bucket_name)
-        .prefix(prefix)
-        .encoding_type(aws_sdk_s3::types::EncodingType::Url);
-
-    // Only set start_after when non-empty.
-    if !start_after.is_empty() {
-        request = request.start_after(start_after);
-    }
-    if let Some(delim) = ctx
+    let start_after_opt = (!start_after.is_empty()).then_some(start_after);
+    let delimiter_opt = ctx
         .delimiter
         .as_deref()
-        .filter(|delimiter| !delimiter.is_empty())
-    {
-        request = request.delimiter(delim);
-    }
-    if let Some(mk) = ctx.max_keys {
-        request = request.max_keys(mk);
-    }
+        .filter(|delimiter| !delimiter.is_empty());
 
     debug!(
         "S3 request: bucket={}, prefix={}, start_after={}",
         ctx.s3_bucket_name, prefix, start_after
     );
 
-    // Pages are requested one at a time rather than through the SDK
-    // paginator, for two reasons.  The paginator ends the stream — which read
-    // here as "segment complete" — whenever a page carries no
-    // NextContinuationToken or repeats the one it was sent, even when the page
-    // says IsTruncated=true; a non-compliant endpoint then ended the run with
-    // exit 0 and silently short output.  And each request carries its own
-    // `FastContentsInterceptor`, which parses the page's `<Contents>` directly
-    // (see `list_page`) instead of through the SDK's per-object deserializer.
-    // Later pages keep `start_after` alongside the token, as the paginator did.
     let mut page_token: Option<String> = None;
     let mut next_start = start_after.to_string();
     // The tokens followed since the chain last moved past a key: a token
@@ -273,30 +241,22 @@ async fn flat_list(
 
     let window = &ctx.window;
     loop {
-        // One slot of the run's request window per request (see `window`);
-        // a slow page is sent once more (`hedge`), with its own slot.
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
-        let mut page_request = request.clone();
-        if let Some(token) = page_token.as_deref() {
-            page_request = page_request.continuation_token(token);
-        }
+        let token_ref = page_token.as_deref();
         let sent = crate::hedge::send_page(
             window,
             crate::window::Kind::List,
             timeout_dur,
             || {
-                let slot = ParsedPageSlot::default();
-                let interceptor = if ctx.summary_only {
-                    FastContentsInterceptor::summary(slot.clone())
-                } else {
-                    FastContentsInterceptor::new(slot.clone())
+                let req = ListObjectsV2Request {
+                    prefix,
+                    start_after: start_after_opt,
+                    continuation_token: token_ref,
+                    delimiter: delimiter_opt,
+                    max_keys: ctx.max_keys,
+                    summary_only: ctx.summary_only,
                 };
-                let send = page_request
-                    .clone()
-                    .customize()
-                    .interceptor(interceptor)
-                    .send();
-                async move { (send.await, slot) }
+                async move { (ctx.s3_client.list_objects_v2(&req).await, ()) }
             },
             page_outcome,
             Result::is_ok,
@@ -312,17 +272,13 @@ async fn flat_list(
             hedged: sent.hedged,
         };
         record_discarded(ctx, sent.discarded, &next_start, traced);
-        let (res, parsed_slot) = match sent.answer {
-            Some((res, slot)) => (Some(res), slot),
-            None => (None, ParsedPageSlot::default()),
-        };
+        let res = sent.answer.map(|(r, ())| r);
 
         match res {
             None => {
                 debug!("flat_list timeout at next_start: {}", next_start);
                 ctx.g_state.inc_task_next_stream_timeout();
 
-                // Emit trace event for timeout.
                 write_trace(
                     ctx,
                     traced.failure(
@@ -340,91 +296,40 @@ async fn flat_list(
                     next_start,
                 ));
             }
-            Some(Err(sdk_err)) => {
-                return handle_sdk_error(sdk_err, &next_start, ctx, traced);
+            Some(Err(s3_err)) => {
+                return handle_sdk_error(s3_err, &next_start, ctx, traced);
             }
             Some(Ok(response)) => {
                 ctx.g_state.mark_answered();
-                let mut objects = response;
-                // Rows the fast path parsed; `None` means this page fell back
-                // to the SDK's own `Contents`.
-                let mut parsed = parsed_slot.take();
-                let url_encoded =
-                    objects.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-                if url_encoded {
-                    decode_page_keys(&mut objects, parsed.as_mut());
-                }
-
-                // Extract pagination metadata for trace.
-                let is_truncated_reported = objects.is_truncated();
-                let is_truncated = is_truncated_reported.unwrap_or(false);
-                let next_token = objects.next_continuation_token().map(|t| t.to_string());
-                let key_count_opt = objects.key_count();
-                let cp_count = objects.common_prefixes().len() as i32;
+                let page = response.page;
+                let is_truncated = page.is_truncated;
+                let is_truncated_reported = page.is_truncated_reported;
+                let next_token = page.next_continuation_token;
+                let key_count_opt = page.key_count;
+                let cp_count = page.common_prefixes.len() as i32;
                 common_prefixes_count =
-                    common_prefixes_count.saturating_add(objects.common_prefixes().len());
+                    common_prefixes_count.saturating_add(page.common_prefixes.len());
 
-                // Emit trace event for this page.
-                let emit_page = |contents_count: usize, first: Option<&str>, last: Option<&str>| {
-                    write_trace(
-                        ctx,
-                        traced.event(ctx, 200).map(|mut event| {
-                            event.is_truncated = is_truncated;
-                            event.next_continuation_token = next_token.clone();
-                            event.next_continuation_token_present = Some(next_token.is_some());
-                            event.key_count = key_count_opt;
-                            event.contents_count = Some(contents_count as i32);
-                            event.common_prefixes_count = Some(cp_count);
-                            event.first_key = first.map(str::to_string);
-                            event.last_key = last.map(str::to_string);
-                            event
-                        }),
-                    )
-                };
-                match &parsed {
-                    Some(rows) => emit_page(rows.len(), rows.first_key(), rows.last_key()),
-                    None => emit_page(
-                        objects.contents().len(),
-                        objects.contents().first().and_then(|o| o.key()),
-                        objects.contents().last().and_then(|o| o.key()),
-                    ),
-                }
+                write_trace(
+                    ctx,
+                    traced.event(ctx, response.status).map(|mut event| {
+                        event.is_truncated = is_truncated;
+                        event.next_continuation_token = next_token.clone();
+                        event.next_continuation_token_present = Some(next_token.is_some());
+                        event.key_count = key_count_opt;
+                        event.contents_count = Some(page.objects.len() as i32);
+                        event.common_prefixes_count = Some(cp_count);
+                        event.first_key = page.objects.first_key().map(str::to_string);
+                        event.last_key = page.objects.last_key().map(str::to_string);
+                        event.request_id = response.request_id;
+                        event
+                    }),
+                );
 
-                // The segment boundary is re-read each page so a runtime
-                // split (which shrinks end_before) takes effect immediately.
-                // Reading it, trimming the page to it and advancing the
-                // cursor happen under `shaping`, which a cut accepted from
-                // outside the task waits for.
                 let shaping = control.shaping();
                 let until = control.current_end();
-
-                // Fast path rows already live in an `ObjectPage`; SDK fallback
-                // builds one from `objects.contents`.
-                let batch: ObjectPage = match parsed {
-                    Some(rows) => rows,
-                    None => {
-                        let contents = objects.contents.take().unwrap_or_default();
-                        let mut page = ObjectPage::with_capacity(
-                            contents.len(),
-                            contents.len().saturating_mul(32),
-                        );
-                        for obj in contents {
-                            if let Some(key) = obj.key.as_deref() {
-                                let props: ObjectProps = (&obj).into();
-                                page.push(key, props);
-                            }
-                        }
-                        page
-                    }
-                };
-
-                let prefixes: Vec<String> = objects
-                    .common_prefixes
-                    .take()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|cp| cp.prefix)
-                    .collect();
+                let batch = page.objects;
+                let prefixes = page.common_prefixes;
                 let shaped = shape_page(
                     batch,
                     prefixes,
@@ -689,22 +594,20 @@ async fn send_batch(
 /// How decisive a failed page is, when every request of a hedged page
 /// failed: a setup error (credentials, permission, region) is the run's
 /// answer over a transient one, which a retry may get past.
-fn page_rank<T, E>(res: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> u8
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata,
-{
+fn page_rank<T>(res: &Result<T, S3Error>) -> u8 {
     match res {
         Ok(_) => 0,
         Err(err) => {
-            let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
-            let status = err.raw_response().map_or(0, |r| r.status().as_u16());
-            match err {
-                aws_sdk_s3::error::SdkError::ServiceError(_)
-                    if is_setup_error(service_error_errno(code, status)) =>
-                {
-                    2
-                }
-                _ => 1,
+            if err.is_missing_credentials() {
+                return 2;
+            }
+            let status = err.http_status().unwrap_or(0);
+            if matches!(err, S3Error::Service { .. })
+                && is_setup_error(service_error_errno(err.code(), status))
+            {
+                2
+            } else {
+                1
             }
         }
     }
@@ -713,14 +616,12 @@ where
 /// The answers of a hedged page's other requests, which the endpoint served
 /// and the page did not use: recorded like any failed page (throttle and
 /// error counts, a `--trace` event marked hedged), but not acted on.
-fn record_discarded<T, E>(
+fn record_discarded<T>(
     ctx: &S3TaskContext,
-    discarded: Vec<Result<T, aws_sdk_s3::error::SdkError<E>>>,
+    discarded: Vec<Result<T, S3Error>>,
     next_start: &str,
     traced: TracedRequest<'_>,
-) where
-    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
-{
+) {
     for err in discarded.into_iter().filter_map(Result::err) {
         let _ = handle_sdk_error(
             err,
@@ -734,27 +635,14 @@ fn record_discarded<T, E>(
     }
 }
 
-fn page_outcome<T, E>(
-    res: Option<&Result<T, aws_sdk_s3::error::SdkError<E>>>,
-    latency: Duration,
-) -> crate::window::Outcome
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata,
-{
+fn page_outcome<T>(res: Option<&Result<T, S3Error>>, latency: Duration) -> crate::window::Outcome {
     use crate::window::Outcome;
     match res {
         None => Outcome::TimedOut,
         Some(Err(err)) => {
-            let status = err.raw_response().map(|r| r.status().as_u16());
-            let code = aws_sdk_s3::error::ProvideErrorMetadata::code(err);
-            if crate::error::is_throttle_response(code, status) {
+            if crate::error::is_throttle_response(err.code(), err.http_status()) {
                 Outcome::Throttled
-            } else if matches!(err, aws_sdk_s3::error::SdkError::TimeoutError(_))
-                || matches!(
-                    err,
-                    aws_sdk_s3::error::SdkError::DispatchFailure(d) if d.is_timeout()
-                )
-            {
+            } else if err.is_timeout() {
                 Outcome::TimedOut
             } else {
                 Outcome::Answered(latency)
@@ -869,37 +757,23 @@ async fn versions_list(
     let (mut page_count, mut row_count) = (0u32, 0usize);
     let segment_start = Instant::now();
     loop {
-        let mut request = ctx
-            .s3_client
-            .list_object_versions()
-            .bucket(&ctx.s3_bucket_name)
-            .prefix(prefix)
-            .encoding_type(aws_sdk_s3::types::EncodingType::Url);
-        if !key_marker.is_empty() {
-            request = request.key_marker(key_marker.as_str());
-        }
-        if let Some(v) = &version_marker {
-            request = request.version_id_marker(v);
-        }
-        if let Some(mk) = ctx.max_keys {
-            request = request.max_keys(mk);
-        }
         let window = &ctx.window;
         let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
+        let key_marker_opt = (!key_marker.is_empty()).then_some(key_marker.as_str());
+        let version_marker_opt = version_marker.as_deref();
         let sent = crate::hedge::send_page(
             window,
             crate::window::Kind::List,
             timeout_dur,
             || {
-                // Each request parses its `<Version>` and `<DeleteMarker>`
-                // elements itself (`list_page`), as pages do `<Contents>`.
-                let slot = ParsedVersionsSlot::default();
-                let send = request
-                    .clone()
-                    .customize()
-                    .interceptor(FastContentsInterceptor::versions(slot.clone()))
-                    .send();
-                async move { (send.await, slot) }
+                let req = ListVersionsRequest {
+                    prefix,
+                    key_marker: key_marker_opt,
+                    version_id_marker: version_marker_opt,
+                    delimiter: None,
+                    max_keys: ctx.max_keys,
+                };
+                async move { (ctx.s3_client.list_object_versions(&req).await, ()) }
             },
             page_outcome,
             Result::is_ok,
@@ -915,11 +789,7 @@ async fn versions_list(
             hedged: sent.hedged,
         };
         record_discarded(ctx, sent.discarded, next_start, traced);
-        let (page, parsed) = match sent.answer {
-            Some((res, slot)) => (Some(res), slot.take()),
-            None => (None, None),
-        };
-        let page = match page {
+        let response = match sent.answer.map(|(r, ())| r) {
             None => {
                 ctx.g_state.inc_task_next_stream_timeout();
                 write_trace(
@@ -938,81 +808,36 @@ async fn versions_list(
                     next_start.clone(),
                 ));
             }
-            Some(Err(sdk_err)) => {
-                return handle_sdk_error(sdk_err, next_start, ctx, traced);
+            Some(Err(s3_err)) => {
+                return handle_sdk_error(s3_err, next_start, ctx, traced);
             }
-            Some(Ok(page)) => {
+            Some(Ok(resp)) => {
                 ctx.g_state.mark_answered();
-                page
+                resp
             }
         };
-        let url = page.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-        let decode = |k: &str| crate::list_page::response_key(url, k);
-        let truncated = page.is_truncated() == Some(true);
+        let mut page = response.page;
+        let truncated = page.is_truncated;
+        let next_key_marker = page.next_key_marker.take();
+        let next_version_id_marker = page.next_version_id_marker.take();
 
-        let mut rows = ObjectPage::new();
-        let mut raw_ms: Vec<i64> = Vec::new();
-        if let Some(mut parsed) = parsed {
-            rows = parsed.versions;
-            raw_ms = parsed.versions_raw_ms;
-            if !parsed.markers.is_empty() {
-                rows.append(&mut parsed.markers);
-                raw_ms.extend_from_slice(&parsed.markers_raw_ms);
-            }
-            if url {
-                rows.url_decode_in_place();
-            }
-        }
-        for v in page.versions() {
-            let Some(key) = v.key() else { continue };
-            let mut props =
-                ObjectProps::new_open(0, v.size().map_or(0, |s| s.max(0) as u64), [0; 16]);
-            if let Some(etag) = v.e_tag() {
-                props.set_etag(etag);
-            }
-            let ms = v
-                .last_modified()
-                .and_then(|t| t.to_millis().ok())
-                .unwrap_or(0);
-            props.set_last_modified_millis(core::epoch_millis_u64(ms));
-            if let Some(class) = v.storage_class() {
-                props.set_storage_class(class.as_str());
-            }
-            props.set_version(
-                v.version_id().map(str::to_string),
-                v.is_latest() == Some(true),
-                false,
-            );
-            rows.push(&decode(key), props);
-            raw_ms.push(ms);
-        }
-        for m in page.delete_markers() {
-            let Some(key) = m.key() else { continue };
-            let mut props = ObjectProps::new_open(0, 0, [0; 16]);
-            let ms = m
-                .last_modified()
-                .and_then(|t| t.to_millis().ok())
-                .unwrap_or(0);
-            props.set_last_modified_millis(core::epoch_millis_u64(ms));
-            props.set_version(
-                m.version_id().map(str::to_string),
-                m.is_latest() == Some(true),
-                true,
-            );
-            rows.push(&decode(key), props);
-            raw_ms.push(ms);
+        let mut rows = page.versions;
+        let mut raw_ms = page.versions_raw_ms;
+        if !page.markers.is_empty() {
+            rows.append(&mut page.markers);
+            raw_ms.extend_from_slice(&page.markers_raw_ms);
         }
         order_versions(&mut rows, &raw_ms);
         write_trace(
             ctx,
-            traced.event(ctx, 200).map(|mut event| {
+            traced.event(ctx, response.status).map(|mut event| {
                 event.is_truncated = truncated;
-                event.next_continuation_token = page.next_version_id_marker().map(str::to_string);
-                event.next_continuation_token_present =
-                    Some(page.next_version_id_marker().is_some());
+                event.next_continuation_token = next_version_id_marker.clone();
+                event.next_continuation_token_present = Some(next_version_id_marker.is_some());
                 event.contents_count = Some(rows.len() as i32);
                 event.first_key = rows.first_key().map(str::to_string);
                 event.last_key = rows.last_key().map(str::to_string);
+                event.request_id = response.request_id;
                 event
             }),
         );
@@ -1108,8 +933,8 @@ async fn versions_list(
             );
             return Ok(());
         }
-        let next_key = page.next_key_marker().map(decode).unwrap_or_default();
-        let next_version = page.next_version_id_marker().map(str::to_string);
+        let next_key = next_key_marker.unwrap_or_default();
+        let next_version = next_version_id_marker;
         // Version ids have no order: within one key, a marker handed out
         // twice is a cycle (two markers alternating would pass the
         // pairwise check forever).
@@ -1281,33 +1106,11 @@ fn order_violation(batch: &ObjectPage, cursor: &str) -> Option<String> {
     None
 }
 
-/// Decode the `encoding-type=url` fields the run reads: object keys (fast
-/// path rows or SDK contents) and CommonPrefixes.
-fn decode_page_keys(
-    objects: &mut aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
-    parsed: Option<&mut ObjectPage>,
-) {
-    match parsed {
-        Some(rows) => rows.url_decode_in_place(),
-        None => {
-            for object in objects.contents.iter_mut().flatten() {
-                if let Some(decoded) = object.key.as_deref().and_then(url_decode_key) {
-                    object.key = Some(decoded);
-                }
-            }
-        }
-    }
-    for cp in objects.common_prefixes.iter_mut().flatten() {
-        if let Some(decoded) = cp.prefix.as_deref().and_then(url_decode_key) {
-            cp.prefix = Some(decoded);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::ObjectKey;
+    use crate::core::{ObjectKey, ObjectProps};
+    use crate::s3::url_decode_key;
 
     fn rows(keys: &[&str]) -> ObjectPage {
         keys.iter()

@@ -7,8 +7,8 @@
 //! commit completes every upload (and takes back what it completed if a
 //! later one fails), a failed or interrupted run aborts them all.
 
-use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+use crate::core::OutputPart;
+use crate::s3::{CompletedPart, ListObjectsV2Request, S3Client, S3Error};
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -20,8 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-
-use crate::core::OutputPart;
 
 /// Upload parts in flight per writer.
 const UPLOADS_IN_FLIGHT: usize = 4;
@@ -162,7 +160,7 @@ pub struct CommittedObject {
 
 /// The S3 prefix a run writes its dataset to.
 pub struct S3Output {
-    client: aws_sdk_s3::Client,
+    client: S3Client,
     bucket: String,
     /// Ends in `/` unless empty.
     prefix: String,
@@ -170,7 +168,7 @@ pub struct S3Output {
     /// Timeout for uploading one multipart body (scaled above the metadata
     /// request timeout because a 16 MiB upload takes longer than a small GET).
     upload_timeout: Duration,
-    /// Retry attempts per S3 output request (the SDK makes one attempt).
+    /// Retry attempts per S3 output request.
     max_attempts: u32,
     /// Backoff seed in seconds (0 in fast mock tests).
     initial_backoff_secs: u64,
@@ -183,66 +181,33 @@ pub struct S3Output {
     uploads: Mutex<BTreeMap<usize, Upload>>,
 }
 
-fn sdk_message<E>(e: &aws_sdk_s3::error::SdkError<E>) -> String
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
-{
-    match e.as_service_error() {
-        Some(service) => format!(
-            "{}: {}",
-            service.code().unwrap_or("error"),
-            service.message().unwrap_or("")
-        ),
-        None => {
-            let concise = crate::error::concise_sdk_error(e);
-            let cause = crate::error::root_cause(e);
-            if cause.is_empty() || concise.contains(&cause) {
-                concise
-            } else {
-                format!("{}: {}", concise, cause)
-            }
-        }
-    }
-}
-
-/// Retryability of a failed S3 output SDK call: `(retryable, throttled)`.
-fn output_error_retryable<E>(err: &aws_sdk_s3::error::SdkError<E>) -> (bool, bool)
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
-{
+/// Retryability of a failed S3 output call: `(retryable, throttled)`.
+fn output_error_retryable(err: &S3Error) -> (bool, bool) {
     use crate::error as e;
-    use aws_sdk_s3::error::SdkError;
     match err {
-        SdkError::ServiceError(service) => {
-            let status = service.raw().status().as_u16();
-            let code = service.err().code();
-            let errno = e::service_error_errno(code, status);
-            let throttled = e::is_throttle(errno) || e::is_throttle_response(code, Some(status));
+        S3Error::Service { status, code, .. } => {
+            let errno = e::service_error_errno(code.as_deref(), *status);
+            let throttled =
+                e::is_throttle(errno) || e::is_throttle_response(code.as_deref(), Some(*status));
             (e::is_retryable(errno), throttled)
         }
-        SdkError::DispatchFailure(dispatch) => {
-            if dispatch
-                .as_connector_error()
-                .is_some_and(|c| e::is_missing_credentials(c))
-            {
-                return (false, false);
-            }
-            (true, false)
-        }
-        SdkError::TimeoutError(_) | SdkError::ResponseError(_) => (true, false),
-        _ => (false, false),
+        S3Error::MissingCredentials(_) | S3Error::Credentials(_) => (false, false),
+        S3Error::Timeout(_)
+        | S3Error::Connect(_)
+        | S3Error::Transport(_)
+        | S3Error::XmlParse(_) => (true, false),
     }
 }
 
 /// Outcome of one retried S3 output call.
-enum OutputCallError<E> {
-    Sdk(Box<aws_sdk_s3::error::SdkError<E>>),
+enum OutputCallError {
+    S3(S3Error),
     TimedOut,
 }
 
 impl S3Output {
     pub fn new(
-        client: aws_sdk_s3::Client,
+        client: S3Client,
         bucket: &str,
         prefix: &str,
         timeout_secs: u64,
@@ -261,7 +226,7 @@ impl S3Output {
     }
 
     pub fn new_with_retry(
-        client: aws_sdk_s3::Client,
+        client: S3Client,
         bucket: &str,
         prefix: &str,
         timeout_secs: u64,
@@ -292,15 +257,14 @@ impl S3Output {
         })
     }
 
-    async fn retry_call<T, E, F, Fut>(
+    async fn retry_call<T, F, Fut>(
         &self,
         timeout: Duration,
         mut make: F,
-    ) -> Result<T, OutputCallError<E>>
+    ) -> Result<T, OutputCallError>
     where
-        E: aws_sdk_s3::error::ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
         F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, aws_sdk_s3::error::SdkError<E>>>,
+        Fut: std::future::Future<Output = Result<T, S3Error>>,
     {
         let mut attempt: u32 = 0;
         loop {
@@ -309,7 +273,7 @@ impl S3Output {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(e)) => {
                     let (r, t) = output_error_retryable(&e);
-                    (r, t, OutputCallError::Sdk(Box::new(e)))
+                    (r, t, OutputCallError::S3(e))
                 }
                 Err(_) => (true, false, OutputCallError::TimedOut),
             };
@@ -346,13 +310,13 @@ impl S3Output {
     pub async fn is_empty(&self) -> Result<bool, (u8, String)> {
         use crate::error as e;
         let out = self
-            .retry_call(self.timeout, || {
-                self.client
-                    .list_objects_v2()
-                    .bucket(&self.bucket)
-                    .prefix(&self.prefix)
-                    .max_keys(1)
-                    .send()
+            .retry_call(self.timeout, || async {
+                let req = ListObjectsV2Request {
+                    prefix: &self.prefix,
+                    max_keys: Some(1),
+                    ..Default::default()
+                };
+                self.client.list_objects_v2(&req).await
             })
             .await
             .map_err(|err| match err {
@@ -360,25 +324,20 @@ impl S3Output {
                     e::ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
                     format!("listing the output {} timed out", self.root_url()),
                 ),
-                OutputCallError::Sdk(err) => {
-                    let message = format!(
-                        "cannot list the output {}: {}",
-                        self.root_url(),
-                        sdk_message(&err)
-                    );
-                    let errno = if e::is_missing_credentials(&*err) {
-                        e::ERROR_S3_MISSING_CREDENTIALS
-                    } else if let Some(service) = err.as_service_error() {
-                        use aws_sdk_s3::error::ProvideErrorMetadata;
-                        let status = err.raw_response().map_or(0, |r| r.status().as_u16());
-                        e::service_error_errno(service.code(), status)
-                    } else {
-                        e::ERROR_UNKNOWN
+                OutputCallError::S3(err) => {
+                    let message = format!("cannot list the output {}: {}", self.root_url(), err);
+                    let errno = match &err {
+                        S3Error::MissingCredentials(_) => e::ERROR_S3_MISSING_CREDENTIALS,
+                        S3Error::Service { status, code, .. } => {
+                            e::service_error_errno(code.as_deref(), *status)
+                        }
+                        S3Error::Timeout(_) => e::ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
+                        _ => e::ERROR_UNKNOWN,
                     };
                     (errno, message)
                 }
             })?;
-        Ok(out.contents().is_empty())
+        Ok(out.page.objects.is_empty())
     }
 
     /// Open a lazy writer for part `index`. Multipart upload is only initiated
@@ -400,28 +359,20 @@ impl S3Output {
     }
 
     async fn start_multipart(&self, index: usize, key: &str) -> Result<String, String> {
-        let out = self
+        let upload_id = self
             .retry_call(self.timeout, || {
                 self.client
-                    .create_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .content_type("application/vnd.apache.parquet")
-                    .send()
+                    .create_multipart_upload(key, "application/vnd.apache.parquet")
             })
             .await
             .map_err(|e| match e {
                 OutputCallError::TimedOut => {
                     format!("starting the upload of {} timed out", self.url(key))
                 }
-                OutputCallError::Sdk(e) => {
-                    format!("cannot upload {}: {}", self.url(key), sdk_message(&e))
+                OutputCallError::S3(e) => {
+                    format!("cannot upload {}: {}", self.url(key), e)
                 }
             })?;
-        let upload_id = out
-            .upload_id()
-            .ok_or_else(|| format!("no upload id for {}", self.url(key)))?
-            .to_string();
         self.uploads.lock().unwrap().insert(
             index,
             Upload::Multipart {
@@ -447,12 +398,7 @@ impl S3Output {
         };
         let res = self
             .retry_call(self.timeout, || {
-                self.client
-                    .abort_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .upload_id(upload_id)
-                    .send()
+                self.client.abort_multipart_upload(key, upload_id)
             })
             .await;
         if res.is_err() {
@@ -478,13 +424,7 @@ impl S3Output {
 
     async fn delete(&self, key: &str) {
         let res = self
-            .retry_call(self.timeout, || {
-                self.client
-                    .delete_object()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .send()
-            })
+            .retry_call(self.timeout, || self.client.delete_object(key))
             .await;
         if res.is_err() {
             log::warn!("could not remove {}", self.url(key));
@@ -555,13 +495,11 @@ impl S3Output {
                         let bytes = body.len() as u64;
                         let res = self
                             .retry_call(self.upload_timeout, || {
-                                self.client
-                                    .put_object()
-                                    .bucket(&self.bucket)
-                                    .key(&key)
-                                    .content_type("application/vnd.apache.parquet")
-                                    .body(ByteStream::from(body.clone()))
-                                    .send()
+                                self.client.put_object(
+                                    &key,
+                                    "application/vnd.apache.parquet",
+                                    body.clone(),
+                                )
                             })
                             .await;
                         match res {
@@ -573,12 +511,8 @@ impl S3Output {
                                     bytes,
                                 },
                             ),
-                            Err(OutputCallError::Sdk(e)) => CommitOutcome::Err {
-                                message: format!(
-                                    "cannot commit {}: {}",
-                                    self.url(&key),
-                                    sdk_message(&e)
-                                ),
+                            Err(OutputCallError::S3(e)) => CommitOutcome::Err {
+                                message: format!("cannot commit {}: {}", self.url(&key), e),
                                 upload: Upload::Small { key, body },
                                 maybe_committed: false,
                             },
@@ -598,16 +532,7 @@ impl S3Output {
                         let res = self
                             .retry_call(self.timeout, || {
                                 self.client
-                                    .complete_multipart_upload()
-                                    .bucket(&self.bucket)
-                                    .key(&key)
-                                    .upload_id(&upload_id)
-                                    .multipart_upload(
-                                        CompletedMultipartUpload::builder()
-                                            .set_parts(Some(mp_parts.clone()))
-                                            .build(),
-                                    )
-                                    .send()
+                                    .complete_multipart_upload(&key, &upload_id, &mp_parts)
                             })
                             .await;
                         match res {
@@ -619,12 +544,8 @@ impl S3Output {
                                     bytes,
                                 },
                             ),
-                            Err(OutputCallError::Sdk(e)) => CommitOutcome::Err {
-                                message: format!(
-                                    "cannot commit {}: {}",
-                                    self.url(&key),
-                                    sdk_message(&e)
-                                ),
+                            Err(OutputCallError::S3(e)) => CommitOutcome::Err {
+                                message: format!("cannot commit {}: {}", self.url(&key), e),
                                 upload: Upload::Multipart {
                                     key,
                                     upload_id,
@@ -703,15 +624,9 @@ impl S3Output {
 
     /// Whether `_result.json` is stored (`None`: the store did not say).
     pub async fn result_exists(&self) -> Option<bool> {
-        let request = self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(self.result_key())
-            .send();
-        match tokio::time::timeout(self.timeout, request).await {
-            Ok(Ok(_)) => Some(true),
-            Ok(Err(e)) if e.raw_response().map(|r| r.status().as_u16()) == Some(404) => Some(false),
+        let key = self.result_key();
+        match tokio::time::timeout(self.timeout, self.client.head_object_exists(&key)).await {
+            Ok(Ok(exists)) => Some(exists),
             _ => None,
         }
     }
@@ -727,19 +642,12 @@ impl S3Output {
         let body = Bytes::from(body);
         self.retry_call(self.timeout, || {
             self.client
-                .put_object()
-                .bucket(&self.bucket)
-                .key(&key)
-                .content_type("application/json")
-                .body(ByteStream::from(body.clone()))
-                .send()
+                .put_object(&key, "application/json", body.clone())
         })
         .await
         .map_err(|e| match e {
             OutputCallError::TimedOut => format!("writing {} timed out", self.url(&key)),
-            OutputCallError::Sdk(e) => {
-                format!("cannot write {}: {}", self.url(&key), sdk_message(&e))
-            }
+            OutputCallError::S3(e) => format!("cannot write {}: {}", self.url(&key), e),
         })?;
         Ok(())
     }
@@ -789,30 +697,24 @@ impl S3PartWriter {
         let key = self.key.clone();
         self.in_flight.spawn(async move {
             let _permit = permit;
-            let res = out
+            let etag = out
                 .retry_call(out.upload_timeout, || {
                     out.client
-                        .upload_part()
-                        .bucket(&out.bucket)
-                        .key(&key)
-                        .upload_id(&upload_id)
-                        .part_number(number)
-                        .body(ByteStream::from(body.clone()))
-                        .send()
+                        .upload_part(&key, &upload_id, number, body.clone())
                 })
                 .await
                 .map_err(|e| match e {
                     OutputCallError::TimedOut => {
                         format!("uploading part {} of {} timed out", number, out.url(&key))
                     }
-                    OutputCallError::Sdk(e) => {
-                        format!("cannot upload {}: {}", out.url(&key), sdk_message(&e))
+                    OutputCallError::S3(e) => {
+                        format!("cannot upload {}: {}", out.url(&key), e)
                     }
                 })?;
-            Ok(CompletedPart::builder()
-                .part_number(number)
-                .set_e_tag(res.e_tag().map(str::to_string))
-                .build())
+            Ok(CompletedPart {
+                part_number: number,
+                etag,
+            })
         });
         Ok(())
     }
@@ -865,7 +767,7 @@ impl AsyncFileWriter for S3PartWriter {
                 self.join_one().await.map_err(external)?;
             }
             let mut parts = std::mem::take(&mut self.done);
-            parts.sort_by_key(|p| p.part_number());
+            parts.sort_by_key(|p| p.part_number);
             if let Some(Upload::Multipart {
                 parts: slot,
                 bytes: total,

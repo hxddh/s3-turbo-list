@@ -690,12 +690,6 @@ impl ObjectPage {
         }
     }
 
-    #[inline]
-    pub(crate) fn abort_key(&mut self) {
-        let committed = *self.key_offsets.last().unwrap_or(&0) as usize;
-        self.key_data.truncate(committed);
-    }
-
     /// Copy row `idx` from `src` without materializing `ObjectProps`.
     #[inline]
     pub fn copy_row_from(&mut self, src: &ObjectPage, idx: usize) {
@@ -899,7 +893,7 @@ impl ObjectPage {
         new_offsets.push(0i32);
         for i in 0..n {
             let k = self.key(i);
-            match crate::list_page::url_decode_key(k) {
+            match crate::s3::url_decode_key(k) {
                 Some(decoded) => new_data.extend_from_slice(decoded.as_bytes()),
                 None => new_data.extend_from_slice(k.as_bytes()),
             }
@@ -1868,6 +1862,7 @@ fn decode_hex16(hex: &[u8], out: &mut [u8; 16]) -> bool {
     bad & 0xF0 == 0
 }
 
+#[cfg(test)]
 impl From<&aws_sdk_s3::types::Object> for ObjectProps {
     fn from(item: &aws_sdk_s3::types::Object) -> Self {
         // The value is whatever the endpoint sent: `parse_etag` only ever
@@ -2276,24 +2271,16 @@ impl GlobalState {
     }
 }
 
-/// Build an S3 client from a shared SDK config plus per-run overrides.
+/// Build a direct S3 client from shared run state plus per-side overrides.
 pub fn build_s3_client(
-    sdk_config: &aws_config::SdkConfig,
+    shared: &crate::s3::S3Shared,
+    bucket: &str,
     region: Option<&str>,
     endpoint: Option<&str>,
     force_path_style: bool,
-) -> aws_sdk_s3::Client {
-    let mut builder = aws_sdk_s3::config::Builder::from(sdk_config);
-    if let Some(region_str) = region {
-        builder = builder.region(aws_sdk_s3::config::Region::new(region_str.to_owned()));
-    }
-    if let Some(endpoint_url) = endpoint {
-        builder = builder.endpoint_url(endpoint_url.to_owned());
-    }
-    if force_path_style {
-        builder = builder.force_path_style(true);
-    }
-    aws_sdk_s3::Client::from_conf(builder.build())
+) -> crate::s3::S3Client {
+    crate::s3::S3Client::new(shared, bucket, region, endpoint, force_path_style)
+        .expect("validated bucket and endpoint")
 }
 
 // ── S3TaskContext ──────────────────────────────────────────
@@ -2301,7 +2288,7 @@ pub fn build_s3_client(
 #[derive(Clone)]
 pub struct S3TaskContext {
     pub s3_bucket_name: String,
-    pub s3_client: aws_sdk_s3::Client,
+    pub s3_client: crate::s3::S3Client,
     pub data_map_channel: mpsc::Sender<ObjectPage>,
     pub dir: u8,
     pub g_state: GlobalState,
@@ -2318,9 +2305,7 @@ pub struct S3TaskContext {
     /// unused by summary metrics.
     pub summary_only: bool,
     pub max_attempts: u32,
-    /// Seed for the pause between consecutive retries of one segment. Shared
-    /// with the SDK's own backoff setting; the app layer owns the retry that
-    /// actually paces a rate-limited endpoint.
+    /// Seed for the pause between consecutive retries of one segment.
     pub initial_backoff_secs: u64,
     pub operation_timeout_secs: u64,
     /// Filled by the list reactor as it exits: the key ranges left unwritten,
@@ -2336,7 +2321,7 @@ pub struct TaskContextParams<'a> {
     pub region: Option<&'a str>,
     pub endpoint: Option<&'a str>,
     pub force_path_style: bool,
-    pub sdk_config: &'a aws_config::SdkConfig,
+    pub shared: &'a crate::s3::S3Shared,
     pub s3_config: &'a S3Config,
     pub data_map_channel: mpsc::Sender<ObjectPage>,
     pub dir: u8,
@@ -2350,48 +2335,16 @@ pub struct TaskContextParams<'a> {
 }
 
 impl S3TaskContext {
-    pub async fn load_sdk_config(s3_config: &S3Config) -> aws_config::SdkConfig {
-        aws_config::from_env()
-            // One attempt per SDK call: the segment loop owns retries, and two
-            // retry layers stacked here did more than duplicate work.
-            // `operation_timeout` (the whole call) and `operation_attempt_timeout`
-            // (one try) are both `operation_timeout_secs`, and the app's own
-            // per-page watchdog is the same value again — so the SDK's retry
-            // sequence was always cut short before it could return the
-            // `ServiceError` it had. A rate-limited bucket therefore surfaced as
-            // a stream timeout: the throttle counters, which increment where
-            // that error is handled, stayed at zero while the run spent its
-            // whole budget being told to slow down. With a single attempt the
-            // real error reaches the segment loop, which classifies it, counts
-            // it, and backs off.
-            .retry_config(aws_config::retry::RetryConfig::standard().with_max_attempts(1))
-            // The run's own timeouts (`window::Window::timeout`: ten typical
-            // latencies, at least `operation_timeout_secs`, at most a
-            // minute) decide when a request has taken too long; the SDK's
-            // are only a backstop at that ceiling.
-            .timeout_config({
-                let ceiling =
-                    std::time::Duration::from_secs(s3_config.operation_timeout_secs.max(60));
-                aws_config::timeout::TimeoutConfigBuilder::new()
-                    .connect_timeout(std::time::Duration::from_secs(
-                        s3_config.connect_timeout_secs,
-                    ))
-                    .operation_timeout(ceiling)
-                    .read_timeout(ceiling)
-                    .operation_attempt_timeout(ceiling)
-                    .build()
-            })
-            .http_client(crate::http_client::build_shared_http_client())
-            .app_name(
-                aws_sdk_s3::config::AppName::new("s3tl")
-                    .expect("static app name is a valid AppName"),
-            )
-            .load()
-            .await
+    pub async fn load_s3_shared(s3_config: &S3Config) -> crate::s3::S3Shared {
+        crate::s3::S3Shared::from_env(std::time::Duration::from_secs(
+            s3_config.connect_timeout_secs,
+        ))
+        .await
     }
 
     pub fn new(p: TaskContextParams<'_>) -> Self {
-        let s3_client = build_s3_client(p.sdk_config, p.region, p.endpoint, p.force_path_style);
+        let s3_client =
+            build_s3_client(p.shared, p.bucket, p.region, p.endpoint, p.force_path_style);
 
         Self {
             s3_bucket_name: p.bucket.to_string(),

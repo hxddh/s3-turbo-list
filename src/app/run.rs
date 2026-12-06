@@ -160,47 +160,53 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
     outcome
 }
 
-/// The signing region of a side: `--region`; for a custom endpoint the SDK's
+/// The signing region of a side: `--region`; for a custom endpoint the default
 /// region or us-east-1; on AWS the bucket's own region, read from the
 /// `x-amz-bucket-region` header of one HeadBucket.
 pub(super) async fn resolve_region(
-    sdk: &aws_config::SdkConfig,
+    shared: &s3tl::s3::S3Shared,
     side: &SideSpec,
     timeout_secs: u64,
 ) -> Result<String, Failure> {
     if let Some(region) = &side.region {
         return Ok(region.clone());
     }
-    let fallback = sdk
-        .region()
-        .map(|r| r.to_string())
+    let fallback = shared
+        .default_region
+        .clone()
         .unwrap_or_else(|| "us-east-1".to_string());
     if side.endpoint.is_some() {
         return Ok(fallback);
     }
-    let client = core::build_s3_client(sdk, Some(&fallback), None, side.path_style);
-    let request = client.head_bucket().bucket(&side.url.bucket).send();
-    let response =
-        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), request).await {
-            Ok(response) => response,
-            Err(_) => return Ok(fallback),
-        };
+    let client = core::build_s3_client(
+        shared,
+        &side.url.bucket,
+        Some(&fallback),
+        None,
+        side.path_style,
+    );
+    let response = match tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_secs),
+        client.head_bucket(),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => return Ok(fallback),
+    };
     match response {
-        Ok(out) => Ok(out.bucket_region().map_or(fallback, str::to_string)),
+        Ok(out) => Ok(out.bucket_region.unwrap_or(fallback)),
         Err(err) => {
-            if let Some(region) = err
-                .raw_response()
-                .and_then(|r| r.headers().get("x-amz-bucket-region"))
-            {
+            if let Some(region) = err.bucket_region() {
                 return Ok(region.to_string());
             }
-            if s3tl::error::is_missing_credentials(&err) {
+            if err.is_missing_credentials() {
                 return Err(Failure::from_errno(
                     s3tl::error::ERROR_S3_MISSING_CREDENTIALS,
                     s3tl::error::MISSING_CREDENTIALS_MESSAGE,
                 ));
             }
-            if err.raw_response().map(|r| r.status().as_u16()) == Some(404) {
+            if err.http_status() == Some(404) {
                 return Err(Failure::from_errno(
                     s3tl::error::ERROR_NO_BUCKET,
                     format!("bucket '{}' does not exist", side.url.bucket),
@@ -221,7 +227,7 @@ fn open_trace(job: &Job) -> Result<Option<Arc<dyn trace::S3TraceWriter>>, Failur
 struct Contexts<'a> {
     job: &'a Job,
     cfg: &'a EngineConfig,
-    sdk: &'a aws_config::SdkConfig,
+    shared: &'a s3tl::s3::S3Shared,
     trace: Option<Arc<dyn trace::S3TraceWriter>>,
     g_state: &'a core::GlobalState,
     /// Where Parquet parts go (`None`: no Parquet output).
@@ -242,7 +248,7 @@ impl Contexts<'_> {
             region: Some(region),
             endpoint: side.endpoint.as_deref(),
             force_path_style: side.path_style,
-            sdk_config: self.sdk,
+            shared: self.shared,
             s3_config: &self.cfg.s3,
             data_map_channel: channel,
             dir,
@@ -267,20 +273,20 @@ async fn run_listing(
     cfg: &EngineConfig,
     g_state: &core::GlobalState,
 ) -> Result<Listing, Failure> {
-    let sdk = core::S3TaskContext::load_sdk_config(&cfg.s3).await;
+    let shared = core::S3TaskContext::load_s3_shared(&cfg.s3).await;
     let timeout = cfg.s3.operation_timeout_secs;
     let (source_region, target_region) = match &job.target {
-        None => (resolve_region(&sdk, &job.source, timeout).await?, None),
+        None => (resolve_region(&shared, &job.source, timeout).await?, None),
         Some(target) => {
             let (s, t) = tokio::join!(
-                resolve_region(&sdk, &job.source, timeout),
-                resolve_region(&sdk, target, timeout)
+                resolve_region(&shared, &job.source, timeout),
+                resolve_region(&shared, target, timeout)
             );
             (s?, Some(t?))
         }
     };
     let s3_output = match &job.output {
-        Output::S3(spec) => Some(open_s3_output(&sdk, spec, cfg).await?),
+        Output::S3(spec) => Some(open_s3_output(&shared, spec, cfg).await?),
         _ => None,
     };
     let sink = match &job.output {
@@ -295,7 +301,7 @@ async fn run_listing(
     let contexts = Contexts {
         job,
         cfg,
-        sdk: &sdk,
+        shared: &shared,
         trace,
         g_state,
         sink,
@@ -340,14 +346,15 @@ async fn run_listing(
 /// The S3 prefix of `-o s3://`: it must hold no object yet, so a dataset is
 /// never mixed into another one.
 async fn open_s3_output(
-    sdk: &aws_config::SdkConfig,
+    shared: &s3tl::s3::S3Shared,
     spec: &SideSpec,
     cfg: &EngineConfig,
 ) -> Result<Arc<S3Output>, Failure> {
     let timeout = cfg.s3.operation_timeout_secs;
-    let region = resolve_region(sdk, spec, timeout).await?;
+    let region = resolve_region(shared, spec, timeout).await?;
     let client = core::build_s3_client(
-        sdk,
+        shared,
+        &spec.url.bucket,
         Some(&region),
         spec.endpoint.as_deref(),
         spec.path_style,
@@ -398,7 +405,8 @@ fn list_partition(
         return (core::KeySpaceHints::new_from(&[]), None);
     }
     let client = core::build_s3_client(
-        contexts.sdk,
+        contexts.shared,
+        &job.source.url.bucket,
         Some(region),
         job.source.endpoint.as_deref(),
         job.source.path_style,
@@ -541,7 +549,7 @@ async fn spawn_diff(
         let side = side.clone();
         let region = region.to_string();
         let cfg = contexts.cfg.clone();
-        let sdk = contexts.sdk.clone();
+        let shared = contexts.shared.clone();
         let g_state = contexts.g_state.clone();
         let (no_auto_hints, max_keys) = (job.no_auto_hints, job.max_keys);
         tasks_s3::LateBoundaries::new(|early| async move {
@@ -556,7 +564,7 @@ async fn spawn_diff(
                 no_auto_hints,
                 "",
                 max_keys,
-                &sdk,
+                &shared,
                 &g_state,
                 &window,
                 &early,
@@ -632,7 +640,8 @@ async fn spawn_diff(
         let side = |spec: &SideSpec, region: &str, window: &Arc<s3tl::window::Window>| {
             s3tl::checksum::Side {
                 client: core::build_s3_client(
-                    contexts.sdk,
+                    contexts.shared,
+                    &spec.url.bucket,
                     Some(region),
                     spec.endpoint.as_deref(),
                     spec.path_style,

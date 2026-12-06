@@ -97,7 +97,7 @@ impl StartupDiscovery {
 
 /// Discover key-space boundaries by probing real CommonPrefixes.
 pub async fn discover_startup_boundaries(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     prefix: &str,
     target_boundaries: usize,
@@ -125,7 +125,7 @@ pub async fn discover_startup_boundaries(
 /// in the remaining key range rather than before the checkpoint).
 #[allow(clippy::too_many_arguments)]
 pub async fn discover_startup_boundaries_from(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     prefix: &str,
     start_after: Option<&str>,
@@ -156,50 +156,28 @@ pub async fn discover_startup_boundaries_from(
             let mut token: Option<String> = None;
             let mut pages = 0usize;
             loop {
-                // A flat directory's page is 1,000 `<Contents>`: the fast parser
-                // takes them, as it does for listing pages (through the SDK's
-                // deserializer, a level of such pages cost ~100 ms of CPU before
-                // the first object was listed).  Only the first and last key and
-                // the count are kept. Each hedged/retried attempt gets its own
-                // slot so concurrent attempts never clear each other's rows.
-                let (response, slot) = crate::probe::send_with(&window, timeout_secs, || {
-                    let slot = crate::list_page::ParsedPageSlot::default();
-                    let mut request = client
-                        .list_objects_v2()
-                        .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-                        .bucket(&bucket)
-                        .prefix(&p)
-                        .delimiter("/");
-                    if let Some(token) = &token {
-                        request = request.continuation_token(token);
-                    } else if let Some(sa) = &page_start_after {
-                        request = request.start_after(sa);
-                    }
-                    let send = request
-                        .customize()
-                        .interceptor(crate::list_page::FastContentsInterceptor::new(slot.clone()))
-                        .send();
-                    async move { (send.await, slot) }
+                let response = crate::probe::send(&window, timeout_secs, || {
+                    let client = client.clone();
+                    let req = crate::s3::ListObjectsV2Request {
+                        prefix: &p,
+                        start_after: if token.is_none() {
+                            page_start_after.as_deref()
+                        } else {
+                            None
+                        },
+                        continuation_token: token.as_deref(),
+                        delimiter: Some("/"),
+                        max_keys: None,
+                        summary_only: true,
+                    };
+                    async move { client.list_objects_v2(&req).await }
                 })
                 .await?;
                 pages += 1;
-                let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-                let dec = |k: &str| crate::list_page::response_key(url, k);
-                // The parser's rows, or the SDK's when it left the page to them.
-                let (keys, first_key, last_key) = match slot.take() {
-                    Some(rows) => (
-                        rows.len(),
-                        rows.first_key().map(dec),
-                        rows.last_key().map(dec),
-                    ),
-                    None => {
-                        let key = |o: Option<&aws_sdk_s3::types::Object>| {
-                            o.and_then(|o| o.key()).map(dec)
-                        };
-                        let contents = response.contents();
-                        (contents.len(), key(contents.first()), key(contents.last()))
-                    }
-                };
+                let page = response.page;
+                let keys = page.objects.len();
+                let first_key = page.objects.first_key().map(str::to_string);
+                let last_key = page.objects.last_key().map(str::to_string);
                 total_keys += keys;
                 if first.is_none() {
                     first = first_key;
@@ -207,28 +185,18 @@ pub async fn discover_startup_boundaries_from(
                 if last_key.is_some() {
                     last = last_key;
                 }
-                let page_prefixes: Vec<String> = response
-                    .common_prefixes()
-                    .iter()
-                    .filter_map(|cp| cp.prefix())
-                    .map(dec)
-                    .collect();
-                let truncated = response.is_truncated().unwrap_or(false);
+                let page_prefixes = page.common_prefixes;
+                let truncated = page.is_truncated;
                 let more = !page_prefixes.is_empty();
-                token = response.next_continuation_token().map(str::to_string);
+                token = page.next_continuation_token;
                 let will_continue = truncated && more && pages < max_pages && token.is_some();
                 if will_continue && pages == 1 {
-                    // Stream the first root page's boundaries right away so
-                    // the listing reactor fans out after 1 RTT instead of
-                    // waiting for all `max_pages` (8) root pages.
                     let mut early_bounds = page_prefixes.clone();
                     early_bounds.sort();
                     early_bounds.dedup();
                     emit(&cap_boundaries(early_bounds, target_boundaries));
                 }
                 prefixes.extend(page_prefixes);
-                // Follow pages only while they bring CommonPrefixes (structure);
-                // a page of plain keys is a flat run, bisected instead.
                 if will_continue {
                     continue;
                 }
@@ -251,7 +219,7 @@ pub async fn discover_startup_boundaries_from(
 /// list as one segment). Keys are counted in versions, as its listing pages
 /// are.
 async fn versions_probe_page(
-    client: &aws_sdk_s3::Client,
+    client: &crate::s3::S3Client,
     bucket: &str,
     window: &crate::window::Window,
     prefix: &str,

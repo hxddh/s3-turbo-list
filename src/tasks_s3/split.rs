@@ -2,7 +2,7 @@
 
 use crate::auto_hints::FlatRun;
 use crate::core::S3TaskContext;
-use crate::list_page::{FastContentsInterceptor, ParsedPageSlot};
+use crate::s3::ListObjectsV2Request;
 use log::{debug, info};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -709,40 +709,26 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
             truncated: Some(page.truncated),
         });
     }
-    let (response, slot) = crate::probe::send_with(&ctx.window, ctx.operation_timeout_secs, || {
-        let slot = ParsedPageSlot::default();
-        let send = ctx
-            .s3_client
-            .list_objects_v2()
-            .encoding_type(aws_sdk_s3::types::EncodingType::Url)
-            .bucket(&ctx.s3_bucket_name)
-            .prefix(dir)
-            .start_after(cursor)
-            .delimiter("/")
-            // At the leaf rung the page is up to 1000 `<Contents>`: let
-            // the fast parser take them (the SDK's per-object
-            // deserializer made these probes ~15% of a listing's CPU).
-            // The rows only matter when no rung has a CommonPrefix to
-            // cut at (see `probe_split_candidate`).
-            .customize()
-            .interceptor(FastContentsInterceptor::new(slot.clone()))
-            .send();
-        async move { (send.await, slot) }
+    let response = crate::probe::send(&ctx.window, ctx.operation_timeout_secs, || {
+        let req = ListObjectsV2Request {
+            prefix: dir,
+            start_after: Some(cursor),
+            continuation_token: None,
+            delimiter: Some("/"),
+            max_keys: None,
+            summary_only: true,
+        };
+        async move { ctx.s3_client.list_objects_v2(&req).await }
     })
     .await?;
-    let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
-    let dec = |k: &str| crate::list_page::response_key(url, k);
+    let page = response.page;
+    let rows: Vec<String> = (0..page.objects.len())
+        .map(|i| page.objects.key(i).to_string())
+        .collect();
     Ok(RungPage {
-        prefixes: response
-            .common_prefixes()
-            .iter()
-            .filter_map(|cp| cp.prefix())
-            .map(dec)
-            .collect(),
-        rows: slot
-            .take()
-            .map(|rows| rows.iter().map(|(key, _)| dec(key)).collect()),
-        truncated: response.is_truncated(),
+        prefixes: page.common_prefixes,
+        rows: Some(rows),
+        truncated: Some(page.is_truncated),
         rows_per_key: 1.0,
     })
 }

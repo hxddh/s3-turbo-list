@@ -118,36 +118,12 @@ pub fn is_throttle(errno: u8) -> bool {
     matches!(errno, ERROR_SLOW_DOWN | ERROR_TOO_MANY_REQUESTS)
 }
 
-// ── SDK error formatting ───────────────────────────────────
+// ── S3 error formatting ────────────────────────────────────
 
-/// One-line summary of an SDK error: the S3 error code and message plus the
-/// HTTP status, rather than the `{:?}` dump of the whole error — which
-/// includes every response header and the raw body, and runs to kilobytes per
-/// failure. Startup discovery issues many probes, so a broken endpoint or a
-/// bad credential would otherwise flood the log.
-pub fn concise_sdk_error<E, R>(
-    err: &aws_smithy_runtime_api::client::result::SdkError<E, R>,
-) -> String
-where
-    E: aws_sdk_s3::error::ProvideErrorMetadata,
-{
-    use aws_sdk_s3::error::ProvideErrorMetadata;
-    use aws_smithy_runtime_api::client::result::SdkError;
-
-    let kind = match err {
-        SdkError::ConstructionFailure(_) => "construction failure",
-        SdkError::TimeoutError(_) => "timeout",
-        SdkError::DispatchFailure(_) => "dispatch failure",
-        SdkError::ResponseError(_) => "response error",
-        SdkError::ServiceError(_) => "service error",
-        _ => "error",
-    };
-    match (err.code(), err.message()) {
-        (Some(code), Some(message)) => format!("{}: {}: {}", kind, code, message),
-        (Some(code), None) => format!("{}: {}", kind, code),
-        (None, Some(message)) => format!("{}: {}", kind, message),
-        (None, None) => kind.to_string(),
-    }
+/// One-line summary of an [`S3Error`](crate::s3::S3Error): S3 error code,
+/// message, and HTTP status, keeping logs bounded during discovery/retries.
+pub fn concise_s3_error(err: &crate::s3::S3Error) -> String {
+    err.to_string()
 }
 
 /// The innermost cause of an error, one line: "Connection refused (os error
