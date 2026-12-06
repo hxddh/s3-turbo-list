@@ -23,14 +23,14 @@
 //! over its batch type; the 1.7-1.12 per-side diff read listing batches
 //! through it.)
 
-use crate::core::{ObjectKey, ObjectProps};
+use crate::core::ObjectPage;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 
-pub type Batch = Vec<(ObjectKey, ObjectProps)>;
+pub type Batch = ObjectPage;
 
 struct Inner<T> {
     first: Option<usize>,

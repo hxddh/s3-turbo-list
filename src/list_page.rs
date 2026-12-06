@@ -27,7 +27,7 @@
 //! fallback is per page and automatic, so the fast path can only change how a
 //! page is parsed, never what it lists.
 
-use crate::core::{ObjectKey, ObjectProps};
+use crate::core::{ObjectPage, ObjectProps};
 use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextMut;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat, SdkBody};
@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 /// Rows of one page, in document order.
-pub(crate) type PageObjects = Vec<(ObjectKey, ObjectProps)>;
+pub(crate) type PageObjects = ObjectPage;
 
 /// Nesting allowed below the root before the parser gives up on a page.
 const MAX_DEPTH: usize = 32;
@@ -610,7 +610,9 @@ pub(crate) fn parse_list_page_summary(body: &[u8]) -> Option<(PageObjects, Vec<u
 
 fn parse_list_page_inner<const SUMMARY_ONLY: bool>(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
     let template = ObjectProps::from(&aws_sdk_s3::types::Object::builder().build());
-    let mut objects: PageObjects = Vec::with_capacity((body.len() / 256).min(1024));
+    let est_rows = (body.len() / 256).min(1024);
+    let est_key_bytes = (body.len() / 5).min(64 * 1024);
+    let mut objects = ObjectPage::with_capacity(est_rows, est_key_bytes);
     let mut date_cache = DateCache::default();
     let stripped = strip_page(
         body,
@@ -625,9 +627,14 @@ fn parse_list_page_inner<const SUMMARY_ONLY: bool>(body: &[u8]) -> Option<(PageO
             if !top_level || self_closing {
                 return None;
             }
-            let (row, end) =
-                parse_contents::<SUMMARY_ONLY>(text, after, &template, scratch, &mut date_cache)?;
-            objects.push(row);
+            let end = parse_contents::<SUMMARY_ONLY>(
+                text,
+                after,
+                &template,
+                scratch,
+                &mut date_cache,
+                &mut objects,
+            )?;
             Some(Some(end))
         },
     )?;
@@ -1001,17 +1008,19 @@ enum Field {
     RestoreStatus,
 }
 
-/// One `<Contents>` element, starting just after its start tag.  Returns the
-/// row and the index after `</Contents>`.
+/// One `<Contents>` element, starting just after its start tag.  Appends the
+/// row directly into `objects`'s key arena and returns the index after
+/// `</Contents>`.
 fn parse_contents<const SUMMARY_ONLY: bool>(
     text: &str,
     mut pos: usize,
     template: &ObjectProps,
     scratch: &mut String,
     date_cache: &mut DateCache,
-) -> Option<((ObjectKey, ObjectProps), usize)> {
+    objects: &mut ObjectPage,
+) -> Option<usize> {
     let b = text.as_bytes();
-    let mut key: Option<String> = None;
+    let mut has_key = false;
     let mut last_modified: Option<i64> = None;
     let mut etag: Option<([u8; 16], u32, Option<String>)> = None;
     let mut seen_last_modified = false;
@@ -1109,14 +1118,13 @@ fn parse_contents<const SUMMARY_ONLY: bool>(
         }
         match field {
             Field::Key => {
-                if key.is_some() {
+                if has_key {
+                    objects.abort_key();
                     return None;
                 }
-                key = Some(if has_ref {
-                    unescape_owned(raw)?
-                } else {
-                    raw.to_owned()
-                });
+                let val = value!();
+                objects.key_buf_mut().extend_from_slice(val.as_bytes());
+                has_key = true;
             }
             Field::LastModified => {
                 if SUMMARY_ONLY {
@@ -1198,6 +1206,10 @@ fn parse_contents<const SUMMARY_ONLY: bool>(
         }
     }
 
+    if !has_key {
+        objects.abort_key();
+        return None;
+    }
     let mut props = template.clone();
     if !SUMMARY_ONLY {
         if let Some((md5, parts, other)) = etag {
@@ -1212,7 +1224,8 @@ fn parse_contents<const SUMMARY_ONLY: bool>(
         }
     }
     props.size = size.map_or(0, |s| s.max(0) as u64);
-    Some(((ObjectKey::from(key?), props), pos))
+    objects.commit_key(props);
+    Some(pos)
 }
 
 /// `<Owner>` / `<RestoreStatus>`: children must be text-only; the values the

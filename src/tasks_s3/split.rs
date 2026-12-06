@@ -255,18 +255,11 @@ impl SegmentControl {
     }
 
     /// Keep the segment's latest page (two keys or more) as its sample.
-    pub(super) fn record_sample(
-        &self,
-        rows: &[(crate::core::ObjectKey, crate::core::ObjectProps)],
-    ) {
-        if let (Some((first, _)), Some((last, _)), true) =
-            (rows.first(), rows.last(), rows.len() >= 2)
+    pub(super) fn record_sample(&self, rows: &crate::core::ObjectPage) {
+        if let (Some(first), Some(last), true) =
+            (rows.first_key(), rows.last_key(), rows.len() >= 2)
         {
-            *self.sample.lock().unwrap() = Some((
-                first.as_str().to_string(),
-                last.as_str().to_string(),
-                rows.len(),
-            ));
+            *self.sample.lock().unwrap() = Some((first.to_string(), last.to_string(), rows.len()));
         }
     }
 
@@ -748,7 +741,7 @@ async fn rung_page(ctx: &S3TaskContext, dir: &str, cursor: &str) -> Result<RungP
             .collect(),
         rows: slot
             .take()
-            .map(|rows| rows.into_iter().map(|(key, _)| dec(key.as_str())).collect()),
+            .map(|rows| rows.iter().map(|(key, _)| dec(key)).collect()),
         truncated: response.is_truncated(),
         rows_per_key: 1.0,
     })

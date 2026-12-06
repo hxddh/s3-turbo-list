@@ -13,7 +13,7 @@ use parquet::schema::types::ColumnPath;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::core::{ObjectKey, ObjectProps};
+use crate::core::{ObjectKey, ObjectPage, ObjectProps};
 
 // ── Output schemas ─────────────────────────────────────────
 
@@ -222,7 +222,7 @@ impl RowBatch {
         }
     }
 
-    fn append_list(&mut self, k: &ObjectKey, props: &ObjectProps) {
+    fn append_list(&mut self, k: &str, props: &ObjectProps) {
         let RowBatch::List {
             key,
             object,
@@ -233,7 +233,7 @@ impl RowBatch {
         else {
             unreachable!("list row appended to a diff batch");
         };
-        key.append_value(k.as_str());
+        key.append_value(k);
         object.append(Some(props));
         match props.storage_class_name() {
             Some(name) => storage_class.append_value(name),
@@ -583,14 +583,14 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
     /// Write the rows of a list batch that `include` accepts.
     pub async fn write_list_batch_filtered<F>(
         &mut self,
-        v: Vec<(ObjectKey, ObjectProps)>,
+        v: ObjectPage,
         mut include: F,
     ) -> Result<usize, String>
     where
-        F: FnMut(&ObjectKey, &ObjectProps) -> bool,
+        F: FnMut(&str, &ObjectProps) -> bool,
     {
         let mut count = 0usize;
-        for (key, props) in &v {
+        for (key, props) in v.iter() {
             if !include(key, props) {
                 continue;
             }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
 use crate::config::OutputConfig;
-use crate::core::{self, DataMapContext, MatchResult, ObjectKey, ObjectProps};
+use crate::core::{self, DataMapContext, MatchResult, ObjectKey, ObjectPage, ObjectProps};
 use crate::s3_output::PartSink;
 use crate::segment_order::SegmentOrder;
 use crate::utils::{DiffRow, DiffStatus};
@@ -90,9 +90,9 @@ fn output_grow_by(workers: usize, cap: usize) -> usize {
 /// (non-blocking `try_send`); if all are full, blocks on the round-robin target.
 /// Returns `Err` only if a worker is gone.
 async fn route_batch(
-    senders: &[tokio::sync::mpsc::Sender<Vec<(ObjectKey, ObjectProps)>>],
+    senders: &[tokio::sync::mpsc::Sender<ObjectPage>],
     rr: &mut usize,
-    mut batch: Vec<(ObjectKey, ObjectProps)>,
+    mut batch: ObjectPage,
 ) -> Result<(), ()> {
     let k = senders.len();
     for off in 0..k {
@@ -132,13 +132,13 @@ fn merge_prefix_stats(dst: &mut PrefixStats, src: PrefixStats) {
 /// skipped it: a silent hole.  Once closed, a late send fails, the segment sees
 /// the quit and reports itself incomplete, and `recv` still yields everything
 /// already buffered before returning `None`.
-fn close_and_drain_start(rx: &mut tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>) {
+fn close_and_drain_start(rx: &mut tokio::sync::mpsc::Receiver<ObjectPage>) {
     rx.close();
 }
 
 async fn drain_buffered_batches(
-    rx: &mut tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
-    senders: &[tokio::sync::mpsc::Sender<Vec<(ObjectKey, ObjectProps)>>],
+    rx: &mut tokio::sync::mpsc::Receiver<ObjectPage>,
+    senders: &[tokio::sync::mpsc::Sender<ObjectPage>],
     rr: &mut usize,
 ) -> bool {
     close_and_drain_start(rx);
@@ -175,7 +175,7 @@ struct ListWorkerResult {
 /// `AsyncParquetOutput`, ingests batches forwarded by the coordinator, and on
 /// channel close finalizes (closes) its own Parquet writer.
 async fn list_output_worker(
-    mut rx: tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
+    mut rx: tokio::sync::mpsc::Receiver<ObjectPage>,
     index: usize,
     sink: PartSink,
     output_config: OutputConfig,
@@ -274,8 +274,7 @@ pub async fn data_map_task_list_streaming(
     let worker_cap = list_output_worker_cap();
     // Shared CPU-busy accumulator across all writers (encode+compress nanos).
     let busy_nanos = Arc::new(AtomicU64::new(0));
-    let mut senders: Vec<tokio::sync::mpsc::Sender<Vec<(ObjectKey, ObjectProps)>>> =
-        Vec::with_capacity(worker_cap);
+    let mut senders: Vec<tokio::sync::mpsc::Sender<ObjectPage>> = Vec::with_capacity(worker_cap);
     let mut handles: Vec<tokio::task::JoinHandle<ListWorkerResult>> =
         Vec::with_capacity(worker_cap);
     for index in 0..INITIAL_LIST_WORKERS {
@@ -425,7 +424,7 @@ pub async fn data_map_task_list_streaming(
 /// finalize their own Parquet outputs), await all workers, merge their results
 /// and record run metrics.
 async fn coordinator_finalize(
-    senders: Vec<tokio::sync::mpsc::Sender<Vec<(ObjectKey, ObjectProps)>>>,
+    senders: Vec<tokio::sync::mpsc::Sender<ObjectPage>>,
     handles: Vec<tokio::task::JoinHandle<ListWorkerResult>>,
     g_state: &core::GlobalState,
     started_at: Instant,
@@ -743,7 +742,7 @@ async fn ingest_list_streaming_batch<W: parquet::arrow::async_writer::AsyncFileW
     parquet: &mut crate::utils::AsyncParquetOutput<W>,
     prefix_stats: &mut PrefixStats,
     stats: &mut ListStreamingStats,
-    batch: Vec<(ObjectKey, ObjectProps)>,
+    batch: ObjectPage,
 ) -> Result<(), String> {
     stats.received_batches += 1;
     stats.received_objects += batch.len();
@@ -759,7 +758,7 @@ async fn ingest_list_streaming_batch<W: parquet::arrow::async_writer::AsyncFileW
                 let size = props.size();
                 stats.bytes_total = stats.bytes_total.saturating_add(size);
                 if !props.is_common_prefix() {
-                    folder.add(prefix_stats, key.prefix(), size);
+                    folder.add(prefix_stats, core::key_prefix(key), size);
                 }
             }
             include
@@ -776,7 +775,7 @@ async fn ingest_list_stdout_batch<W: tokio::io::AsyncWrite + Unpin + Send>(
     stats: &mut ListStreamingStats,
     out: &mut Vec<u8>,
     date_cache: &mut DatePrefixCache,
-    batch: Vec<(ObjectKey, ObjectProps)>,
+    batch: ObjectPage,
 ) -> bool {
     stats.received_batches += 1;
     stats.received_objects += batch.len();
@@ -793,18 +792,18 @@ async fn ingest_list_stdout_batch<W: tokio::io::AsyncWrite + Unpin + Send>(
     let mut rows = 0usize;
     let mut bytes = 0u64;
 
-    for (key, props) in batch {
+    for (key, props) in batch.iter() {
         if !props.include_in_list_output() {
             continue;
         }
 
         if !props.is_common_prefix() {
-            folder.add(prefix_stats, key.prefix(), props.size());
+            folder.add(prefix_stats, core::key_prefix(key), props.size());
         }
         rows += 1;
         bytes = bytes.saturating_add(props.size());
 
-        if let Err(e) = render_text_row(out, key.as_str(), &props, date_cache) {
+        if let Err(e) = render_text_row(out, key, props, date_cache) {
             log::error!("NDJSON serialization error for '{}': {}", key, e);
             return false;
         }
@@ -973,16 +972,16 @@ fn push_rfc3339_millis_cached(out: &mut Vec<u8>, ms: u64, cache: &mut DatePrefix
 fn ingest_list_summary_batch(
     prefix_stats: &mut PrefixStats,
     stats: &mut ListStreamingStats,
-    batch: Vec<(ObjectKey, ObjectProps)>,
+    batch: ObjectPage,
 ) {
     stats.received_batches += 1;
     stats.received_objects += batch.len();
 
     let mut folder = PrefixRunFolder::default();
-    for (key, props) in batch {
+    for (key, props) in batch.iter() {
         if props.include_in_list_output() {
             if !props.is_common_prefix() {
-                folder.add(prefix_stats, key.prefix(), props.size());
+                folder.add(prefix_stats, core::key_prefix(key), props.size());
             }
             stats.streamed_rows += 1;
             stats.bytes_total = stats.bytes_total.saturating_add(props.size());
@@ -1172,8 +1171,8 @@ pub struct DiffStreamSides {
 impl DiffStreamSides {
     /// Sides over fixed receivers, in order (tests, benchmarks).
     pub fn from_receivers(
-        left: Vec<tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>>,
-        right: Vec<tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>>,
+        left: Vec<tokio::sync::mpsc::Receiver<ObjectPage>>,
+        right: Vec<tokio::sync::mpsc::Receiver<ObjectPage>>,
     ) -> Self {
         Self {
             left: Arc::new(SegmentOrder::from_receivers(left)),
@@ -1196,8 +1195,9 @@ struct DiffSideStream {
     order: Arc<SegmentOrder>,
     /// The segment being read (`None`: the side is exhausted).
     current: Option<usize>,
-    rx: Option<tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>>,
-    buf: std::collections::VecDeque<(ObjectKey, ObjectProps)>,
+    rx: Option<tokio::sync::mpsc::Receiver<ObjectPage>>,
+    buf: ObjectPage,
+    cursor: usize,
     closed: bool,
     last_key: Option<String>,
     name: &'static str,
@@ -1238,7 +1238,8 @@ impl DiffSideStream {
             order,
             current,
             rx,
-            buf: std::collections::VecDeque::new(),
+            buf: ObjectPage::new(),
+            cursor: 0,
             closed: false,
             last_key: None,
             name,
@@ -1251,18 +1252,35 @@ impl DiffSideStream {
     }
 
     /// One side of one diff range: the batches of `rx`, in order.
-    fn of_range(
-        rx: tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
-        name: &'static str,
-    ) -> Self {
+    fn of_range(rx: tokio::sync::mpsc::Receiver<ObjectPage>, name: &'static str) -> Self {
         let mut stream = Self::new(Arc::new(SegmentOrder::from_receivers(vec![rx])), name, None);
         stream.quiet = true;
         stream
     }
 
+    #[inline]
+    fn has_buffered(&self) -> bool {
+        self.cursor < self.buf.len()
+    }
+
+    #[inline]
+    fn peek_key(&self) -> &str {
+        self.buf.key(self.cursor)
+    }
+
+    #[inline]
+    fn peek_props(&self) -> &ObjectProps {
+        self.buf.props(self.cursor)
+    }
+
+    #[inline]
+    fn advance(&mut self) {
+        self.cursor += 1;
+    }
+
     /// Receive the next batch, moving to the next segment in key order as
     /// each segment's channel closes.
-    async fn recv_next(&mut self) -> Option<Vec<(ObjectKey, ObjectProps)>> {
+    async fn recv_next(&mut self) -> Option<ObjectPage> {
         loop {
             let id = self.current?;
             if let Some(rx) = self.rx.as_mut() {
@@ -1296,45 +1314,83 @@ impl DiffSideStream {
     /// including across segment transitions) and keeps the latest entry for
     /// same-key duplicates, matching the legacy map-based behavior.
     async fn ensure_filled(&mut self) -> Result<bool, String> {
-        while self.buf.is_empty() && !self.closed {
+        while !self.has_buffered() && !self.closed {
             match self.recv_next().await {
-                Some(batch) => {
+                Some(mut batch) => {
                     self.received_batches += 1;
                     self.received_objects += batch.len();
-                    for (key, props) in batch {
-                        // The ordering-guard cursor reuses one String buffer
-                        // instead of allocating per object.
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    // Fast path: strictly ascending page after `last_key` (no
+                    // duplicates or order violations) — zero copying and only
+                    // one `last_key` update per page.
+                    let strictly_ascending = self
+                        .last_key
+                        .as_deref()
+                        .is_none_or(|prev| batch.key(0) > prev)
+                        && (1..batch.len()).all(|i| batch.key(i) > batch.key(i - 1));
+                    if strictly_ascending {
+                        let tail = batch.last_key().expect("non-empty batch");
                         match self.last_key.as_mut() {
-                            Some(prev) if key.as_str() < prev.as_str() => {
+                            Some(prev) => {
+                                prev.clear();
+                                prev.push_str(tail);
+                            }
+                            None => self.last_key = Some(tail.to_string()),
+                        }
+                        self.buf = batch;
+                        self.cursor = 0;
+                        continue;
+                    }
+                    // Slow path: check exact violation or deduplicate keeping
+                    // the latest entry for any repeated key.
+                    let n = batch.len();
+                    let mut keep = vec![true; n];
+                    let mut last_kept: Option<usize> = None;
+                    for i in 0..n {
+                        let key = batch.key(i);
+                        match self.last_key.as_mut() {
+                            Some(prev) if key < prev.as_str() => {
                                 return Err(format!(
                                     "{} listing returned keys {} ('{}' after '{}')",
                                     self.name, DIFF_ORDER_VIOLATION, key, prev
                                 ));
                             }
-                            Some(prev) if key.as_str() == prev.as_str() => {
+                            Some(prev) if key == prev.as_str() => {
                                 log::warn!(
                                     "{} listing repeated key '{}'; keeping the latest entry",
                                     self.name,
                                     key
                                 );
-                                if let Some(back) = self.buf.back_mut() {
-                                    *back = (key, props);
-                                } // else: predecessor already merged; drop dup
+                                if let Some(prev_idx) = last_kept {
+                                    keep[prev_idx] = false;
+                                    last_kept = Some(i);
+                                } else {
+                                    // Predecessor already merged; drop dup.
+                                    keep[i] = false;
+                                }
                                 continue;
                             }
                             Some(prev) => {
                                 prev.clear();
-                                prev.push_str(key.as_str());
+                                prev.push_str(key);
+                                last_kept = Some(i);
                             }
-                            None => self.last_key = Some(key.as_str().to_string()),
+                            None => {
+                                self.last_key = Some(key.to_string());
+                                last_kept = Some(i);
+                            }
                         }
-                        self.buf.push_back((key, props));
                     }
+                    batch.retain_indices(|i| keep[i]);
+                    self.buf = batch;
+                    self.cursor = 0;
                 }
                 None => self.closed = true,
             }
         }
-        Ok(!self.buf.is_empty())
+        Ok(self.has_buffered())
     }
 }
 
@@ -1466,14 +1522,6 @@ fn relative(key: &str, strip: usize) -> &str {
     key.get(strip..).unwrap_or(key)
 }
 
-fn relative_key(key: ObjectKey, strip: usize) -> ObjectKey {
-    if strip == 0 {
-        key
-    } else {
-        ObjectKey::from(relative(key.as_str(), strip).to_string())
-    }
-}
-
 /// Merge the two ordered diff streams into the sink, handing flushed row
 /// batches to the Parquet writer loop. Returns Err on ordering violations
 /// or when the writer stopped.
@@ -1517,16 +1565,17 @@ async fn merge_diff_streams(
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             (true, true) => {
-                let lk = &left.buf.front().expect("filled").0;
-                let rk = &right.buf.front().expect("filled").0;
-                relative(lk.as_str(), strip.0).cmp(relative(rk.as_str(), strip.1))
+                let lk = left.peek_key();
+                let rk = right.peek_key();
+                relative(lk, strip.0).cmp(relative(rk, strip.1))
             }
         };
 
         match order {
             std::cmp::Ordering::Less => {
-                let (key, props) = left.buf.pop_front().expect("filled");
-                let key = relative_key(key, strip.0);
+                let key = ObjectKey::from(relative(left.peek_key(), strip.0));
+                let props = left.peek_props().clone();
+                left.advance();
                 let row = DiffRow {
                     key,
                     status: DiffStatus::LeftOnly,
@@ -1536,8 +1585,9 @@ async fn merge_diff_streams(
                 sink.push(writer_tx, row).await?;
             }
             std::cmp::Ordering::Greater => {
-                let (key, props) = right.buf.pop_front().expect("filled");
-                let key = relative_key(key, strip.1);
+                let key = ObjectKey::from(relative(right.peek_key(), strip.1));
+                let props = right.peek_props().clone();
+                right.advance();
                 let row = DiffRow {
                     key,
                     status: DiffStatus::RightOnly,
@@ -1547,11 +1597,17 @@ async fn merge_diff_streams(
                 sink.push(writer_tx, row).await?;
             }
             std::cmp::Ordering::Equal => {
-                let (key, left_props) = left.buf.pop_front().expect("filled");
-                let key = relative_key(key, strip.0);
-                let (_rkey, right_props) = right.buf.pop_front().expect("filled");
-                match core::ObjectProps::classify_pair_with(compare, &left_props, &right_props) {
+                match core::ObjectProps::classify_pair_with(
+                    compare,
+                    left.peek_props(),
+                    right.peek_props(),
+                ) {
                     MatchResult::Astrisk => {
+                        let key = ObjectKey::from(relative(left.peek_key(), strip.0));
+                        let left_props = left.peek_props().clone();
+                        let right_props = right.peek_props().clone();
+                        left.advance();
+                        right.advance();
                         let row = DiffRow {
                             key,
                             status: DiffStatus::Changed,
@@ -1560,7 +1616,11 @@ async fn merge_diff_streams(
                         };
                         sink.push(writer_tx, row).await?;
                     }
-                    _ => sink.push_equal(),
+                    _ => {
+                        left.advance();
+                        right.advance();
+                        sink.push_equal();
+                    }
                 }
             }
         }
@@ -2490,8 +2550,8 @@ impl RowOut for RangeOut {
 /// in key order; differing rows go to `out` in key order. `failed` is told
 /// a failure before the halves' receivers are dropped.
 pub async fn merge_range(
-    left: tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
-    right: tokio::sync::mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
+    left: tokio::sync::mpsc::Receiver<ObjectPage>,
+    right: tokio::sync::mpsc::Receiver<ObjectPage>,
     strip: (usize, usize),
     compare: core::CompareMode,
     out: &mut RangeOut,

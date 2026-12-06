@@ -12,7 +12,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use s3tl::config::OutputConfig;
-use s3tl::core::{self, ObjectKey, ObjectProps};
+use s3tl::core::{self, ObjectKey, ObjectPage, ObjectProps};
 use s3tl::data_map;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -21,7 +21,7 @@ use std::time::Instant;
 /// Matches `LOCAL_WRITER_BUF_BYTES` in `src/s3_output.rs`.
 const WRITER_BUF_BYTES: usize = 8 * 1024 * 1024;
 
-type Batch = Vec<(ObjectKey, ObjectProps)>;
+type Batch = ObjectPage;
 
 fn object(index: usize, dir: u8, variant: u8) -> (ObjectKey, ObjectProps) {
     let key = format!("prefix-{:04}/object-{:012}.dat", index % 512, index);
@@ -275,8 +275,7 @@ mod tests {
     fn synthetic_batches_are_sorted() {
         let all: Vec<String> = super::batches(5000, 700, 0, 0)
             .into_iter()
-            .flatten()
-            .map(|(k, _)| k.as_str().to_string())
+            .flat_map(|b| b.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>())
             .collect();
         assert!(all.windows(2).all(|w| w[0] < w[1]));
     }

@@ -8,7 +8,7 @@ use super::result::{ExitCode, Failure, FileInfo, ResumeInfo, RunResult, Stats, S
 use log::info;
 use s3tl::checkpoint::{Checkpoint, ResumeProgress};
 use s3tl::config::EngineConfig;
-use s3tl::core::{self, ObjectKey, ObjectProps, RunMode};
+use s3tl::core::{self, RunMode};
 use s3tl::s3_output::{CommittedObject, PartSink, S3Output};
 use s3tl::{data_map, mon, startup, tasks_s3, trace};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-type Batch = Vec<(ObjectKey, ObjectProps)>;
+type Batch = core::ObjectPage;
 type ResumeSlot = Arc<Mutex<Option<ResumeProgress>>>;
 
 /// The `--dry-run` result: the job as it would run.

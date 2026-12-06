@@ -96,7 +96,7 @@ impl ObjectKey {
     /// use `"/"` for the root, which made the root indistinguishable from the
     /// directory of `//x`, and `/x` land under `""`.)
     pub fn prefix(&self) -> &str {
-        self.0.rfind('/').map_or("", |pos| &self.0[..=pos])
+        key_prefix(self.0.as_str())
     }
 
     pub fn encode(prefix: &ObjectPrefix, name: &ObjectName) -> Self {
@@ -126,6 +126,305 @@ impl From<String> for ObjectKey {
 impl std::fmt::Display for ObjectKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// Directory prefix of a key as S3 writes a CommonPrefix: everything up to and
+/// including the last `/`, or `""` for a top-level key. Uses SIMD reverse scan.
+#[inline]
+pub fn key_prefix(key: &str) -> &str {
+    memchr::memrchr(b'/', key.as_bytes()).map_or("", |pos| &key[..=pos])
+}
+
+// ── ObjectPage (pragmatic SoA key arena) ───────────────────
+
+/// Columnar key-arena page of S3 objects: all keys of a page share one
+/// contiguous UTF-8 buffer (`key_data` + `key_offsets`) paired with a compact
+/// `Vec<ObjectProps>`, cutting per-page heap allocations from ~1,001 to 3
+/// while keeping Arrow `StringArray` construction and Diff indexing trivial.
+#[derive(Debug, Clone)]
+pub struct ObjectPage {
+    key_data: Vec<u8>,
+    /// Length is always `props.len() + 1`, starting with `0`.
+    key_offsets: Vec<u32>,
+    props: Vec<ObjectProps>,
+}
+
+impl Default for ObjectPage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ObjectPage {
+    pub fn new() -> Self {
+        Self {
+            key_data: Vec::new(),
+            key_offsets: vec![0],
+            props: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(rows: usize, key_bytes: usize) -> Self {
+        let mut key_offsets = Vec::with_capacity(rows.saturating_add(1));
+        key_offsets.push(0);
+        Self {
+            key_data: Vec::with_capacity(key_bytes),
+            key_offsets,
+            props: Vec::with_capacity(rows),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.props.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.props.is_empty()
+    }
+
+    #[inline]
+    pub fn key(&self, idx: usize) -> &str {
+        let start = self.key_offsets[idx] as usize;
+        let end = self.key_offsets[idx + 1] as usize;
+        // SAFETY: only valid UTF-8 slices are ever pushed into `key_data`.
+        unsafe { std::str::from_utf8_unchecked(&self.key_data[start..end]) }
+    }
+
+    #[inline]
+    pub fn props(&self, idx: usize) -> &ObjectProps {
+        &self.props[idx]
+    }
+
+    #[inline]
+    pub fn props_mut(&mut self, idx: usize) -> &mut ObjectProps {
+        &mut self.props[idx]
+    }
+
+    #[inline]
+    pub fn props_slice(&self) -> &[ObjectProps] {
+        &self.props
+    }
+
+    #[inline]
+    pub fn props_slice_mut(&mut self) -> &mut [ObjectProps] {
+        &mut self.props
+    }
+
+    #[inline]
+    pub fn key_data(&self) -> &[u8] {
+        &self.key_data
+    }
+
+    #[inline]
+    pub fn key_offsets(&self) -> &[u32] {
+        &self.key_offsets
+    }
+
+    #[inline]
+    pub fn first_key(&self) -> Option<&str> {
+        (!self.is_empty()).then(|| self.key(0))
+    }
+
+    #[inline]
+    pub fn last_key(&self) -> Option<&str> {
+        let n = self.len();
+        (n > 0).then(|| self.key(n - 1))
+    }
+
+    #[inline]
+    pub fn push(&mut self, key: &str, props: ObjectProps) {
+        self.key_data.extend_from_slice(key.as_bytes());
+        self.key_offsets
+            .push(u32::try_from(self.key_data.len()).expect("page key arena fits u32"));
+        self.props.push(props);
+    }
+
+    /// Expose the raw UTF-8 key arena for zero-allocation direct writing during
+    /// XML parsing; caller MUST follow with [`commit_key`](Self::commit_key) or
+    /// [`abort_key`](Self::abort_key) and push only valid UTF-8 bytes.
+    #[inline]
+    pub(crate) fn key_buf_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.key_data
+    }
+
+    #[inline]
+    pub(crate) fn commit_key(&mut self, props: ObjectProps) {
+        self.key_offsets
+            .push(u32::try_from(self.key_data.len()).expect("page key arena fits u32"));
+        self.props.push(props);
+    }
+
+    #[inline]
+    pub(crate) fn abort_key(&mut self) {
+        let committed = *self.key_offsets.last().unwrap_or(&0) as usize;
+        self.key_data.truncate(committed);
+    }
+
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.props.len() {
+            return;
+        }
+        self.props.truncate(new_len);
+        self.key_offsets.truncate(new_len + 1);
+        let bytes = self.key_offsets[new_len] as usize;
+        self.key_data.truncate(bytes);
+    }
+
+    pub fn append(&mut self, other: &mut ObjectPage) {
+        if other.is_empty() {
+            return;
+        }
+        let base = u32::try_from(self.key_data.len()).expect("page key arena fits u32");
+        self.key_data.extend_from_slice(&other.key_data);
+        self.key_offsets.reserve(other.props.len());
+        for &off in &other.key_offsets[1..] {
+            self.key_offsets.push(base + off);
+        }
+        self.props.append(&mut other.props);
+        other.key_data.clear();
+        other.key_offsets.truncate(1);
+    }
+
+    pub fn split_off(&mut self, at: usize) -> ObjectPage {
+        if at >= self.props.len() {
+            return ObjectPage::new();
+        }
+        let tail_props = self.props.split_off(at);
+        let byte_split = self.key_offsets[at] as usize;
+        let tail_data = self.key_data.split_off(byte_split);
+        let base = byte_split as u32;
+        let mut tail_offsets = Vec::with_capacity(tail_props.len() + 1);
+        tail_offsets.push(0);
+        for &off in &self.key_offsets[at + 1..] {
+            tail_offsets.push(off - base);
+        }
+        self.key_offsets.truncate(at + 1);
+        ObjectPage {
+            key_data: tail_data,
+            key_offsets: tail_offsets,
+            props: tail_props,
+        }
+    }
+
+    /// Remove duplicate adjacent rows where `keep[i]` is false (in-place
+    /// compaction, only called on rare duplicate keys).
+    pub fn retain_indices(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        let n = self.props.len();
+        let mut new_data = Vec::with_capacity(self.key_data.len());
+        let mut new_offsets = Vec::with_capacity(n + 1);
+        new_offsets.push(0u32);
+        let mut new_props = Vec::with_capacity(n);
+        let old_props = std::mem::take(&mut self.props);
+        for (i, p) in old_props.into_iter().enumerate() {
+            if keep(i) {
+                let s = self.key_offsets[i] as usize;
+                let e = self.key_offsets[i + 1] as usize;
+                new_data.extend_from_slice(&self.key_data[s..e]);
+                new_offsets.push(new_data.len() as u32);
+                new_props.push(p);
+            }
+        }
+        self.key_data = new_data;
+        self.key_offsets = new_offsets;
+        self.props = new_props;
+    }
+
+    /// Decode `encoding-type=url` keys in-place across the whole page. Fast
+    /// paths pages with no `%` or `+` in one vectorized `memchr2` scan over
+    /// the contiguous key arena.
+    pub fn url_decode_in_place(&mut self) {
+        if memchr::memchr2(b'%', b'+', &self.key_data).is_none() {
+            return;
+        }
+        let n = self.props.len();
+        let mut new_data = Vec::with_capacity(self.key_data.len());
+        let mut new_offsets = Vec::with_capacity(n + 1);
+        new_offsets.push(0u32);
+        for i in 0..n {
+            let k = self.key(i);
+            match crate::list_page::url_decode_key(k) {
+                Some(decoded) => new_data.extend_from_slice(decoded.as_bytes()),
+                None => new_data.extend_from_slice(k.as_bytes()),
+            }
+            new_offsets.push(new_data.len() as u32);
+        }
+        self.key_data = new_data;
+        self.key_offsets = new_offsets;
+    }
+
+    #[inline]
+    pub fn iter(&self) -> ObjectPageIter<'_> {
+        ObjectPageIter {
+            page: self,
+            front: 0,
+            back: self.props.len(),
+        }
+    }
+}
+
+pub struct ObjectPageIter<'a> {
+    page: &'a ObjectPage,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for ObjectPageIter<'a> {
+    type Item = (&'a str, &'a ObjectProps);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let idx = self.front;
+        self.front += 1;
+        Some((self.page.key(idx), self.page.props(idx)))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back - self.front;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ObjectPageIter<'_> {}
+
+impl DoubleEndedIterator for ObjectPageIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        let idx = self.back;
+        Some((self.page.key(idx), self.page.props(idx)))
+    }
+}
+
+impl From<Vec<(ObjectKey, ObjectProps)>> for ObjectPage {
+    fn from(pairs: Vec<(ObjectKey, ObjectProps)>) -> Self {
+        let key_bytes: usize = pairs.iter().map(|(k, _)| k.as_str().len()).sum();
+        let mut page = ObjectPage::with_capacity(pairs.len(), key_bytes);
+        for (k, p) in pairs {
+            page.push(k.as_str(), p);
+        }
+        page
+    }
+}
+
+impl FromIterator<(ObjectKey, ObjectProps)> for ObjectPage {
+    fn from_iter<T: IntoIterator<Item = (ObjectKey, ObjectProps)>>(iter: T) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut page = ObjectPage::with_capacity(lower, lower.saturating_mul(32));
+        for (k, p) in iter {
+            page.push(k.as_str(), p);
+        }
+        page
     }
 }
 
@@ -1058,7 +1357,7 @@ pub fn build_s3_client(
 pub struct S3TaskContext {
     pub s3_bucket_name: String,
     pub s3_client: aws_sdk_s3::Client,
-    pub data_map_channel: mpsc::Sender<Vec<(ObjectKey, ObjectProps)>>,
+    pub data_map_channel: mpsc::Sender<ObjectPage>,
     pub dir: u8,
     pub g_state: GlobalState,
     // Trace / S3-compat observability
@@ -1094,7 +1393,7 @@ pub struct TaskContextParams<'a> {
     pub force_path_style: bool,
     pub sdk_config: &'a aws_config::SdkConfig,
     pub s3_config: &'a S3Config,
-    pub data_map_channel: mpsc::Sender<Vec<(ObjectKey, ObjectProps)>>,
+    pub data_map_channel: mpsc::Sender<ObjectPage>,
     pub dir: u8,
     pub g_state: GlobalState,
     pub trace_writer: Option<Arc<dyn S3TraceWriter>>,
@@ -1191,15 +1490,12 @@ impl S3TaskContext {
 // ── DataMapContext ─────────────────────────────────────────
 
 pub struct DataMapContext {
-    pub data_map_channel: mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
+    pub data_map_channel: mpsc::Receiver<ObjectPage>,
     pub g_state: GlobalState,
 }
 
 impl DataMapContext {
-    pub fn new(
-        data_map_channel: mpsc::Receiver<Vec<(ObjectKey, ObjectProps)>>,
-        g_state: GlobalState,
-    ) -> Self {
+    pub fn new(data_map_channel: mpsc::Receiver<ObjectPage>, g_state: GlobalState) -> Self {
         Self {
             data_map_channel,
             g_state,
@@ -1845,5 +2141,49 @@ mod tests {
         let props = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 100, [0u8; 16]);
         let mut buf = [0u8; 43];
         assert_eq!(props.write_etag_to_buffer(&mut buf), props.etag_string());
+    }
+
+    #[test]
+    fn test_object_page_arena_operations_and_url_decode() {
+        let mut page = ObjectPage::with_capacity(4, 32);
+        let mk = |sz: u64| ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, sz, [0; 16]);
+        page.push("a/1", mk(10));
+        page.push("a/2+b", mk(20));
+        page.push("b/%E4%B8%AD", mk(30));
+        page.push("c/4", mk(40));
+        assert_eq!(page.len(), 4);
+        assert_eq!(page.first_key(), Some("a/1"));
+        assert_eq!(page.last_key(), Some("c/4"));
+
+        // split_off + append round-trip
+        let mut tail = page.split_off(2);
+        assert_eq!(page.len(), 2);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail.key(0), "b/%E4%B8%AD");
+        assert_eq!(tail.key(1), "c/4");
+        page.append(&mut tail);
+        assert!(tail.is_empty());
+        assert_eq!(page.len(), 4);
+
+        // url_decode_in_place decodes encoded keys and preserves plain keys
+        page.url_decode_in_place();
+        let keys: Vec<&str> = page.iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["a/1", "a/2 b", "b/中", "c/4"]);
+        let sizes: Vec<u64> = page.iter().map(|(_, p)| p.size()).collect();
+        assert_eq!(sizes, [10, 20, 30, 40]);
+
+        // retain_indices + truncate
+        page.retain_indices(|i| i != 1);
+        assert_eq!(
+            page.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            ["a/1", "b/中", "c/4"]
+        );
+        page.truncate(2);
+        assert_eq!(
+            page.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            ["a/1", "b/中"]
+        );
+        assert_eq!(key_prefix("a/b/c.txt"), "a/b/");
+        assert_eq!(key_prefix("plain.txt"), "");
     }
 }

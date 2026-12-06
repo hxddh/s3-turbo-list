@@ -189,8 +189,8 @@ pub async fn discover_startup_boundaries_from(
                 let (keys, first_key, last_key) = match slot.take() {
                     Some(rows) => (
                         rows.len(),
-                        rows.first().map(|(k, _)| dec(k.as_str())),
-                        rows.last().map(|(k, _)| dec(k.as_str())),
+                        rows.first_key().map(dec),
+                        rows.last_key().map(dec),
                     ),
                     None => {
                         let key = |o: Option<&aws_sdk_s3::types::Object>| {
