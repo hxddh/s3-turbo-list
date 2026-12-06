@@ -448,7 +448,7 @@ impl ObjectPage {
     }
 
     #[inline]
-    pub fn storage_class_name_at(&self, idx: usize) -> Option<&'static str> {
+    pub fn storage_class_name_at(&self, idx: usize) -> Option<std::borrow::Cow<'static, str>> {
         storage_class_name(self.storage_class[idx])
     }
 
@@ -1131,10 +1131,6 @@ pub const DIFF_STATUS_LEFT_ONLY: u8 = 0;
 pub const DIFF_STATUS_RIGHT_ONLY: u8 = 1;
 pub const DIFF_STATUS_CHANGED: u8 = 2;
 
-/// Side presence bitflags in `DiffColumnBatch::side_mask`.
-pub(crate) const DIFF_SIDE_LEFT: u8 = 0b01;
-pub(crate) const DIFF_SIDE_RIGHT: u8 = 0b10;
-
 /// Full-SoA columnar batch of differing rows in Arrow-native buffer layout.
 /// Replaces `Vec<DiffRow>` (144B AoS + 1–3 heap allocs per row) with contiguous
 /// column buffers (0 heap allocations per differing row).
@@ -1144,8 +1140,6 @@ pub struct DiffColumnBatch {
     pub(crate) key_offsets: Vec<i32>,
     /// `DIFF_STATUS_LEFT_ONLY` (0), `DIFF_STATUS_RIGHT_ONLY` (1), `DIFF_STATUS_CHANGED` (2).
     pub(crate) status: Vec<u8>,
-    /// Bit 0 = left present, bit 1 = right present.
-    pub(crate) side_mask: Vec<u8>,
     pub(crate) left_size: Vec<u64>,
     pub(crate) left_last_modified: Vec<i64>,
     pub(crate) left_etag_md5: Vec<u8>,
@@ -1174,7 +1168,6 @@ impl DiffColumnBatch {
             key_data: Vec::new(),
             key_offsets: vec![0],
             status: Vec::new(),
-            side_mask: Vec::new(),
             left_size: Vec::new(),
             left_last_modified: Vec::new(),
             left_etag_md5: Vec::new(),
@@ -1199,7 +1192,6 @@ impl DiffColumnBatch {
             key_data: Vec::with_capacity(key_bytes),
             key_offsets,
             status: Vec::with_capacity(rows),
-            side_mask: Vec::with_capacity(rows),
             left_size: Vec::with_capacity(rows),
             left_last_modified: Vec::with_capacity(rows),
             left_etag_md5: Vec::with_capacity(rows.saturating_mul(16)),
@@ -1253,7 +1245,7 @@ impl DiffColumnBatch {
 
     #[inline]
     pub fn row_size_at(&self, idx: usize) -> u64 {
-        if self.side_mask[idx] & DIFF_SIDE_LEFT != 0 {
+        if self.status[idx] != DIFF_STATUS_RIGHT_ONLY {
             self.left_size[idx]
         } else {
             self.right_size[idx]
@@ -1279,7 +1271,6 @@ impl DiffColumnBatch {
         self.key_offsets
             .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
         self.status.push(DIFF_STATUS_LEFT_ONLY);
-        self.side_mask.push(DIFF_SIDE_LEFT);
         self.left_size.push(left.sizes[li]);
         self.left_last_modified.push(left.last_modified[li]);
         self.left_etag_md5.extend_from_slice(left.etag_md5_at(li));
@@ -1309,7 +1300,6 @@ impl DiffColumnBatch {
         self.key_offsets
             .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
         self.status.push(DIFF_STATUS_RIGHT_ONLY);
-        self.side_mask.push(DIFF_SIDE_RIGHT);
         self.left_size.push(0);
         self.left_last_modified.push(0);
         self.left_etag_md5.extend_from_slice(&[0u8; 16]);
@@ -1347,7 +1337,6 @@ impl DiffColumnBatch {
         self.key_offsets
             .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
         self.status.push(DIFF_STATUS_CHANGED);
-        self.side_mask.push(DIFF_SIDE_LEFT | DIFF_SIDE_RIGHT);
         self.left_size.push(left.sizes[li]);
         self.left_last_modified.push(left.last_modified[li]);
         self.left_etag_md5.extend_from_slice(left.etag_md5_at(li));
@@ -1393,7 +1382,6 @@ impl DiffColumnBatch {
             self.key_offsets.push(base + off);
         }
         self.status.extend_from_slice(&other.status);
-        self.side_mask.extend_from_slice(&other.side_mask);
         self.left_size.extend_from_slice(&other.left_size);
         self.left_last_modified
             .extend_from_slice(&other.left_last_modified);
@@ -1447,7 +1435,6 @@ impl DiffColumnBatch {
             out.key_offsets
                 .push(i32::try_from(out.key_data.len()).expect("diff key arena fits i32"));
             out.status.push(self.status[i]);
-            out.side_mask.push(self.side_mask[i]);
             out.left_size.push(self.left_size[i]);
             out.left_last_modified.push(self.left_last_modified[i]);
             out.left_etag_md5
@@ -1497,7 +1484,6 @@ impl DiffColumnBatch {
             return DiffColumnBatch::new();
         }
         let tail_status = self.status.split_off(at);
-        let tail_side_mask = self.side_mask.split_off(at);
         let tail_ls = self.left_size.split_off(at);
         let tail_llm = self.left_last_modified.split_off(at);
         let tail_lmd5 = self.left_etag_md5.split_off(at * 16);
@@ -1562,7 +1548,6 @@ impl DiffColumnBatch {
             key_data: tail_data,
             key_offsets: tail_offsets,
             status: tail_status,
-            side_mask: tail_side_mask,
             left_size: tail_ls,
             left_last_modified: tail_llm,
             left_etag_md5: tail_lmd5,
@@ -1699,7 +1684,7 @@ impl ObjectProps {
     }
 
     /// The object's StorageClass, when the endpoint sent one.
-    pub fn storage_class_name(&self) -> Option<&'static str> {
+    pub fn storage_class_name(&self) -> Option<std::borrow::Cow<'static, str>> {
         storage_class_name(self.storage_class)
     }
 
@@ -1952,13 +1937,12 @@ pub(crate) const KNOWN_STORAGE_CLASSES: [&str; 11] = [
 pub(crate) const OTHER_STORAGE_CLASS: u8 = u8::MAX;
 
 /// Vendor storage classes seen in this process (codes after the known
-/// ones). Names are leaked: a bucket uses a handful of classes at most, and
-/// the table is bounded by the code space.
-static EXTRA_STORAGE_CLASSES: std::sync::RwLock<Vec<&'static str>> =
-    std::sync::RwLock::new(Vec::new());
+/// ones), stored as ref-counted `Arc<str>` (zero `Box::leak`, bounded by
+/// the 1-byte code space).
+static EXTRA_STORAGE_CLASSES: std::sync::RwLock<Vec<Arc<str>>> = std::sync::RwLock::new(Vec::new());
 
 /// Snapshot of extra vendor storage classes (codes starting at `KNOWN_STORAGE_CLASSES.len() + 1`).
-pub(crate) fn extra_storage_classes_snapshot() -> Vec<&'static str> {
+pub(crate) fn extra_storage_classes_snapshot() -> Vec<Arc<str>> {
     EXTRA_STORAGE_CLASSES
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1978,36 +1962,37 @@ pub fn storage_class_code(name: &str) -> u8 {
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .position(|k| *k == name)
+        .position(|k| k.as_ref() == name)
     {
         return (base + i) as u8;
     }
     let mut extra = EXTRA_STORAGE_CLASSES
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = extra.iter().position(|k| *k == name) {
+    if let Some(i) = extra.iter().position(|k| k.as_ref() == name) {
         return (base + i) as u8;
     }
     if base + extra.len() >= OTHER_STORAGE_CLASS as usize {
         return OTHER_STORAGE_CLASS;
     }
-    extra.push(Box::leak(name.to_string().into_boxed_str()));
+    extra.push(Arc::<str>::from(name));
     (base + extra.len() - 1) as u8
 }
 
-/// The StorageClass name of a code (`None` for 0).
-pub fn storage_class_name(code: u8) -> Option<&'static str> {
+/// The StorageClass name of a code (`None` for 0). Zero-allocation `Cow::Borrowed`
+/// for all 11 standard AWS storage classes and `"OTHER"`.
+pub fn storage_class_name(code: u8) -> Option<std::borrow::Cow<'static, str>> {
     match code {
         0 => None,
-        OTHER_STORAGE_CLASS => Some("OTHER"),
-        c if (c as usize) <= KNOWN_STORAGE_CLASSES.len() => {
-            Some(KNOWN_STORAGE_CLASSES[c as usize - 1])
-        }
+        OTHER_STORAGE_CLASS => Some(std::borrow::Cow::Borrowed("OTHER")),
+        c if (c as usize) <= KNOWN_STORAGE_CLASSES.len() => Some(std::borrow::Cow::Borrowed(
+            KNOWN_STORAGE_CLASSES[c as usize - 1],
+        )),
         c => EXTRA_STORAGE_CLASSES
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(c as usize - KNOWN_STORAGE_CLASSES.len() - 1)
-            .copied(),
+            .map(|s| std::borrow::Cow::Owned(s.to_string())),
     }
 }
 
@@ -2171,41 +2156,39 @@ const TASK_STATUS_BIT_RIGHT: usize = 0x2;
 const TASK_STATUS_BIT_DATA_MAP: usize = 0x4;
 const TASK_STATUS_BIT_MON: usize = 0x8;
 
+struct RunState {
+    state: AtomicUsize,
+    quit: Arc<AtomicBool>,
+    tracker: Arc<HttpStatusCodeTracker>,
+    task_next_stream_timeout_count: AtomicUsize,
+    /// Segments the run listed (startup partitions and split children).
+    segments_started: AtomicUsize,
+    s3_client_timeout_count: AtomicUsize,
+    s3_client_generic_error_count: AtomicUsize,
+    /// Responses the endpoint rejected for rate — `SlowDown`,
+    /// `TooManyRequests`, `ThrottlingException`.
+    throttled_count: AtomicUsize,
+    fatal_error_count: AtomicUsize,
+    /// The first listing error that ended the run: typed `ErrorKind` + one-line summary.
+    first_fatal_error: Mutex<Option<(crate::error::ErrorKind, String)>>,
+    /// The first output failure's description, for the manifest and stderr.
+    first_output_error: Mutex<Option<String>>,
+    /// Signalled whenever a task completes or the run quits.
+    state_notify: tokio::sync::Notify,
+    /// Woken (all waiters) when the run is asked to stop.
+    quit_notify: tokio::sync::Notify,
+    output_error_count: AtomicUsize,
+    /// What the data map wrote, published when it finalizes.
+    data: Mutex<DataSummary>,
+    /// A diff merge consumed both sides to the end and wrote its outputs.
+    diff_merge_complete: AtomicBool,
+    /// An endpoint has answered a listing request (with any status).
+    answered: AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct GlobalState {
-    pub state: Arc<AtomicUsize>,
-    pub quit: Arc<AtomicBool>,
-    pub tracker: Arc<HttpStatusCodeTracker>,
-    pub task_next_stream_timeout_count: Arc<AtomicUsize>,
-    /// Segments the run listed (startup partitions and split children).
-    pub segments_started: Arc<AtomicUsize>,
-    pub s3_client_timeout_count: Arc<AtomicUsize>,
-    pub s3_client_generic_error_count: Arc<AtomicUsize>,
-    /// Responses the endpoint rejected for rate — `SlowDown`,
-    /// `TooManyRequests`, `ThrottlingException`.  Keyed on the S3 error code
-    /// rather than the HTTP status, because 503 also carries plain
-    /// `ServiceUnavailable` and conflating the two makes the number useless
-    /// for the question it exists to answer.
-    pub throttled_count: Arc<AtomicUsize>,
-    pub fatal_error_count: Arc<AtomicUsize>,
-    /// The first listing error that ended the run: (errno, one-line summary).
-    pub first_fatal_error: Arc<Mutex<Option<(u8, String)>>>,
-    /// The first output failure's description, for the manifest and stderr.
-    pub first_output_error: Arc<Mutex<Option<String>>>,
-    /// Signalled whenever a task completes or the run quits, so the monitor
-    /// exits at once instead of on its next poll (which held every small run
-    /// open for up to a full poll interval).
-    pub state_notify: Arc<tokio::sync::Notify>,
-    /// Woken (all waiters) when the run is asked to stop.
-    quit_notify: Arc<tokio::sync::Notify>,
-    pub output_error_count: Arc<AtomicUsize>,
-    /// What the data map wrote, published when it finalizes.
-    pub data: Arc<Mutex<DataSummary>>,
-    /// A diff merge consumed both sides to the end and wrote its outputs.
-    pub diff_merge_complete: Arc<AtomicBool>,
-    /// An endpoint has answered a listing request (with any status): a
-    /// connection failure after that is a transient, before it the setup.
-    answered: Arc<AtomicBool>,
+    inner: Arc<RunState>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -2295,107 +2278,137 @@ pub struct RunMetricsSnapshot {
 impl GlobalState {
     pub fn new(quit: Arc<AtomicBool>) -> Self {
         Self {
-            state: Arc::new(AtomicUsize::new(0)),
-            quit,
-            tracker: Arc::new(HttpStatusCodeTracker::new()),
-            task_next_stream_timeout_count: Arc::new(AtomicUsize::new(0)),
-            segments_started: Arc::new(AtomicUsize::new(0)),
-            s3_client_timeout_count: Arc::new(AtomicUsize::new(0)),
-            s3_client_generic_error_count: Arc::new(AtomicUsize::new(0)),
-            throttled_count: Arc::new(AtomicUsize::new(0)),
-            fatal_error_count: Arc::new(AtomicUsize::new(0)),
-            first_fatal_error: Arc::new(Mutex::new(None)),
-            first_output_error: Arc::new(Mutex::new(None)),
-            state_notify: Arc::new(tokio::sync::Notify::new()),
-            quit_notify: Arc::new(tokio::sync::Notify::new()),
-            output_error_count: Arc::new(AtomicUsize::new(0)),
-            data: Arc::new(Mutex::new(DataSummary::default())),
-            diff_merge_complete: Arc::new(AtomicBool::new(false)),
-            answered: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(RunState {
+                state: AtomicUsize::new(0),
+                quit,
+                tracker: Arc::new(HttpStatusCodeTracker::new()),
+                task_next_stream_timeout_count: AtomicUsize::new(0),
+                segments_started: AtomicUsize::new(0),
+                s3_client_timeout_count: AtomicUsize::new(0),
+                s3_client_generic_error_count: AtomicUsize::new(0),
+                throttled_count: AtomicUsize::new(0),
+                fatal_error_count: AtomicUsize::new(0),
+                first_fatal_error: Mutex::new(None),
+                first_output_error: Mutex::new(None),
+                state_notify: tokio::sync::Notify::new(),
+                quit_notify: tokio::sync::Notify::new(),
+                output_error_count: AtomicUsize::new(0),
+                data: Mutex::new(DataSummary::default()),
+                diff_merge_complete: AtomicBool::new(false),
+                answered: AtomicBool::new(false),
+            }),
         }
     }
 
+    /// Shared quit flag handle (e.g. for `S3Output` to abort in-flight uploads on Ctrl-C).
+    pub fn quit_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.quit)
+    }
+
+    /// Wait until any task state changes (completion or quit).
+    pub async fn state_changed(&self) {
+        self.inner.state_notify.notified().await;
+    }
+
     pub fn inc_segments_started(&self) {
-        self.segments_started.fetch_add(1, Ordering::Relaxed);
+        self.inner.segments_started.fetch_add(1, Ordering::Relaxed);
     }
     pub fn segments_started(&self) -> usize {
-        self.segments_started.load(Ordering::Relaxed)
+        self.inner.segments_started.load(Ordering::Relaxed)
     }
     pub fn inc_task_next_stream_timeout(&self) {
-        self.task_next_stream_timeout_count
+        self.inner
+            .task_next_stream_timeout_count
             .fetch_add(1, Ordering::Relaxed);
     }
     pub fn read_task_next_stream_timeout(&self) -> usize {
-        self.task_next_stream_timeout_count.load(Ordering::Relaxed)
+        self.inner
+            .task_next_stream_timeout_count
+            .load(Ordering::Relaxed)
     }
     pub fn inc_s3_client_timeout(&self) {
-        self.s3_client_timeout_count.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .s3_client_timeout_count
+            .fetch_add(1, Ordering::Relaxed);
     }
     pub fn read_s3_client_timeout(&self) -> usize {
-        self.s3_client_timeout_count.load(Ordering::Relaxed)
+        self.inner.s3_client_timeout_count.load(Ordering::Relaxed)
     }
     pub fn inc_s3_client_generic_error(&self) {
-        self.s3_client_generic_error_count
+        self.inner
+            .s3_client_generic_error_count
             .fetch_add(1, Ordering::Relaxed);
     }
     pub fn read_s3_client_generic_error(&self) -> usize {
-        self.s3_client_generic_error_count.load(Ordering::Relaxed)
+        self.inner
+            .s3_client_generic_error_count
+            .load(Ordering::Relaxed)
     }
     pub fn inc_throttled(&self) {
-        self.throttled_count.fetch_add(1, Ordering::Relaxed);
+        self.inner.throttled_count.fetch_add(1, Ordering::Relaxed);
     }
     pub fn read_throttled(&self) -> usize {
-        self.throttled_count.load(Ordering::Relaxed)
+        self.inner.throttled_count.load(Ordering::Relaxed)
     }
     /// An endpoint answered a request.
     pub fn mark_answered(&self) {
-        self.answered.store(true, Ordering::Relaxed);
+        self.inner.answered.store(true, Ordering::Relaxed);
     }
 
     /// Whether an endpoint has answered a request yet.
     pub fn has_answered(&self) -> bool {
-        self.answered.load(Ordering::Relaxed)
+        self.inner.answered.load(Ordering::Relaxed)
     }
 
     pub fn inc_fatal_error(&self) {
-        self.fatal_error_count.fetch_add(1, Ordering::Relaxed);
+        self.inner.fatal_error_count.fetch_add(1, Ordering::Relaxed);
     }
-    /// Count a fatal listing error and keep the first one's description, so a
-    /// failed run can say what failed instead of only that something did.
-    pub fn record_fatal_error(&self, errno: u8, summary: String) {
+    /// Count a fatal listing error with a typed [`crate::error::ErrorKind`]
+    /// and keep the first one's description.
+    pub fn record_fatal_kind(&self, kind: crate::error::ErrorKind, summary: String) {
         self.inc_fatal_error();
-        let mut first = self.first_fatal_error.lock().unwrap();
+        let mut first = self.inner.first_fatal_error.lock().unwrap();
         if first.is_none() {
-            *first = Some((errno, summary));
+            *first = Some((kind, summary));
         }
+    }
+    /// Count a fatal listing error (by legacy errno) and keep the first one's description.
+    pub fn record_fatal_error(&self, errno: u8, summary: String) {
+        self.record_fatal_kind(crate::error::ErrorKind::from_errno(errno), summary);
     }
     /// Log an output failure and keep the first one's description. Does not
     /// count it: callers already decide when a failure is an output error.
     pub fn note_output_error(&self, message: String) {
         log::error!("{}", message);
-        let mut first = self.first_output_error.lock().unwrap();
+        let mut first = self.inner.first_output_error.lock().unwrap();
         if first.is_none() {
             *first = Some(message);
         }
     }
     pub fn first_output_error(&self) -> Option<String> {
-        self.first_output_error.lock().unwrap().clone()
+        self.inner.first_output_error.lock().unwrap().clone()
+    }
+    pub fn first_fatal_error_kind(&self) -> Option<(crate::error::ErrorKind, String)> {
+        self.inner.first_fatal_error.lock().unwrap().clone()
     }
     pub fn first_fatal_error(&self) -> Option<(u8, String)> {
-        self.first_fatal_error.lock().unwrap().clone()
+        self.first_fatal_error_kind()
+            .map(|(k, msg)| (k.as_errno(), msg))
     }
     pub fn read_fatal_error(&self) -> usize {
-        self.fatal_error_count.load(Ordering::Relaxed)
+        self.inner.fatal_error_count.load(Ordering::Relaxed)
     }
     pub fn inc_output_error(&self) {
-        self.output_error_count.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .output_error_count
+            .fetch_add(1, Ordering::Relaxed);
     }
     pub fn read_output_error(&self) -> usize {
-        self.output_error_count.load(Ordering::Relaxed)
+        self.inner.output_error_count.load(Ordering::Relaxed)
     }
     /// Publish what the data map saw and wrote.
     pub fn record_data(&self, summary: DataSummary) {
-        *self.data.lock().unwrap() = summary;
+        *self.inner.data.lock().unwrap() = summary;
     }
     pub fn metrics_snapshot(&self) -> RunMetricsSnapshot {
         RunMetricsSnapshot {
@@ -2404,6 +2417,7 @@ impl GlobalState {
             stream_timeouts: self.read_task_next_stream_timeout(),
             throttled_responses: self.read_throttled(),
             http_error_statuses: self
+                .inner
                 .tracker
                 .snapshot()
                 .into_iter()
@@ -2411,35 +2425,35 @@ impl GlobalState {
                 .collect(),
             s3_client_timeouts: self.read_s3_client_timeout(),
             s3_client_generic_errors: self.read_s3_client_generic_error(),
-            data: self.data.lock().unwrap().clone(),
+            data: self.inner.data.lock().unwrap().clone(),
         }
     }
     pub fn get_tracker(&self) -> Arc<HttpStatusCodeTracker> {
-        Arc::clone(&self.tracker)
+        Arc::clone(&self.inner.tracker)
     }
 
     fn start(&self, mask: usize) {
-        self.state.fetch_or(mask, Ordering::SeqCst);
+        self.inner.state.fetch_or(mask, Ordering::SeqCst);
     }
     fn complete(&self, mask: usize) {
-        self.state.fetch_and(!mask, Ordering::SeqCst);
-        self.state_notify.notify_one();
+        self.inner.state.fetch_and(!mask, Ordering::SeqCst);
+        self.inner.state_notify.notify_one();
     }
     pub fn is_running(&self, mask: usize) -> bool {
-        self.state.load(Ordering::SeqCst) & mask != 0
+        self.inner.state.load(Ordering::SeqCst) & mask != 0
     }
     /// Ask every task to stop. Safe to call from any thread, including a
     /// signal handler.
     pub fn quit(&self) {
-        self.quit.store(true, Ordering::SeqCst);
-        self.state_notify.notify_one();
-        self.quit_notify.notify_waiters();
+        self.inner.quit.store(true, Ordering::SeqCst);
+        self.inner.state_notify.notify_one();
+        self.inner.quit_notify.notify_waiters();
     }
 
     /// Resolves once the run has been asked to stop: an await, not a poll.
     pub async fn quit_signalled(&self) {
         loop {
-            let notified = self.quit_notify.notified();
+            let notified = self.inner.quit_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.is_quit() {
@@ -2449,13 +2463,13 @@ impl GlobalState {
         }
     }
     pub fn is_quit(&self) -> bool {
-        self.quit.load(Ordering::SeqCst)
+        self.inner.quit.load(Ordering::SeqCst)
     }
     pub fn set_diff_merge_complete(&self) {
-        self.diff_merge_complete.store(true, Ordering::SeqCst);
+        self.inner.diff_merge_complete.store(true, Ordering::SeqCst);
     }
     pub fn diff_merge_complete(&self) -> bool {
-        self.diff_merge_complete.load(Ordering::SeqCst)
+        self.inner.diff_merge_complete.load(Ordering::SeqCst)
     }
 
     pub fn list_task_start(&self, dir: u8) {
@@ -2810,12 +2824,18 @@ mod tests {
         assert_eq!(storage_class_code(""), 0);
         assert_eq!(storage_class_name(0), None);
         for name in ["STANDARD", "GLACIER_IR", "EXPRESS_ONEZONE"] {
-            assert_eq!(storage_class_name(storage_class_code(name)), Some(name));
+            assert_eq!(
+                storage_class_name(storage_class_code(name)).as_deref(),
+                Some(name)
+            );
         }
         let vendor = storage_class_code("ARCHIVE_COLD_X");
         assert!(vendor as usize > KNOWN_STORAGE_CLASSES.len());
         assert_eq!(storage_class_code("ARCHIVE_COLD_X"), vendor);
-        assert_eq!(storage_class_name(vendor), Some("ARCHIVE_COLD_X"));
+        assert_eq!(
+            storage_class_name(vendor).as_deref(),
+            Some("ARCHIVE_COLD_X")
+        );
     }
 
     #[test]
@@ -2829,7 +2849,7 @@ mod tests {
             .build();
         let props = ObjectProps::from(&object);
         assert_eq!(props.last_modified_millis(), 1_767_225_600_123);
-        assert_eq!(props.storage_class_name(), Some("STANDARD_IA"));
+        assert_eq!(props.storage_class_name().as_deref(), Some("STANDARD_IA"));
     }
 
     #[test]
@@ -3037,9 +3057,9 @@ mod tests {
 
         g.inc_throttled();
         g.inc_throttled();
-        g.tracker.inc_sync(503);
-        g.tracker.inc_sync(503);
-        g.tracker.inc_sync(500);
+        g.get_tracker().inc_sync(503);
+        g.get_tracker().inc_sync(503);
+        g.get_tracker().inc_sync(500);
 
         let snap = g.metrics_snapshot();
         assert_eq!(snap.throttled_responses, 2);

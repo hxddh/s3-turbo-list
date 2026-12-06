@@ -1061,10 +1061,20 @@ where
         }))
 }
 
+/// Result of sizing a flat run: `(reached, next)` page spans plus all real
+/// keys returned by the sizing probes (which can be emitted immediately as
+/// early boundaries instead of discarded).
+pub(crate) struct SizedRunPages {
+    pub reached: u64,
+    pub next: u64,
+    pub sample_keys: Vec<String>,
+}
+
 /// How many page spans past `first` a flat run reaches: `(reached, next)`,
 /// the farthest point of `SIZE_POINTS` a probe still found the run at and
 /// the first one it did not (the run ends between them).  One concurrent
 /// round of probes; `None` when the keys have no numeric reading.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn size_run_pages<F, Fut>(
     first: &str,
     last: &str,
@@ -1075,9 +1085,28 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
+    Ok(size_run_pages_with_samples(first, last, floor, probe)
+        .await?
+        .map(|s| (s.reached, s.next)))
+}
+
+/// Like [`size_run_pages`], also returning the sorted distinct real keys
+/// discovered by the sizing probes so callers can hand them to the reactor
+/// immediately instead of discarding them.
+pub(crate) async fn size_run_pages_with_samples<F, Fut>(
+    first: &str,
+    last: &str,
+    floor: &str,
+    probe: &F,
+) -> Result<Option<SizedRunPages>, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+{
     let Some(scale) = RunScale::new(first, last, floor) else {
         return Ok(None);
     };
+    let mut sample_keys: Vec<String> = Vec::new();
     // The farthest of `points` the run still reaches (1 when none).
     let farthest = |points: &'static [u64]| {
         let scale = &scale;
@@ -1091,33 +1120,44 @@ where
             let found =
                 futures::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
             let mut reached = 1u64;
+            let mut hits = Vec::new();
             for ((m, _), key) in points.iter().zip(found) {
                 // A probe that failed or gave up says nothing: the run is
                 // sized by the points that answered (a failed probe must not
                 // hold back or void the round).
-                if key
+                if let Some(k) = key
                     .ok()
                     .flatten()
-                    .is_some_and(|k| k.starts_with(&scale.scope))
+                    .filter(|k| k.as_str() > first && k.starts_with(&scale.scope))
                 {
                     reached = reached.max(*m);
+                    hits.push(k);
                 }
             }
-            reached
+            (reached, hits)
         }
     };
-    let mut reached = farthest(&SIZE_POINTS).await;
-    let last = SIZE_POINTS[SIZE_POINTS.len() - 1];
-    if reached == last {
-        reached = reached.max(farthest(&SIZE_FAR_POINTS).await);
+    let (mut reached, hits) = farthest(&SIZE_POINTS).await;
+    sample_keys.extend(hits);
+    let last_pt = SIZE_POINTS[SIZE_POINTS.len() - 1];
+    if reached == last_pt {
+        let (far_reached, far_hits) = farthest(&SIZE_FAR_POINTS).await;
+        reached = reached.max(far_reached);
+        sample_keys.extend(far_hits);
     }
+    sample_keys.sort();
+    sample_keys.dedup();
     let next = SIZE_POINTS
         .iter()
         .chain(&SIZE_FAR_POINTS)
         .copied()
         .find(|&m| m > reached)
         .unwrap_or(reached * 4);
-    Ok(Some((reached, next)))
+    Ok(Some(SizedRunPages {
+        reached,
+        next,
+        sample_keys,
+    }))
 }
 
 /// Candidates `scale_cuts` probes for `target` cuts: two per cut, one round
@@ -1141,17 +1181,11 @@ pub(crate) fn second_round_candidates(target: usize) -> usize {
 /// measured no faster for 5M keys and cost a third more requests.
 pub(crate) const MAX_SCALE_CANDIDATES: usize = 512;
 
-/// Up to `target` cuts of a flat run in one round, read off its scale:
-/// `candidates` (`scale_candidates` for a first round)
-/// spread over the `upto` page spans past `first`
-/// the run may reach (sizing's upper bound, at most four times its lower
-/// one, so at least half of `target` fall inside the run; the caller makes
-/// up a shortfall with a second round over the extent the first one found),
-/// each probed for the first real key after it; those still in the run are
-/// thinned evenly to `target`.
-/// Every cut is a real key after `first` under the run's scope.  `None` when
-/// the keys have no numeric reading (bisect instead).
-pub(crate) async fn scale_cuts<F, Fut>(
+/// Up to `target` cuts of a flat run in one round, read off its scale, also
+/// returning the 1-indexed farthest candidate position (`1..=candidates`) that
+/// landed inside the run so a second round estimates the true extent even if
+/// intermediate candidates fell in a gap.
+pub(crate) async fn scale_cuts_with_extent<F, Fut>(
     first: &str,
     last: &str,
     floor: &str,
@@ -1159,7 +1193,7 @@ pub(crate) async fn scale_cuts<F, Fut>(
     target: usize,
     candidates: usize,
     probe: &F,
-) -> Result<Option<Vec<String>>, String>
+) -> Result<Option<(Vec<String>, usize)>, String>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
@@ -1168,23 +1202,29 @@ where
         return Ok(None);
     };
     if target == 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((Vec::new(), 0)));
     }
     let n = candidates.max(1) as u128;
-    let mut candidates: Vec<String> = (1..=n)
-        .filter_map(|j| scale.at_fraction(u128::from(upto.max(1)) * j, n + 1))
-        .filter(|c| c.as_str() > first)
-        .collect();
-    candidates.dedup();
-    let found = futures::future::join_all(candidates.into_iter().map(probe)).await;
+    let mut probe_points: Vec<(usize, String)> = Vec::new();
+    for j in 1..=n {
+        if let Some(c) = scale.at_fraction(u128::from(upto.max(1)) * j, n + 1)
+            && c.as_str() > first
+            && probe_points.last().is_none_or(|(_, prev)| prev != &c)
+        {
+            probe_points.push((j as usize, c));
+        }
+    }
+    let found = futures::future::join_all(probe_points.iter().map(|(_, c)| probe(c.clone()))).await;
     let mut cuts: Vec<String> = Vec::new();
-    for key in found {
+    let mut farthest_pos: usize = 0;
+    for ((pos, _), key) in probe_points.iter().zip(found) {
         // A probe that failed or gave up is a cut fewer, not a failed round.
         if let Some(key) = key
             .ok()
             .flatten()
             .filter(|k| k.as_str() > first && k.starts_with(&scale.scope))
         {
+            farthest_pos = farthest_pos.max(*pos);
             cuts.push(key);
         }
     }
@@ -1198,7 +1238,7 @@ where
             .map(|i| cuts[i * len / target - 1].clone())
             .collect();
     }
-    Ok(Some(cuts))
+    Ok(Some((cuts, farthest_pos)))
 }
 
 #[cfg(test)]

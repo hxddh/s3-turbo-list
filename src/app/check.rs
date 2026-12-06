@@ -115,8 +115,8 @@ pub fn run(cli: &Cli) -> Outcome {
             // Nothing lists without credentials: `check` fails then, with or
             // without a URL (it used to pass, and `check && list` then failed).
             if !found && !dry_run {
-                probe_failure = Some(Failure::from_errno(
-                    s3tl::error::ERROR_S3_MISSING_CREDENTIALS,
+                probe_failure = Some(Failure::from_error_kind(
+                    s3tl::error::ErrorKind::MissingCredentials,
                     s3tl::error::MISSING_CREDENTIALS_MESSAGE,
                 ));
             }
@@ -185,7 +185,10 @@ pub fn run(cli: &Cli) -> Outcome {
                                 .unwrap_or_else(|| "endpoint pagination is broken".to_string()),
                         )
                     } else if unreachable {
-                        Failure::from_errno(s3tl::error::ERROR_ENDPOINT_UNREACHABLE, message)
+                        Failure::from_error_kind(
+                            s3tl::error::ErrorKind::EndpointUnreachable,
+                            message,
+                        )
                     } else if probe.failures_are_setup_errors() {
                         let errno = probe
                             .tests

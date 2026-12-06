@@ -224,24 +224,13 @@ pub fn concise_s3_error(err: &crate::s3::S3Error) -> String {
     err.to_string()
 }
 
-/// The innermost cause of an error, one line: "Connection refused (os error
-/// 111)", "dns error: failed to lookup address information: ...", instead of
-/// the Debug dump of every layer.
-pub fn root_cause(err: &(dyn std::error::Error + 'static)) -> String {
-    let mut cause = err;
-    while let Some(next) = cause.source() {
-        cause = next;
-    }
-    cause.to_string()
-}
-
 // ── FlatRuntimeError ──────────────────────────────────────
 
-/// Flat runtime error with errno classification, retryable-vs-fatal
+/// Flat runtime error with typed [`ErrorKind`] classification, retryable-vs-fatal
 /// distinction, HTTP status code, and S3-compatible error details.
 #[derive(Debug, Clone)]
 pub struct FlatRuntimeError {
-    errno: u8,
+    kind: ErrorKind,
     errmsg: String,
     next_start: String,
     http_status_code: u16,
@@ -255,8 +244,12 @@ pub struct FlatRuntimeError {
 
 impl FlatRuntimeError {
     pub fn new(errno: u8, errmsg: String, next_start: String) -> Self {
+        Self::new_kind(ErrorKind::from_errno(errno), errmsg, next_start)
+    }
+
+    pub fn new_kind(kind: ErrorKind, errmsg: String, next_start: String) -> Self {
         Self {
-            errno,
+            kind,
             errmsg,
             next_start,
             http_status_code: 0,
@@ -275,8 +268,12 @@ impl FlatRuntimeError {
         &self.next_start
     }
 
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
     pub fn errno(&self) -> u8 {
-        self.errno
+        self.kind.as_errno()
     }
 
     /// One line naming what failed, for the operator: the S3 error code (or
@@ -285,7 +282,7 @@ impl FlatRuntimeError {
         let code = self
             .s3_error_code
             .clone()
-            .unwrap_or_else(|| errno_to_name(self.errno).to_string());
+            .unwrap_or_else(|| self.kind.as_name().to_string());
         if self.http_status_code != 0 {
             format!("{} (HTTP {}): {}", code, self.http_status_code, self.errmsg)
         } else {
@@ -300,14 +297,14 @@ impl FlatRuntimeError {
     /// Returns `true` if this error is transient and the operation should be retried.
     /// The caller owns the retry budget and must cap retry attempts.
     pub fn continue_on_error(&self) -> bool {
-        is_retryable(self.errno)
+        self.kind.is_retryable()
     }
 
     /// Returns `true` when the endpoint asked for a lower request rate,
     /// matching [`is_throttle_response`] (HTTP 429/503 or throttle code) so
     /// retry pacing agrees with the request window and `stats.throttled`.
     pub fn is_throttle(&self) -> bool {
-        is_throttle(self.errno)
+        self.kind.is_throttle()
             || is_throttle_response(
                 self.s3_error_code.as_deref(),
                 (self.http_status_code != 0).then_some(self.http_status_code),
@@ -355,7 +352,7 @@ impl std::fmt::Display for FlatRuntimeError {
         write!(
             f,
             "errno: {}, msg: {}, next_start: {}, http_status: {}",
-            self.errno,
+            self.errno(),
             self.errmsg,
             self.next_start(),
             self.http_status_code,
@@ -380,22 +377,6 @@ impl std::error::Error for FlatRuntimeError {}
 pub const MISSING_CREDENTIALS_MESSAGE: &str = "no AWS credentials found: the SDK tried the \
      environment (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY), AWS_PROFILE and the shared \
      config files, web identity, and container / instance metadata";
-
-/// Whether a request failed before it was sent because the SDK's credential
-/// chain produced no credentials. The SDK reports that as a dispatch failure
-/// (a connector error), which reads like a network problem and was retried
-/// for minutes; it is a setup error. Matched by the error type's name
-/// anywhere in the source chain, as the region check matches its message.
-pub fn is_missing_credentials(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(err);
-    while let Some(e) = current {
-        if format!("{:?}", e).starts_with("CredentialsNotLoaded") {
-            return true;
-        }
-        current = e.source();
-    }
-    false
-}
 
 /// Return a human-readable S3 error classification for logging/trace.
 pub fn errno_to_name(errno: u8) -> &'static str {
@@ -688,7 +669,7 @@ mod tests {
         .with_http_status_code(404);
         // s3_error_code defaults to None — make sure that it shows.
         let err = FlatRuntimeError {
-            errno: ERROR_NO_BUCKET,
+            kind: ErrorKind::NoSuchBucket,
             errmsg: "The bucket does not exist".into(),
             next_start: "/".into(),
             http_status_code: 404,

@@ -753,17 +753,6 @@ impl S3Client {
         body: Bytes,
         precomputed_sha: Option<&str>,
     ) -> Result<RawResponse, S3Error> {
-        let creds = self
-            .inner
-            .shared
-            .credentials
-            .get()
-            .await
-            .map_err(|e| match e {
-                CredsError::Missing(m) => S3Error::MissingCredentials(m),
-                CredsError::Provider(m) => S3Error::Credentials(m),
-            })?;
-
         let canonical_query = build_canonical_query(query_params);
         let mut path_and_query =
             String::with_capacity(canonical_uri.len() + 1 + canonical_query.len());
@@ -784,89 +773,135 @@ impl S3Client {
             &computed_sha
         };
 
-        let signed = self.inner.signer.sign(
-            method.as_str(),
-            canonical_uri,
-            &canonical_query,
-            &ep.host_header,
-            &ep.region,
-            &creds,
-            sha_ref,
-            extra_headers,
-            SystemTime::now(),
+        let idempotent = matches!(
+            method,
+            Method::GET | Method::HEAD | Method::PUT | Method::DELETE
         );
 
-        let mut headers = HeaderMap::with_capacity(8);
-        headers.insert(HOST, ep.host_header_value.clone());
-        headers.insert(USER_AGENT, V_USER_AGENT.clone());
-        headers.insert(
-            H_AMZ_DATE.clone(),
-            HeaderValue::from_str(signed.amz_date_str()).expect("ASCII amz date"),
-        );
-        headers.insert(
-            H_AMZ_CONTENT_SHA256.clone(),
-            if body.is_empty() {
-                V_EMPTY_SHA256.clone()
-            } else {
-                HeaderValue::from_str(sha_ref).expect("ASCII sha256")
-            },
-        );
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&signed.authorization)
-                .map_err(|e| S3Error::Transport(format!("invalid Authorization header: {e}")))?,
-        );
-        if let Some(tok_hdr) = &creds.session_token_header {
-            headers.insert(H_AMZ_SECURITY_TOKEN.clone(), tok_hdr.clone());
-        } else if let Some(tok) = &creds.session_token {
+        for attempt in 0..2 {
+            let creds = self
+                .inner
+                .shared
+                .credentials
+                .get()
+                .await
+                .map_err(|e| match e {
+                    CredsError::Missing(m) => S3Error::MissingCredentials(m),
+                    CredsError::Provider(m) => S3Error::Credentials(m),
+                })?;
+
+            let signed = self.inner.signer.sign(
+                method.as_str(),
+                canonical_uri,
+                &canonical_query,
+                &ep.host_header,
+                &ep.region,
+                &creds,
+                sha_ref,
+                extra_headers,
+                SystemTime::now(),
+            );
+
+            let mut headers = HeaderMap::with_capacity(8);
+            headers.insert(HOST, ep.host_header_value.clone());
+            headers.insert(USER_AGENT, V_USER_AGENT.clone());
             headers.insert(
-                H_AMZ_SECURITY_TOKEN.clone(),
-                HeaderValue::from_str(tok).map_err(|e| {
-                    S3Error::Transport(format!("invalid session token header: {e}"))
+                H_AMZ_DATE.clone(),
+                HeaderValue::from_str(signed.amz_date_str()).expect("ASCII amz date"),
+            );
+            headers.insert(
+                H_AMZ_CONTENT_SHA256.clone(),
+                if body.is_empty() {
+                    V_EMPTY_SHA256.clone()
+                } else {
+                    HeaderValue::from_str(sha_ref).expect("ASCII sha256")
+                },
+            );
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&signed.authorization).map_err(|e| {
+                    S3Error::Transport(format!("invalid Authorization header: {e}"))
                 })?,
             );
-        }
-        for eh in extra_headers {
-            match eh.name {
-                "x-amz-checksum-mode" if eh.value == "ENABLED" => {
-                    headers.insert(H_AMZ_CHECKSUM_MODE.clone(), V_CHECKSUM_ENABLED.clone());
-                }
-                "content-type" => {
-                    headers.insert(
-                        CONTENT_TYPE,
-                        HeaderValue::from_str(eh.value).map_err(|e| {
-                            S3Error::Transport(format!("invalid Content-Type: {e}"))
-                        })?,
-                    );
-                }
-                other => {
-                    let name = HeaderName::from_bytes(other.as_bytes()).map_err(|e| {
-                        S3Error::Transport(format!("invalid header '{other}': {e}"))
-                    })?;
-                    let val = HeaderValue::from_str(eh.value)
-                        .map_err(|e| S3Error::Transport(format!("invalid header value: {e}")))?;
-                    headers.insert(name, val);
+            if let Some(tok_hdr) = &creds.session_token_header {
+                headers.insert(H_AMZ_SECURITY_TOKEN.clone(), tok_hdr.clone());
+            } else if let Some(tok) = &creds.session_token {
+                headers.insert(
+                    H_AMZ_SECURITY_TOKEN.clone(),
+                    HeaderValue::from_str(tok).map_err(|e| {
+                        S3Error::Transport(format!("invalid session token header: {e}"))
+                    })?,
+                );
+            }
+            for eh in extra_headers {
+                match eh.name {
+                    "x-amz-checksum-mode" if eh.value == "ENABLED" => {
+                        headers.insert(H_AMZ_CHECKSUM_MODE.clone(), V_CHECKSUM_ENABLED.clone());
+                    }
+                    "content-type" => {
+                        headers.insert(
+                            CONTENT_TYPE,
+                            HeaderValue::from_str(eh.value).map_err(|e| {
+                                S3Error::Transport(format!("invalid Content-Type: {e}"))
+                            })?,
+                        );
+                    }
+                    other => {
+                        let name = HeaderName::from_bytes(other.as_bytes()).map_err(|e| {
+                            S3Error::Transport(format!("invalid header '{other}': {e}"))
+                        })?;
+                        let val = HeaderValue::from_str(eh.value).map_err(|e| {
+                            S3Error::Transport(format!("invalid header value: {e}"))
+                        })?;
+                        headers.insert(name, val);
+                    }
                 }
             }
-        }
 
-        self.inner
-            .shared
-            .transport
-            .send_on_pool(
-                &self.inner.pool,
-                self.inner.proxy_intercept.as_ref(),
-                ep.scheme,
-                &ep.host,
-                ep.port,
-                &ep.host_header,
-                method,
-                &path_and_query,
-                headers,
-                body,
-            )
-            .await
-            .map_err(map_transport_error)
+            let resp = self
+                .inner
+                .shared
+                .transport
+                .send_on_pool(
+                    &self.inner.pool,
+                    self.inner.proxy_intercept.as_ref(),
+                    ep.scheme,
+                    &ep.host,
+                    ep.port,
+                    &ep.host_header,
+                    method.clone(),
+                    &path_and_query,
+                    headers,
+                    body.clone(),
+                )
+                .await
+                .map_err(map_transport_error)?;
+
+            if attempt == 0 && idempotent && matches!(resp.status.as_u16(), 400 | 403) {
+                let err = read_service_error(resp).await;
+                let expired = matches!(
+                    err.code(),
+                    Some("ExpiredToken")
+                        | Some("ExpiredTokenException")
+                        | Some("InvalidToken")
+                        | Some("TokenRefreshRequired")
+                );
+                if expired
+                    && self
+                        .inner
+                        .shared
+                        .credentials
+                        .refresh_after_expiry(&creds)
+                        .await
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(resp);
+        }
+        unreachable!("send_signed returns within 2 attempts")
     }
 }
 

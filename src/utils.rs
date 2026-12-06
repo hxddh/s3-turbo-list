@@ -16,10 +16,10 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
 use crate::core::{
-    DIFF_SIDE_LEFT, DIFF_SIDE_RIGHT, DiffColumnBatch, KNOWN_STORAGE_CLASSES, OTHER_STORAGE_CLASS,
-    ObjectPage, PAGE_HINT_NON_STANDARD_SC, PAGE_HINT_NULL_ETAG, PAGE_HINT_ZERO_LM,
-    PAGE_HINT_ZERO_SC, ROW_FLAG_COMMON_PREFIX, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST,
-    SparseStringArena, extra_storage_classes_snapshot,
+    DiffColumnBatch, KNOWN_STORAGE_CLASSES, OTHER_STORAGE_CLASS, ObjectPage,
+    PAGE_HINT_NON_STANDARD_SC, PAGE_HINT_NULL_ETAG, PAGE_HINT_ZERO_LM, PAGE_HINT_ZERO_SC,
+    ROW_FLAG_COMMON_PREFIX, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, SparseStringArena,
+    extra_storage_classes_snapshot,
 };
 
 // ── Output schemas (v2 Parquet) ────────────────────────────
@@ -175,7 +175,7 @@ fn build_storage_class_array(mut codes: Vec<u8>, hints: u8) -> ArrayRef {
     let mut vals: Vec<&str> = Vec::with_capacity(1 + KNOWN_STORAGE_CLASSES.len() + extra.len() + 1);
     vals.push("");
     vals.extend_from_slice(&KNOWN_STORAGE_CLASSES);
-    vals.extend_from_slice(&extra);
+    vals.extend(extra.iter().map(Arc::as_ref));
     let other_idx = if has_other {
         let idx = vals.len() as u8;
         vals.push("OTHER");
@@ -362,8 +362,8 @@ fn build_list_page_record_batch(
 #[allow(clippy::too_many_arguments)]
 fn build_diff_side_columns(
     total_rows: usize,
-    side_mask: &[u8],
-    bit: u8,
+    status: &[u8],
+    absent_status: u8,
     sizes: Vec<u64>,
     last_modified: Vec<i64>,
     etag_md5: Vec<u8>,
@@ -374,8 +374,8 @@ fn build_diff_side_columns(
 ) -> Result<(), String> {
     let mut present_bb = BooleanBufferBuilder::new(total_rows);
     let mut any_absent = false;
-    for &m in side_mask {
-        let p = m & bit != 0;
+    for &st in status {
+        let p = st != absent_status;
         if !p {
             any_absent = true;
         }
@@ -386,7 +386,7 @@ fn build_diff_side_columns(
     let mut lm_bb = BooleanBufferBuilder::new(total_rows);
     let mut any_lm_null = false;
     for (i, &ms) in last_modified.iter().enumerate() {
-        let v = (side_mask[i] & bit != 0) && ms != 0;
+        let v = (status[i] != absent_status) && ms != 0;
         if !v {
             any_lm_null = true;
         }
@@ -397,7 +397,7 @@ fn build_diff_side_columns(
     let mut etag_bb = BooleanBufferBuilder::new(total_rows);
     let mut any_etag_null = false;
     for i in 0..total_rows {
-        let v = (side_mask[i] & bit != 0)
+        let v = (status[i] != absent_status)
             && (etag_parts[i] != 0
                 || !md5_is_zero(&etag_md5[i * 16..(i + 1) * 16])
                 || zero_md5_rows.is_some_and(|r| r.contains(i)));
@@ -438,42 +438,46 @@ fn build_diff_batch_record_batch(
     let key_arr: ArrayRef = Arc::new(unsafe {
         StringArray::new_unchecked(key_offsets_buf, Buffer::from_vec(b.key_data), None)
     });
-    let status_keys = UInt8Array::new(ScalarBuffer::from(b.status), None);
-    let status_arr: ArrayRef = Arc::new(
-        DictionaryArray::<UInt8Type>::try_new(status_keys, Arc::clone(diff_status_dict()))
-            .expect("diff status codes fit dictionary"),
-    );
 
     let left_other_arr = build_sparse_string_array_single(b.left_etag_other.as_ref(), total_rows);
     let right_other_arr = build_sparse_string_array_single(b.right_etag_other.as_ref(), total_rows);
 
-    let mut columns: Vec<ArrayRef> = Vec::with_capacity(12);
-    columns.push(key_arr);
-    columns.push(status_arr);
+    let mut side_columns: Vec<ArrayRef> = Vec::with_capacity(10);
     build_diff_side_columns(
         total_rows,
-        &b.side_mask,
-        DIFF_SIDE_LEFT,
+        &b.status,
+        crate::core::DIFF_STATUS_RIGHT_ONLY,
         b.left_size,
         b.left_last_modified,
         b.left_etag_md5,
         b.left_etag_parts,
         b.left_zero_md5_rows.as_ref(),
         left_other_arr,
-        &mut columns,
+        &mut side_columns,
     )?;
     build_diff_side_columns(
         total_rows,
-        &b.side_mask,
-        DIFF_SIDE_RIGHT,
+        &b.status,
+        crate::core::DIFF_STATUS_LEFT_ONLY,
         b.right_size,
         b.right_last_modified,
         b.right_etag_md5,
         b.right_etag_parts,
         b.right_zero_md5_rows.as_ref(),
         right_other_arr,
-        &mut columns,
+        &mut side_columns,
     )?;
+
+    let status_keys = UInt8Array::new(ScalarBuffer::from(b.status), None);
+    let status_arr: ArrayRef = Arc::new(
+        DictionaryArray::<UInt8Type>::try_new(status_keys, Arc::clone(diff_status_dict()))
+            .expect("diff status codes fit dictionary"),
+    );
+
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(12);
+    columns.push(key_arr);
+    columns.push(status_arr);
+    columns.extend(side_columns);
 
     RecordBatch::try_new(schema, columns).map_err(|e| format!("RecordBatch error: {}", e))
 }

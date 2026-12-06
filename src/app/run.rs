@@ -229,14 +229,14 @@ pub(super) async fn resolve_region(
                 return Ok(region.to_string());
             }
             if err.is_missing_credentials() {
-                return Err(Failure::from_errno(
-                    s3tl::error::ERROR_S3_MISSING_CREDENTIALS,
+                return Err(Failure::from_error_kind(
+                    s3tl::error::ErrorKind::MissingCredentials,
                     s3tl::error::MISSING_CREDENTIALS_MESSAGE,
                 ));
             }
             if err.http_status() == Some(404) {
-                return Err(Failure::from_errno(
-                    s3tl::error::ERROR_NO_BUCKET,
+                return Err(Failure::from_error_kind(
+                    s3tl::error::ErrorKind::NoSuchBucket,
                     format!("bucket '{}' does not exist", side.url.bucket),
                 ));
             }
@@ -316,7 +316,7 @@ async fn run_listing(
         }
     };
     let s3_output = match &job.output {
-        Output::S3(spec) => Some(open_s3_output(&shared, spec, cfg).await?),
+        Output::S3(spec) => Some(open_s3_output(&shared, spec, cfg, g_state).await?),
         _ => None,
     };
     let sink = match &job.output {
@@ -411,6 +411,7 @@ async fn open_s3_output(
     shared: &s3tl::s3::S3Shared,
     spec: &SideSpec,
     cfg: &EngineConfig,
+    g_state: &core::GlobalState,
 ) -> Result<Arc<S3Output>, Failure> {
     let timeout = cfg.s3.operation_timeout_secs;
     let region = resolve_region(shared, spec, timeout).await?;
@@ -430,6 +431,7 @@ async fn open_s3_output(
         cfg.s3.max_attempts,
         cfg.s3.initial_backoff_secs,
     );
+    out.set_quit_flag(g_state.quit_flag());
     match out.is_empty().await {
         Ok(true) => Ok(out),
         Ok(false) => Err(Failure::usage(
@@ -854,8 +856,8 @@ fn run_failure(
         return Some(Failure::output(message));
     }
     if metrics.fatal_errors > 0 {
-        return Some(match g_state.first_fatal_error() {
-            Some((errno, summary)) => Failure::from_errno(errno, summary),
+        return Some(match g_state.first_fatal_error_kind() {
+            Some((kind, summary)) => Failure::from_error_kind(kind, summary),
             None => Failure::internal("a task panicked; please report this as a bug"),
         });
     }

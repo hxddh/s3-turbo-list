@@ -151,9 +151,14 @@ plans (exit 0, `status: planned`), whatever the directory holds.
 `region`, `endpoint_url`, `path_style`, `request_url` (the URL a listing
 request goes to), `proxy` (the proxy it goes through, or null), and `probe`
 (with an S3 URL): `{endpoint_url, region, bucket, addressing_style,
-overall_status: compatible|partial|incompatible, tests: [...]}`.
+overall_status: compatible|partial|incompatible, tests: [...], capabilities:
+{start_after, versions}}`. `capabilities.start_after` (`supported`, `broken`,
+`unsupported`, or `skipped`) checks whether `ListObjectsV2` with `start-after`
+returns keys strictly after the cursor; `capabilities.versions` (`supported` or
+`unsupported`) checks whether `ListObjectVersions` works for `--versions`
+without failing `check` when credentials only allow `s3:ListBucket`.
 `check` fails (exit 3 or 4) when no credentials are found, when the probe is
-`incompatible`, or when every ListObjectsV2 test fails (even if HeadBucket
+`incompatible`, or when any `ListObjectsV2` test fails (even if HeadBucket
 answered); `source` describes the URL it checked.
 
 ## Error codes

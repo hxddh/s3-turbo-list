@@ -1,5 +1,6 @@
 use crate::s3::{
-    HeadBucketResponse, ListObjectsV2Request, ListObjectsV2Response, S3Client, S3Error,
+    HeadBucketResponse, ListObjectsV2Request, ListObjectsV2Response, ListVersionsRequest,
+    ListVersionsResponse, S3Client, S3Error,
 };
 use crate::trace::{S3CompatEvent, S3TraceWriter};
 use serde::Serialize;
@@ -12,8 +13,35 @@ pub struct CompatProbeReport {
     pub bucket: String,
     pub addressing_style: String,
     pub tests: Vec<ProbeTestResult>,
+    /// Additive capability signals (`start-after` ordering & `ListObjectVersions`)
+    /// that inform operators and agents without breaking `overall_status` for
+    /// read-only IAM policies that omit `s3:ListBucketVersions`.
+    pub capabilities: ProbeCapabilities,
     /// `compatible`, `partial` or `incompatible`.
     pub overall_status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeCapabilities {
+    /// Whether `ListObjectsV2` with `start-after=<first_key>` returned only
+    /// keys strictly greater than `start-after` (required for range-based
+    /// parallel listing).
+    pub start_after: CapabilityCheck,
+    /// Whether `ListObjectVersions` succeeded (required for `list --versions`).
+    pub versions: CapabilityCheck,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CapabilityCheck {
+    /// `supported`, `unsupported`, `broken`, or `skipped`.
+    pub status: String,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub s3_error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl CompatProbeReport {
@@ -99,7 +127,8 @@ struct ProbeTarget<'a> {
 }
 
 /// Probe an endpoint with a handful of requests: HeadBucket, a one-key
-/// ListObjectsV2, a delimiter listing and a two-page pagination check.
+/// ListObjectsV2, a delimiter listing, a two-page pagination check, a
+/// `start-after` ordering check, and a `ListObjectVersions` capability check.
 /// Every request is traced to `trace_writer`.
 pub async fn run_compat_probe(
     client: &S3Client,
@@ -145,9 +174,9 @@ pub async fn run_compat_probe_with_timeout(
         timeout,
     };
 
-    // All four initial probes are independent: run them concurrently (1 RTT
-    // instead of 4), then follow pagination page 2 when page 1 is truncated
-    // (2 RTTs total instead of 5).
+    // All five initial probes are independent: run them concurrently (1 RTT
+    // instead of 5), then follow pagination page 2 and start-after ordering
+    // concurrently in RTT 2 (2 RTTs total).
     let head_fut = timed_s3_call_annotated(
         || async { client.head_bucket().await },
         "HeadBucket",
@@ -205,11 +234,44 @@ pub async fn run_compat_probe_with_timeout(
         None,
         annotate_list_event,
     );
+    let versions_fut = timed_s3_call_annotated(
+        || async {
+            client
+                .list_object_versions(&ListVersionsRequest {
+                    prefix,
+                    max_keys: Some(1),
+                    ..Default::default()
+                })
+                .await
+        },
+        "ListObjectVersions (max-keys=1)",
+        &target,
+        trace_writer,
+        None,
+        annotate_versions_event,
+    );
 
-    let ((head_res, head_evt), (max1_res, max1_evt), (delim_res, delim_evt), (p1_res, p1_evt)) =
-        tokio::join!(head_fut, max1_fut, delim_fut, page1_fut);
+    let (
+        (head_res, head_evt),
+        (max1_res, max1_evt),
+        (delim_res, delim_evt),
+        (p1_res, p1_evt),
+        (ver_res, ver_evt),
+    ) = tokio::join!(head_fut, max1_fut, delim_fut, page1_fut, versions_fut);
 
-    let pagination = pagination_probe_result(client, &target, trace_writer, p1_res, &p1_evt).await;
+    let first_key = max1_res
+        .as_ref()
+        .ok()
+        .and_then(|resp| resp.page.objects.first_key())
+        .map(str::to_string);
+    let max1_ok = max1_res.is_ok();
+
+    let (pagination, start_after) = tokio::join!(
+        pagination_probe_result(client, &target, trace_writer, p1_res, &p1_evt),
+        start_after_capability(client, &target, trace_writer, max1_ok, first_key.as_deref()),
+    );
+    let versions = versions_capability(ver_res, &ver_evt);
+
     let results = vec![
         probe_result_from("HeadBucket", head_res, head_evt),
         probe_result_from("ListObjectsV2 (max-keys=1)", max1_res, max1_evt),
@@ -224,6 +286,10 @@ pub async fn run_compat_probe_with_timeout(
         bucket: bucket.to_string(),
         addressing_style: addressing_style.to_string(),
         tests: results,
+        capabilities: ProbeCapabilities {
+            start_after,
+            versions,
+        },
         overall_status: overall.to_string(),
     }
 }
@@ -247,6 +313,118 @@ fn annotate_list_event(resp: &ListObjectsV2Response, evt: &mut S3CompatEvent) {
     evt.is_truncated = is_truncated;
     evt.next_continuation_token = next_token.clone();
     evt.next_continuation_token_present = Some(next_token.is_some());
+}
+
+fn annotate_versions_event(resp: &ListVersionsResponse, evt: &mut S3CompatEvent) {
+    let total = (resp.page.versions.len() + resp.page.markers.len()) as i32;
+    evt.http_status = resp.status;
+    evt.request_id = resp.request_id.clone();
+    evt.request_id_2 = resp.request_id_2.clone();
+    evt.contents_count = Some(total);
+    evt.is_truncated = resp.page.is_truncated;
+}
+
+fn versions_capability(
+    res: Result<ListVersionsResponse, ProbeCallError>,
+    evt: &S3CompatEvent,
+) -> CapabilityCheck {
+    match res {
+        Ok(_) => CapabilityCheck {
+            status: "supported".to_string(),
+            latency_ms: evt.latency_ms,
+            http_status: http_status_option(evt.http_status).or(Some(200)),
+            s3_error_code: None,
+            detail: None,
+        },
+        Err(e) => CapabilityCheck {
+            status: "unsupported".to_string(),
+            latency_ms: evt.latency_ms,
+            http_status: http_status_option(evt.http_status),
+            s3_error_code: evt.s3_error_code.clone(),
+            detail: Some(e.concise()),
+        },
+    }
+}
+
+async fn start_after_capability(
+    client: &S3Client,
+    target: &ProbeTarget<'_>,
+    trace_writer: &dyn S3TraceWriter,
+    max1_ok: bool,
+    first_key: Option<&str>,
+) -> CapabilityCheck {
+    if !max1_ok {
+        return CapabilityCheck {
+            status: "skipped".to_string(),
+            latency_ms: 0,
+            http_status: None,
+            s3_error_code: None,
+            detail: Some("initial ListObjectsV2 failed".to_string()),
+        };
+    }
+    let Some(first_key) = first_key else {
+        return CapabilityCheck {
+            status: "skipped".to_string(),
+            latency_ms: 0,
+            http_status: None,
+            s3_error_code: None,
+            detail: Some("empty prefix; no key available to test start-after".to_string()),
+        };
+    };
+
+    let (res, evt) = timed_s3_call_annotated(
+        || async {
+            client
+                .list_objects_v2(&ListObjectsV2Request {
+                    prefix: target.prefix,
+                    start_after: Some(first_key),
+                    max_keys: Some(1),
+                    ..Default::default()
+                })
+                .await
+        },
+        "ListObjectsV2 start-after check",
+        target,
+        trace_writer,
+        None,
+        annotate_list_event,
+    )
+    .await;
+
+    match res {
+        Ok(resp) => {
+            if let Some(bad) = (0..resp.page.objects.len())
+                .map(|i| resp.page.objects.key(i))
+                .find(|k| *k <= first_key)
+            {
+                CapabilityCheck {
+                    status: "broken".to_string(),
+                    latency_ms: evt.latency_ms,
+                    http_status: http_status_option(evt.http_status).or(Some(200)),
+                    s3_error_code: None,
+                    detail: Some(format!(
+                        "returned key '{}' <= start-after '{}'; endpoint ignored or misordered start-after",
+                        bad, first_key
+                    )),
+                }
+            } else {
+                CapabilityCheck {
+                    status: "supported".to_string(),
+                    latency_ms: evt.latency_ms,
+                    http_status: http_status_option(evt.http_status).or(Some(200)),
+                    s3_error_code: None,
+                    detail: None,
+                }
+            }
+        }
+        Err(e) => CapabilityCheck {
+            status: "unsupported".to_string(),
+            latency_ms: evt.latency_ms,
+            http_status: http_status_option(evt.http_status),
+            s3_error_code: evt.s3_error_code,
+            detail: Some(e.concise()),
+        },
+    }
 }
 
 #[derive(Debug)]

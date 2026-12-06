@@ -67,7 +67,7 @@ pub async fn mon_task(ctx: MonContext) {
 /// Event-driven wait when Info logging is disabled (no periodic 100ms wakeup).
 async fn wait_for_state_change_quiet(ctx: &MonContext) {
     tokio::select! {
-        _ = ctx.g_state.state_notify.notified() => {}
+        _ = ctx.g_state.state_changed() => {}
         _ = ctx.g_state.quit_signalled() => {}
     }
 }
@@ -78,7 +78,7 @@ async fn wait_for_state_change_quiet(ctx: &MonContext) {
 async fn wait_for_state_change(ctx: &MonContext) {
     tokio::select! {
         _ = tokio::time::sleep(MON_POLL_INTERVAL) => {}
-        _ = ctx.g_state.state_notify.notified() => {}
+        _ = ctx.g_state.state_changed() => {}
         _ = ctx.g_state.quit_signalled() => {}
     }
 }

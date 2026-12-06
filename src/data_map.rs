@@ -1228,6 +1228,7 @@ fn render_text_row_at(
             )
         }
     };
+    let sc = batch.storage_class_name_at(idx);
     render_text_fields(
         out,
         batch.key(idx),
@@ -1235,7 +1236,7 @@ fn render_text_row_at(
         batch.last_modified_millis(idx).max(0) as u64,
         etag,
         etag_is_other,
-        batch.storage_class_name_at(idx),
+        sc.as_deref(),
         batch.versioned,
         batch.version_id_at(idx),
         batch.is_latest_at(idx),
@@ -1252,6 +1253,7 @@ fn render_text_row(
     date_cache: &mut DatePrefixCache,
 ) -> Result<(), serde_json::Error> {
     let mut buf = [0u8; 43];
+    let sc = props.storage_class_name();
     render_text_fields(
         out,
         key,
@@ -1259,7 +1261,7 @@ fn render_text_row(
         props.last_modified_millis(),
         props.etag_text(&mut buf),
         props.etag_other().is_some(),
-        props.storage_class_name(),
+        sc.as_deref(),
         props.is_versioned(),
         props.version_id(),
         props.is_latest(),
@@ -2591,7 +2593,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
             // ordering violation is the endpoint breaking the listing
             // contract; anything else (a write error) is an output failure.
             if e.contains(DIFF_ORDER_VIOLATION) {
-                g_state.record_fatal_error(crate::error::ERROR_INCONSISTENT_LISTING, e);
+                g_state.record_fatal_kind(crate::error::ErrorKind::InconsistentListing, e);
                 g_state.quit();
             } else if !g_state.is_quit() {
                 g_state.note_output_error(format!("diff merge failed: {}", e));

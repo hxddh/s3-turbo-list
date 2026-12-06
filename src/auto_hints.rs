@@ -8,8 +8,18 @@ use std::collections::BTreeSet;
 // single-segment fallback. Every run discovers afresh: nothing is cached,
 // and a --resume run lists the ranges its checkpoint records instead.
 
-/// Maximum BFS depth for startup discovery probes.
+/// Maximum BFS depth for broad startup discovery probes.
 const STARTUP_DISCOVERY_MAX_DEPTH: usize = 3;
+/// Maximum BFS depth when following a narrow deep prefix chain (e.g.
+/// `env/region/table/year/month/day/`) where each level has few children.
+const STARTUP_DISCOVERY_NARROW_MAX_DEPTH: usize = 8;
+/// Frontier width at or below which a level counts as a narrow chain.
+const STARTUP_DISCOVERY_NARROW_WIDTH: usize = 8;
+/// Minimum probes in a BFS level before applying quorum straggler cutoff.
+const STARTUP_QUORUM_MIN_LEVEL: usize = 16;
+/// Extra grace time given to the final 5% stragglers once 95% of a large
+/// BFS wave has answered and the target boundary count is already satisfied.
+const STARTUP_QUORUM_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Maximum delimiter probes issued per BFS level.
 const STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL: usize = 64;
 /// Pages the root probe follows when its CommonPrefixes do not fit in one
@@ -410,9 +420,12 @@ where
     let mut tails: Vec<TailRun> = Vec::new();
     let mut emitted = 0usize;
 
-    for depth in 0..STARTUP_DISCOVERY_MAX_DEPTH {
+    for depth in 0..STARTUP_DISCOVERY_NARROW_MAX_DEPTH {
         let target_boundaries = target_fn();
         if frontier.is_empty() || boundaries.len() >= target_boundaries {
+            break;
+        }
+        if depth >= STARTUP_DISCOVERY_MAX_DEPTH && frontier.len() > STARTUP_DISCOVERY_NARROW_WIDTH {
             break;
         }
         // Probe a spread of the level, not its first prefixes: those all sit
@@ -426,9 +439,54 @@ where
         } else {
             1
         };
-        let results =
-            futures::future::join_all(level.iter().map(|p| probe(p.clone(), pages))).await;
+        let level_len = level.len();
+        let quorum_count = (level_len * 19).div_ceil(20); // 95%
+        let mut results: Vec<Option<Result<ProbePage, String>>> =
+            (0..level_len).map(|_| None).collect();
+        let mut in_flight: futures::stream::FuturesUnordered<_> = level
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let fut = probe(p.clone(), pages);
+                async move { (i, fut.await) }
+            })
+            .collect();
+        let mut answered = 0usize;
+        let mut quorum_deadline: Option<tokio::time::Instant> = None;
+        let mut level_prefixes_seen = 0usize;
+        while answered < level_len {
+            let next = match quorum_deadline {
+                Some(dl) => {
+                    match tokio::time::timeout_at(dl, futures::StreamExt::next(&mut in_flight))
+                        .await
+                    {
+                        Ok(item) => item,
+                        Err(_) => break, // Drop final slow stragglers after quorum grace.
+                    }
+                }
+                None => futures::StreamExt::next(&mut in_flight).await,
+            };
+            let Some((idx, res)) = next else {
+                break;
+            };
+            if let Ok(page) = &res {
+                level_prefixes_seen += page.prefixes.len();
+            }
+            results[idx] = Some(res);
+            answered += 1;
+            if quorum_deadline.is_none()
+                && level_len >= STARTUP_QUORUM_MIN_LEVEL
+                && answered >= quorum_count
+                && boundaries.len() + level_prefixes_seen >= target_fn()
+            {
+                quorum_deadline = Some(tokio::time::Instant::now() + STARTUP_QUORUM_GRACE);
+            }
+        }
+        drop(in_flight);
         for (parent, result) in level.iter().zip(results) {
+            let Some(result) = result else {
+                continue;
+            };
             match result {
                 Ok(page) => {
                     if depth == 0 {
@@ -723,18 +781,39 @@ where
     };
     // One concurrent round sizes every run: how far along its number it
     // reaches. The sizes share the budget, and bound the one-round cuts.
-    let spans = futures::future::join_all(runs.iter().map(|run| {
+    let sized = futures::future::join_all(runs.iter().map(|run| {
         let probe = scoped(run);
         async move {
-            crate::flat_cut::size_run_pages(&run.first_key, &run.last_key, &run.prefix, &probe)
-                .await
-                .unwrap_or_else(|e| {
-                    log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
-                    None
-                })
+            crate::flat_cut::size_run_pages_with_samples(
+                &run.first_key,
+                &run.last_key,
+                &run.prefix,
+                &probe,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
+                None
+            })
         }
     }))
     .await;
+    // Emit the real keys already fetched by the sizing round immediately so
+    // the reactor can fan out on RTT 2 instead of waiting for scale_cuts.
+    let mut sizing_keys: Vec<String> = sized
+        .iter()
+        .flatten()
+        .flat_map(|s| s.sample_keys.iter().cloned())
+        .collect();
+    if !sizing_keys.is_empty() {
+        sizing_keys.sort();
+        sizing_keys.dedup();
+        emit(&sizing_keys);
+    }
+    let spans: Vec<Option<(u64, u64)>> = sized
+        .into_iter()
+        .map(|s| s.map(|s| (s.reached, s.next)))
+        .collect();
     let sizes: Vec<Option<u64>> = runs
         .iter()
         .zip(&spans)
@@ -773,7 +852,7 @@ where
                         let enough = share.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
                         let first_round = crate::flat_cut::scale_candidates(share);
                         let scale_round = |upto: u64, candidates: usize| {
-                            crate::flat_cut::scale_cuts(
+                            crate::flat_cut::scale_cuts_with_extent(
                                 &run.first_key,
                                 &run.last_key,
                                 &run.prefix,
@@ -785,20 +864,17 @@ where
                         };
                         let mut cuts = scale_round(upto, first_round).await;
                         // Short of the share: the run ends before sizing's
-                        // upper bound, and the candidates that found it say
-                        // where. A second round spread over that extent
-                        // lands nearly all inside.
-                        if let Ok(Some(found)) = &cuts
+                        // upper bound, and the farthest candidate that hit
+                        // says where (even when intermediate candidates fell
+                        // in a sparse gap). A second round spread over that
+                        // extent lands nearly all inside.
+                        if let Ok(Some((found, farthest_pos))) = &cuts
                             && !found.is_empty()
                             && found.len() < share
                         {
-                            // The first candidate past the run (candidates
-                            // are spread evenly over `upto`): the run ends
-                            // before it.
                             let n = first_round as u64;
-                            let extent = (upto * (found.len() as u64 + 1))
-                                .div_ceil(n + 1)
-                                .max(reached);
+                            let hit_span = (*farthest_pos).max(found.len()) as u64;
+                            let extent = (upto * (hit_span + 1)).div_ceil(n + 1).max(reached);
                             // More cuts, not over less of the run: a round
                             // that stops short (by more than the first
                             // round's spacing) leaves the rest to one
@@ -807,7 +883,7 @@ where
                                 emit(found);
                             }
                             if extent < upto
-                                && let Ok(Some(more)) = scale_round(
+                                && let Ok(Some((more, more_pos))) = scale_round(
                                     extent,
                                     crate::flat_cut::second_round_candidates(share),
                                 )
@@ -815,10 +891,10 @@ where
                                 && more.len() > found.len()
                                 && more.last() >= found.iter().nth_back(1)
                             {
-                                cuts = Ok(Some(more));
+                                cuts = Ok(Some((more, more_pos)));
                             }
                         }
-                        if let Ok(Some(cuts)) = cuts
+                        if let Ok(Some((cuts, _))) = cuts
                             && cuts.len() * 2 >= enough
                         {
                             return cuts;
@@ -1643,13 +1719,22 @@ mod tests {
                 "{n} keys, {budget} cuts: last at {last}"
             );
             let emitted = emitted.into_inner().unwrap();
+            // RTT 2 sizing probes emit real sample keys early before scale_cuts.
+            assert!(
+                !emitted.is_empty() && emitted[0] > 0 && emitted[0] < cuts.len(),
+                "{n}: expected early sizing emit before scale cuts, got {emitted:?}"
+            );
             if budget <= 256 {
-                // With 2x sizing brackets, round 1 lands >= budget cuts directly
-                // without needing a second scale round (or emits if a 2nd round runs).
-                assert!(emitted.len() <= 1, "{n}: unexpected emits {emitted:?}");
+                // Early sizing emit, plus at most one round-1 emit if a 2nd scale round ran.
+                assert!(emitted.len() <= 2, "{n}: unexpected emits {emitted:?}");
             } else {
-                assert_eq!(emitted.len(), 1, "{n}: the first round is handed over");
-                assert!(emitted[0] > 0 && emitted[0] < cuts.len());
+                // Early sizing emit + round-1 emit handed over before round 2.
+                assert_eq!(
+                    emitted.len(),
+                    2,
+                    "{n}: early sizing and first round are handed over: {emitted:?}"
+                );
+                assert!(emitted[1] > emitted[0] && emitted[1] < cuts.len());
             }
         }
     }
@@ -1884,5 +1969,75 @@ mod tests {
         // A run of 4-16M keys is sized in one round and cut in one round (2 RTTs total).
         let (_, _, rtts) = timed_cuts(5_000_000, 99).await;
         assert!(rtts <= 2, "5M, 99 cuts: {rtts} round trips");
+    }
+
+    #[tokio::test]
+    async fn test_startup_discovery_descends_narrow_deep_prefix_chain() {
+        // A 5-level single-folder chain (depth > STARTUP_DISCOVERY_MAX_DEPTH = 3)
+        // fanning out to 24 partitions at depth 6: narrow frontier (<= 8) must
+        // keep descending so all 24 leaf prefixes are discovered at startup.
+        let leaves: Vec<String> = (0..24)
+            .map(|i| format!("org/team/env/year/month/part-{i:02}/"))
+            .collect();
+        let leaf_refs: Vec<&str> = leaves.iter().map(String::as_str).collect();
+        let tree = fake_tree(&[
+            ("", &["org/"]),
+            ("org/", &["org/team/"]),
+            ("org/team/", &["org/team/env/"]),
+            ("org/team/env/", &["org/team/env/year/"]),
+            ("org/team/env/year/", &["org/team/env/year/month/"]),
+            ("org/team/env/year/month/", &leaf_refs),
+        ]);
+        let boundaries = run_discovery(tree, "", 24).await;
+        assert_eq!(boundaries.len(), 24);
+        let deep_parts = boundaries
+            .iter()
+            .filter(|b| b.starts_with("org/team/env/year/month/part-"))
+            .count();
+        assert!(
+            deep_parts >= 18,
+            "expected deep depth-6 leaf partitions to be discovered, got {deep_parts}: {boundaries:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_partition_flat_runs_streaming_emits_sizing_samples_early() {
+        // Sizing probes return real keys on RTT 2; streaming must emit those
+        // samples via `emit` before returning the full scale-cut partition.
+        let n = 500_000u64;
+        let run = FlatRun {
+            prefix: String::new(),
+            first_key: "obj-000000000".into(),
+            last_key: "obj-000000999".into(),
+            keys: 1000,
+        };
+        let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = std::sync::Arc::clone(&batches);
+        let cuts = partition_flat_runs_emitting(
+            &[run],
+            64,
+            |_p, sa| std::future::ready(Ok(decimal_after(n, &sa.unwrap_or_default()))),
+            move |batch| {
+                if !batch.is_empty() {
+                    sink.lock().unwrap().push(batch.to_vec());
+                }
+            },
+        )
+        .await;
+        let recorded = batches.lock().unwrap();
+        assert!(
+            !recorded.is_empty(),
+            "expected early sizing batch to be emitted before returning cuts"
+        );
+        assert!(
+            !recorded[0].is_empty() && recorded[0].len() < cuts.len(),
+            "first emitted batch should be early sizing samples (got {} vs total {})",
+            recorded[0].len(),
+            cuts.len()
+        );
+        assert!(
+            recorded[0].windows(2).all(|w| w[0] < w[1]),
+            "emitted sizing samples must be strictly sorted"
+        );
     }
 }

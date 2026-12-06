@@ -2049,7 +2049,10 @@ mod tests {
         assert_eq!(full.objects.key(0), "a b 日&c");
         assert_eq!(full.objects.size(0), 42);
         assert_eq!(full.objects.etag_parts_at(0), 4);
-        assert_eq!(full.objects.storage_class_name_at(0), Some("GLACIER"));
+        assert_eq!(
+            full.objects.storage_class_name_at(0).as_deref(),
+            Some("GLACIER")
+        );
         assert_eq!(full.objects.key(1), "dir/cdata&raw !");
         assert_eq!(full.objects.etag_other_at(1), Some("vendor-non-md5"));
         assert_eq!(full.objects.last_modified_millis(1), 0); // pre-1970 clamped

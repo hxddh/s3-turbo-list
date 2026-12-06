@@ -943,7 +943,8 @@ async fn run_range(
                 return;
             }
             if e.contains(crate::data_map::DIFF_ORDER_VIOLATION) {
-                g_state.record_fatal_error(crate::error::ERROR_INCONSISTENT_LISTING, e.to_string());
+                g_state
+                    .record_fatal_kind(crate::error::ErrorKind::InconsistentListing, e.to_string());
             } else {
                 g_state.inc_fatal_error();
             }

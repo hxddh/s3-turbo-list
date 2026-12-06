@@ -16,7 +16,8 @@ use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::errors::ParquetError;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -177,6 +178,9 @@ pub struct S3Output {
     part_bytes: usize,
     /// Global cap on concurrent UploadPart calls across all writers.
     upload_slots: Arc<Semaphore>,
+    /// Optional run-level quit flag so Ctrl-C cancels in-flight uploads and
+    /// retry sleeps promptly instead of waiting out the full 60s timeout.
+    quit: OnceLock<Arc<AtomicBool>>,
     /// Uploads by part index: opened, then filled in when the part is done.
     uploads: Mutex<BTreeMap<usize, Upload>>,
 }
@@ -222,6 +226,7 @@ fn commit_error_may_have_committed(err: &S3Error, retried: bool) -> bool {
 enum OutputCallError {
     S3 { err: S3Error, attempts: u32 },
     TimedOut,
+    Interrupted,
 }
 
 impl S3Output {
@@ -272,13 +277,57 @@ impl S3Output {
             initial_backoff_secs,
             part_bytes: part_bytes.max(1),
             upload_slots: Arc::new(Semaphore::new(MAX_TOTAL_UPLOADS_IN_FLIGHT)),
+            quit: OnceLock::new(),
             uploads: Mutex::new(BTreeMap::new()),
         })
     }
 
-    async fn retry_call<T, F, Fut>(
+    /// Attach the run's global quit flag so active uploads and retry sleeps
+    /// stop promptly on `Ctrl-C` / fatal listing errors while cleanup calls
+    /// (`abort_all`, `unpublish`) still run to completion within their deadline.
+    pub fn set_quit_flag(&self, quit: Arc<AtomicBool>) {
+        let _ = self.quit.set(quit);
+    }
+
+    fn is_quit(&self) -> bool {
+        self.quit.get().is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    async fn wait_quit(&self) {
+        let Some(flag) = self.quit.get() else {
+            return std::future::pending().await;
+        };
+        while !flag.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn retry_call<T, F, Fut>(&self, timeout: Duration, make: F) -> Result<T, OutputCallError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, S3Error>>,
+    {
+        self.retry_call_inner(timeout, true, make).await
+    }
+
+    /// Non-cancellable retry loop used for rollback/cleanup calls (`abort_upload`,
+    /// `delete`) that must still attempt cleanup after `quit` is set.
+    async fn retry_cleanup_call<T, F, Fut>(
         &self,
         timeout: Duration,
+        make: F,
+    ) -> Result<T, OutputCallError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, S3Error>>,
+    {
+        self.retry_call_inner(timeout, false, make).await
+    }
+
+    async fn retry_call_inner<T, F, Fut>(
+        &self,
+        timeout: Duration,
+        cancellable: bool,
         mut make: F,
     ) -> Result<T, OutputCallError>
     where
@@ -287,8 +336,20 @@ impl S3Output {
     {
         let mut attempt: u32 = 0;
         loop {
+            if cancellable && self.is_quit() {
+                return Err(OutputCallError::Interrupted);
+            }
             attempt += 1;
-            let (retryable, throttled, err) = match tokio::time::timeout(timeout, make()).await {
+            let call_res = if cancellable {
+                tokio::select! {
+                    biased;
+                    _ = self.wait_quit() => return Err(OutputCallError::Interrupted),
+                    res = tokio::time::timeout(timeout, make()) => res,
+                }
+            } else {
+                tokio::time::timeout(timeout, make()).await
+            };
+            let (retryable, throttled, err) = match call_res {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(e)) => {
                     let (r, t) = output_error_retryable(&e);
@@ -312,7 +373,15 @@ impl S3Output {
                 crate::tasks_s3::retry_backoff(self.initial_backoff_secs, attempt)
             };
             if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
+                if cancellable {
+                    tokio::select! {
+                        biased;
+                        _ = self.wait_quit() => return Err(OutputCallError::Interrupted),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
             }
         }
     }
@@ -346,6 +415,10 @@ impl S3Output {
             })
             .await
             .map_err(|err| match err {
+                OutputCallError::Interrupted => (
+                    e::ERROR_UNKNOWN,
+                    format!("listing the output {} interrupted", self.root_url()),
+                ),
                 OutputCallError::TimedOut => (
                     e::ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
                     format!("listing the output {} timed out", self.root_url()),
@@ -396,6 +469,9 @@ impl S3Output {
             })
             .await
             .map_err(|e| match e {
+                OutputCallError::Interrupted => {
+                    format!("starting the upload of {} interrupted", self.url(key))
+                }
                 OutputCallError::TimedOut => {
                     format!("starting the upload of {} timed out", self.url(key))
                 }
@@ -427,7 +503,7 @@ impl S3Output {
             return;
         };
         let res = self
-            .retry_call(self.timeout, || {
+            .retry_cleanup_call(self.timeout, || {
                 self.client.abort_multipart_upload(key, upload_id)
             })
             .await;
@@ -470,7 +546,7 @@ impl S3Output {
 
     async fn delete(&self, key: &str) {
         let res = self
-            .retry_call(self.timeout, || self.client.delete_object(key))
+            .retry_cleanup_call(self.timeout, || self.client.delete_object(key))
             .await;
         if res.is_err() {
             log::warn!("could not remove {}", self.url(key));
@@ -567,6 +643,11 @@ impl S3Output {
                                     attempts > 1,
                                 ),
                             },
+                            Err(OutputCallError::Interrupted) => CommitOutcome::Err {
+                                message: format!("committing {} interrupted", self.url(&key)),
+                                upload: Upload::Small { key, body },
+                                maybe_committed: true,
+                            },
                             Err(OutputCallError::TimedOut) => CommitOutcome::Err {
                                 message: format!("committing {} timed out", self.url(&key)),
                                 upload: Upload::Small { key, body },
@@ -609,6 +690,16 @@ impl S3Output {
                                     &err,
                                     attempts > 1,
                                 ),
+                            },
+                            Err(OutputCallError::Interrupted) => CommitOutcome::Err {
+                                message: format!("committing {} interrupted", self.url(&key)),
+                                upload: Upload::Multipart {
+                                    key,
+                                    upload_id,
+                                    parts: mp_parts,
+                                    bytes,
+                                },
+                                maybe_committed: true,
                             },
                             Err(OutputCallError::TimedOut) => CommitOutcome::Err {
                                 message: format!("committing {} timed out", self.url(&key)),
@@ -703,6 +794,7 @@ impl S3Output {
         })
         .await
         .map_err(|e| match e {
+            OutputCallError::Interrupted => format!("writing {} interrupted", self.url(&key)),
             OutputCallError::TimedOut => format!("writing {} timed out", self.url(&key)),
             OutputCallError::S3 { err, .. } => format!("cannot write {}: {}", self.url(&key), err),
         })?;
@@ -741,6 +833,10 @@ impl S3PartWriter {
     }
 
     async fn upload(&mut self, body: Bytes) -> Result<(), String> {
+        if self.out.is_quit() {
+            self.in_flight.shutdown().await;
+            return Err(format!("uploading {} interrupted", self.out.url(&self.key)));
+        }
         if self.next_part > MAX_S3_MULTIPART_PARTS {
             self.in_flight.shutdown().await;
             return Err(format!(
@@ -758,10 +854,16 @@ impl S3PartWriter {
                 return Err(e);
             }
         }
-        let permit = Arc::clone(&self.out.upload_slots)
-            .acquire_owned()
-            .await
-            .map_err(|_| "upload slot semaphore closed".to_string())?;
+        let permit = tokio::select! {
+            biased;
+            _ = self.out.wait_quit() => {
+                self.in_flight.shutdown().await;
+                return Err(format!("uploading {} interrupted", self.out.url(&self.key)));
+            }
+            p = Arc::clone(&self.out.upload_slots).acquire_owned() => {
+                p.map_err(|_| "upload slot semaphore closed".to_string())?
+            }
+        };
         let number = self.next_part;
         self.next_part += 1;
         self.bytes += body.len() as u64;
@@ -777,6 +879,9 @@ impl S3PartWriter {
                 })
                 .await
                 .map_err(|e| match e {
+                    OutputCallError::Interrupted => {
+                        format!("uploading part {} of {} interrupted", number, out.url(&key))
+                    }
                     OutputCallError::TimedOut => {
                         format!("uploading part {} of {} timed out", number, out.url(&key))
                     }

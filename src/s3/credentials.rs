@@ -271,4 +271,134 @@ impl CredentialsCache {
             }
         }
     }
+
+    /// Force a single-flight credential refresh after the endpoint rejects a
+    /// request with `ExpiredToken` / `InvalidToken` / `TokenRefreshRequired`.
+    ///
+    /// Returns `Ok(true)` when newer credentials are now cached (either refreshed
+    /// by this call or concurrently by another task), or `Ok(false)` when the
+    /// provider returned the exact same rejected credentials or is in cooldown
+    /// (preventing retry storms on permanently expired static keys).
+    pub async fn refresh_after_expiry(
+        &self,
+        rejected: &CachedCredentials,
+    ) -> Result<bool, CredsError> {
+        let _guard = self.refresh_lock.lock().await;
+        let same_creds = |a: &CachedCredentials, b: &CachedCredentials| {
+            a.access_key_id == b.access_key_id
+                && a.secret_fingerprint == b.secret_fingerprint
+                && a.session_token == b.session_token
+        };
+        if let Some(current) = self.cached.load_full()
+            && !same_creds(&current, rejected)
+        {
+            return Ok(true);
+        }
+        if self.in_cooldown() {
+            return Ok(false);
+        }
+        let Some(provider) = &self.provider else {
+            return Ok(false);
+        };
+        match provider.provide_credentials().await {
+            Ok(creds) => {
+                let fresh = Arc::new(CachedCredentials::from_aws(creds));
+                if same_creds(&fresh, rejected) {
+                    // Static or non-rotating credentials: arm cooldown so we
+                    // don't spin-retry against the same rejected token.
+                    self.arm_cooldown();
+                    return Ok(false);
+                }
+                self.cooldown_until_ms.store(0, Ordering::Release);
+                self.cached.store(Some(fresh));
+                Ok(true)
+            }
+            Err(_) => {
+                self.arm_cooldown();
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_credential_types::provider::{ProvideCredentials, future};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct CountingRotatingProvider {
+        calls: Arc<AtomicUsize>,
+        rotate: bool,
+    }
+
+    impl ProvideCredentials for CountingRotatingProvider {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            let calls = Arc::clone(&self.calls);
+            let rotate = self.rotate;
+            future::ProvideCredentials::new(async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let suffix = if rotate { n } else { 1 };
+                Ok(Credentials::new(
+                    format!("AKIA{suffix:016}"),
+                    format!("secret-{suffix}"),
+                    Some(format!("token-{suffix}")),
+                    None,
+                    "test",
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_after_expiry_is_single_flight_and_rotates_cached_token() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            CountingRotatingProvider {
+                calls: Arc::clone(&calls),
+                rotate: true,
+            },
+        ))));
+        let first = cache.get().await.unwrap();
+        assert_eq!(first.session_token.as_deref(), Some("token-1"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Two concurrent ExpiredToken rejections must trigger only one provider refresh.
+        let (r1, r2) = tokio::join!(
+            cache.refresh_after_expiry(&first),
+            cache.refresh_after_expiry(&first),
+        );
+        assert!(r1.unwrap());
+        assert!(r2.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let updated = cache.get().await.unwrap();
+        assert_eq!(updated.session_token.as_deref(), Some("token-2"));
+    }
+
+    #[tokio::test]
+    async fn refresh_after_expiry_arms_cooldown_on_unchanged_static_credentials() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            CountingRotatingProvider {
+                calls: Arc::clone(&calls),
+                rotate: false,
+            },
+        ))));
+        let first = cache.get().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Provider returns identical credentials -> false + cooldown armed.
+        assert!(!cache.refresh_after_expiry(&first).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent rejection inside cooldown skips provider call entirely.
+        assert!(!cache.refresh_after_expiry(&first).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }

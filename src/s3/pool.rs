@@ -1071,8 +1071,10 @@ impl S3Transport {
     }
 
     async fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream, TransportError> {
+        const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+
         let total_budget = self.inner.connect_timeout;
-        let deadline = Instant::now() + total_budget;
+        let deadline = tokio::time::Instant::now() + total_budget;
 
         let addrs = tokio::time::timeout(total_budget, self.inner.dns.resolve(host))
             .await
@@ -1081,40 +1083,95 @@ impl S3Transport {
             })?
             .map_err(TransportError::Connect)?;
 
-        let total_ips = addrs.len().max(1);
-        let mut last_err = None;
-        for (idx, ip) in addrs.into_iter().enumerate() {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if remaining.is_zero() {
-                break;
-            }
-            // Share the overall connect deadline fairly across multiple VIPs so
-            // a single blackholed IPv6 VIP never consumes the whole timeout.
-            let left = (total_ips - idx) as u32;
-            let per_ip = if left > 1 {
-                (remaining / left)
-                    .max(Duration::from_millis(500))
-                    .min(remaining)
-            } else {
-                remaining
-            };
+        if addrs.is_empty() {
+            return Err(TransportError::ConnectTimeout(format!(
+                "DNS lookup for {host} returned no addresses"
+            )));
+        }
+
+        // Fast path for single IP (common on loopback / custom endpoints).
+        if addrs.len() == 1 {
+            let ip = addrs[0];
             let sock = SocketAddr::new(ip, port);
-            match tokio::time::timeout(per_ip, TcpStream::connect(sock)).await {
+            return match tokio::time::timeout_at(deadline, TcpStream::connect(sock)).await {
                 Ok(Ok(stream)) => {
-                    let _ = stream.set_nodelay(true);
-                    return Ok(stream);
+                    configure_tcp_socket(&stream);
+                    Ok(stream)
                 }
                 Ok(Err(e)) => {
                     self.inner.dns.note_failure(host, ip);
-                    last_err = Some(TransportError::Connect(e));
+                    Err(TransportError::Connect(e))
                 }
                 Err(_) => {
                     self.inner.dns.note_failure(host, ip);
-                    last_err = Some(TransportError::ConnectTimeout(format!(
+                    Err(TransportError::ConnectTimeout(format!(
                         "TCP connect to {host}:{port} ({ip}) timed out"
-                    )));
+                    )))
+                }
+            };
+        }
+
+        // RFC 8305 Happy Eyeballs: stagger parallel TCP dials by 250 ms across
+        // interleaved IPv4/IPv6 VIPs so a blackholed address fails over in
+        // 250 ms instead of burning the full connect timeout sequentially.
+        let mut iter = addrs.into_iter();
+        let mut in_flight: futures::stream::FuturesUnordered<
+            std::pin::Pin<
+                Box<dyn std::future::Future<Output = (IpAddr, std::io::Result<TcpStream>)> + Send>,
+            >,
+        > = futures::stream::FuturesUnordered::new();
+
+        let push_next = |iter: &mut std::vec::IntoIter<IpAddr>,
+                         in_flight: &mut futures::stream::FuturesUnordered<
+            std::pin::Pin<
+                Box<dyn std::future::Future<Output = (IpAddr, std::io::Result<TcpStream>)> + Send>,
+            >,
+        >| {
+            if let Some(ip) = iter.next() {
+                let sock = SocketAddr::new(ip, port);
+                in_flight.push(Box::pin(
+                    async move { (ip, TcpStream::connect(sock).await) },
+                ));
+                true
+            } else {
+                false
+            }
+        };
+
+        push_next(&mut iter, &mut in_flight);
+        let mut next_stagger = tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER;
+        let mut last_err: Option<TransportError> = None;
+
+        while !in_flight.is_empty() {
+            let has_more = iter.len() > 0;
+            let wait_until = if has_more {
+                next_stagger.min(deadline)
+            } else {
+                deadline
+            };
+            match tokio::time::timeout_at(wait_until, futures::StreamExt::next(&mut in_flight))
+                .await
+            {
+                Ok(Some((_ip, Ok(stream)))) => {
+                    configure_tcp_socket(&stream);
+                    return Ok(stream);
+                }
+                Ok(Some((ip, Err(e)))) => {
+                    self.inner.dns.note_failure(host, ip);
+                    last_err = Some(TransportError::Connect(e));
+                    // Immediate failover on fast refusal/RST without waiting for stagger.
+                    if push_next(&mut iter, &mut in_flight) {
+                        next_stagger = tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    if push_next(&mut iter, &mut in_flight) {
+                        next_stagger = tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER;
+                    }
                 }
             }
         }
@@ -1122,6 +1179,17 @@ impl S3Transport {
             TransportError::ConnectTimeout(format!("TCP connect to {host}:{port} timed out"))
         }))
     }
+}
+
+/// Enable `TCP_NODELAY` and OS TCP keep-alive (30 s idle, 10 s interval) so
+/// silent NAT / load-balancer idle drops are detected promptly.
+fn configure_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
 }
 
 fn parse_proxy_target(intercept: &Intercept) -> Result<(&'static str, &str, u16), TransportError> {

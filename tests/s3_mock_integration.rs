@@ -8108,3 +8108,235 @@ fn local_mock_diff_midrun_wal_sigkill_resume_is_exact() {
         "resumed diff dataset must match uninterrupted diff status-for-status"
     );
 }
+
+#[test]
+fn local_mock_check_capabilities_report_start_after_and_versions() {
+    // 1. Fully compliant endpoint: start-after advances strictly and
+    //    ListObjectVersions succeeds.
+    let keys: Vec<String> = (0..5).map(|i| format!("cap/k{i}.txt")).collect();
+    let keys_srv = keys.clone();
+    let full_server = MockS3Server::start(move |request, _| {
+        match request.method.as_str() {
+        "HEAD" => MockResponse::empty_ok(),
+        "GET" if request.query.contains_key("versions") => MockResponse::ok_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>cap-bkt</Name><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>
+  <Version><Key>cap/k0.txt</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><LastModified>2026-05-01T00:00:00.000Z</LastModified><ETag>"11111111111111111111111111111111"</ETag><Size>10</Size><StorageClass>STANDARD</StorageClass></Version>
+</ListVersionsResult>"#
+                .to_string(),
+        ),
+        "GET" => MockResponse::ok_xml(emulated_list(&keys_srv, &request.query)),
+        _ => MockResponse::error(405, "MethodNotAllowed", "unexpected"),
+    }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&full_server, "check", &["s3://cap-bkt"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    let caps = &result["check"]["probe"]["capabilities"];
+    assert_eq!(caps["start_after"]["status"], "supported", "{}", caps);
+    assert_eq!(caps["versions"]["status"], "supported", "{}", caps);
+
+    // 2. Endpoint that denies ListObjectVersions (403) and ignores start-after:
+    //    core ListObjectsV2 tests remain compatible, while capabilities clearly
+    //    report `start_after: broken` and `versions: unsupported`.
+    let partial_server = MockS3Server::start(|request, _| match request.method.as_str() {
+        "HEAD" => MockResponse::empty_ok(),
+        "GET" if request.query.contains_key("versions") => {
+            MockResponse::error(403, "AccessDenied", "ListBucketVersions denied")
+        }
+        "GET" => {
+            if query(&request, "max-keys") == Some("3") {
+                MockResponse::ok_xml(list_bucket_xml(
+                    "",
+                    3,
+                    &["a.txt", "b.txt"],
+                    &[],
+                    false,
+                    None,
+                ))
+            } else {
+                // Ignores start-after and always returns "a.txt".
+                MockResponse::ok_xml(list_bucket_xml("", 1, &["a.txt"], &[], false, None))
+            }
+        }
+        _ => MockResponse::error(405, "MethodNotAllowed", "unexpected"),
+    });
+
+    let args2 = cli(&partial_server, "check", &["s3://cap-bkt"]);
+    let (code2, stdout2, stderr2) = run_cli(&args2, dir.path());
+    let result2 = ok_result(code2, &stdout2, &stderr2);
+    assert_eq!(result2["check"]["probe"]["overall_status"], "compatible");
+    let caps2 = &result2["check"]["probe"]["capabilities"];
+    assert_eq!(caps2["start_after"]["status"], "broken", "{}", caps2);
+    assert_eq!(caps2["versions"]["status"], "unsupported", "{}", caps2);
+    assert_eq!(caps2["versions"]["s3_error_code"], "AccessDenied");
+}
+
+#[test]
+fn local_mock_s3_output_quit_flag_cancels_stalled_upload_promptly() {
+    let release = Arc::new(AtomicBool::new(false));
+    let release_srv = Arc::clone(&release);
+    let server = MockS3Server::start(move |request, _| {
+        match request.method.as_str() {
+        "POST" if request.query.contains_key("uploads") => MockResponse::ok_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<InitiateMultipartUploadResult><Bucket>out</Bucket><Key>p/part-00000.parquet</Key><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"#
+                .to_string(),
+        ),
+        "PUT" if request.query.contains_key("uploadId") => {
+            // Stall until the test finishes so only quit_flag can unblock quickly.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !release_srv.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            MockResponse::empty_ok()
+        }
+        "DELETE" => MockResponse::empty_ok(),
+        _ => MockResponse::empty_ok(),
+    }
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let elapsed = rt.block_on(async {
+        use aws_credential_types::Credentials;
+        use aws_credential_types::provider::SharedCredentialsProvider;
+        let creds = Arc::new(s3tl::s3::credentials::CredentialsCache::new(Some(
+            SharedCredentialsProvider::new(Credentials::new(
+                "test-access-key",
+                "test-secret-key",
+                None,
+                None,
+                "test",
+            )),
+        )));
+        let shared = s3tl::s3::S3Shared {
+            transport: s3tl::s3::S3Transport::new(Duration::from_secs(5)),
+            credentials: creds,
+            default_region: Some("us-east-1".to_string()),
+        };
+        let client = s3tl::s3::S3Client::new(
+            &shared,
+            "out",
+            Some("us-east-1"),
+            Some(&server.endpoint()),
+            true,
+        )
+        .unwrap();
+        let out = s3tl::s3_output::S3Output::new_with_retry(client, "out", "p/", 10, 1024, 3, 1);
+        let quit = Arc::new(AtomicBool::new(false));
+        out.set_quit_flag(Arc::clone(&quit));
+
+        use parquet::arrow::async_writer::AsyncFileWriter;
+        let sink = s3tl::s3_output::PartSink::S3(Arc::clone(&out));
+        let mut writer = sink.open(0).await.unwrap();
+        let quit_trigger = Arc::clone(&quit);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            quit_trigger.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        // Write > part_bytes to trigger multipart upload + stalled UploadPart.
+        let _ = writer.write(bytes::Bytes::from(vec![b'x'; 2048])).await;
+        let res = writer.complete().await;
+        assert!(res.is_err(), "expected interrupted upload error");
+        let elapsed = started.elapsed();
+        out.abort_all().await;
+        elapsed
+    });
+    release.store(true, Ordering::Relaxed);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "quit_flag should cancel stalled S3 upload promptly, took {:?}",
+        elapsed
+    );
+}
+
+#[test]
+fn local_mock_s3_client_transparently_refreshes_expired_token() {
+    use aws_credential_types::Credentials;
+    use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
+
+    #[derive(Debug)]
+    struct TwoStepTokenProvider(Arc<AtomicUsize>);
+    impl ProvideCredentials for TwoStepTokenProvider {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            let calls = Arc::clone(&self.0);
+            future::ProvideCredentials::new(async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let token = if n == 1 { "stale-token" } else { "fresh-token" };
+                Ok(Credentials::new(
+                    "test-access-key",
+                    "test-secret-key",
+                    Some(token.to_string()),
+                    None,
+                    "test",
+                ))
+            })
+        }
+    }
+
+    let server = MockS3Server::start(|request, _| {
+        let token = request
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-security-token"))
+            .map(|(_, v)| v.as_str());
+        if token == Some("fresh-token") {
+            MockResponse::ok_xml(list_bucket_xml(
+                "",
+                1,
+                &["after-refresh.txt"],
+                &[],
+                false,
+                None,
+            ))
+        } else {
+            MockResponse::error(400, "ExpiredToken", "The provided token has expired.")
+        }
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let creds = Arc::new(s3tl::s3::credentials::CredentialsCache::new(Some(
+            SharedCredentialsProvider::new(TwoStepTokenProvider(Arc::clone(&provider_calls))),
+        )));
+        let shared = s3tl::s3::S3Shared {
+            transport: s3tl::s3::S3Transport::new(Duration::from_secs(5)),
+            credentials: creds,
+            default_region: Some("us-east-1".to_string()),
+        };
+        let client = s3tl::s3::S3Client::new(
+            &shared,
+            "bkt",
+            Some("us-east-1"),
+            Some(&server.endpoint()),
+            true,
+        )
+        .unwrap();
+        let resp = client
+            .list_objects_v2(&s3tl::s3::ListObjectsV2Request {
+                prefix: "",
+                max_keys: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("ExpiredToken must transparently refresh and succeed on 1x retry");
+        assert_eq!(resp.page.objects.len(), 1);
+        assert_eq!(resp.page.objects.first_key(), Some("after-refresh.txt"));
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(server.requests().len(), 2);
+    });
+}

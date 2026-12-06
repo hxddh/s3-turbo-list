@@ -111,6 +111,7 @@ fn test_jsonl_writer_writes_lines() {
         event.latency_ms = i as u64;
         writer.write_event(event);
     }
+    drop(writer);
 
     let content = std::fs::read_to_string(path_str).unwrap();
     let lines: Vec<&str> = content.lines().collect();
@@ -134,6 +135,7 @@ fn test_trace_writer_for_target_with_file() {
     let w = trace_writer_for_target(Some(path_str)).unwrap().unwrap();
 
     w.write_event(S3CompatEvent::new("X", "e", "b", "/"));
+    drop(w);
 
     // File writer should have written a line.
     let content = std::fs::read_to_string(path_str).unwrap();
