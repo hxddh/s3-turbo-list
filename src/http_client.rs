@@ -36,7 +36,7 @@ use aws_smithy_types::config_bag::ConfigBag;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,7 @@ pub(crate) fn build_shared_http_client() -> SharedHttpClient {
         dns: CachedDnsResolver::new(DNS_CACHE_TTL),
         proxy: ProxyConfig::from_env(),
         connectors: RwLock::new(HashMap::new()),
+        validated: OnceLock::new(),
     })
 }
 
@@ -189,6 +190,7 @@ struct ShardedHttpClient {
     dns: CachedDnsResolver,
     proxy: ProxyConfig,
     connectors: RwLock<HashMap<CacheKey, SharedHttpConnector>>,
+    validated: OnceLock<()>,
 }
 
 impl ShardedHttpClient {
@@ -242,10 +244,12 @@ impl HttpClient for ShardedHttpClient {
         _: &RuntimeComponentsBuilder,
         _: &ConfigBag,
     ) -> Result<(), BoxError> {
-        // Trigger native root certificate initialization eagerly at client
-        // construction time (matching aws-smithy-http-client's HyperClient).
-        let factory = self.make_shard_factory(None, None);
-        let _ = factory();
+        // Trigger native root certificate initialization once per run
+        // instead of rebuilding a throwaway connector for every S3 client.
+        self.validated.get_or_init(|| {
+            let factory = self.make_shard_factory(None, None);
+            let _ = factory();
+        });
         Ok(())
     }
 
@@ -254,8 +258,30 @@ impl HttpClient for ShardedHttpClient {
     }
 }
 
+const SHARD_COLD: u8 = 0;
+const SHARD_WARMING: u8 = 1;
+const SHARD_WARM: u8 = 2;
+
+struct ShardSlot {
+    connector: OnceLock<Connector>,
+    /// Single-flight warmup state: `COLD -> WARMING -> WARM`. Only one pioneer
+    /// request opens the initial TCP+TLS+H2 connection on a cold shard while
+    /// concurrent requests use already-warmed shards, avoiding a TLS handshake
+    /// storm when 200+ requests burst simultaneously.
+    warm_state: Arc<AtomicU8>,
+}
+
+impl ShardSlot {
+    fn new() -> Self {
+        Self {
+            connector: OnceLock::new(),
+            warm_state: Arc::new(AtomicU8::new(SHARD_COLD)),
+        }
+    }
+}
+
 struct ShardedConnector {
-    shards: [OnceLock<Connector>; MAX_SHARDS],
+    shards: [ShardSlot; MAX_SHARDS],
     factory: Arc<dyn Fn() -> Connector + Send + Sync>,
     in_flight: Arc<AtomicUsize>,
     next: AtomicUsize,
@@ -272,9 +298,10 @@ impl std::fmt::Debug for ShardedConnector {
 
 impl ShardedConnector {
     fn new(factory: Arc<dyn Fn() -> Connector + Send + Sync>) -> Self {
-        let shards = std::array::from_fn(|_| OnceLock::new());
+        let shards = std::array::from_fn(|_| ShardSlot::new());
         // Pre-initialize shard 0 so the first request pays no TLS config setup.
-        let _ = shards[0].set(factory());
+        let _ = shards[0].connector.set(factory());
+        shards[0].warm_state.store(SHARD_WARM, Ordering::Release);
         Self {
             shards,
             factory,
@@ -283,35 +310,90 @@ impl ShardedConnector {
         }
     }
 
-    fn select_shard(&self, current_in_flight: usize) -> usize {
-        let active =
+    /// Pick a shard index and whether this request is the single pioneer
+    /// warming a cold shard.
+    fn select_shard(&self, current_in_flight: usize) -> (usize, bool) {
+        let desired =
             ((current_in_flight.saturating_sub(1)) / STREAMS_PER_SHARD + 1).clamp(1, MAX_SHARDS);
-        if active == 1 {
-            0
-        } else {
-            self.next.fetch_add(1, Ordering::Relaxed) % active
+        if desired == 1 {
+            return (0, false);
+        }
+        let candidate = self.next.fetch_add(1, Ordering::Relaxed) % desired;
+        if candidate == 0 || self.shards[candidate].warm_state.load(Ordering::Acquire) == SHARD_WARM
+        {
+            return (candidate, false);
+        }
+        if self.shards[candidate]
+            .warm_state
+            .compare_exchange(
+                SHARD_COLD,
+                SHARD_WARMING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return (candidate, true);
+        }
+        // Another pioneer is already establishing this shard's connection:
+        // spread onto an already-warm shard (falling back to shard 0) so we
+        // never launch dozens of parallel cold TLS handshakes on one shard.
+        for step in 1..desired {
+            let alt = (candidate + step) % desired;
+            if self.shards[alt].warm_state.load(Ordering::Acquire) == SHARD_WARM {
+                return (alt, false);
+            }
+        }
+        (0, false)
+    }
+}
+
+struct InFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    /// Set for the single pioneer request warming a cold shard; cleared to
+    /// `SHARD_COLD` on drop if it did not complete cleanly.
+    pioneer_state: Option<Arc<AtomicU8>>,
+}
+
+impl InFlightGuard {
+    fn mark_warm(&mut self) {
+        if let Some(state) = self.pioneer_state.take() {
+            state.store(SHARD_WARM, Ordering::Release);
         }
     }
 }
 
-struct InFlightGuard(Arc<AtomicUsize>);
-
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(state) = self.pioneer_state.take() {
+            let _ = state.compare_exchange(
+                SHARD_WARMING,
+                SHARD_COLD,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 impl HttpConnector for ShardedConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let current = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
-        let guard = InFlightGuard(Arc::clone(&self.in_flight));
-        let idx = self.select_shard(current);
-        let connector = self.shards[idx].get_or_init(|| (self.factory)());
+        let (idx, is_pioneer) = self.select_shard(current);
+        let mut guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            pioneer_state: is_pioneer.then(|| Arc::clone(&self.shards[idx].warm_state)),
+        };
+        let connector = self.shards[idx].connector.get_or_init(|| (self.factory)());
         let fut = connector.call(request);
         HttpConnectorFuture::new(async move {
-            let _guard = guard;
-            fut.await
+            let res = fut.await;
+            if res.is_ok() {
+                guard.mark_warm();
+            }
+            drop(guard);
+            res
         })
     }
 }
@@ -366,5 +448,40 @@ mod tests {
         assert_eq!(active_for(128), 4);
         assert_eq!(active_for(512), 16);
         assert_eq!(active_for(2048), MAX_SHARDS);
+    }
+
+    #[test]
+    fn sharded_connector_single_flight_warms_cold_shards() {
+        let factory: Arc<dyn Fn() -> Connector + Send + Sync> = Arc::new(|| {
+            ConnectorBuilder::default()
+                .enable_tcp_nodelay(true)
+                .tls_provider(tls::Provider::Rustls(
+                    tls::rustls_provider::CryptoMode::AwsLc,
+                ))
+                .build_with_resolver(CachedDnsResolver::new(Duration::from_secs(30)))
+        });
+        let conn = ShardedConnector::new(factory);
+        // Under a 128-request burst (`desired = 4`), each cold shard 1..3 gets
+        // exactly ONE pioneer; concurrent requests fall back to warm shard 0
+        // until pioneers mark their shards warm.
+        let mut pioneers = [0usize; MAX_SHARDS];
+        for _ in 0..40 {
+            let (idx, is_pioneer) = conn.select_shard(128);
+            if is_pioneer {
+                pioneers[idx] += 1;
+            } else {
+                assert_eq!(idx, 0, "non-pioneer must stay on warm shard 0");
+            }
+        }
+        assert_eq!(pioneers[0], 0);
+        assert_eq!(pioneers[1], 1);
+        assert_eq!(pioneers[2], 1);
+        assert_eq!(pioneers[3], 1);
+        // Once shard 1 warms up, non-pioneer traffic spreads onto it too.
+        conn.shards[1]
+            .warm_state
+            .store(SHARD_WARM, Ordering::Release);
+        let seen_shard_1 = (0..16).any(|_| conn.select_shard(128) == (1, false));
+        assert!(seen_shard_1);
     }
 }
