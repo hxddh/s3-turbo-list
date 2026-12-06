@@ -722,7 +722,7 @@ struct RangeTask {
     control: Arc<SegmentControl>,
     twin: Arc<SegmentControl>,
     /// The range's channel in the writer's key order.
-    out: tokio::sync::mpsc::Sender<Vec<crate::utils::DiffRow>>,
+    out: tokio::sync::mpsc::Sender<crate::core::DiffColumnBatch>,
     split_tx: Option<super::split::SplitSender>,
 }
 

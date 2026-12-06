@@ -2505,6 +2505,7 @@ version = "1.14.0"
 dependencies = [
  "arrow",
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "aws-config",
  "aws-credential-types",

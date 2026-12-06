@@ -7,7 +7,11 @@
 
 mod common;
 
-use arrow::array::{Array, RecordBatch, StringArray, UInt64Array};
+use arrow::array::{
+    Array, DictionaryArray, FixedSizeBinaryArray, RecordBatch, StringArray, UInt16Array,
+    UInt64Array,
+};
+use arrow::datatypes::UInt8Type;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -840,15 +844,77 @@ fn dataset_strings(dir: &Path, column: &str) -> Vec<Option<String>> {
     dataset_batches(dir)
         .iter()
         .flat_map(|batch| {
-            let array = batch
+            let col = batch
                 .column_by_name(column)
-                .unwrap_or_else(|| panic!("no column {}", column))
+                .unwrap_or_else(|| panic!("no column {}", column));
+            if let Some(array) = col.as_any().downcast_ref::<StringArray>() {
+                return (0..array.len())
+                    .map(|i| (!array.is_null(i)).then(|| array.value(i).to_string()))
+                    .collect::<Vec<_>>();
+            }
+            if let Some(dict) = col.as_any().downcast_ref::<DictionaryArray<UInt8Type>>() {
+                let values = dict
+                    .values()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                return (0..dict.len())
+                    .map(|i| {
+                        (!dict.is_null(i))
+                            .then(|| values.value(dict.keys().value(i) as usize).to_string())
+                    })
+                    .collect::<Vec<_>>();
+            }
+            panic!(
+                "column {} has unexpected type {:?}",
+                column,
+                col.data_type()
+            );
+        })
+        .collect()
+}
+
+fn dataset_etags(dir: &Path, prefix: &str) -> Vec<Option<String>> {
+    let md5_name = format!("{prefix}etag_md5");
+    let parts_name = format!("{prefix}etag_parts");
+    let other_name = format!("{prefix}etag_other");
+    dataset_batches(dir)
+        .iter()
+        .flat_map(|batch| {
+            let md5 = batch
+                .column_by_name(&md5_name)
+                .unwrap_or_else(|| panic!("no column {}", md5_name))
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            let parts = batch
+                .column_by_name(&parts_name)
+                .unwrap_or_else(|| panic!("no column {}", parts_name))
+                .as_any()
+                .downcast_ref::<UInt16Array>()
+                .unwrap();
+            let other = batch
+                .column_by_name(&other_name)
+                .unwrap_or_else(|| panic!("no column {}", other_name))
                 .as_any()
                 .downcast_ref::<StringArray>()
-                .unwrap()
-                .clone();
-            (0..array.len())
-                .map(|i| (!array.is_null(i)).then(|| array.value(i).to_string()))
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|i| {
+                    if !other.is_null(i) {
+                        Some(other.value(i).to_string())
+                    } else if !md5.is_null(i) {
+                        let h = hex::encode(md5.value(i));
+                        let p = if parts.is_null(i) { 0 } else { parts.value(i) };
+                        if p > 0 {
+                            Some(format!("{h}-{p}"))
+                        } else {
+                            Some(h)
+                        }
+                    } else {
+                        None
+                    }
+                })
                 .collect::<Vec<_>>()
         })
         .collect()
@@ -1984,7 +2050,7 @@ fn local_mock_empty_listing_still_commits_one_readable_part() {
     let parts = part_files(&out);
     assert_eq!(parts.len(), 1, "{:?}", parts);
     assert!(dataset_keys(&out).is_empty());
-    assert_eq!(schema_tag(&parts[0]).as_deref(), Some("s3tl.list/1"));
+    assert_eq!(schema_tag(&parts[0]).as_deref(), Some("s3tl.list/2"));
     assert_eq!(result["output"]["files"][0]["rows"], 0);
 }
 
@@ -2028,7 +2094,7 @@ fn local_mock_dataset_matches_its_result_document() {
             file["bytes"].as_u64().unwrap(),
             std::fs::metadata(part).unwrap().len()
         );
-        assert_eq!(schema_tag(part).as_deref(), Some("s3tl.list/1"));
+        assert_eq!(schema_tag(part).as_deref(), Some("s3tl.list/2"));
     }
     let rows: u64 = files.iter().map(|f| f["rows"].as_u64().unwrap()).sum();
     assert_eq!(rows, 2500);
@@ -3550,7 +3616,7 @@ fn local_mock_non_ascii_etag_keeps_every_key_and_succeeds() {
         vec!["a-good.txt", "b-bad-etag.txt", "c-good.txt"],
         "the object with the malformed ETag — and the rest of its segment — must still be listed"
     );
-    let etags = dataset_strings(&out, "etag");
+    let etags = dataset_etags(&out, "");
     assert_eq!(
         etags[0].as_deref(),
         Some("d41d8cd98f00b204e9800998ecf8427e")
@@ -4380,7 +4446,7 @@ fn local_mock_diff_lists_sides_in_parallel_segments() {
     );
     assert_eq!(
         schema_tag(&part_files(&out)[0]).as_deref(),
-        Some("s3tl.diff/1")
+        Some("s3tl.diff/2")
     );
 
     let requests = server.requests();
@@ -4503,11 +4569,11 @@ fn local_mock_diff_changed_rows_carry_both_sides_across_endpoints() {
     assert_eq!(dataset_u64(&out, "left_size"), vec![Some(5), Some(1)]);
     assert_eq!(dataset_u64(&out, "right_size"), vec![Some(5), Some(2)]);
     assert_eq!(
-        dataset_strings(&out, "left_etag")[0].as_deref(),
+        dataset_etags(&out, "left_")[0].as_deref(),
         Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     );
     assert_eq!(
-        dataset_strings(&out, "right_etag")[0].as_deref(),
+        dataset_etags(&out, "right_")[0].as_deref(),
         Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     );
 }
@@ -5314,7 +5380,7 @@ fn local_mock_versions_partitioned_dataset_has_the_versions_schema() {
     assert_eq!(result["output"]["rows"], 7);
     assert_eq!(
         schema_tag(&part_files(&out)[0]).as_deref(),
-        Some("s3tl.list-versions/1")
+        Some("s3tl.list-versions/2")
     );
     let keys = dataset_keys(&out);
     let ids: Vec<String> = dataset_strings(&out, "version_id")
@@ -5542,17 +5608,24 @@ fn local_mock_s3_output_commits_parts_and_result_last() {
     let stored: Value = serde_json::from_slice(&store.objects["out/run1/_result.json"]).unwrap();
     assert_eq!(stored["ok"], true);
     assert_eq!(stored["output"]["rows"], 50);
-    // `_result.json` is written after the last part completed.
+    // Small part uses the 1-RTT PutObject fast path (zero multipart
+    // round-trips) and `_result.json` is still written last.
     let requests = server.requests();
-    let last_put = requests
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.method == "POST" && r.query.contains_key("uploads")),
+        "small parts should use single PutObject instead of multipart upload"
+    );
+    let last_result_put = requests
         .iter()
         .rposition(|r| r.method == "PUT" && r.path.ends_with("_result.json"))
         .unwrap();
-    let last_complete = requests
+    let last_part_put = requests
         .iter()
-        .rposition(|r| r.method == "POST" && r.query.contains_key("uploadId"))
+        .rposition(|r| r.method == "PUT" && r.path.ends_with(".parquet"))
         .unwrap();
-    assert!(last_complete < last_put);
+    assert!(last_part_put < last_result_put);
 }
 
 #[test]
@@ -5613,7 +5686,8 @@ fn local_mock_s3_output_bucket_errors_read_like_a_listing() {
 #[test]
 fn local_mock_s3_output_failed_commit_leaves_nothing() {
     let store = Arc::new(Mutex::new(MockStore::default()));
-    let server = store_server(Arc::clone(&store), source_keys(), true);
+    let keys: Vec<String> = (0..2_000).map(|i| format!("src/k{:05}", i)).collect();
+    let server = store_server(Arc::clone(&store), keys, true);
     let dir = tempfile::tempdir().unwrap();
     let args = cli(
         &server,
@@ -5625,7 +5699,8 @@ fn local_mock_s3_output_failed_commit_leaves_nothing() {
             "--no-auto-hints",
         ],
     );
-    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let (code, stdout, stderr) =
+        run_cli_with_env(&args, dir.path(), &[("S3TL_UPLOAD_PART_BYTES", "1024")]);
     failed_result(code, &stdout, &stderr, 5, "output.write_failed");
     let store = store.lock().unwrap();
     assert!(store.objects.is_empty(), "{:?}", store.objects.keys());
@@ -5734,7 +5809,8 @@ fn local_mock_s3_output_retries_transient_upload_part_503() {
         fail_upload_parts: 2,
         ..Default::default()
     }));
-    let server = store_server(Arc::clone(&store), source_keys(), false);
+    let keys: Vec<String> = (0..2_000).map(|i| format!("src/k{:05}", i)).collect();
+    let server = store_server(Arc::clone(&store), keys.clone(), false);
     let dir = tempfile::tempdir().unwrap();
     let args = cli(
         &server,
@@ -5746,7 +5822,8 @@ fn local_mock_s3_output_retries_transient_upload_part_503() {
             "--no-auto-hints",
         ],
     );
-    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let (code, stdout, stderr) =
+        run_cli_with_env(&args, dir.path(), &[("S3TL_UPLOAD_PART_BYTES", "1024")]);
     ok_result(code, &stdout, &stderr);
     let store = store.lock().unwrap();
     assert_eq!(store.fail_upload_parts, 0, "expected injected 503s to fire");
@@ -5756,7 +5833,7 @@ fn local_mock_s3_output_retries_transient_upload_part_503() {
         .iter()
         .find(|(k, _)| k.ends_with(".parquet"))
         .expect("committed parquet part");
-    assert_eq!(parquet_keys(part.1), source_keys());
+    assert_eq!(parquet_keys(part.1), keys);
 }
 
 // ── Wide namespaces: more top-level prefixes than a page ────

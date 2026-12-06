@@ -7,10 +7,14 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
 use crate::config::OutputConfig;
-use crate::core::{self, DataMapContext, MatchResult, ObjectKey, ObjectPage, ObjectProps};
+#[cfg(test)]
+use crate::core::ObjectProps;
+use crate::core::{
+    self, DIFF_STATUS_CHANGED, DIFF_STATUS_LEFT_ONLY, DIFF_STATUS_RIGHT_ONLY, DataMapContext,
+    DiffColumnBatch, ObjectPage,
+};
 use crate::s3_output::PartSink;
 use crate::segment_order::SegmentOrder;
-use crate::utils::{DiffRow, DiffStatus};
 
 // ── Output direction flags ─────────────────────────────────
 
@@ -28,10 +32,86 @@ struct PrefixAggregate {
     bytes: u64,
 }
 
-// foldhash: the map is keyed by per-object directory prefixes and hashed on
-// every run of rows, so a fast non-DoS-resistant hasher is appropriate (keys
-// come from our own listing, not from an adversarial client).
-type PrefixStats = HashMap<String, PrefixAggregate, foldhash::fast::RandomState>;
+/// Hard cap on tracked prefixes per worker (Space-Saving heavy-hitter sketch).
+/// Exact for buckets with <= 256 unique prefixes; caps RAM at ~16 KiB/worker on
+/// buckets with millions of unique directories (e.g. UUID/date-per-object).
+const PREFIX_SKETCH_CAPACITY: usize = 256;
+
+/// Bounded heavy-hitter prefix tracker plus exact total object & byte counters.
+#[derive(Debug, Default)]
+struct PrefixStats {
+    entries: HashMap<String, PrefixAggregate, foldhash::fast::RandomState>,
+    total_objects: usize,
+    total_bytes: u64,
+}
+
+impl PrefixStats {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn add_run(&mut self, prefix: &str, objects: usize, bytes: u64) {
+        self.total_objects += objects;
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if let Some(entry) = self.entries.get_mut(prefix) {
+            entry.objects += objects;
+            entry.bytes = entry.bytes.saturating_add(bytes);
+            return;
+        }
+        if self.entries.len() < PREFIX_SKETCH_CAPACITY {
+            self.entries
+                .insert(prefix.to_owned(), PrefixAggregate { objects, bytes });
+            return;
+        }
+        // Space-Saving eviction: replace the minimum-object entry so heavy
+        // hitters are never evicted while memory stays strictly bounded.
+        if let Some((min_key, min_agg)) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, a)| (a.objects, a.bytes))
+            .map(|(k, a)| (k.clone(), *a))
+        {
+            if objects >= min_agg.objects {
+                self.entries.remove(&min_key);
+                self.entries.insert(
+                    prefix.to_owned(),
+                    PrefixAggregate {
+                        objects: min_agg.objects.saturating_add(objects),
+                        bytes: min_agg.bytes.saturating_add(bytes),
+                    },
+                );
+            }
+        }
+    }
+
+    fn merge(&mut self, other: PrefixStats) {
+        self.total_objects += other.total_objects;
+        self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
+        if self.entries.is_empty() {
+            self.entries = other.entries;
+            return;
+        }
+        for (prefix, agg) in other.entries {
+            if let Some(entry) = self.entries.get_mut(&prefix) {
+                entry.objects += agg.objects;
+                entry.bytes = entry.bytes.saturating_add(agg.bytes);
+            } else if self.entries.len() < PREFIX_SKETCH_CAPACITY {
+                self.entries.insert(prefix, agg);
+            } else if let Some((min_key, min_agg)) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, a)| (a.objects, a.bytes))
+                .map(|(k, a)| (k.clone(), *a))
+                && agg.objects > min_agg.objects
+            {
+                self.entries.remove(&min_key);
+                self.entries.insert(prefix, agg);
+            }
+        }
+    }
+}
 
 /// Capacity for the coordinator→worker channels. A small bound matches the
 /// incoming batch cadence; when it stays full the output governor reads that as
@@ -111,27 +191,12 @@ async fn route_batch(
     senders[i].send(batch).await.map_err(|_| ())
 }
 
-/// Merge worker-local prefix aggregates into one summary map at finalize.
+/// Merge worker-local prefix aggregates into one summary sketch at finalize.
 fn merge_prefix_stats(dst: &mut PrefixStats, src: PrefixStats) {
-    if dst.is_empty() {
-        *dst = src;
-        return;
-    }
-    for (prefix, agg) in src {
-        let entry = dst.entry(prefix).or_default();
-        entry.objects += agg.objects;
-        entry.bytes = entry.bytes.saturating_add(agg.bytes);
-    }
+    dst.merge(src);
 }
 
-/// Close the listing channel ahead of a final drain.  Draining with
-/// `try_recv` left the receiver open while finalize ran (seconds, for Parquet),
-/// so a segment finishing in that window could still *send* its last batch —
-/// successfully, into a channel no one would read again — and then report
-/// itself complete.  The final checkpoint recorded it and a later `--resume`
-/// skipped it: a silent hole.  Once closed, a late send fails, the segment sees
-/// the quit and reports itself incomplete, and `recv` still yields everything
-/// already buffered before returning `None`.
+/// Close the listing channel ahead of a final drain.
 fn close_and_drain_start(rx: &mut tokio::sync::mpsc::Receiver<ObjectPage>) {
     rx.close();
 }
@@ -176,6 +241,7 @@ struct ListWorkerResult {
 /// channel close finalizes (closes) its own Parquet writer.
 async fn list_output_worker(
     mut rx: tokio::sync::mpsc::Receiver<ObjectPage>,
+    worker_idx: usize,
     index: usize,
     sink: PartSink,
     output_config: OutputConfig,
@@ -217,7 +283,7 @@ async fn list_output_worker(
         &output_config.compression,
         output_config.compression_level,
     )
-    .with_max_in_flight(if index == 0 {
+    .with_max_in_flight(if worker_idx == 0 {
         std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .clamp(2, 4)
@@ -281,6 +347,7 @@ pub async fn data_map_task_list_streaming(
         let (w_tx, w_rx) = tokio::sync::mpsc::channel(LIST_WORKER_CHANNEL_CAPACITY);
         let handle = tokio::spawn(list_output_worker(
             w_rx,
+            index,
             first_index + index,
             sink.clone(),
             output_config.clone(),
@@ -349,6 +416,7 @@ pub async fn data_map_task_list_streaming(
                                 tokio::sync::mpsc::channel(LIST_WORKER_CHANNEL_CAPACITY);
                             handles.push(tokio::spawn(list_output_worker(
                                 w_rx,
+                                index,
                                 first_index + index,
                                 sink.clone(),
                                 output_config.clone(),
@@ -744,27 +812,22 @@ async fn ingest_list_streaming_batch<W: parquet::arrow::async_writer::AsyncFileW
     stats: &mut ListStreamingStats,
     batch: ObjectPage,
 ) -> Result<(), String> {
+    let n = batch.len();
     stats.received_batches += 1;
-    stats.received_objects += batch.len();
+    stats.received_objects += n;
 
-    // Byte and prefix accounting run in the same single pass as the Parquet
-    // batch filter inside each worker, eliminating a second scan in the single
-    // coordinator thread while keeping manifest metrics identical.
     let mut folder = PrefixRunFolder::default();
-    let written = parquet
-        .write_list_batch_filtered(batch, |key, props| {
-            let include = props.include_in_list_output();
-            if include {
-                let size = props.size();
-                stats.bytes_total = stats.bytes_total.saturating_add(size);
-                if !props.is_common_prefix() {
-                    folder.add(prefix_stats, core::key_prefix(key), size);
-                }
-            }
-            include
-        })
-        .await?;
+    let mut bytes = 0u64;
+    for i in 0..n {
+        let size = batch.size(i);
+        bytes = bytes.saturating_add(size);
+        if !batch.is_common_prefix_at(i) {
+            folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
+        }
+    }
     folder.flush(prefix_stats);
+    let written = parquet.write_list_page(batch).await?;
+    stats.bytes_total = stats.bytes_total.saturating_add(bytes);
     stats.streamed_rows += written;
     Ok(())
 }
@@ -777,33 +840,29 @@ async fn ingest_list_stdout_batch<W: tokio::io::AsyncWrite + Unpin + Send>(
     date_cache: &mut DatePrefixCache,
     batch: ObjectPage,
 ) -> bool {
+    let n = batch.len();
     stats.received_batches += 1;
-    stats.received_objects += batch.len();
+    stats.received_objects += n;
 
     out.clear();
-    let expected = batch.len().saturating_mul(160).min(2 * 1024 * 1024);
+    let expected = n.saturating_mul(160).min(2 * 1024 * 1024);
     if out.capacity() < expected {
         out.reserve(expected - out.len());
     }
     let mut folder = PrefixRunFolder::default();
-    // Counted into `stats` only once the batch is written: a reader that
-    // closed the pipe (`| head`) used to leave the manifest claiming the
-    // rows of the batch that failed to write.
     let mut rows = 0usize;
     let mut bytes = 0u64;
 
-    for (key, props) in batch.iter() {
-        if !props.include_in_list_output() {
-            continue;
-        }
-
-        if !props.is_common_prefix() {
-            folder.add(prefix_stats, core::key_prefix(key), props.size());
+    for i in 0..n {
+        let key = batch.key(i);
+        let size = batch.size(i);
+        if !batch.is_common_prefix_at(i) {
+            folder.add(prefix_stats, core::key_prefix(key), size);
         }
         rows += 1;
-        bytes = bytes.saturating_add(props.size());
+        bytes = bytes.saturating_add(size);
 
-        if let Err(e) = render_text_row(out, key, props, date_cache) {
+        if let Err(e) = render_text_row_at(out, &batch, i, date_cache) {
             log::error!("NDJSON serialization error for '{}': {}", key, e);
             return false;
         }
@@ -849,14 +908,20 @@ fn push_json_str(out: &mut Vec<u8>, s: &str) -> Result<(), serde_json::Error> {
     }
 }
 
-/// Render one NDJSON list row:
-/// `{"key":..,"size":..,"last_modified":"…Z"|null,"etag":..|null,"storage_class":..|null}`
-/// — the Parquet list schema's columns. Hand-rolled (no per-row struct
-/// serialization) because it runs once per object on the stdout hot path.
-fn render_text_row(
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn render_text_fields(
     out: &mut Vec<u8>,
     key: &str,
-    props: &ObjectProps,
+    size: u64,
+    last_modified: u64,
+    etag: Option<&str>,
+    etag_is_other: bool,
+    storage_class: Option<&str>,
+    versioned: bool,
+    version_id: Option<&str>,
+    is_latest: bool,
+    is_delete_marker: bool,
     date_cache: &mut DatePrefixCache,
 ) -> Result<(), serde_json::Error> {
     out.reserve(key.len() + 192);
@@ -864,9 +929,9 @@ fn render_text_row(
     out.extend_from_slice(b"{\"key\":");
     push_json_str(out, key)?;
     out.extend_from_slice(b",\"size\":");
-    out.extend_from_slice(ints.format(props.size()).as_bytes());
+    out.extend_from_slice(ints.format(size).as_bytes());
     out.extend_from_slice(b",\"last_modified\":");
-    match props.last_modified_millis() {
+    match last_modified {
         0 => out.extend_from_slice(b"null"),
         ms => {
             out.push(b'"');
@@ -875,11 +940,9 @@ fn render_text_row(
         }
     }
     out.extend_from_slice(b",\"etag\":");
-    let mut buf = [0u8; 43];
-    match props.etag_text(&mut buf) {
+    match etag {
         None => out.extend_from_slice(b"null"),
-        // Hex is plain ASCII; another vendor's ETag may need escaping.
-        Some(etag) if props.etag_other().is_some() => push_json_str(out, etag)?,
+        Some(etag) if etag_is_other => push_json_str(out, etag)?,
         Some(etag) => {
             out.push(b'"');
             out.extend_from_slice(etag.as_bytes());
@@ -887,22 +950,22 @@ fn render_text_row(
         }
     }
     out.extend_from_slice(b",\"storage_class\":");
-    match props.storage_class_name() {
+    match storage_class {
         None => out.extend_from_slice(b"null"),
         Some(name) => push_json_str(out, name)?,
     }
-    if props.is_versioned() {
+    if versioned {
         out.extend_from_slice(b",\"version_id\":");
-        match props.version_id() {
+        match version_id {
             None => out.extend_from_slice(b"null"),
             Some(id) => push_json_str(out, id)?,
         }
-        out.extend_from_slice(if props.is_latest() {
+        out.extend_from_slice(if is_latest {
             b",\"is_latest\":true"
         } else {
             b",\"is_latest\":false"
         });
-        out.extend_from_slice(if props.is_delete_marker() {
+        out.extend_from_slice(if is_delete_marker {
             b",\"is_delete_marker\":true"
         } else {
             b",\"is_delete_marker\":false"
@@ -910,6 +973,72 @@ fn render_text_row(
     }
     out.extend_from_slice(b"}\n");
     Ok(())
+}
+
+/// Render row `idx` of a columnar `ObjectPage` directly to NDJSON with zero
+/// `ObjectProps` materialization.
+#[inline]
+fn render_text_row_at(
+    out: &mut Vec<u8>,
+    batch: &ObjectPage,
+    idx: usize,
+    date_cache: &mut DatePrefixCache,
+) -> Result<(), serde_json::Error> {
+    let mut buf = [0u8; 43];
+    let (etag, etag_is_other) = if batch.is_common_prefix_at(idx) {
+        (None, false)
+    } else if let Some(other) = batch.etag_other_at(idx) {
+        (Some(other), true)
+    } else {
+        let md5 = batch.etag_md5_at(idx);
+        let parts = batch.etag_parts_at(idx);
+        if parts == 0 && u128::from_ne_bytes(*md5) == 0 {
+            (None, false)
+        } else {
+            (
+                Some(core::format_md5_etag(md5, parts as u32, &mut buf)),
+                false,
+            )
+        }
+    };
+    render_text_fields(
+        out,
+        batch.key(idx),
+        batch.size(idx),
+        batch.last_modified_millis(idx).max(0) as u64,
+        etag,
+        etag_is_other,
+        batch.storage_class_name_at(idx),
+        batch.versioned,
+        batch.version_id_at(idx),
+        batch.is_latest_at(idx),
+        batch.is_delete_marker_at(idx),
+        date_cache,
+    )
+}
+
+#[cfg(test)]
+fn render_text_row(
+    out: &mut Vec<u8>,
+    key: &str,
+    props: &ObjectProps,
+    date_cache: &mut DatePrefixCache,
+) -> Result<(), serde_json::Error> {
+    let mut buf = [0u8; 43];
+    render_text_fields(
+        out,
+        key,
+        props.size(),
+        props.last_modified_millis(),
+        props.etag_text(&mut buf),
+        props.etag_other().is_some(),
+        props.storage_class_name(),
+        props.is_versioned(),
+        props.version_id(),
+        props.is_latest(),
+        props.is_delete_marker(),
+        date_cache,
+    )
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` of epoch milliseconds (civil-from-days,
@@ -974,25 +1103,27 @@ fn ingest_list_summary_batch(
     stats: &mut ListStreamingStats,
     batch: ObjectPage,
 ) {
+    let n = batch.len();
     stats.received_batches += 1;
-    stats.received_objects += batch.len();
+    stats.received_objects += n;
 
     let mut folder = PrefixRunFolder::default();
-    for (key, props) in batch.iter() {
-        if props.include_in_list_output() {
-            if !props.is_common_prefix() {
-                folder.add(prefix_stats, core::key_prefix(key), props.size());
-            }
-            stats.streamed_rows += 1;
-            stats.bytes_total = stats.bytes_total.saturating_add(props.size());
+    let mut bytes = 0u64;
+    for i in 0..n {
+        let size = batch.size(i);
+        if !batch.is_common_prefix_at(i) {
+            folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
         }
+        bytes = bytes.saturating_add(size);
     }
     folder.flush(prefix_stats);
+    stats.streamed_rows += n;
+    stats.bytes_total = stats.bytes_total.saturating_add(bytes);
 }
 
 /// Prefix accounting that coalesces runs of equal prefixes. Listing batches
 /// arrive in S3 key order, so consecutive objects overwhelmingly share a
-/// prefix; folding a whole run into one map update replaces the per-object
+/// prefix; folding a whole run into one sketch update replaces the per-object
 /// hash lookup with a per-object string compare against a reused buffer.
 /// Callers must `flush` after their batch loop.
 #[derive(Default)]
@@ -1004,8 +1135,6 @@ struct PrefixRunFolder {
 
 impl PrefixRunFolder {
     fn add(&mut self, prefix_stats: &mut PrefixStats, prefix: &str, size: u64) {
-        // Lengths first: most runs are flat keys (an empty prefix), and a
-        // byte compare is a call into memcmp for every object.
         if self.objects > 0
             && self.prefix.len() == prefix.len()
             && (prefix.is_empty() || self.prefix == prefix)
@@ -1025,12 +1154,7 @@ impl PrefixRunFolder {
         if self.objects == 0 {
             return;
         }
-        let entry = match prefix_stats.get_mut(self.prefix.as_str()) {
-            Some(entry) => entry,
-            None => prefix_stats.entry(self.prefix.clone()).or_default(),
-        };
-        entry.objects += self.objects;
-        entry.bytes = entry.bytes.saturating_add(self.bytes);
+        prefix_stats.add_run(self.prefix.as_str(), self.objects, self.bytes);
         self.objects = 0;
         self.bytes = 0;
     }
@@ -1043,7 +1167,7 @@ fn list_summary(
     rows_written: usize,
     parts: Vec<core::OutputPart>,
 ) -> core::DataSummary {
-    let objects: usize = prefix_stats.values().map(|a| a.objects).sum();
+    let objects = prefix_stats.total_objects;
     core::DataSummary {
         objects,
         folders: stats.streamed_rows.saturating_sub(objects),
@@ -1117,11 +1241,8 @@ fn finalize_list_summary_only(
 }
 
 fn top_prefixes(prefix_stats: &PrefixStats, limit: usize) -> Vec<core::PrefixMetric> {
-    // Borrow and select rather than clone-and-sort: this runs once per run,
-    // but a deep-hierarchy bucket has one entry per distinct prefix, and
-    // cloning every key to fully sort them for the top 32 was the second
-    // largest cost in the run's accounting layer.
     let mut entries: Vec<(&str, usize, u64)> = prefix_stats
+        .entries
         .iter()
         .map(|(prefix, stats)| (prefix.as_str(), stats.objects, stats.bytes))
         .collect();
@@ -1192,8 +1313,8 @@ pub struct DiffMergeHeads {
 }
 
 struct DiffSideStream {
-    order: Arc<SegmentOrder>,
-    /// The segment being read (`None`: the side is exhausted).
+    order: Option<Arc<SegmentOrder>>,
+    /// The segment being read (`None`: the side is exhausted or direct-rx mode).
     current: Option<usize>,
     rx: Option<tokio::sync::mpsc::Receiver<ObjectPage>>,
     buf: ObjectPage,
@@ -1212,8 +1333,9 @@ struct DiffSideStream {
 
 impl Drop for DiffSideStream {
     fn drop(&mut self) {
-        // Segments waiting for a page no longer wait for this merge.
-        self.order.close();
+        if let Some(order) = &self.order {
+            order.close();
+        }
         if self.quiet {
             return;
         }
@@ -1235,7 +1357,7 @@ impl DiffSideStream {
         let current = order.first();
         let rx = current.and_then(|id| order.take_receiver(id));
         Self {
-            order,
+            order: Some(order),
             current,
             rx,
             buf: ObjectPage::new(),
@@ -1251,11 +1373,23 @@ impl DiffSideStream {
         }
     }
 
-    /// One side of one diff range: the batches of `rx`, in order.
+    /// One side of one diff range: direct channel without `SegmentOrder` overhead.
     fn of_range(rx: tokio::sync::mpsc::Receiver<ObjectPage>, name: &'static str) -> Self {
-        let mut stream = Self::new(Arc::new(SegmentOrder::from_receivers(vec![rx])), name, None);
-        stream.quiet = true;
-        stream
+        Self {
+            order: None,
+            current: None,
+            rx: Some(rx),
+            buf: ObjectPage::new(),
+            cursor: 0,
+            closed: false,
+            last_key: None,
+            name,
+            received_batches: 0,
+            received_objects: 0,
+            head: None,
+            waited: std::time::Duration::ZERO,
+            quiet: true,
+        }
     }
 
     #[inline]
@@ -1269,11 +1403,6 @@ impl DiffSideStream {
     }
 
     #[inline]
-    fn peek_props(&self) -> &ObjectProps {
-        self.buf.props(self.cursor)
-    }
-
-    #[inline]
     fn advance(&mut self) {
         self.cursor += 1;
     }
@@ -1281,6 +1410,13 @@ impl DiffSideStream {
     /// Receive the next batch, moving to the next segment in key order as
     /// each segment's channel closes.
     async fn recv_next(&mut self) -> Option<ObjectPage> {
+        let Some(order) = self.order.as_ref() else {
+            let rx = self.rx.as_mut()?;
+            return match rx.try_recv() {
+                Ok(batch) => Some(batch),
+                Err(_) => rx.recv().await,
+            };
+        };
         loop {
             let id = self.current?;
             if let Some(rx) = self.rx.as_mut() {
@@ -1294,17 +1430,16 @@ impl DiffSideStream {
                     }
                 };
                 if let Some(batch) = batch {
-                    // Its page leaves the side's budget.
-                    self.order.release();
+                    order.release();
                     return Some(batch);
                 }
             }
             let started = std::time::Instant::now();
-            self.current = self.order.successor(id).await;
+            self.current = order.successor(id).await;
             self.waited += started.elapsed();
-            self.rx = self.current.and_then(|next| self.order.take_receiver(next));
+            self.rx = self.current.and_then(|next| order.take_receiver(next));
             if let (Some(head), Some(next)) = (&self.head, self.current) {
-                head.send_replace(self.order.root(next));
+                head.send_replace(order.root(next));
             }
         }
     }
@@ -1312,7 +1447,7 @@ impl DiffSideStream {
     /// Fill the buffer until it has an item or the side is exhausted.
     /// Enforces ascending key order (the merge's correctness contract,
     /// including across segment transitions) and keeps the latest entry for
-    /// same-key duplicates, matching the legacy map-based behavior.
+    /// same-key duplicates.
     async fn ensure_filled(&mut self) -> Result<bool, String> {
         while !self.has_buffered() && !self.closed {
             match self.recv_next().await {
@@ -1322,9 +1457,6 @@ impl DiffSideStream {
                     if batch.is_empty() {
                         continue;
                     }
-                    // Fast path: strictly ascending page after `last_key` (no
-                    // duplicates or order violations) — zero copying and only
-                    // one `last_key` update per page.
                     let strictly_ascending = self
                         .last_key
                         .as_deref()
@@ -1343,8 +1475,6 @@ impl DiffSideStream {
                         self.cursor = 0;
                         continue;
                     }
-                    // Slow path: check exact violation or deduplicate keeping
-                    // the latest entry for any repeated key.
                     let n = batch.len();
                     let mut keep = vec![true; n];
                     let mut last_kept: Option<usize> = None;
@@ -1367,7 +1497,6 @@ impl DiffSideStream {
                                     keep[prev_idx] = false;
                                     last_kept = Some(i);
                                 } else {
-                                    // Predecessor already merged; drop dup.
                                     keep[i] = false;
                                 }
                                 continue;
@@ -1394,10 +1523,10 @@ impl DiffSideStream {
     }
 }
 
-/// Buffered streaming row sink: differing rows accumulate in merge (key)
-/// order and flush as Parquet batches, so the file stays in key order.
+/// Buffered streaming row sink: differing rows accumulate in a columnar
+/// `DiffColumnBatch` in merge (key) order and flush as Arrow-ready batches.
 struct DiffRowSink {
-    buf: Vec<DiffRow>,
+    buf: DiffColumnBatch,
     tally: DiffTally,
     /// Rows a flushed batch holds.
     flush_rows: usize,
@@ -1447,52 +1576,86 @@ impl RowOut for tokio::sync::mpsc::Sender<DiffWriteBatch> {
 
 const DIFF_SINK_FLUSH_ROWS: usize = 8192;
 
-/// Rows a diff range's batch holds (the writer regroups them): a range
-/// fills its batch before it takes a batch of the output budget, so this
-/// bounds what each range holds outside the budget. With 8,192 a 5M-key
-/// diff where every key differs held up to 1.8 GB at 30 ms; with 1,024,
-/// 1.1 GB, and it was faster.
+/// Rows a diff range's batch holds (the writer regroups them).
 const DIFF_RANGE_FLUSH_ROWS: usize = 1024;
 
 /// Marks a merge error caused by a side's keys arriving out of order.
 pub(crate) const DIFF_ORDER_VIOLATION: &str = "out of order";
 
-/// Batches queued between the merge task and the Parquet writer loop — the
-/// pipeline depth that lets classification run ahead of encode+compress.
+/// Batches queued between the merge task and the Parquet writer loop.
 const DIFF_WRITE_PIPELINE_CAP: usize = 4;
 
-/// A flushed row batch on its way to the Parquet writer loop.
-type DiffWriteBatch = Vec<DiffRow>;
+/// A flushed columnar diff batch on its way to the Parquet writer loop.
+type DiffWriteBatch = DiffColumnBatch;
 
 impl DiffRowSink {
     fn new() -> Self {
         Self {
-            buf: Vec::new(),
+            buf: DiffColumnBatch::new(),
             tally: DiffTally::default(),
             flush_rows: DIFF_SINK_FLUSH_ROWS,
         }
     }
 
     /// Count an equal key; it is never written.
+    #[inline]
     fn push_equal(&mut self) {
         self.tally.equal += 1;
     }
 
-    /// Count a differing key and queue its row.
-    async fn push(&mut self, writer_tx: &mut impl RowOut, row: DiffRow) -> Result<(), String> {
-        match row.status {
-            DiffStatus::LeftOnly => self.tally.plus += 1,
-            DiffStatus::RightOnly => self.tally.minus += 1,
-            DiffStatus::Changed => self.tally.astrisk += 1,
-        }
-        // Rows always go on to the writer stage, which verifies checksums
-        // (`--compare checksum`), keeps the statistics and writes them.
-        self.buf.push(row);
+    #[inline]
+    async fn maybe_flush(&mut self, writer_tx: &mut impl RowOut) -> Result<(), String> {
         if self.buf.len() >= self.flush_rows {
-            let batch = std::mem::replace(&mut self.buf, Vec::with_capacity(self.flush_rows));
+            let next_cap = self.flush_rows;
+            let key_cap = self.buf.key_data.len();
+            let batch = std::mem::replace(
+                &mut self.buf,
+                DiffColumnBatch::with_capacity(next_cap, key_cap),
+            );
             writer_tx.send(batch).await?;
         }
         Ok(())
+    }
+
+    #[inline]
+    async fn push_left_only(
+        &mut self,
+        writer_tx: &mut impl RowOut,
+        left: &ObjectPage,
+        li: usize,
+        rel_key: &str,
+    ) -> Result<(), String> {
+        self.tally.plus += 1;
+        self.buf.push_left_only(left, li, rel_key);
+        self.maybe_flush(writer_tx).await
+    }
+
+    #[inline]
+    async fn push_right_only(
+        &mut self,
+        writer_tx: &mut impl RowOut,
+        right: &ObjectPage,
+        ri: usize,
+        rel_key: &str,
+    ) -> Result<(), String> {
+        self.tally.minus += 1;
+        self.buf.push_right_only(right, ri, rel_key);
+        self.maybe_flush(writer_tx).await
+    }
+
+    #[inline]
+    async fn push_changed(
+        &mut self,
+        writer_tx: &mut impl RowOut,
+        left: &ObjectPage,
+        li: usize,
+        right: &ObjectPage,
+        ri: usize,
+        rel_key: &str,
+    ) -> Result<(), String> {
+        self.tally.astrisk += 1;
+        self.buf.push_changed(left, li, right, ri, rel_key);
+        self.maybe_flush(writer_tx).await
     }
 
     async fn flush_all(&mut self, writer_tx: &mut impl RowOut) -> Result<(), String> {
@@ -1504,9 +1667,7 @@ impl DiffRowSink {
     }
 }
 
-/// Hand a flushed batch to the Parquet writer loop. A closed channel means
-/// the writer stopped on a write error; that error is what the caller of
-/// `run_diff_merge` reports, this message only unblocks the merge.
+/// Hand a flushed batch to the Parquet writer loop.
 async fn send_to_writer(
     writer_tx: &tokio::sync::mpsc::Sender<DiffWriteBatch>,
     batch: DiffWriteBatch,
@@ -1518,17 +1679,16 @@ async fn send_to_writer(
 }
 
 /// `key` without its side's listing prefix (every listed key starts with it).
+#[inline]
 fn relative(key: &str, strip: usize) -> &str {
     key.get(strip..).unwrap_or(key)
 }
 
-/// Merge the two ordered diff streams into the sink, handing flushed row
-/// batches to the Parquet writer loop. Returns Err on ordering violations
-/// or when the writer stopped.
+/// Merge the two ordered diff streams into the columnar sink, handing flushed
+/// batches to the Parquet writer loop with zero per-row heap allocations.
 async fn merge_diff_streams(
     left: &mut DiffSideStream,
     right: &mut DiffSideStream,
-    // Bytes of each side's listing prefix (keys are compared without it).
     strip: (usize, usize),
     compare: core::CompareMode,
     writer_tx: &mut impl RowOut,
@@ -1536,11 +1696,6 @@ async fn merge_diff_streams(
     aborted: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     loop {
-        // A side that died mid-listing closes its channels, which is
-        // indistinguishable here from that side having ended: the merge would
-        // classify every remaining key of the *other* side as one-sided,
-        // producing a structurally valid diff that asserts something never
-        // observed. Stop instead — the caller discards the partial output.
         if aborted() {
             return Err(
                 "run aborted before both sides finished listing; a partial diff would \
@@ -1548,12 +1703,6 @@ async fn merge_diff_streams(
                     .to_string(),
             );
         }
-        // A dropped receiver means the writer stopped on a write error. Bail
-        // out here, per iteration, instead of waiting for the next flushed
-        // batch to fail its send: rows only reach the writer every
-        // DIFF_SINK_FLUSH_ROWS, and a diff filter that ignores the remaining
-        // pairs never sends at all — the merge would keep draining the S3
-        // listing to exhaustion after the output had already failed.
         if writer_tx.is_closed() {
             return Err("diff Parquet writer stopped (write error)".to_string());
         }
@@ -1573,62 +1722,34 @@ async fn merge_diff_streams(
 
         match order {
             std::cmp::Ordering::Less => {
-                let key = ObjectKey::from(relative(left.peek_key(), strip.0));
-                let props = left.peek_props().clone();
+                let li = left.cursor;
+                let rel = relative(left.buf.key(li), strip.0);
+                sink.push_left_only(writer_tx, &left.buf, li, rel).await?;
                 left.advance();
-                let row = DiffRow {
-                    key,
-                    status: DiffStatus::LeftOnly,
-                    left: Some(props),
-                    right: None,
-                };
-                sink.push(writer_tx, row).await?;
             }
             std::cmp::Ordering::Greater => {
-                let key = ObjectKey::from(relative(right.peek_key(), strip.1));
-                let props = right.peek_props().clone();
+                let ri = right.cursor;
+                let rel = relative(right.buf.key(ri), strip.1);
+                sink.push_right_only(writer_tx, &right.buf, ri, rel).await?;
                 right.advance();
-                let row = DiffRow {
-                    key,
-                    status: DiffStatus::RightOnly,
-                    left: None,
-                    right: Some(props),
-                };
-                sink.push(writer_tx, row).await?;
             }
             std::cmp::Ordering::Equal => {
-                match core::ObjectProps::classify_pair_with(
-                    compare,
-                    left.peek_props(),
-                    right.peek_props(),
-                ) {
-                    MatchResult::Astrisk => {
-                        let key = ObjectKey::from(relative(left.peek_key(), strip.0));
-                        let left_props = left.peek_props().clone();
-                        let right_props = right.peek_props().clone();
-                        left.advance();
-                        right.advance();
-                        let row = DiffRow {
-                            key,
-                            status: DiffStatus::Changed,
-                            left: Some(left_props),
-                            right: Some(right_props),
-                        };
-                        sink.push(writer_tx, row).await?;
-                    }
-                    _ => {
-                        left.advance();
-                        right.advance();
-                        sink.push_equal();
-                    }
+                let li = left.cursor;
+                let ri = right.cursor;
+                if ObjectPage::pair_is_equal(compare, &left.buf, li, &right.buf, ri) {
+                    left.advance();
+                    right.advance();
+                    sink.push_equal();
+                } else {
+                    let rel = relative(left.buf.key(li), strip.0);
+                    sink.push_changed(writer_tx, &left.buf, li, &right.buf, ri, rel)
+                        .await?;
+                    left.advance();
+                    right.advance();
                 }
             }
         }
     }
-    // Both streams ended — but a side whose *last* segment failed also ends
-    // its stream (the failing task drops its sender after setting quit), so
-    // exhaustion is not proof of completion. Check once more, or the merge
-    // reports success over a side it never finished reading.
     if aborted() {
         return Err(
             "run aborted while the last segment of a side was listing; a partial diff \
@@ -1706,12 +1827,6 @@ const CHECKSUM_VERIFY_CONCURRENCY: usize = crate::window::AUTO_CEILING;
 /// the verification of the pairs after it.
 const CHECKSUM_VERIFY_AHEAD_BATCHES: usize = 8;
 
-/// Whether a row is a checksum candidate: a changed pair of equal size.
-fn checksum_candidate(row: &DiffRow) -> bool {
-    row.status == DiffStatus::Changed
-        && matches!((&row.left, &row.right), (Some(l), Some(r)) if l.size() == r.size())
-}
-
 /// The writer stage's error when the run stopped it.
 const DIFF_ABORTED: &str = "diff aborted";
 
@@ -1743,9 +1858,7 @@ async fn aborted_signal(aborted: &(dyn Fn() -> bool + Send + Sync)) {
     }
 }
 
-/// A pair's verification task, cancelled when dropped unsettled: a batch
-/// the writer will not settle (a write failed, the run is stopping) takes
-/// its HeadObject requests with it instead of leaving them running.
+/// A pair's verification task, cancelled when dropped unsettled.
 struct Verification(tokio::task::JoinHandle<Option<bool>>);
 
 impl Drop for Verification {
@@ -1757,8 +1870,7 @@ impl Drop for Verification {
 /// A batch on its way to the writer, its checksum verifications started.
 struct VerifyingBatch {
     batch: DiffWriteBatch,
-    /// The candidates' rows and their verifications (`None`: not started,
-    /// the run is quitting or the writer stopped).
+    /// The candidates' rows and their verifications (`None`: not started or skipped).
     verdicts: Vec<(usize, Option<Verification>)>,
 }
 
@@ -1770,12 +1882,6 @@ impl VerifyingBatch {
         }
     }
 
-    /// Start the verification of every candidate of `batch`, in key order,
-    /// each as its own task once it holds one of `slots`: a HeadObject's
-    /// client-side work (signing, the SDK's orchestration) then runs on
-    /// every core, not on the writer's. Once `aborted` turns true, or `stop`
-    /// resolves (the writer stopped), no further verification starts, even
-    /// one already waiting for a slot.
     async fn start(
         batch: DiffWriteBatch,
         verifier: &ChecksumVerifier,
@@ -1787,13 +1893,13 @@ impl VerifyingBatch {
         let stop = stop;
         tokio::pin!(stop);
         let mut stopped = false;
-        for (i, row) in batch.iter().enumerate() {
-            if !checksum_candidate(row) {
+        for i in 0..batch.len() {
+            if batch.status_at(i) != DIFF_STATUS_CHANGED
+                || batch.left_size[i] != batch.right_size[i]
+            {
                 continue;
             }
-            if let (Some(l), Some(r)) = (&row.left, &row.right)
-                && !l.checksum_algorithms_compatible(r)
-            {
+            if !batch.is_checksum_candidate(i) {
                 verdicts.push((i, None));
                 continue;
             }
@@ -1816,7 +1922,7 @@ impl VerifyingBatch {
                     continue;
                 }
             };
-            let verification = verifier(row.key.as_str().to_string());
+            let verification = verifier(batch.key(i).to_string());
             let task = tokio::spawn(async move {
                 let verdict = verification.await;
                 drop(slot);
@@ -1827,13 +1933,11 @@ impl VerifyingBatch {
         Self { batch, verdicts }
     }
 
-    /// Wait for the verifications; returns the rows not proven equal (in
-    /// order), and the proven-equal and unverified counts.
     async fn settle(self) -> (DiffWriteBatch, usize, usize) {
         if self.verdicts.is_empty() {
             return (self.batch, 0, 0);
         }
-        let mut equal = vec![false; self.batch.len()];
+        let mut keep = vec![true; self.batch.len()];
         let (mut proven, mut unverified) = (0, 0);
         for (i, task) in self.verdicts {
             let verdict = match task {
@@ -1842,19 +1946,18 @@ impl VerifyingBatch {
             };
             match verdict {
                 Some(true) => {
-                    equal[i] = true;
+                    keep[i] = false;
                     proven += 1;
                 }
                 Some(false) => {}
                 None => unverified += 1,
             }
         }
-        let kept = self
-            .batch
-            .into_iter()
-            .zip(equal)
-            .filter_map(|(row, eq)| (!eq).then_some(row))
-            .collect();
+        let kept = if proven == 0 {
+            self.batch
+        } else {
+            self.batch.filter_mask(&keep)
+        };
         (kept, proven, unverified)
     }
 }
@@ -1915,17 +2018,8 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
     progress: Option<Arc<DiffProgress>>,
 ) -> Result<DiffMergeOutcome, String> {
     let writer_aborted = Arc::clone(&aborted);
-    // A diff with progress keeps what it wrote when it stops: a write in
-    // progress is finished, not cancelled, so the part stays whole.
     let keeps_writes = progress.is_some();
 
-    // Verification stage: starts each batch's checksum verifications in key
-    // order, up to CHECKSUM_VERIFY_AHEAD_BATCHES ahead of the writer. It
-    // drops `writer_rx` once the writer stops (its sends fail), which
-    // unblocks the merge, whose sends then fail fast.
-    // Without a verifier the writer reads the merge's batches directly (no
-    // stage, no buffering ahead: a failed write stops the merge's input at
-    // once).
     let (verify_tx, verify_rx) =
         tokio::sync::mpsc::channel::<VerifyingBatch>(CHECKSUM_VERIFY_AHEAD_BATCHES);
     let (mut source, issuer_rx) = match options.verifier.clone() {
@@ -1942,9 +2036,6 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
         };
         let slots = Arc::new(tokio::sync::Semaphore::new(CHECKSUM_VERIFY_CONCURRENCY));
         loop {
-            // The merge may wait long on a slow side: a writer that stopped
-            // or a run that is stopping ends this stage at once, not at the
-            // merge's next batch.
             let batch = tokio::select! {
                 batch = writer_rx.recv() => batch,
                 _ = verify_tx.closed() => None,
@@ -1953,8 +2044,6 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
             let Some(batch) = batch else {
                 break;
             };
-            // A writer that stops (a write failed) drops its receiver: no
-            // further verification starts, even one waiting for a slot.
             let started = VerifyingBatch::start(
                 batch,
                 &verifier,
@@ -1963,13 +2052,9 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
                 verify_tx.closed(),
             )
             .await;
-            // A batch cut short goes nowhere: dropping it cancels the
-            // verifications it did start.
             if verify_tx.is_closed() || issuer_aborted() {
                 break;
             }
-            // The writer may be slow (a stalled upload): a stopping run
-            // drops the batch, and its verifications, instead of waiting.
             let sent = tokio::select! {
                 sent = verify_tx.send(started) => sent.is_ok(),
                 _ = aborted_signal(&*issuer_aborted) => false,
@@ -1980,22 +2065,14 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
         }
     };
 
-    // Writer stage: settles the verifications, keeps the statistics of the
-    // rows that remain different, and writes them, in key order. Drains
-    // until the verification stage ends, or a write fails.
     let mut write_error: Option<String> = None;
     let mut prefix_stats = PrefixStats::default();
     let mut prefix_run = PrefixRunFolder::default();
     let (mut rows, mut verified_equal, mut unverified) = (0usize, 0usize, 0usize);
-    // The written rows by status, for a run that stops part-way.
     let mut written = DiffTally::default();
     let verifying = options.verifier.is_some();
     let writer = async {
         loop {
-            // A quitting run fails anyway (its output is discarded): it
-            // stops waiting for input, for verifications (the unsettled
-            // ones are cancelled with the batch) and for writes, with or
-            // without verification.
             let next = tokio::select! {
                 next = source.next() => next,
                 _ = aborted_signal(&*writer_aborted) => {
@@ -2003,8 +2080,6 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
                     break;
                 }
             };
-            // The verification stage also ends on an abort: input that
-            // ends because the run is stopping is not a finished merge.
             let Some(started) = next else {
                 if writer_aborted() {
                     write_error = Some(DIFF_ABORTED.to_string());
@@ -2025,28 +2100,25 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
             };
             verified_equal += proven;
             unverified += unsettled;
-            for row in &batch {
-                let size = row
-                    .left
-                    .as_ref()
-                    .or(row.right.as_ref())
-                    .map_or(0, |p| p.size());
-                prefix_run.add(&mut prefix_stats, row.key.prefix(), size);
-                match row.status {
-                    DiffStatus::LeftOnly => written.plus += 1,
-                    DiffStatus::RightOnly => written.minus += 1,
-                    DiffStatus::Changed => written.astrisk += 1,
+            let n = batch.len();
+            for i in 0..n {
+                let size = batch.row_size_at(i);
+                prefix_run.add(&mut prefix_stats, core::key_prefix(batch.key(i)), size);
+                match batch.status_at(i) {
+                    DIFF_STATUS_LEFT_ONLY => written.plus += 1,
+                    DIFF_STATUS_RIGHT_ONLY => written.minus += 1,
+                    _ => written.astrisk += 1,
                 }
             }
-            rows += batch.len();
+            rows += n;
             let Some(parquet) = parquet.as_deref_mut() else {
                 continue;
             };
             let result = if keeps_writes {
-                parquet.write_diff_rows(batch).await
+                parquet.write_diff_batch(batch).await
             } else {
                 tokio::select! {
-                    written = parquet.write_diff_rows(batch) => written,
+                    written = parquet.write_diff_batch(batch) => written,
                     _ = aborted_signal(&*writer_aborted) => Err(DIFF_ABORTED.to_string()),
                 }
             };
@@ -2064,9 +2136,8 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
     prefix_run.flush(&mut prefix_stats);
 
     if let Some(e) = write_error {
-        // Stopped by the run (not by a failed write): what was written
-        // stands, up to the last batch finished.
         if let Some(progress) = progress.as_ref().filter(|_| e == DIFF_ABORTED) {
+            let bytes_total = prefix_stats.total_bytes;
             *progress.partial.lock().unwrap() = Some(DiffMergeOutcome {
                 rows,
                 plus: written.plus,
@@ -2077,17 +2148,10 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
                 unverified,
                 received_batches: 0,
                 received_objects: 0,
-                bytes_total: prefix_stats
-                    .values()
-                    .map(|aggregate| aggregate.bytes)
-                    .fold(0u64, u64::saturating_add),
+                bytes_total,
                 prefix_stats: std::mem::take(&mut prefix_stats),
             });
         }
-        // The result is discarded: stop the merge now rather than wait for
-        // it to notice (it may be waiting on a slow or retrying side), and
-        // drop the sides' receivers with it. The write error is the root
-        // cause; the merge error it would induce is secondary.
         merge_task.abort();
         let _ = merge_task.await;
         return Err(e);
@@ -2096,10 +2160,7 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
         .await
         .map_err(|e| format!("diff merge task failed: {}", e))?;
     let tally = merged?;
-    let bytes_total = prefix_stats
-        .values()
-        .map(|aggregate| aggregate.bytes)
-        .fold(0u64, u64::saturating_add);
+    let bytes_total = prefix_stats.total_bytes;
     Ok(DiffMergeOutcome {
         rows,
         plus: tally.plus,
@@ -2527,9 +2588,7 @@ impl RangeOut {
 
 impl RowOut for RangeOut {
     async fn send(&mut self, batch: DiffWriteBatch) -> Result<(), String> {
-        let key = batch
-            .first()
-            .map_or_else(String::new, |row| row.key.as_str().to_string());
+        let key = batch.first_key().unwrap_or("").to_string();
         let waiting = Arc::clone(&self.waiting);
         let permit = self.order.acquire(self.id, &key, move |w| waiting(w)).await;
         self.tx
@@ -2570,7 +2629,6 @@ pub async fn merge_range(
         Ok(()) => sink.flush_all(out).await,
         Err(e) => Err(e),
     };
-    // Told while the halves' channels are still open (see `failed`).
     if let Err(e) = &merged {
         failed(e);
     }
@@ -2582,10 +2640,7 @@ pub async fn merge_range(
 }
 
 /// Read the ranges' rows in key order into `writer_tx`, regrouped into
-/// batches of `DIFF_SINK_FLUSH_ROWS` (a range with few differing rows sends
-/// a short batch). Moving to a range gives its budget back and publishes
-/// the static range it descends from (`head`). Answers with what every
-/// range classified once all of them were read.
+/// batches of `DIFF_SINK_FLUSH_ROWS`.
 async fn emit_ranges(
     ranges: DiffRanges,
     mut writer_tx: tokio::sync::mpsc::Sender<DiffWriteBatch>,
@@ -2598,18 +2653,16 @@ async fn emit_ranges(
         progress,
     } = ranges;
     let progress = progress.as_deref();
-    // Send a batch, marked with the last key it accounts for.
     async fn send(
         tx: &mut tokio::sync::mpsc::Sender<DiffWriteBatch>,
         progress: Option<&DiffProgress>,
         batch: DiffWriteBatch,
     ) -> Result<(), String> {
         if let Some(progress) = progress {
-            progress.sending(batch.last().map(|row| row.key.as_str().to_string()));
+            progress.sending(batch.last_key().map(str::to_string));
         }
         RowOut::send(tx, batch).await
     }
-    // The listing no longer waits for this writer, however it ends.
     struct Close<'a>(&'a RangeOrder);
     impl Drop for Close<'_> {
         fn drop(&mut self) {
@@ -2619,7 +2672,7 @@ async fn emit_ranges(
     let _close = Close(&order);
     let mut current = order.first();
     let mut rx = current.and_then(|id| order.take_receiver(id));
-    let mut buf: DiffWriteBatch = Vec::new();
+    let mut buf: DiffWriteBatch = DiffColumnBatch::new();
     let mut last: Option<String> = None;
     while let Some(id) = current {
         if aborted() {
@@ -2628,13 +2681,6 @@ async fn emit_ranges(
         if writer_tx.is_closed() {
             return Err("diff Parquet writer stopped (write error)".to_string());
         }
-        // With progress, what is buffered goes to the writer before the
-        // emitter waits, if the writer has nothing queued: the writer then
-        // accounts for the key space as far as the ranges were read (a diff
-        // with few differing rows would otherwise hold them all to the end,
-        // and a stopped run keep nothing). Batches stay full while ranges
-        // keep up or the writer is behind (short batches cost a busy writer
-        // about 9% more CPU where every key differs).
         let batch = match rx.as_mut() {
             Some(rx) => match rx.try_recv() {
                 Ok(batch) => Some(batch),
@@ -2651,9 +2697,6 @@ async fn emit_ranges(
             None => None,
         };
         let Some(batch) = batch else {
-            // A range that stopped short (the run is stopping) ends what
-            // the writer accounts for: the rows of every range after it
-            // would leave its unlisted keys behind.
             if progress.is_some_and(|p| !p.is_completed(id)) {
                 return Err("a range of the diff stopped before its end".to_string());
             }
@@ -2670,32 +2713,40 @@ async fn emit_ranges(
             continue;
         };
         order.release();
-        if let (Some(prev), Some(first)) = (&last, batch.first())
-            && first.key.as_str() <= prev.as_str()
+        if let (Some(prev), Some(first)) = (&last, batch.first_key())
+            && first <= prev.as_str()
         {
             return Err(format!(
                 "diff ranges returned keys {} ('{}' after '{}')",
-                DIFF_ORDER_VIOLATION, first.key, prev
+                DIFF_ORDER_VIOLATION, first, prev
             ));
         }
-        if let Some(row) = batch.last() {
-            last = Some(row.key.as_str().to_string());
+        if let Some(tail) = batch.last_key() {
+            match last.as_mut() {
+                Some(prev) => {
+                    prev.clear();
+                    prev.push_str(tail);
+                }
+                None => last = Some(tail.to_string()),
+            }
         }
         if buf.is_empty() && batch.len() >= DIFF_SINK_FLUSH_ROWS {
             send(&mut writer_tx, progress, batch).await?;
             continue;
         }
-        buf.extend(batch);
+        buf.append(&batch);
         if buf.len() >= DIFF_SINK_FLUSH_ROWS {
-            let full = std::mem::replace(&mut buf, Vec::with_capacity(DIFF_SINK_FLUSH_ROWS));
+            let key_cap = buf.key_data.len();
+            let full = std::mem::replace(
+                &mut buf,
+                DiffColumnBatch::with_capacity(DIFF_SINK_FLUSH_ROWS, key_cap),
+            );
             send(&mut writer_tx, progress, full).await?;
         }
     }
     if !buf.is_empty() {
         send(&mut writer_tx, progress, buf).await?;
     }
-    // A listing that stopped seals every range: the end of the order is
-    // then no proof that every range was merged.
     if aborted() {
         return Err("run aborted before every range of the diff was merged".to_string());
     }
@@ -2725,20 +2776,15 @@ mod progress_tests {
     fn progress_counts_only_what_the_writer_finished() {
         let p = DiffProgress::new("p/", "");
         assert_eq!(p.resume_after(), "", "nothing yet");
-        // The writer reads range 1 (starting after p/m) with nothing
-        // buffered: everything before it is accounted for at once.
         p.record_start(1, "p/m");
         p.moved_to(p.range_start(1).unwrap(), false);
         assert_eq!(p.resume_after(), "p/m");
-        // A batch ending at "q" is sent, then rows of range 1 wait in the
-        // emitter's buffer as it moves to range 2 (after "t").
         p.sending(Some("q".to_string()));
         p.record_start(2, "p/t");
         p.moved_to(p.range_start(2).unwrap(), true);
         assert_eq!(p.resume_after(), "p/m", "not written yet");
         p.finished_batch();
         assert_eq!(p.resume_after(), "p/q");
-        // The buffered rows go out in the next batch (ending past "t").
         p.sending(Some("u".to_string()));
         p.finished_batch();
         assert_eq!(p.resume_after(), "p/u");
@@ -2748,7 +2794,6 @@ mod progress_tests {
     fn progress_of_a_resume_starts_at_its_checkpoint() {
         let p = DiffProgress::new("p/", "p/k");
         assert_eq!(p.resume_after(), "p/k");
-        // A row for the key equal to the prefix is a key like any other.
         let q = DiffProgress::new("p/", "");
         q.sending(Some(String::new()));
         q.finished_batch();
@@ -2757,7 +2802,6 @@ mod progress_tests {
 
     #[test]
     fn progress_ignores_the_order_of_send_and_finish() {
-        // The writer may finish a batch before the emitter records its mark.
         let p = DiffProgress::new("", "");
         p.finished_batch();
         p.sending(Some("b".to_string()));
@@ -2770,14 +2814,16 @@ mod verify_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    fn changed(key: &str) -> DiffRow {
-        let props = ObjectProps::new_open(0, 7, [1; 16]);
-        DiffRow {
-            key: ObjectKey::from(key),
-            status: DiffStatus::Changed,
-            left: Some(props.clone()),
-            right: Some(props),
+    fn changed_batch(keys: &[&str]) -> DiffWriteBatch {
+        let mut lp = ObjectPage::new();
+        let mut rp = ObjectPage::new();
+        let mut batch = DiffColumnBatch::new();
+        for (i, &k) in keys.iter().enumerate() {
+            lp.push(k, ObjectProps::new_open(0, 7, [1; 16]));
+            rp.push(k, ObjectProps::new_open(0, 7, [2; 16]));
+            batch.push_changed(&lp, i, &rp, i, k);
         }
+        batch
     }
 
     fn counting_verifier(calls: Arc<AtomicUsize>) -> ChecksumVerifier {
@@ -2804,7 +2850,7 @@ mod verify_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let verifier = counting_verifier(Arc::clone(&calls));
         let (kept, proven, unverified) =
-            verify(vec![changed("a"), changed("b")], &verifier, &|| false).await;
+            verify(changed_batch(&["a", "b"]), &verifier, &|| false).await;
         assert!(kept.is_empty());
         assert_eq!((proven, unverified), (2, 0));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -2812,8 +2858,6 @@ mod verify_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_late_verification_does_not_hold_back_the_next_ones() {
-        // The first pair is answered after 60 s, the others at once: with
-        // two slots, every later pair is verified while the first waits.
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
         let verifier: ChecksumVerifier = Arc::new(move |key: String| {
@@ -2830,7 +2874,7 @@ mod verify_tests {
         let started = tokio::time::timeout(
             Duration::from_secs(1),
             VerifyingBatch::start(
-                keys.map(changed).to_vec(),
+                changed_batch(&keys),
                 &verifier,
                 &slots,
                 &|| false,
@@ -2849,7 +2893,7 @@ mod verify_tests {
     async fn verify_batch_starts_nothing_once_aborted() {
         let calls = Arc::new(AtomicUsize::new(0));
         let verifier = counting_verifier(Arc::clone(&calls));
-        let (kept, proven, _) = verify(vec![changed("a"), changed("b")], &verifier, &|| true).await;
+        let (kept, proven, _) = verify(changed_batch(&["a", "b"]), &verifier, &|| true).await;
         assert_eq!(kept.len(), 2);
         assert_eq!(proven, 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -2857,33 +2901,30 @@ mod verify_tests {
 
     #[tokio::test]
     async fn verify_batch_skips_disjoint_checksum_algorithms() {
-        let row_with = |key: &str, l_alg: &str, r_alg: &str| {
+        let mut lp = ObjectPage::new();
+        let mut rp = ObjectPage::new();
+        let mut batch = DiffColumnBatch::new();
+        let specs = [
+            ("disjoint", "CRC32", "SHA256"),
+            ("shared", "SHA256", "SHA256"),
+            ("omitted", "CRC64NVME", ""),
+        ];
+        for (i, (key, l_alg, r_alg)) in specs.iter().enumerate() {
             let mut left = ObjectProps::new_open(0, 7, [1; 16]);
             left.set_checksum_alg_mask(crate::core::checksum_algorithm_bit(l_alg));
             let mut right = ObjectProps::new_open(0, 7, [2; 16]);
             right.set_checksum_alg_mask(crate::core::checksum_algorithm_bit(r_alg));
-            DiffRow {
-                key: ObjectKey::from(key),
-                status: DiffStatus::Changed,
-                left: Some(left),
-                right: Some(right),
-            }
-        };
+            lp.push(key, left);
+            rp.push(key, right);
+            batch.push_changed(&lp, i, &rp, i, key);
+        }
         let calls = Arc::new(AtomicUsize::new(0));
         let verifier = counting_verifier(Arc::clone(&calls));
-        let batch = vec![
-            // Disjoint known algorithms: skipped without calling verifier.
-            row_with("disjoint", "CRC32", "SHA256"),
-            // Shared algorithm: verified normally.
-            row_with("shared", "SHA256", "SHA256"),
-            // One side unknown/omitted (mask 0): verified conservatively.
-            row_with("omitted", "CRC64NVME", ""),
-        ];
         let (kept, proven, unverified) = verify(batch, &verifier, &|| false).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!((proven, unverified), (2, 1));
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].key.as_str(), "disjoint");
+        assert_eq!(kept.key(0), "disjoint");
     }
 }
 
@@ -3004,5 +3045,44 @@ mod tests {
             super::tmp_part_path(std::path::Path::new("out"), 7),
             std::path::Path::new("out/.part-00007.parquet.tmp")
         );
+    }
+
+    #[test]
+    fn prefix_stats_sketch_caps_memory_and_keeps_heavy_hitters() {
+        let mut stats = super::PrefixStats::default();
+        // 10 heavy hitters interspersed with 10,000 one-off UUID prefixes.
+        let mut expected_objects = 0usize;
+        let mut expected_bytes = 0u64;
+        for h in 0..10usize {
+            let p = format!("heavy-{h:02}/");
+            let count = 500 + h * 100;
+            let bytes = (count as u64) * 1024;
+            stats.add_run(&p, count, bytes);
+            expected_objects += count;
+            expected_bytes += bytes;
+        }
+        for i in 0..10_000usize {
+            let p = format!("uuid-{i:06}/");
+            stats.add_run(&p, 1, 100);
+            expected_objects += 1;
+            expected_bytes += 100;
+        }
+        assert!(
+            stats.len() <= super::PREFIX_SKETCH_CAPACITY,
+            "entries {} exceeded cap {}",
+            stats.len(),
+            super::PREFIX_SKETCH_CAPACITY
+        );
+        assert_eq!(stats.total_objects, expected_objects);
+        assert_eq!(stats.total_bytes, expected_bytes);
+        let top = super::top_prefixes(&stats, 10);
+        assert_eq!(top.len(), 10);
+        for h in 0..10usize {
+            let p = format!("heavy-{h:02}/");
+            assert!(
+                top.iter().any(|entry| entry.prefix == p),
+                "heavy hitter {p} missing from top 10: {top:?}"
+            );
+        }
     }
 }

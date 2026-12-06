@@ -27,7 +27,7 @@
 //! fallback is per page and automatic, so the fast path can only change how a
 //! page is parsed, never what it lists.
 
-use crate::core::{ObjectPage, ObjectProps};
+use crate::core::ObjectPage;
 use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextMut;
 use aws_sdk_s3::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat, SdkBody};
@@ -258,14 +258,6 @@ impl<T> http_body::Body for StripContentsBody<T> {
 
 // ── Field conversions (mirror `ObjectProps::from(&Object)`) ─
 
-/// Epoch milliseconds → the `last_modified` column: the same conversion as
-/// `ObjectProps::from(&Object)` (pre-1970 clamps to 0), so both paths agree —
-/// which the differential test checks.
-#[inline]
-pub(crate) fn epoch_millis_to_u64(ms: i64) -> u64 {
-    crate::core::epoch_millis_u64(ms)
-}
-
 /// ETag text (entity-unescaped) → its MD5, part count and verbatim other
 /// form, by the same rules as `ObjectProps::from(&Object)`.
 /// An ETag still escaped as `&quot;<md5>&quot;`, how every S3 endpoint
@@ -436,16 +428,6 @@ fn unescape_into(s: &str, out: &mut String) -> Option<()> {
     }
 }
 
-/// Owned, unescaped copy of a text node (the key: one allocation).
-fn unescape_owned(s: &str) -> Option<String> {
-    if memchr(b'&', s.as_bytes()).is_none() {
-        return Some(s.to_owned());
-    }
-    let mut out = String::with_capacity(s.len());
-    unescape_into(s, &mut out)?;
-    Some(out)
-}
-
 /// Unescape into the reusable scratch buffer; returns the text.
 fn unescape_scratch<'s>(s: &str, scratch: &'s mut String) -> Option<&'s str> {
     scratch.clear();
@@ -609,7 +591,6 @@ pub(crate) fn parse_list_page_summary(body: &[u8]) -> Option<(PageObjects, Vec<u
 }
 
 fn parse_list_page_inner<const SUMMARY_ONLY: bool>(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
-    let template = ObjectProps::from(&aws_sdk_s3::types::Object::builder().build());
     let est_rows = (body.len() / 256).min(1024);
     let est_key_bytes = (body.len() / 5).min(64 * 1024);
     let mut objects = ObjectPage::with_capacity(est_rows, est_key_bytes);
@@ -630,7 +611,6 @@ fn parse_list_page_inner<const SUMMARY_ONLY: bool>(body: &[u8]) -> Option<(PageO
             let end = parse_contents::<SUMMARY_ONLY>(
                 text,
                 after,
-                &template,
                 scratch,
                 &mut date_cache,
                 &mut objects,
@@ -757,28 +737,36 @@ fn strip_page(
     }
 }
 
-/// One row of a ListObjectVersions page: the key as the response has it
-/// (before URL decoding), the row, and its LastModified in ms (0 when absent),
-/// as `chain::versions_list` builds them from the SDK's output.
-pub(crate) type VersionRow = (String, ObjectProps, i64);
-
 /// A ListObjectVersions page's rows: its versions and its delete markers,
-/// each in document order (the two lists the SDK output has).
+/// each in document order inside columnar `ObjectPage` arenas (zero per-row
+/// heap allocations), paired with raw LastModified timestamps for tie-breaking.
 #[derive(Debug, Default)]
 pub(crate) struct VersionRows {
-    pub(crate) versions: Vec<VersionRow>,
-    pub(crate) markers: Vec<VersionRow>,
+    pub(crate) versions: ObjectPage,
+    pub(crate) versions_raw_ms: Vec<i64>,
+    pub(crate) markers: ObjectPage,
+    pub(crate) markers_raw_ms: Vec<i64>,
 }
 
 /// Parse a ListObjectVersions response body: the rows of its top-level
 /// `<Version>` and `<DeleteMarker>` elements and the document without them,
 /// or `None` when the page is outside the fast subset (the SDK parses it).
 pub(crate) fn parse_versions_page(body: &[u8]) -> Option<(VersionRows, Vec<u8>)> {
+    let est = (body.len() / 320).min(1024);
+    let est_key_bytes = (body.len() / 6).min(64 * 1024);
+    let mut versions = ObjectPage::with_capacity(est, est_key_bytes);
+    versions.versioned = true;
+    let mut markers = ObjectPage::new();
+    markers.versioned = true;
     let mut rows = VersionRows {
-        versions: Vec::with_capacity((body.len() / 320).min(1024)),
-        markers: Vec::new(),
+        versions,
+        versions_raw_ms: Vec::with_capacity(est),
+        markers,
+        markers_raw_ms: Vec::new(),
     };
     let mut date_cache = DateCache::default();
+    let mut vid_scratch = String::new();
+    let mut etag_scratch = String::new();
     let stripped = strip_page(
         body,
         b"ListVersionsResult",
@@ -792,12 +780,22 @@ pub(crate) fn parse_versions_page(body: &[u8]) -> Option<(VersionRows, Vec<u8>)>
             if !top_level || self_closing {
                 return None;
             }
-            let (row, end) = parse_version(text, after, marker, scratch, &mut date_cache)?;
-            if marker {
-                rows.markers.push(row);
+            let (page, raw_ms) = if marker {
+                (&mut rows.markers, &mut rows.markers_raw_ms)
             } else {
-                rows.versions.push(row);
-            }
+                (&mut rows.versions, &mut rows.versions_raw_ms)
+            };
+            let end = parse_version(
+                text,
+                after,
+                marker,
+                scratch,
+                &mut vid_scratch,
+                &mut etag_scratch,
+                &mut date_cache,
+                page,
+                raw_ms,
+            )?;
             Some(Some(end))
         },
     )?;
@@ -805,157 +803,190 @@ pub(crate) fn parse_versions_page(body: &[u8]) -> Option<(VersionRows, Vec<u8>)>
 }
 
 /// One `<Version>` or `<DeleteMarker>` element, starting just after its
-/// start tag; the row as `chain::versions_list` builds it from the SDK's
-/// `ObjectVersion` / `DeleteMarkerEntry`. Returns the index after its end
-/// tag. A field the SDK would reject (a size or `IsLatest` it cannot read),
-/// a duplicate field or a missing key gives the page up.
+/// start tag; commits directly into `page`'s columnar buffers. Returns the
+/// index after its end tag.
+#[allow(clippy::too_many_arguments)]
 fn parse_version(
     text: &str,
     mut pos: usize,
     marker: bool,
     scratch: &mut String,
+    vid_scratch: &mut String,
+    etag_scratch: &mut String,
     date_cache: &mut DateCache,
-) -> Option<(VersionRow, usize)> {
-    let b = text.as_bytes();
-    let close: &[u8] = if marker { b"DeleteMarker" } else { b"Version" };
-    let mut key: Option<String> = None;
-    let mut version_id: Option<String> = None;
-    let mut latest: Option<bool> = None;
-    let mut last_modified: Option<i64> = None;
-    let mut etag: Option<([u8; 16], u32, Option<String>)> = None;
-    let mut size: Option<i64> = None;
-    let mut storage_class: Option<u8> = None;
+    page: &mut ObjectPage,
+    raw_ms_out: &mut Vec<i64>,
+) -> Option<usize> {
+    let result = (|| -> Option<usize> {
+        let b = text.as_bytes();
+        let close: &[u8] = if marker { b"DeleteMarker" } else { b"Version" };
+        let mut has_key = false;
+        let mut has_version_id = false;
+        vid_scratch.clear();
+        etag_scratch.clear();
+        let mut has_etag_other = false;
+        let mut latest: Option<bool> = None;
+        let mut last_modified: Option<i64> = None;
+        let mut etag: Option<([u8; 16], u32)> = None;
+        let mut size: Option<i64> = None;
+        let mut storage_class: Option<u8> = None;
 
-    loop {
-        let lt = if b.get(pos) == Some(&b'<') {
-            pos
-        } else {
-            pos + memchr(b'<', &b[pos..])?
-        };
-        if lt > pos && memchr(b'&', &b[pos..lt]).is_some() {
+        loop {
+            let lt = if b.get(pos) == Some(&b'<') {
+                pos
+            } else {
+                pos + memchr(b'<', &b[pos..])?
+            };
+            if lt > pos && memchr(b'&', &b[pos..lt]).is_some() {
+                return None;
+            }
+            match *b.get(lt + 1)? {
+                b'/' => {
+                    let (name, after) = close_tag(b, lt)?;
+                    if name != close {
+                        return None;
+                    }
+                    pos = after;
+                    break;
+                }
+                b'!' | b'?' => return None,
+                _ => {}
+            }
+            let (name, after, self_closing) = open_tag(b, lt)?;
+            let field = match (name, marker) {
+                (b"Key", _) => Some(Field::Key),
+                (b"LastModified", _) => Some(Field::LastModified),
+                (b"Owner", _) => Some(Field::Owner),
+                (b"VersionId" | b"IsLatest", _) => None,
+                (b"ETag", false) => Some(Field::ETag),
+                (b"Size", false) => Some(Field::Size),
+                (b"StorageClass", false) => Some(Field::StorageClass),
+                (b"RestoreStatus", false) => Some(Field::RestoreStatus),
+                _ => Some(Field::Other),
+            };
+            if let Some(field @ (Field::Owner | Field::RestoreStatus)) = field {
+                pos = if self_closing {
+                    after
+                } else {
+                    parse_struct(text, after, name, field, scratch)?
+                };
+                continue;
+            }
+            let (raw, end, has_ref) = if self_closing {
+                ("", after, false)
+            } else {
+                leaf_text(text, after, name)?
+            };
+            pos = end;
+            macro_rules! value {
+                () => {
+                    if has_ref {
+                        unescape_scratch(raw, scratch)?
+                    } else {
+                        raw
+                    }
+                };
+            }
+            match (name, field) {
+                (b"VersionId", _) => {
+                    if has_version_id {
+                        return None;
+                    }
+                    vid_scratch.push_str(value!());
+                    has_version_id = true;
+                }
+                (b"IsLatest", _) => {
+                    if latest.is_some() {
+                        return None;
+                    }
+                    latest = Some(match value!() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return None,
+                    });
+                }
+                (_, Some(Field::Key)) => {
+                    if has_key {
+                        return None;
+                    }
+                    page.key_buf_mut().extend_from_slice(value!().as_bytes());
+                    has_key = true;
+                }
+                (_, Some(Field::LastModified)) => {
+                    if last_modified.is_some() {
+                        return None;
+                    }
+                    last_modified = Some(parse_timestamp_millis_cached(value!(), date_cache)?);
+                }
+                (_, Some(Field::ETag)) => {
+                    if etag.is_some() {
+                        return None;
+                    }
+                    let (md5, parts, other) = match quoted_etag(raw) {
+                        Some(parsed) => parsed,
+                        None => parse_etag(value!()),
+                    };
+                    if let Some(o) = other {
+                        etag_scratch.push_str(&o);
+                        has_etag_other = true;
+                    }
+                    etag = Some((md5, parts));
+                }
+                (_, Some(Field::Size)) => {
+                    if size.is_some() {
+                        return None;
+                    }
+                    size = Some(value!().parse::<i64>().ok()?);
+                }
+                (_, Some(Field::StorageClass)) => {
+                    storage_class = Some(crate::core::storage_class_code(value!()));
+                }
+                _ if has_ref => validate_text(raw, scratch)?,
+                _ => {}
+            }
+        }
+
+        if !has_key {
             return None;
         }
-        match *b.get(lt + 1)? {
-            b'/' => {
-                let (name, after) = close_tag(b, lt)?;
-                if name != close {
-                    return None;
+        let ms = last_modified.unwrap_or(0);
+        let (mut md5, parts_u32) = etag.unwrap_or(([0u8; 16], 0));
+        let parts_u16 = match u16::try_from(parts_u32) {
+            Ok(p) => p,
+            Err(_) => {
+                if !has_etag_other {
+                    let mut buf = [0u8; 43];
+                    etag_scratch.push_str(crate::core::format_md5_etag(&md5, parts_u32, &mut buf));
+                    has_etag_other = true;
                 }
-                pos = after;
-                break;
-            }
-            b'!' | b'?' => return None,
-            _ => {}
-        }
-        let (name, after, self_closing) = open_tag(b, lt)?;
-        // Fields the SDK reads for this element; any other is text it skips.
-        let field = match (name, marker) {
-            (b"Key", _) => Some(Field::Key),
-            (b"LastModified", _) => Some(Field::LastModified),
-            (b"Owner", _) => Some(Field::Owner),
-            (b"VersionId" | b"IsLatest", _) => None,
-            (b"ETag", false) => Some(Field::ETag),
-            (b"Size", false) => Some(Field::Size),
-            (b"StorageClass", false) => Some(Field::StorageClass),
-            (b"RestoreStatus", false) => Some(Field::RestoreStatus),
-            _ => Some(Field::Other),
-        };
-        if let Some(field @ (Field::Owner | Field::RestoreStatus)) = field {
-            pos = if self_closing {
-                after
-            } else {
-                parse_struct(text, after, name, field, scratch)?
-            };
-            continue;
-        }
-        let (raw, end, has_ref) = if self_closing {
-            ("", after, false)
-        } else {
-            leaf_text(text, after, name)?
-        };
-        pos = end;
-        let owned = |raw: &str| {
-            if has_ref {
-                unescape_owned(raw)
-            } else {
-                Some(raw.to_owned())
+                md5 = [0; 16];
+                0
             }
         };
-        macro_rules! value {
-            () => {
-                if has_ref {
-                    unescape_scratch(raw, scratch)?
-                } else {
-                    raw
-                }
-            };
+        let mut rf = 0u8;
+        if latest == Some(true) {
+            rf |= crate::core::ROW_FLAG_LATEST;
         }
-        match (name, field) {
-            (b"VersionId", _) => {
-                if version_id.is_some() {
-                    return None;
-                }
-                version_id = Some(owned(raw)?);
-            }
-            (b"IsLatest", _) => {
-                if latest.is_some() {
-                    return None;
-                }
-                latest = Some(match value!() {
-                    "true" => true,
-                    "false" => false,
-                    _ => return None,
-                });
-            }
-            (_, Some(Field::Key)) => {
-                if key.is_some() {
-                    return None;
-                }
-                key = Some(owned(raw)?);
-            }
-            (_, Some(Field::LastModified)) => {
-                if last_modified.is_some() {
-                    return None;
-                }
-                last_modified = Some(parse_timestamp_millis_cached(value!(), date_cache)?);
-            }
-            (_, Some(Field::ETag)) => {
-                if etag.is_some() {
-                    return None;
-                }
-                etag = Some(match quoted_etag(raw) {
-                    Some(parsed) => parsed,
-                    None => parse_etag(value!()),
-                });
-            }
-            (_, Some(Field::Size)) => {
-                if size.is_some() {
-                    return None;
-                }
-                size = Some(value!().parse::<i64>().ok()?);
-            }
-            // A repeated StorageClass is legal for the SDK (the last wins).
-            (_, Some(Field::StorageClass)) => {
-                storage_class = Some(crate::core::storage_class_code(value!()));
-            }
-            _ if has_ref => validate_text(raw, scratch)?,
-            _ => {}
+        if marker {
+            rf |= crate::core::ROW_FLAG_DELETE_MARKER;
         }
+        page.commit_columns(
+            size.map_or(0, |s| s.max(0) as u64),
+            ms.max(0),
+            md5,
+            parts_u16,
+            storage_class.unwrap_or(0),
+            rf,
+            has_etag_other.then_some(etag_scratch.as_str()),
+            has_version_id.then_some(vid_scratch.as_str()),
+        );
+        raw_ms_out.push(ms);
+        Some(pos)
+    })();
+    if result.is_none() {
+        page.abort_key();
     }
-
-    let ms = last_modified.unwrap_or(0);
-    let mut props = ObjectProps::new_open(0, size.map_or(0, |s| s.max(0) as u64), [0; 16]);
-    if let Some((md5, parts, other)) = etag {
-        props.etag_md5 = md5;
-        props.etag_parts = parts;
-        props.set_etag_other(other);
-    }
-    props.set_last_modified_millis(crate::core::epoch_millis_u64(ms));
-    if let Some(class) = storage_class {
-        props.storage_class = class;
-    }
-    props.set_version(version_id, latest == Some(true), marker);
-    Some(((key?, props, ms), pos))
+    result
 }
 
 /// Skip the root's attributes (`S Name S? = S? "value"`), returning the index
@@ -1008,224 +1039,238 @@ enum Field {
     RestoreStatus,
 }
 
-/// One `<Contents>` element, starting just after its start tag.  Appends the
-/// row directly into `objects`'s key arena and returns the index after
+/// One `<Contents>` element, starting just after its start tag. Appends the
+/// row directly into `objects`'s columnar buffers and returns the index after
 /// `</Contents>`.
 fn parse_contents<const SUMMARY_ONLY: bool>(
     text: &str,
     mut pos: usize,
-    template: &ObjectProps,
     scratch: &mut String,
     date_cache: &mut DateCache,
     objects: &mut ObjectPage,
 ) -> Option<usize> {
-    let b = text.as_bytes();
-    let mut has_key = false;
-    let mut last_modified: Option<i64> = None;
-    let mut etag: Option<([u8; 16], u32, Option<String>)> = None;
-    let mut seen_last_modified = false;
-    let mut seen_etag = false;
-    let mut size: Option<i64> = None;
-    let mut storage_class: Option<u8> = None;
-    let mut checksum_mask = 0u8;
-    let mut unknown_checksum = false;
+    let result = (|| -> Option<usize> {
+        let b = text.as_bytes();
+        let mut has_key = false;
+        let mut last_modified: Option<i64> = None;
+        let mut etag: Option<([u8; 16], u32, Option<String>)> = None;
+        let mut seen_last_modified = false;
+        let mut seen_etag = false;
+        let mut size: Option<i64> = None;
+        let mut storage_class: Option<u8> = None;
+        let mut checksum_mask = 0u8;
+        let mut unknown_checksum = false;
 
-    loop {
-        // Fields are usually back to back: skip the search when `pos` is
-        // already at the next tag.
-        let lt = if b.get(pos) == Some(&b'<') {
-            pos
-        } else {
-            pos + memchr(b'<', &b[pos..])?
-        };
-        if lt > pos && memchr(b'&', &b[pos..lt]).is_some() {
-            return None;
-        }
-        let rest = &b[lt..];
-        let (field, name, after, self_closing): (Field, &[u8], usize, bool) =
-            if rest.starts_with(b"</Contents>") {
-                pos = lt + b"</Contents>".len();
-                break;
-            } else if rest.starts_with(b"<Key>") {
-                (Field::Key, b"Key", lt + 5, false)
-            } else if rest.starts_with(b"<LastModified>") {
-                (Field::LastModified, b"LastModified", lt + 14, false)
-            } else if rest.starts_with(b"<ETag>") {
-                (Field::ETag, b"ETag", lt + 6, false)
-            } else if rest.starts_with(b"<Size>") {
-                (Field::Size, b"Size", lt + 6, false)
-            } else if rest.starts_with(b"<StorageClass>") {
-                (Field::StorageClass, b"StorageClass", lt + 14, false)
-            } else if rest.starts_with(b"<ChecksumAlgorithm>") {
-                (
-                    Field::ChecksumAlgorithm,
-                    b"ChecksumAlgorithm",
-                    lt + 19,
-                    false,
-                )
+        loop {
+            let lt = if b.get(pos) == Some(&b'<') {
+                pos
             } else {
-                match *b.get(lt + 1)? {
-                    b'/' => {
-                        let (name, after) = close_tag(b, lt)?;
-                        if name != b"Contents" {
+                pos + memchr(b'<', &b[pos..])?
+            };
+            if lt > pos && memchr(b'&', &b[pos..lt]).is_some() {
+                return None;
+            }
+            let rest = &b[lt..];
+            let (field, name, after, self_closing): (Field, &[u8], usize, bool) =
+                if rest.starts_with(b"</Contents>") {
+                    pos = lt + b"</Contents>".len();
+                    break;
+                } else if rest.starts_with(b"<Key>") {
+                    (Field::Key, b"Key", lt + 5, false)
+                } else if rest.starts_with(b"<LastModified>") {
+                    (Field::LastModified, b"LastModified", lt + 14, false)
+                } else if rest.starts_with(b"<ETag>") {
+                    (Field::ETag, b"ETag", lt + 6, false)
+                } else if rest.starts_with(b"<Size>") {
+                    (Field::Size, b"Size", lt + 6, false)
+                } else if rest.starts_with(b"<StorageClass>") {
+                    (Field::StorageClass, b"StorageClass", lt + 14, false)
+                } else if rest.starts_with(b"<ChecksumAlgorithm>") {
+                    (
+                        Field::ChecksumAlgorithm,
+                        b"ChecksumAlgorithm",
+                        lt + 19,
+                        false,
+                    )
+                } else {
+                    match *b.get(lt + 1)? {
+                        b'/' => {
+                            let (name, after) = close_tag(b, lt)?;
+                            if name != b"Contents" {
+                                return None;
+                            }
+                            pos = after;
+                            break;
+                        }
+                        b'!' | b'?' => return None,
+                        _ => {}
+                    }
+                    let (name, after, self_closing) = open_tag(b, lt)?;
+                    let field = match name {
+                        b"Key" => Field::Key,
+                        b"LastModified" => Field::LastModified,
+                        b"ETag" => Field::ETag,
+                        b"Size" => Field::Size,
+                        b"StorageClass" => Field::StorageClass,
+                        b"ChecksumAlgorithm" => Field::ChecksumAlgorithm,
+                        b"Owner" => Field::Owner,
+                        b"RestoreStatus" => Field::RestoreStatus,
+                        _ => Field::Other,
+                    };
+                    (field, name, after, self_closing)
+                };
+            if matches!(field, Field::Owner | Field::RestoreStatus) {
+                pos = if self_closing {
+                    after
+                } else {
+                    parse_struct(text, after, name, field, scratch)?
+                };
+                continue;
+            }
+            let (raw, end, has_ref) = if self_closing {
+                ("", after, false)
+            } else {
+                leaf_text(text, after, name)?
+            };
+            pos = end;
+            macro_rules! value {
+                () => {
+                    if has_ref {
+                        unescape_scratch(raw, scratch)?
+                    } else {
+                        raw
+                    }
+                };
+            }
+            match field {
+                Field::Key => {
+                    if has_key {
+                        return None;
+                    }
+                    let val = value!();
+                    objects.key_buf_mut().extend_from_slice(val.as_bytes());
+                    has_key = true;
+                }
+                Field::LastModified => {
+                    if SUMMARY_ONLY {
+                        if seen_last_modified {
                             return None;
                         }
-                        pos = after;
-                        break;
-                    }
-                    b'!' | b'?' => return None,
-                    _ => {}
-                }
-                let (name, after, self_closing) = open_tag(b, lt)?;
-                let field = match name {
-                    b"Key" => Field::Key,
-                    b"LastModified" => Field::LastModified,
-                    b"ETag" => Field::ETag,
-                    b"Size" => Field::Size,
-                    b"StorageClass" => Field::StorageClass,
-                    b"ChecksumAlgorithm" => Field::ChecksumAlgorithm,
-                    b"Owner" => Field::Owner,
-                    b"RestoreStatus" => Field::RestoreStatus,
-                    _ => Field::Other,
-                };
-                (field, name, after, self_closing)
-            };
-        if matches!(field, Field::Owner | Field::RestoreStatus) {
-            pos = if self_closing {
-                after
-            } else {
-                parse_struct(text, after, name, field, scratch)?
-            };
-            continue;
-        }
-        // A self-closing field reads as "" in the SDK.
-        let (raw, end, has_ref) = if self_closing {
-            ("", after, false)
-        } else {
-            leaf_text(text, after, name)?
-        };
-        pos = end;
-        // The text as the SDK reads it; only a text with a reference needs
-        // unescaping (into `scratch`).
-        macro_rules! value {
-            () => {
-                if has_ref {
-                    unescape_scratch(raw, scratch)?
-                } else {
-                    raw
-                }
-            };
-        }
-        match field {
-            Field::Key => {
-                if has_key {
-                    objects.abort_key();
-                    return None;
-                }
-                let val = value!();
-                objects.key_buf_mut().extend_from_slice(val.as_bytes());
-                has_key = true;
-            }
-            Field::LastModified => {
-                if SUMMARY_ONLY {
-                    if seen_last_modified {
-                        return None;
-                    }
-                    seen_last_modified = true;
-                    if has_ref {
-                        validate_text(raw, scratch)?;
-                    }
-                } else {
-                    if last_modified.is_some() {
-                        return None;
-                    }
-                    last_modified = Some(parse_timestamp_millis_cached(value!(), date_cache)?);
-                }
-            }
-            Field::ETag => {
-                if SUMMARY_ONLY {
-                    if seen_etag {
-                        return None;
-                    }
-                    seen_etag = true;
-                    if has_ref {
-                        let rb = raw.as_bytes();
-                        let simple_quoted = rb.len() >= 12
-                            && rb.starts_with(b"&quot;")
-                            && rb.ends_with(b"&quot;")
-                            && memchr(b'&', &rb[6..rb.len() - 6]).is_none();
-                        if !simple_quoted {
+                        seen_last_modified = true;
+                        if has_ref {
                             validate_text(raw, scratch)?;
                         }
+                    } else {
+                        if last_modified.is_some() {
+                            return None;
+                        }
+                        last_modified = Some(parse_timestamp_millis_cached(value!(), date_cache)?);
                     }
-                } else {
-                    if etag.is_some() {
+                }
+                Field::ETag => {
+                    if SUMMARY_ONLY {
+                        if seen_etag {
+                            return None;
+                        }
+                        seen_etag = true;
+                        if has_ref {
+                            let rb = raw.as_bytes();
+                            let simple_quoted = rb.len() >= 12
+                                && rb.starts_with(b"&quot;")
+                                && rb.ends_with(b"&quot;")
+                                && memchr(b'&', &rb[6..rb.len() - 6]).is_none();
+                            if !simple_quoted {
+                                validate_text(raw, scratch)?;
+                            }
+                        }
+                    } else {
+                        if etag.is_some() {
+                            return None;
+                        }
+                        etag = Some(match quoted_etag(raw) {
+                            Some(parsed) => parsed,
+                            None => parse_etag(value!()),
+                        });
+                    }
+                }
+                Field::Size => {
+                    if size.is_some() {
                         return None;
                     }
-                    etag = Some(match quoted_etag(raw) {
-                        Some(parsed) => parsed,
-                        None => parse_etag(value!()),
+                    size = Some(value!().parse::<i64>().ok()?);
+                }
+                Field::StorageClass => {
+                    if SUMMARY_ONLY {
+                        if has_ref {
+                            validate_text(raw, scratch)?;
+                        }
+                    } else {
+                        storage_class = Some(crate::core::storage_class_code(value!()));
+                    }
+                }
+                Field::ChecksumAlgorithm => {
+                    if SUMMARY_ONLY {
+                        if has_ref {
+                            validate_text(raw, scratch)?;
+                        }
+                    } else {
+                        let bit = crate::core::checksum_algorithm_bit(value!());
+                        if bit == 0 {
+                            unknown_checksum = true;
+                        } else {
+                            checksum_mask |= bit;
+                        }
+                    }
+                }
+                _ if has_ref => validate_text(raw, scratch)?,
+                _ => {}
+            }
+        }
+
+        if !has_key {
+            return None;
+        }
+        let mut md5 = [0u8; 16];
+        let mut parts_u16 = 0u16;
+        let mut other_owned: Option<String> = None;
+        let mut lm = 0i64;
+        let mut sc = 0u8;
+        let mut rf = 0u8;
+        if !SUMMARY_ONLY {
+            if let Some((m, p, o)) = etag {
+                if let Ok(p16) = u16::try_from(p) {
+                    md5 = m;
+                    parts_u16 = p16;
+                    other_owned = o;
+                } else {
+                    let mut buf = [0u8; 43];
+                    other_owned = o.or_else(|| {
+                        Some(crate::core::format_md5_etag(&m, p, &mut buf).to_string())
                     });
                 }
             }
-            Field::Size => {
-                if size.is_some() {
-                    return None;
-                }
-                size = Some(value!().parse::<i64>().ok()?);
+            lm = last_modified.map_or(0, |ms| ms.max(0));
+            sc = storage_class.unwrap_or(0);
+            if !unknown_checksum {
+                rf = checksum_mask & crate::core::ROW_FLAG_CHECKSUM_MASK;
             }
-            // A repeated StorageClass is legal for the SDK (the last one
-            // wins), as it was when this field was ignored.
-            Field::StorageClass => {
-                if SUMMARY_ONLY {
-                    if has_ref {
-                        validate_text(raw, scratch)?;
-                    }
-                } else {
-                    storage_class = Some(crate::core::storage_class_code(value!()));
-                }
-            }
-            // `<ChecksumAlgorithm>` may repeat when an object stores multiple
-            // checksums.
-            Field::ChecksumAlgorithm => {
-                if SUMMARY_ONLY {
-                    if has_ref {
-                        validate_text(raw, scratch)?;
-                    }
-                } else {
-                    let bit = crate::core::checksum_algorithm_bit(value!());
-                    if bit == 0 {
-                        unknown_checksum = true;
-                    } else {
-                        checksum_mask |= bit;
-                    }
-                }
-            }
-            _ if has_ref => validate_text(raw, scratch)?,
-            _ => {}
         }
-    }
-
-    if !has_key {
+        objects.commit_columns(
+            size.map_or(0, |s| s.max(0) as u64),
+            lm,
+            md5,
+            parts_u16,
+            sc,
+            rf,
+            other_owned.as_deref(),
+            None,
+        );
+        Some(pos)
+    })();
+    if result.is_none() {
         objects.abort_key();
-        return None;
     }
-    let mut props = template.clone();
-    if !SUMMARY_ONLY {
-        if let Some((md5, parts, other)) = etag {
-            props.etag_md5 = md5;
-            props.etag_parts = parts;
-            props.set_etag_other(other);
-        }
-        props.last_modified = last_modified.map_or(0, epoch_millis_to_u64);
-        props.storage_class = storage_class.unwrap_or(0);
-        if !unknown_checksum {
-            props.set_checksum_alg_mask(checksum_mask);
-        }
-    }
-    props.size = size.map_or(0, |s| s.max(0) as u64);
-    objects.commit_key(props);
-    Some(pos)
+    result
 }
 
 /// `<Owner>` / `<RestoreStatus>`: children must be text-only; the values the

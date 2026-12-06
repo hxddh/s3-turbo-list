@@ -29,6 +29,7 @@ http-body = "1"
 bytes = "1"
 memchr = "2"
 arrow-array = "60"
+arrow-buffer = "60"
 arrow-schema = "60"
 parquet = { version = "60", features = ["async"] }
 futures = "0.3"

@@ -61,7 +61,7 @@ pub struct OutputConfig {
     pub row_group_size: usize,
     pub compression: String,
     pub compression_level: u32,
-    /// Write the `s3tl.list-versions/1` schema (`list --versions`).
+    /// Write the `s3tl.list-versions/2` schema (`list --versions`).
     pub versions: bool,
     /// Multipart upload part size of an S3 output.
     pub upload_part_bytes: usize,

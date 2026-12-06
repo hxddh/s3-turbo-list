@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::ObjectProps;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_smithy_runtime_api::client::http::{
     HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector,
@@ -41,7 +42,9 @@ fn view(p: &ObjectProps) -> PropsView {
 }
 
 fn rows_view(rows: &ObjectPage) -> Vec<(String, PropsView)> {
-    rows.iter().map(|(k, p)| (k.to_string(), view(p))).collect()
+    rows.iter()
+        .map(|(k, p)| (k.to_string(), view(&p)))
+        .collect()
 }
 
 /// The verbatim (non-MD5) ETags of rows, which `PropsView` leaves out.
@@ -1123,8 +1126,9 @@ async fn versions_differential_against_sdk_deserializer() {
                         fast_pages += 1;
                         rows.versions
                             .iter()
-                            .chain(&rows.markers)
-                            .map(|(k, p, ms)| version_view(k, p, *ms))
+                            .zip(rows.versions_raw_ms.iter())
+                            .chain(rows.markers.iter().zip(rows.markers_raw_ms.iter()))
+                            .map(|((k, p), ms)| version_view(k, &p, *ms))
                             .collect()
                     }
                     None => {

@@ -289,12 +289,20 @@ pub async fn versions_page(
     let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
     let decode = |k: &str| crate::list_page::response_key(url, k);
     let mut keys: Vec<String> = match slot.take() {
-        Some(fast) => fast
-            .versions
-            .into_iter()
-            .chain(fast.markers)
-            .map(|(k, _, _)| decode(&k))
-            .collect(),
+        Some(mut fast) => {
+            if url {
+                fast.versions.url_decode_in_place();
+                fast.markers.url_decode_in_place();
+            }
+            let mut out = Vec::with_capacity(fast.versions.len() + fast.markers.len());
+            for i in 0..fast.versions.len() {
+                out.push(fast.versions.key(i).to_string());
+            }
+            for i in 0..fast.markers.len() {
+                out.push(fast.markers.key(i).to_string());
+            }
+            out
+        }
         None => response
             .versions()
             .iter()

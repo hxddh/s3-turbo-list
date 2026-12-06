@@ -4,7 +4,7 @@
 use super::sdk_error::{TracedRequest, handle_sdk_error, write_trace};
 use super::split::{SegmentControl, SplitSender};
 use crate::core;
-use crate::core::{ObjectKey, ObjectPage, ObjectProps, S3TaskContext};
+use crate::core::{ObjectPage, ObjectProps, S3TaskContext};
 use crate::error::*;
 use crate::list_page::{
     FastContentsInterceptor, ParsedPageSlot, ParsedVersionsSlot, url_decode_key,
@@ -647,19 +647,19 @@ fn merge_by_key(left: ObjectPage, right: ObjectPage) -> ObjectPage {
     let mut ri = 0usize;
     while li < left.len() && ri < right.len() {
         if left.key(li) <= right.key(ri) {
-            merged.push(left.key(li), left.props(li).clone());
+            merged.copy_row_from(&left, li);
             li += 1;
         } else {
-            merged.push(right.key(ri), right.props(ri).clone());
+            merged.copy_row_from(&right, ri);
             ri += 1;
         }
     }
     while li < left.len() {
-        merged.push(left.key(li), left.props(li).clone());
+        merged.copy_row_from(&left, li);
         li += 1;
     }
     while ri < right.len() {
-        merged.push(right.key(ri), right.props(ri).clone());
+        merged.copy_row_from(&right, ri);
         ri += 1;
     }
     merged
@@ -766,17 +766,33 @@ where
 
 // ── ListObjectVersions chain (`list --versions`) ───────────
 
-/// Merge a page's versions and delete markers (two lists, each row with its
-/// LastModified in ms): by key, newest first within a key; on a timestamp
-/// tie the latest version (e.g. a delete marker written in the same
-/// millisecond) goes first.
-fn order_versions(rows: &mut [(ObjectKey, ObjectProps, i64)]) {
-    rows.sort_by(|a, b| {
-        a.0.as_str()
-            .cmp(b.0.as_str())
-            .then(b.2.cmp(&a.2))
-            .then(b.1.is_latest().cmp(&a.1.is_latest()))
+/// Sort a page's versions and delete markers in place: by key ascending,
+/// newest first within a key; on a timestamp tie the latest version (e.g. a
+/// delete marker written in the same millisecond) goes first.
+fn order_versions(page: &mut ObjectPage, raw_ms: &[i64]) {
+    let n = page.len();
+    if n <= 1 {
+        return;
+    }
+    let already_ordered = (1..n).all(|i| {
+        let prev = i - 1;
+        page.key(prev)
+            .cmp(page.key(i))
+            .then(raw_ms[i].cmp(&raw_ms[prev]))
+            .then(page.is_latest_at(i).cmp(&page.is_latest_at(prev)))
+            != std::cmp::Ordering::Greater
     });
+    if already_ordered {
+        return;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        page.key(a)
+            .cmp(page.key(b))
+            .then(raw_ms[b].cmp(&raw_ms[a]))
+            .then(page.is_latest_at(b).cmp(&page.is_latest_at(a)))
+    });
+    *page = page.reorder_by(&order);
 }
 
 /// One segment of a `--versions` listing: every version and delete marker
@@ -934,13 +950,17 @@ async fn versions_list(
         let decode = |k: &str| crate::list_page::response_key(url, k);
         let truncated = page.is_truncated() == Some(true);
 
-        let mut rows: Vec<(ObjectKey, ObjectProps, i64)> = Vec::new();
-        if let Some(parsed) = parsed {
-            // The same rows as below, read off the bytes: versions, then
-            // delete markers.
-            rows.reserve(parsed.versions.len() + parsed.markers.len());
-            for (key, props, ms) in parsed.versions.into_iter().chain(parsed.markers) {
-                rows.push((ObjectKey::from(decode(&key)), props, ms));
+        let mut rows = ObjectPage::new();
+        let mut raw_ms: Vec<i64> = Vec::new();
+        if let Some(mut parsed) = parsed {
+            rows = parsed.versions;
+            raw_ms = parsed.versions_raw_ms;
+            if !parsed.markers.is_empty() {
+                rows.append(&mut parsed.markers);
+                raw_ms.extend_from_slice(&parsed.markers_raw_ms);
+            }
+            if url {
+                rows.url_decode_in_place();
             }
         }
         for v in page.versions() {
@@ -963,7 +983,8 @@ async fn versions_list(
                 v.is_latest() == Some(true),
                 false,
             );
-            rows.push((ObjectKey::from(decode(key)), props, ms));
+            rows.push(&decode(key), props);
+            raw_ms.push(ms);
         }
         for m in page.delete_markers() {
             let Some(key) = m.key() else { continue };
@@ -978,10 +999,10 @@ async fn versions_list(
                 m.is_latest() == Some(true),
                 true,
             );
-            rows.push((ObjectKey::from(decode(key)), props, ms));
+            rows.push(&decode(key), props);
+            raw_ms.push(ms);
         }
-        order_versions(&mut rows);
-        let mut rows: ObjectPage = rows.into_iter().map(|(k, p, _)| (k, p)).collect();
+        order_versions(&mut rows, &raw_ms);
         write_trace(
             ctx,
             traced.event(ctx, 200).map(|mut event| {
@@ -1011,13 +1032,6 @@ async fn versions_list(
                 next_start.clone(),
             ));
         }
-        if (1..rows.len()).any(|i| rows.key(i) < rows.key(i - 1)) {
-            return Err(FlatRuntimeError::new(
-                ERROR_INCONSISTENT_LISTING,
-                "ListObjectVersions returned keys out of order within a page".into(),
-                next_start.clone(),
-            ));
-        }
 
         let mut batch = std::mem::take(held);
         batch.append(&mut rows);
@@ -1025,11 +1039,12 @@ async fn versions_list(
         let shaping = control.shaping();
         let until = control.current_end();
         let mut ended = false;
-        if let Some(end) = until.as_deref()
-            && let Some(cut) = (0..batch.len()).find(|&i| end < batch.key(i))
-        {
-            batch.truncate(cut);
-            ended = true;
+        if let Some(end) = until.as_deref() {
+            let cut = page_cut_after(&batch, end);
+            if cut < batch.len() {
+                batch.truncate(cut);
+                ended = true;
+            }
         }
         if truncated
             && !ended
@@ -1040,12 +1055,6 @@ async fn versions_list(
                 .rposition(|i| batch.key(i) != last)
                 .map_or(0, |i| i + 1);
             *held = batch.split_off(split_at);
-        }
-        for props in batch.props_slice_mut() {
-            props.set_dir(ctx.dir);
-        }
-        for props in held.props_slice_mut() {
-            props.set_dir(ctx.dir);
         }
         // Splits may cut only past every key seen, held ones included.
         let seen = held
@@ -1180,6 +1189,21 @@ struct ShapedPage {
     objects: usize,
 }
 
+/// First row index whose key is strictly greater than `end` (O(log N), zero alloc).
+#[inline]
+fn page_cut_after(batch: &ObjectPage, end: &str) -> usize {
+    let (mut lo, mut hi) = (0usize, batch.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if batch.key(mid) <= end {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 /// Shape one page of a segment — no I/O, so every rule here is unit-tested
 /// directly:
 ///
@@ -1197,22 +1221,20 @@ fn shape_page(
     cursor: &mut String,
     start_after: &str,
     until: Option<&str>,
-    dir: u8,
+    _dir: u8,
     emit_common_prefixes: bool,
 ) -> Result<ShapedPage, String> {
     if let Some(violation) = order_violation(&batch, cursor) {
         return Err(violation);
     }
     let mut ended = false;
-    if let Some(end) = until
-        && let Some(cut) = (0..batch.len()).find(|&i| end < batch.key(i))
-    {
-        debug!("Segment boundary reached at key: {}", batch.key(cut));
-        batch.truncate(cut);
-        ended = true;
-    }
-    for props in batch.props_slice_mut() {
-        props.set_dir(dir);
+    if let Some(end) = until {
+        let cut = page_cut_after(&batch, end);
+        if cut < batch.len() {
+            debug!("Segment boundary reached at key: {}", batch.key(cut));
+            batch.truncate(cut);
+            ended = true;
+        }
     }
     let objects = batch.len();
     let last_prefix = prefixes.last().cloned();
@@ -1220,7 +1242,7 @@ fn shape_page(
         let mut folders = ObjectPage::new();
         for cp in prefixes {
             if cp.as_str() != start_after && !ended && until.is_none_or(|end| cp.as_str() <= end) {
-                folders.push(&cp, ObjectProps::new_common_prefix(dir));
+                folders.push_common_prefix(&cp);
             }
         }
         if !folders.is_empty() {
@@ -1285,6 +1307,7 @@ fn decode_page_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::ObjectKey;
 
     fn rows(keys: &[&str]) -> ObjectPage {
         keys.iter()
@@ -1325,20 +1348,23 @@ mod tests {
 
     #[test]
     fn versions_order_newest_first_and_latest_wins_a_tie() {
-        let row = |key: &str, id: &str, ms: i64, latest: bool, marker: bool| {
+        let mut page = ObjectPage::new();
+        let mut raw_ms = Vec::new();
+        let mut add = |key: &str, id: &str, ms: i64, latest: bool, marker: bool| {
             let mut props = ObjectProps::default();
             props.set_version(Some(id.to_string()), latest, marker);
-            (ObjectKey::from(key), props, ms)
+            page.push(key, props);
+            raw_ms.push(ms);
         };
         // As parsed: every version first, then every delete marker.
-        let mut rows = vec![
-            row("a", "a-old", 100, false, false),
-            row("b", "b-1", 50, false, false),
-            row("a", "a-new", 200, false, false),
-            row("a", "a-dm", 200, true, true),
-        ];
-        order_versions(&mut rows);
-        let ids: Vec<_> = rows.iter().map(|r| r.1.version_id().unwrap()).collect();
+        add("a", "a-old", 100, false, false);
+        add("b", "b-1", 50, false, false);
+        add("a", "a-new", 200, false, false);
+        add("a", "a-dm", 200, true, true);
+        order_versions(&mut page, &raw_ms);
+        let ids: Vec<_> = (0..page.len())
+            .map(|i| page.version_id_at(i).unwrap())
+            .collect();
         assert_eq!(ids, ["a-dm", "a-new", "a-old", "b-1"]);
     }
 
