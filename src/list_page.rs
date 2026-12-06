@@ -111,6 +111,15 @@ impl FastContentsInterceptor {
             parse: parse_list_page,
         }
     }
+
+    /// Summary-only fast path (`s3tl list` without `-o`): parses only `<Key>`
+    /// and `<Size>` while still validating XML syntax and stripping `<Contents>`.
+    pub(crate) fn summary(slot: ParsedPageSlot) -> Self {
+        Self {
+            slot,
+            parse: parse_list_page_summary,
+        }
+    }
 }
 
 impl FastContentsInterceptor<VersionRows> {
@@ -590,6 +599,16 @@ fn leaf_text<'a>(text: &'a str, start: usize, name: &[u8]) -> Option<(&'a str, u
 /// `None` when the page is outside the fast subset (the caller then passes
 /// the body to the SDK unchanged).
 pub(crate) fn parse_list_page(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
+    parse_list_page_inner::<false>(body)
+}
+
+/// Summary-only ListObjectsV2 fast parser (`s3tl list` without `-o`): parses
+/// only `<Key>` and `<Size>` while keeping XML validation and SDK fallback.
+pub(crate) fn parse_list_page_summary(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
+    parse_list_page_inner::<true>(body)
+}
+
+fn parse_list_page_inner<const SUMMARY_ONLY: bool>(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
     let template = ObjectProps::from(&aws_sdk_s3::types::Object::builder().build());
     let mut objects: PageObjects = Vec::with_capacity((body.len() / 256).min(1024));
     let mut date_cache = DateCache::default();
@@ -606,7 +625,8 @@ pub(crate) fn parse_list_page(body: &[u8]) -> Option<(PageObjects, Vec<u8>)> {
             if !top_level || self_closing {
                 return None;
             }
-            let (row, end) = parse_contents(text, after, &template, scratch, &mut date_cache)?;
+            let (row, end) =
+                parse_contents::<SUMMARY_ONLY>(text, after, &template, scratch, &mut date_cache)?;
             objects.push(row);
             Some(Some(end))
         },
@@ -983,7 +1003,7 @@ enum Field {
 
 /// One `<Contents>` element, starting just after its start tag.  Returns the
 /// row and the index after `</Contents>`.
-fn parse_contents(
+fn parse_contents<const SUMMARY_ONLY: bool>(
     text: &str,
     mut pos: usize,
     template: &ObjectProps,
@@ -994,6 +1014,8 @@ fn parse_contents(
     let mut key: Option<String> = None;
     let mut last_modified: Option<i64> = None;
     let mut etag: Option<([u8; 16], u32, Option<String>)> = None;
+    let mut seen_last_modified = false;
+    let mut seen_etag = false;
     let mut size: Option<i64> = None;
     let mut storage_class: Option<u8> = None;
     let mut checksum_mask = 0u8;
@@ -1097,19 +1119,46 @@ fn parse_contents(
                 });
             }
             Field::LastModified => {
-                if last_modified.is_some() {
-                    return None;
+                if SUMMARY_ONLY {
+                    if seen_last_modified {
+                        return None;
+                    }
+                    seen_last_modified = true;
+                    if has_ref {
+                        validate_text(raw, scratch)?;
+                    }
+                } else {
+                    if last_modified.is_some() {
+                        return None;
+                    }
+                    last_modified = Some(parse_timestamp_millis_cached(value!(), date_cache)?);
                 }
-                last_modified = Some(parse_timestamp_millis_cached(value!(), date_cache)?);
             }
             Field::ETag => {
-                if etag.is_some() {
-                    return None;
+                if SUMMARY_ONLY {
+                    if seen_etag {
+                        return None;
+                    }
+                    seen_etag = true;
+                    if has_ref {
+                        let rb = raw.as_bytes();
+                        let simple_quoted = rb.len() >= 12
+                            && rb.starts_with(b"&quot;")
+                            && rb.ends_with(b"&quot;")
+                            && memchr(b'&', &rb[6..rb.len() - 6]).is_none();
+                        if !simple_quoted {
+                            validate_text(raw, scratch)?;
+                        }
+                    }
+                } else {
+                    if etag.is_some() {
+                        return None;
+                    }
+                    etag = Some(match quoted_etag(raw) {
+                        Some(parsed) => parsed,
+                        None => parse_etag(value!()),
+                    });
                 }
-                etag = Some(match quoted_etag(raw) {
-                    Some(parsed) => parsed,
-                    None => parse_etag(value!()),
-                });
             }
             Field::Size => {
                 if size.is_some() {
@@ -1120,16 +1169,28 @@ fn parse_contents(
             // A repeated StorageClass is legal for the SDK (the last one
             // wins), as it was when this field was ignored.
             Field::StorageClass => {
-                storage_class = Some(crate::core::storage_class_code(value!()));
+                if SUMMARY_ONLY {
+                    if has_ref {
+                        validate_text(raw, scratch)?;
+                    }
+                } else {
+                    storage_class = Some(crate::core::storage_class_code(value!()));
+                }
             }
             // `<ChecksumAlgorithm>` may repeat when an object stores multiple
             // checksums.
             Field::ChecksumAlgorithm => {
-                let bit = crate::core::checksum_algorithm_bit(value!());
-                if bit == 0 {
-                    unknown_checksum = true;
+                if SUMMARY_ONLY {
+                    if has_ref {
+                        validate_text(raw, scratch)?;
+                    }
                 } else {
-                    checksum_mask |= bit;
+                    let bit = crate::core::checksum_algorithm_bit(value!());
+                    if bit == 0 {
+                        unknown_checksum = true;
+                    } else {
+                        checksum_mask |= bit;
+                    }
                 }
             }
             _ if has_ref => validate_text(raw, scratch)?,
@@ -1138,17 +1199,19 @@ fn parse_contents(
     }
 
     let mut props = template.clone();
-    if let Some((md5, parts, other)) = etag {
-        props.etag_md5 = md5;
-        props.etag_parts = parts;
-        props.set_etag_other(other);
+    if !SUMMARY_ONLY {
+        if let Some((md5, parts, other)) = etag {
+            props.etag_md5 = md5;
+            props.etag_parts = parts;
+            props.set_etag_other(other);
+        }
+        props.last_modified = last_modified.map_or(0, epoch_millis_to_u64);
+        props.storage_class = storage_class.unwrap_or(0);
+        if !unknown_checksum {
+            props.set_checksum_alg_mask(checksum_mask);
+        }
     }
-    props.last_modified = last_modified.map_or(0, epoch_millis_to_u64);
     props.size = size.map_or(0, |s| s.max(0) as u64);
-    props.storage_class = storage_class.unwrap_or(0);
-    if !unknown_checksum {
-        props.set_checksum_alg_mask(checksum_mask);
-    }
     Some(((ObjectKey::from(key?), props), pos))
 }
 

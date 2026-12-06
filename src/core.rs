@@ -1070,6 +1070,9 @@ pub struct S3TaskContext {
     pub max_keys: Option<i32>,
     /// List every version (ListObjectVersions) instead of current objects.
     pub versions: bool,
+    /// Stats-only listing (`list` without `-o`): skip parsing metadata fields
+    /// unused by summary metrics.
+    pub summary_only: bool,
     pub max_attempts: u32,
     /// Seed for the pause between consecutive retries of one segment. Shared
     /// with the SDK's own backoff setting; the app layer owns the retry that
@@ -1159,6 +1162,7 @@ impl S3TaskContext {
             delimiter: p.delimiter.map(str::to_string),
             max_keys: p.max_keys,
             versions: p.versions,
+            summary_only: false,
             max_attempts: p.s3_config.max_attempts.max(1),
             initial_backoff_secs: p.s3_config.initial_backoff_secs,
             operation_timeout_secs: p.s3_config.operation_timeout_secs.max(1),

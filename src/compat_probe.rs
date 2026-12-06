@@ -78,6 +78,9 @@ pub struct ProbeTestResult {
     pub next_continuation_token_present: Option<bool>,
 }
 
+/// Default per-request timeout for `run_compat_probe`.
+const DEFAULT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// What every probe request is sent to, as recorded in its trace event.
 struct ProbeTarget<'a> {
     endpoint_url: &'a str,
@@ -85,6 +88,7 @@ struct ProbeTarget<'a> {
     bucket: &'a str,
     prefix: &'a str,
     addressing_style: &'a str,
+    timeout: std::time::Duration,
 }
 
 /// Probe an endpoint with a handful of requests: HeadBucket, a one-key
@@ -99,6 +103,31 @@ pub async fn run_compat_probe(
     path_style: bool,
     trace_writer: &dyn S3TraceWriter,
 ) -> CompatProbeReport {
+    run_compat_probe_with_timeout(
+        client,
+        endpoint_url,
+        region,
+        bucket,
+        prefix,
+        path_style,
+        trace_writer,
+        DEFAULT_PROBE_TIMEOUT,
+    )
+    .await
+}
+
+/// Same as [`run_compat_probe`], with an explicit per-request `timeout`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_compat_probe_with_timeout(
+    client: &aws_sdk_s3::Client,
+    endpoint_url: &str,
+    region: &str,
+    bucket: &str,
+    prefix: &str,
+    path_style: bool,
+    trace_writer: &dyn S3TraceWriter,
+    timeout: std::time::Duration,
+) -> CompatProbeReport {
     let addressing_style = if path_style { "path" } else { "virtual" };
     let mut results: Vec<ProbeTestResult> = Vec::new();
     let target = ProbeTarget {
@@ -107,6 +136,7 @@ pub async fn run_compat_probe(
         bucket,
         prefix,
         addressing_style,
+        timeout,
     };
 
     let (res, evt) = timed_s3_call(
@@ -210,13 +240,47 @@ fn annotate_list_event(
     evt.next_continuation_token_present = Some(next_token.is_some());
 }
 
+#[derive(Debug)]
+enum ProbeCallError<E> {
+    Sdk(E),
+    Timeout(std::time::Duration),
+}
+
+impl<E: ProbeErrorMetadata> ProbeErrorMetadata for ProbeCallError<E> {
+    fn apply_to_event(&self, event: &mut S3CompatEvent) {
+        match self {
+            Self::Sdk(e) => e.apply_to_event(event),
+            Self::Timeout(_) => {
+                event.s3_error_code = Some("Timeout".to_string());
+                event.s3_error_message = Some(self.concise());
+            }
+        }
+    }
+
+    fn error_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Sdk(e) => e.error_kind(),
+            Self::Timeout(_) => Some("timeout"),
+        }
+    }
+
+    fn concise(&self) -> String {
+        match self {
+            Self::Sdk(e) => e.concise(),
+            Self::Timeout(dur) => format!("request timed out after {}s", dur.as_secs()),
+        }
+    }
+}
+
 async fn pagination_probe_result(
     client: &aws_sdk_s3::Client,
     target: &ProbeTarget<'_>,
     trace_writer: &dyn S3TraceWriter,
     res: Result<
         aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output,
-        aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error>,
+        ProbeCallError<
+            aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Error>,
+        >,
     >,
     evt: &S3CompatEvent,
 ) -> ProbeTestResult {
@@ -348,7 +412,7 @@ async fn pagination_second_page_result(
                         latency_ms: evt.latency_ms + second_evt.latency_ms,
                         http_status,
                         s3_error_code: second_evt.s3_error_code,
-                        error_message: Some(format!("page 2: {}", probe_error_message(&e))),
+                        error_message: Some(format!("page 2: {}", e.concise())),
                         error_kind: error_kind.map(str::to_string),
                         diagnostic_code: Some(diagnostic_code.to_string()),
                         recommendation: Some(recommendation.to_string()),
@@ -393,7 +457,7 @@ async fn timed_s3_call<F, Fut, T, E>(
     target: &ProbeTarget<'_>,
     trace_writer: &dyn S3TraceWriter,
     continuation_token: Option<&str>,
-) -> (Result<T, E>, S3CompatEvent)
+) -> (Result<T, ProbeCallError<E>>, S3CompatEvent)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
@@ -417,14 +481,18 @@ async fn timed_s3_call_annotated<F, Fut, T, E>(
     trace_writer: &dyn S3TraceWriter,
     continuation_token: Option<&str>,
     annotate: impl FnOnce(&T, &mut S3CompatEvent),
-) -> (Result<T, E>, S3CompatEvent)
+) -> (Result<T, ProbeCallError<E>>, S3CompatEvent)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
     E: ProbeErrorMetadata + std::fmt::Debug,
 {
     let start = Instant::now();
-    let result = f().await;
+    let result = match tokio::time::timeout(target.timeout, f()).await {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(ProbeCallError::Sdk(e)),
+        Err(_) => Err(ProbeCallError::Timeout(target.timeout)),
+    };
     let latency_ms = start.elapsed().as_millis() as u64;
 
     let mut event =

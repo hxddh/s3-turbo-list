@@ -162,7 +162,7 @@ pub fn run(cli: &Cli) -> Outcome {
                 .clone()
                 .or_else(|| target_url.clone())
                 .unwrap_or_default();
-            let probe = s3tl::compat_probe::run_compat_probe(
+            let probe = s3tl::compat_probe::run_compat_probe_with_timeout(
                 &client,
                 &endpoint,
                 &region,
@@ -170,6 +170,7 @@ pub fn run(cli: &Cli) -> Outcome {
                 &u.prefix,
                 side.path_style,
                 writer.as_ref(),
+                std::time::Duration::from_secs(cfg.s3.operation_timeout_secs.max(1)),
             )
             .await;
             // s3tl needs ListObjectsV2: every listing test failing is a

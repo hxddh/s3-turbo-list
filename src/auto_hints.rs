@@ -106,10 +106,44 @@ pub async fn discover_startup_boundaries(
     emit: &(dyn Fn(&[String]) + Sync),
     versions: bool,
 ) -> StartupDiscovery {
+    discover_startup_boundaries_from(
+        client,
+        bucket,
+        prefix,
+        None,
+        target_boundaries,
+        timeout_secs,
+        window,
+        emit,
+        versions,
+    )
+    .await
+}
+
+/// Same as [`discover_startup_boundaries`], starting root discovery strictly
+/// after `start_after` when given (used by `diff --resume` so boundaries land
+/// in the remaining key range rather than before the checkpoint).
+#[allow(clippy::too_many_arguments)]
+pub async fn discover_startup_boundaries_from(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    target_boundaries: usize,
+    timeout_secs: u64,
+    window: &std::sync::Arc<crate::window::Window>,
+    emit: &(dyn Fn(&[String]) + Sync),
+    versions: bool,
+) -> StartupDiscovery {
+    let root_prefix = prefix.to_string();
+    let root_start_after = start_after.filter(|s| !s.is_empty()).map(str::to_string);
     discover_with_paged_probe(prefix, target_boundaries, emit, |p, max_pages| {
         let client = client.clone();
         let window = std::sync::Arc::clone(window);
         let bucket = bucket.to_string();
+        let page_start_after = (p == root_prefix)
+            .then(|| root_start_after.clone())
+            .flatten();
         async move {
             if versions {
                 return versions_probe_page(&client, &bucket, &window, &p, max_pages, timeout_secs)
@@ -138,6 +172,8 @@ pub async fn discover_startup_boundaries(
                         .delimiter("/");
                     if let Some(token) = &token {
                         request = request.continuation_token(token);
+                    } else if let Some(sa) = &page_start_after {
+                        request = request.start_after(sa);
                     }
                     let send = request
                         .customize()

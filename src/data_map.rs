@@ -216,7 +216,14 @@ async fn list_output_worker(
         output_config.row_group_size,
         &output_config.compression,
         output_config.compression_level,
-    );
+    )
+    .with_max_in_flight(if index == 0 {
+        std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 4)
+    } else {
+        2
+    });
 
     while let Some(batch) = rx.recv().await {
         // Time the encode+compress so the coordinator can see when writers are

@@ -52,6 +52,44 @@ pub async fn diff_side_boundaries(
     window: &Arc<Window>,
     early: &crate::tasks_s3::EarlyBoundaries,
 ) -> Vec<String> {
+    diff_side_boundaries_from(
+        bucket,
+        region,
+        endpoint,
+        force_path_style,
+        prefix,
+        None,
+        cfg,
+        no_auto_hints,
+        delimiter,
+        max_keys,
+        sdk_config,
+        g_state,
+        window,
+        early,
+    )
+    .await
+}
+
+/// Same as [`diff_side_boundaries`], starting discovery strictly after
+/// `start_after` when resuming a diff from a checkpoint.
+#[allow(clippy::too_many_arguments)]
+pub async fn diff_side_boundaries_from(
+    bucket: &str,
+    region: Option<&str>,
+    endpoint: Option<&str>,
+    force_path_style: bool,
+    prefix: &str,
+    start_after: Option<&str>,
+    cfg: &EngineConfig,
+    no_auto_hints: bool,
+    delimiter: &str,
+    max_keys: Option<i32>,
+    sdk_config: &aws_config::SdkConfig,
+    g_state: &core::GlobalState,
+    window: &Arc<Window>,
+    early: &crate::tasks_s3::EarlyBoundaries,
+) -> Vec<String> {
     if no_auto_hints || !delimiter.is_empty() {
         return Vec::new();
     }
@@ -62,10 +100,11 @@ pub async fn diff_side_boundaries(
     // so a side is cut as finely as it would be listed (the ranges are cut
     // at both sides' boundaries).
     let (structural, flat) = startup_targets(cfg.runtime.max_concurrency);
-    startup_boundaries(
+    startup_boundaries_from(
         &client,
         bucket,
         prefix,
+        start_after,
         cfg,
         max_keys,
         g_state,
@@ -102,22 +141,62 @@ pub async fn startup_boundaries(
     versions: bool,
     latency_sized: bool,
 ) -> Option<Vec<String>> {
+    startup_boundaries_from(
+        client,
+        bucket,
+        prefix,
+        None,
+        cfg,
+        max_keys,
+        g_state,
+        window,
+        early,
+        structural_target,
+        flat_target,
+        versions,
+        latency_sized,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn startup_boundaries_from(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    prefix: &str,
+    start_after: Option<&str>,
+    cfg: &EngineConfig,
+    max_keys: Option<i32>,
+    g_state: &core::GlobalState,
+    window: &Arc<Window>,
+    early: Option<&crate::tasks_s3::EarlyBoundaries>,
+    structural_target: usize,
+    flat_target: usize,
+    versions: bool,
+    latency_sized: bool,
+) -> Option<Vec<String>> {
     let timeout_secs = cfg.s3.operation_timeout_secs;
+    let start_after = start_after.filter(|s| !s.is_empty());
     // Each round's boundaries so far go to the listing at once (see
     // `LateBoundaries`); the full set is the return value.
     let emit = |bounds: &[String]| {
-        if let Some(tx) = early
-            && !bounds.is_empty()
-        {
-            let _ = tx.send(bounds.to_vec());
+        if let Some(tx) = early {
+            let filtered: Vec<String> = match start_after {
+                Some(sa) => bounds.iter().filter(|b| b.as_str() > sa).cloned().collect(),
+                None => bounds.to_vec(),
+            };
+            if !filtered.is_empty() {
+                let _ = tx.send(filtered);
+            }
         }
     };
     tokio::select! {
-        boundaries = async {
-            let discovery = auto_hints::discover_startup_boundaries(
+        mut boundaries = async {
+            let discovery = auto_hints::discover_startup_boundaries_from(
                 client,
                 bucket,
                 prefix,
+                start_after,
                 structural_target,
                 timeout_secs,
                 window,
@@ -226,7 +305,12 @@ pub async fn startup_boundaries(
                     }
                 }
             }
-        } => Some(boundaries),
+        } => {
+            if let Some(sa) = start_after {
+                boundaries.retain(|b| b.as_str() > sa);
+            }
+            Some(boundaries)
+        }
         _ = quit_requested(g_state) => None,
     }
 }

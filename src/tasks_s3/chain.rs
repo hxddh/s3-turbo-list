@@ -286,10 +286,15 @@ async fn flat_list(
             timeout_dur,
             || {
                 let slot = ParsedPageSlot::default();
+                let interceptor = if ctx.summary_only {
+                    FastContentsInterceptor::summary(slot.clone())
+                } else {
+                    FastContentsInterceptor::new(slot.clone())
+                };
                 let send = page_request
                     .clone()
                     .customize()
-                    .interceptor(FastContentsInterceptor::new(slot.clone()))
+                    .interceptor(interceptor)
                     .send();
                 async move { (send.await, slot) }
             },

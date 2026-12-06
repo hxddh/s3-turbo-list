@@ -84,7 +84,7 @@ impl KeyMap {
     }
 
     /// A left key (or the empty start) as the right side's key.
-    pub(crate) fn to_right(&self, left_key: &str) -> String {
+    pub fn to_right(&self, left_key: &str) -> String {
         Self::swap(&self.left, &self.right, left_key)
     }
 
