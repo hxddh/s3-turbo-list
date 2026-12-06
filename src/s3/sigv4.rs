@@ -13,7 +13,7 @@
 
 use crate::s3::credentials::CachedCredentials;
 use crate::s3::endpoint::encode_uri_component_into;
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
@@ -28,28 +28,45 @@ pub const EMPTY_PAYLOAD_SHA256: &str =
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct DailySigningKey {
     date_stamp: [u8; 8],
     region: String,
     access_key_id: String,
     secret_fingerprint: u64,
-    key: [u8; 32],
+    /// Pre-initialized HMAC-SHA256 key schedule (saves 2 SHA-256 blocks per request).
+    mac_template: HmacSha256,
+}
+
+impl std::fmt::Debug for DailySigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DailySigningKey")
+            .field("date_stamp", &std::str::from_utf8(&self.date_stamp))
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .finish()
+    }
 }
 
 /// Thread-safe SigV4 signer with lock-free cached daily signing key.
 #[derive(Debug, Default)]
 pub struct SigV4Signer {
-    cache: ArcSwap<Option<DailySigningKey>>,
+    cache: ArcSwapOption<DailySigningKey>,
 }
 
 /// Signed headers produced for an S3 HTTP request.
 #[derive(Debug, Clone)]
 pub struct SignedHeaders {
-    pub amz_date: String,
-    pub content_sha256: String,
+    pub amz_date: [u8; 16],
     pub authorization: String,
-    pub security_token: Option<String>,
+}
+
+impl SignedHeaders {
+    #[inline]
+    pub fn amz_date_str(&self) -> &str {
+        // SAFETY: `format_amz_timestamps` writes strictly ASCII digits, `'T'`, `'Z'`.
+        unsafe { std::str::from_utf8_unchecked(&self.amz_date) }
+    }
 }
 
 /// Extra header to include in the SigV4 signed-header set (name must be
@@ -63,7 +80,7 @@ pub struct ExtraHeader<'a> {
 impl SigV4Signer {
     pub fn new() -> Self {
         Self {
-            cache: ArcSwap::from_pointee(None),
+            cache: ArcSwapOption::empty(),
         }
     }
 
@@ -99,10 +116,10 @@ impl SigV4Signer {
     ) -> SignedHeaders {
         let dt: DateTime<Utc> = now.into();
         let (date_stamp, amz_date) = format_amz_timestamps(&dt);
-        let date_str = std::str::from_utf8(&date_stamp).expect("ASCII date");
-        let amz_date_str = std::str::from_utf8(&amz_date).expect("ASCII timestamp");
+        let date_str = unsafe { std::str::from_utf8_unchecked(&date_stamp) };
+        let amz_date_str = unsafe { std::str::from_utf8_unchecked(&amz_date) };
 
-        let signing_key = self.signing_key(&date_stamp, region, creds);
+        let mut mac = self.signing_mac(&date_stamp, region, creds);
 
         // Collect all headers to sign, sorted strictly by lowercase header name.
         let mut headers: [(&str, &str); 8] = [("", ""); 8];
@@ -123,7 +140,9 @@ impl SigV4Signer {
             hlen += 1;
         }
         let headers = &mut headers[..hlen];
-        headers.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        if !extra_headers.is_empty() {
+            headers.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        }
 
         // 1. Hash the canonical request directly into Sha256 (zero intermediate String).
         let mut req_hasher = Sha256::new();
@@ -140,20 +159,24 @@ impl SigV4Signer {
             req_hasher.update(b"\n");
         }
         req_hasher.update(b"\n");
-        let mut signed_headers = String::with_capacity(96);
+        let mut sh_buf = [0u8; 256];
+        let mut sh_len = 0usize;
         for (i, (k, _)) in headers.iter().enumerate() {
             if i > 0 {
-                signed_headers.push(';');
+                sh_buf[sh_len] = b';';
+                sh_len += 1;
             }
-            signed_headers.push_str(k);
+            let kb = k.as_bytes();
+            sh_buf[sh_len..sh_len + kb.len()].copy_from_slice(kb);
+            sh_len += kb.len();
         }
-        req_hasher.update(signed_headers.as_bytes());
+        let signed_headers = unsafe { std::str::from_utf8_unchecked(&sh_buf[..sh_len]) };
+        req_hasher.update(&sh_buf[..sh_len]);
         req_hasher.update(b"\n");
         req_hasher.update(payload_sha256.as_bytes());
         let canonical_req_hash = hex_lower_32_bytes(&req_hasher.finalize());
 
         // 2. Compute Signature = HMAC-SHA256(kSigning, StringToSign) directly.
-        let mut mac = HmacSha256::new_from_slice(&signing_key).expect("HMAC accepts 32B key");
         mac.update(b"AWS4-HMAC-SHA256\n");
         mac.update(&amz_date);
         mac.update(b"\n");
@@ -163,7 +186,7 @@ impl SigV4Signer {
         mac.update(b"/s3/aws4_request\n");
         mac.update(&canonical_req_hash);
         let signature = hex_lower_32_bytes(&mac.finalize().into_bytes());
-        let sig_str = std::str::from_utf8(&signature).expect("ASCII hex");
+        let sig_str = unsafe { std::str::from_utf8_unchecked(&signature) };
 
         let mut authorization = String::with_capacity(
             128 + creds.access_key_id.len() + region.len() + signed_headers.len(),
@@ -175,53 +198,71 @@ impl SigV4Signer {
         authorization.push('/');
         authorization.push_str(region);
         authorization.push_str("/s3/aws4_request, SignedHeaders=");
-        authorization.push_str(&signed_headers);
+        authorization.push_str(signed_headers);
         authorization.push_str(", Signature=");
         authorization.push_str(sig_str);
 
         SignedHeaders {
-            amz_date: amz_date_str.to_string(),
-            content_sha256: payload_sha256.to_string(),
+            amz_date,
             authorization,
-            security_token: creds.session_token.clone(),
         }
     }
 
-    fn signing_key(
+    fn signing_mac(
         &self,
         date_stamp: &[u8; 8],
         region: &str,
         creds: &CachedCredentials,
-    ) -> [u8; 32] {
+    ) -> HmacSha256 {
         {
             let guard = self.cache.load();
-            if let Some(entry) = guard.as_ref()
+            if let Some(entry) = guard.as_deref()
                 && entry.date_stamp == *date_stamp
                 && entry.secret_fingerprint == creds.secret_fingerprint
                 && entry.region == region
                 && entry.access_key_id == creds.access_key_id
             {
-                return entry.key;
+                return entry.mac_template.clone();
             }
         }
         let key = derive_signing_key(date_stamp, region, &creds.secret_access_key);
-        self.cache.store(Arc::new(Some(DailySigningKey {
+        let mac_template = HmacSha256::new_from_slice(&key).expect("HMAC accepts 32B key");
+        self.cache.store(Some(Arc::new(DailySigningKey {
             date_stamp: *date_stamp,
             region: region.to_string(),
             access_key_id: creds.access_key_id.clone(),
             secret_fingerprint: creds.secret_fingerprint,
-            key,
+            mac_template: mac_template.clone(),
         })));
-        key
+        mac_template
     }
 }
 
 /// Build a canonical SigV4 query string from `(name, value)` pairs.
-/// Pairs are sorted by encoded `(name, value)` per the AWS SigV4 spec.
+/// Fast-paths strictly ascending pure-unreserved parameter names with a single
+/// allocation (used by `ListObjectsV2`, `ListObjectVersions`, and multipart ops).
 pub fn build_canonical_query(params: &[(&str, &str)]) -> String {
     if params.is_empty() {
         return String::new();
     }
+    let strictly_sorted_simple = params
+        .iter()
+        .all(|(k, _)| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        && params.windows(2).all(|w| w[0].0 < w[1].0);
+    if strictly_sorted_simple {
+        let cap: usize = params.iter().map(|(k, v)| k.len() + v.len() + 8).sum();
+        let mut out = String::with_capacity(cap);
+        for (i, &(k, v)) in params.iter().enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            out.push_str(k);
+            out.push('=');
+            encode_uri_component_into(v, &mut out);
+        }
+        return out;
+    }
+
     let mut encoded: Vec<(String, String)> = Vec::with_capacity(params.len());
     for &(k, v) in params {
         let mut ek = String::with_capacity(k.len());
@@ -576,11 +617,12 @@ mod tests {
                             extra,
                             now,
                         );
-                        assert_eq!(ours.amz_date, ref_date, "amz_date mismatch for {full_uri}");
                         assert_eq!(
-                            ours.content_sha256, ref_sha,
-                            "content_sha256 mismatch for {full_uri}"
+                            ours.amz_date_str(),
+                            ref_date,
+                            "amz_date mismatch for {full_uri}"
                         );
+                        assert_eq!(sha, ref_sha, "content_sha256 mismatch for {full_uri}");
                         assert_eq!(
                             ours.authorization, ref_auth,
                             "Authorization mismatch for {method} {full_uri}"

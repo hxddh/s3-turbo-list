@@ -407,11 +407,14 @@ impl SegmentControl {
         let _shaping = self.shaping();
         let twin = self.twin.as_ref();
         let _twin_shaping = twin.map(|t| t.control.shaping());
-        if self.finished.load(Ordering::Acquire)
-            || twin.is_some_and(|t| t.control.finished.load(Ordering::Acquire))
-        {
+        if self.finished.load(Ordering::Acquire) {
             return Vec::new();
         }
+        // Note: if `twin` (the right side of a diff) already finished, its
+        // final cursor `twin_inner.cursor` bounds every right key it sent;
+        // `apply_cuts_locked` filters cuts strictly past `twin_cursor`, so
+        // every right key stays in the parent range and left-heavy diff
+        // tails still parallelize cleanly.
         self.apply_cuts_locked(cuts.iter().cloned())
     }
 
@@ -449,13 +452,14 @@ impl SegmentControl {
             return Vec::new();
         };
         // A diff range's right side is shaped under its own lock, taken
-        // after this side's (the right side never takes this one), and must
-        // still be listing: a side that finished has sent keys past any cut.
+        // after this side's (the right side never takes this one). Even if the
+        // right side has already finished its range (left-heavy diff), every
+        // key it sent is `<= twin_cursor`; `apply_cuts_locked` requires every
+        // cut to be strictly greater than `twin_cursor`, keeping all right keys
+        // in the parent range while letting the left tail fan out.
         let twin = self.twin.as_ref();
         let _twin_shaping = twin.map(|t| t.control.shaping());
-        if self.finished.load(Ordering::Acquire)
-            || twin.is_some_and(|t| t.control.finished.load(Ordering::Acquire))
-        {
+        if self.finished.load(Ordering::Acquire) {
             self.splitting.store(false, Ordering::Release);
             return Vec::new();
         }
@@ -635,8 +639,15 @@ async fn probe_split_candidate(
     // The deepest rung's page, when it is a full page of keys inside the
     // range with more to follow: a sample of the flat run the range lists.
     let mut leaf: Option<FlatRun> = None;
-    for (rung, dir) in dirs.into_iter().take(SPLIT_PROBE_MAX_RUNGS).enumerate() {
-        let rung_page = match rung_page(ctx, &dir, cursor).await {
+    let rung_dirs: Vec<String> = dirs.into_iter().take(SPLIT_PROBE_MAX_RUNGS).collect();
+    let rung_results = futures::future::join_all(
+        rung_dirs
+            .iter()
+            .map(|dir| rung_page(ctx, dir.as_str(), cursor)),
+    )
+    .await;
+    for (rung, (dir, rung_res)) in rung_dirs.into_iter().zip(rung_results).enumerate() {
+        let rung_page = match rung_res {
             Ok(page) => page,
             Err(e) => {
                 debug!("Split probe failed for prefix '{}': {}", dir, e);
@@ -822,7 +833,7 @@ async fn cut_flat_run(
         Some((scale, spans)) => {
             let children = (spans / SPLIT_CHILD_MIN_SPAN_PAGES).floor() as usize;
             if children < 2 {
-                return SplitProbe::Failed;
+                return SplitProbe::TooShort;
             }
             let k = k.min(children - 1);
             // Positions in thousandths of a page span, evenly over the range.
@@ -1169,7 +1180,11 @@ pub(super) fn maybe_start_split_probes(
                     // trimmed at the new end when it arrives. (If the segment
                     // reaches a page boundary first, it takes the proposal
                     // itself and this finds nothing.)
-                    control.accept_split_now_into(index, &split_tx);
+                    if control.accept_split_now_into(index, &split_tx) == 0
+                        && !control.finished.load(Ordering::Acquire)
+                    {
+                        control.record_too_short();
+                    }
                 }
                 SplitProbe::Failed => {
                     debug!(
@@ -1293,7 +1308,11 @@ pub(super) fn maybe_start_right_split_probes(
                         cuts_right[0]
                     );
                     twin_control.probe_failures.store(0, Ordering::Relaxed);
-                    control.accept_right_split_now_into(index, cuts_right, &split_tx);
+                    if control.accept_right_split_now_into(index, cuts_right, &split_tx) == 0
+                        && !twin_control.finished.load(Ordering::Acquire)
+                    {
+                        twin_control.record_too_short();
+                    }
                 }
                 SplitProbe::Failed => {
                     twin_control.record_probe_failure();
@@ -1728,5 +1747,48 @@ mod tests {
             (c2.parent, c2.start.as_str(), c2.end.as_deref()),
             (7, "left/p0000", Some("left/t0000"))
         );
+    }
+
+    #[test]
+    fn test_left_side_diff_split_succeeds_after_right_side_finishes() {
+        let keys = KeyMap::new("left/", "right/");
+        let right =
+            Arc::new(SegmentControl::new(Some("right/z".to_string())).starting_at("right/"));
+        right.record_page("right/c0000");
+        right.mark_finished();
+
+        let left = Arc::new(
+            SegmentControl::new(Some("left/z".to_string()))
+                .starting_at("left/")
+                .with_twin(Arc::clone(&right), keys),
+        );
+        for i in 0..SPLIT_MIN_PAGES {
+            left.record_page(&format!("left/a{:04}", i));
+        }
+        assert!(left.is_split_candidate());
+
+        // Cuts at or below right's final cursor (`left/b0000`, `left/c0000`)
+        // are rejected; cuts strictly past it (`left/m0000`, `left/t0000`) are
+        // accepted even though `right` already finished.
+        assert!(left.propose_cuts(&[
+            "left/b0000".to_string(),
+            "left/c0000".to_string(),
+            "left/m0000".to_string(),
+            "left/t0000".to_string(),
+        ]));
+        let children = left.accept_split_now();
+        assert_eq!(children.len(), 2);
+        assert_eq!(left.current_end().as_deref(), Some("left/m0000"));
+        assert_eq!(children[0].start, "left/t0000");
+        assert_eq!(children[0].end.as_deref(), Some("left/z"));
+        assert_eq!(children[1].start, "left/m0000");
+        assert_eq!(children[1].end.as_deref(), Some("left/t0000"));
+
+        // `apply_cuts_now` also works on a left-heavy range after right finishes.
+        let startup_children = left.apply_cuts_now(&["left/g0000".to_string()]);
+        assert_eq!(startup_children.len(), 1);
+        assert_eq!(left.current_end().as_deref(), Some("left/g0000"));
+        assert_eq!(startup_children[0].start, "left/g0000");
+        assert_eq!(startup_children[0].end.as_deref(), Some("left/m0000"));
     }
 }

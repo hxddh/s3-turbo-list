@@ -16,7 +16,7 @@ mod split;
 pub(crate) use chain::{retry_backoff, throttle_backoff};
 pub use reactor::{
     DIFF_OUTPUT_BUDGET, DiffRight, EarlyBoundaries, LateBoundaries, diff_ranges_task,
-    flat_list_main_task,
+    flat_list_main_task, flat_list_main_task_with_wal,
 };
 pub use split::KeyMap;
 

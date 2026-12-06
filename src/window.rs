@@ -119,10 +119,13 @@ const HIST_BUCKETS: usize = HIST_LINEAR + HIST_OCTAVES * HIST_SUB + 1;
 
 #[derive(Debug, Clone)]
 struct LatencyHist {
-    buckets: [u32; HIST_BUCKETS],
-    total: u32,
-    since_decay: u32,
-    /// Exact value when all observed samples since reset/start were identical
+    /// Current epoch buckets (up to `HIST_DECAY_EVERY` samples).
+    curr: [u32; HIST_BUCKETS],
+    /// Previous epoch buckets (retained whole until next epoch rotation).
+    prev: [u32; HIST_BUCKETS],
+    curr_total: u32,
+    prev_total: u32,
+    /// Exact value when all observed samples since start were identical
     /// (preserves exactness for synthetic/uniform endpoints).
     uniform_ms: Option<f64>,
     is_uniform: bool,
@@ -131,9 +134,10 @@ struct LatencyHist {
 impl Default for LatencyHist {
     fn default() -> Self {
         Self {
-            buckets: [0u32; HIST_BUCKETS],
-            total: 0,
-            since_decay: 0,
+            curr: [0u32; HIST_BUCKETS],
+            prev: [0u32; HIST_BUCKETS],
+            curr_total: 0,
+            prev_total: 0,
             uniform_ms: None,
             is_uniform: true,
         }
@@ -141,6 +145,11 @@ impl Default for LatencyHist {
 }
 
 impl LatencyHist {
+    #[inline]
+    fn total(&self) -> u32 {
+        self.curr_total.saturating_add(self.prev_total)
+    }
+
     #[inline]
     fn bucket_of(ms: f64) -> usize {
         let v = ms.max(0.0).round() as u64;
@@ -187,34 +196,34 @@ impl LatencyHist {
             }
         }
         let idx = Self::bucket_of(ms);
-        self.buckets[idx] = self.buckets[idx].saturating_add(1);
-        self.total = self.total.saturating_add(1);
-        self.since_decay = self.since_decay.saturating_add(1);
-        if self.since_decay >= HIST_DECAY_EVERY {
-            self.since_decay = 0;
-            let mut sum = 0u32;
-            for b in &mut self.buckets {
-                *b >>= 1;
-                sum += *b;
-            }
-            self.total = sum;
+        self.curr[idx] = self.curr[idx].saturating_add(1);
+        self.curr_total = self.curr_total.saturating_add(1);
+        if self.curr_total >= HIST_DECAY_EVERY {
+            // Rotate epochs: previous epoch becomes exact last 128 samples,
+            // preserving count-1 tail outliers with zero bit-shift loss.
+            self.prev = self.curr;
+            self.prev_total = self.curr_total;
+            self.curr = [0u32; HIST_BUCKETS];
+            self.curr_total = 0;
         }
     }
 
     fn percentiles(&self) -> Option<(f64, f64)> {
-        if self.total < MIN_HEDGE_SAMPLES {
+        let total = self.total();
+        if total < MIN_HEDGE_SAMPLES {
             return None;
         }
         if let Some(u) = self.uniform_ms {
             return Some((u, u));
         }
-        let t50 = ((self.total - 1) as f64 * 0.5).round() as u32 + 1;
-        let t90 = ((self.total - 1) as f64 * 0.9).round() as u32 + 1;
+        let t50 = ((total - 1) as f64 * 0.5).round() as u32 + 1;
+        let t90 = ((total - 1) as f64 * 0.9).round() as u32 + 1;
         let mut acc = 0u32;
         let mut p50 = 0.0;
         let mut got50 = false;
         let mut p90 = 0.0;
-        for (i, &c) in self.buckets.iter().enumerate() {
+        for i in 0..HIST_BUCKETS {
+            let c = self.curr[i].saturating_add(self.prev[i]);
             if c == 0 {
                 continue;
             }
@@ -324,7 +333,7 @@ impl State {
         };
         hist.record(ms);
         *updates = updates.wrapping_add(1);
-        if hist.total >= MIN_HEDGE_SAMPLES
+        if hist.total() >= MIN_HEDGE_SAMPLES
             && (percentiles.is_none() || *updates % PERCENTILE_EVERY == 0)
         {
             *percentiles = hist.percentiles();
@@ -448,7 +457,11 @@ pub struct Window {
     last_decrease_rel_ns: AtomicI64,
     /// Cold congestion/histogram state.
     state: Mutex<State>,
-    freed: Notify,
+    /// Separate wakeup queues for full-slot (`List`/`Head`, 3 units) and
+    /// probe (`Probe`, 1 unit) waiters so freeing 1 probe unit never wakes a
+    /// 3-unit page waiter and starves waiting probes for `RECHECK` (50 ms).
+    page_freed: Notify,
+    probe_freed: Notify,
     /// Per-run probe trace writer (replaces process-global `probe::TRACE`).
     trace: TraceSlot,
 }
@@ -555,7 +568,8 @@ impl Window {
             cached_head_pcts: AtomicU64::new(0),
             last_decrease_rel_ns: AtomicI64::new(NO_DECREASE_SENTINEL),
             state: Mutex::new(State::new(m)),
-            freed: Notify::new(),
+            page_freed: Notify::new(),
+            probe_freed: Notify::new(),
             trace: TraceSlot::default(),
         }
     }
@@ -583,11 +597,11 @@ impl Window {
         self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64
     }
 
-    /// Lock-free time-weighted occupancy accumulation (`units * dt_ns`).
+    /// Lock-free monotonic time-weighted occupancy accumulation (`units * dt_ns`).
     #[inline]
     fn tick_occupancy(&self, current_units: usize) {
         let now = self.now_ns();
-        let prev = self.last_tick_ns.swap(now, Ordering::Relaxed);
+        let prev = self.last_tick_ns.fetch_max(now, Ordering::Relaxed);
         if now > prev && current_units > 0 {
             let dt = now - prev;
             self.unit_ns_accum
@@ -647,20 +661,41 @@ impl Window {
         elapsed_ns < quiet_ns
     }
 
+    #[inline]
+    fn notify_available(&self) {
+        let units = self.units.load(Ordering::Acquire);
+        let cap = self.cap_units.load(Ordering::Acquire);
+        let avail = cap.saturating_sub(units);
+        if avail >= PAGE_UNITS {
+            self.page_freed.notify_one();
+            self.probe_freed.notify_one();
+        } else if avail >= PROBE_UNITS {
+            self.probe_freed.notify_one();
+        }
+    }
+
+    #[inline]
+    fn notify_all_waiters(&self) {
+        self.page_freed.notify_waiters();
+        self.probe_freed.notify_waiters();
+    }
+
     /// Wait for a slot.
     pub async fn acquire(&self, kind: Kind) -> Permit<'_> {
         // Fast path: try lock-free acquire before touching Notify.
         if let Some(permit) = self.try_acquire(kind) {
             return permit;
         }
+        let queue = match kind {
+            Kind::Probe => &self.probe_freed,
+            Kind::List | Kind::Head => &self.page_freed,
+        };
         loop {
-            let notified = self.freed.notified();
+            let notified = queue.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(permit) = self.try_acquire(kind) {
-                if self.has_room() {
-                    self.freed.notify_one();
-                }
+                self.notify_available();
                 return permit;
             }
             tokio::select! {
@@ -725,17 +760,11 @@ impl Window {
             self.sync_cap_units(s.limit);
             if s.limit > before {
                 drop(s);
-                self.freed.notify_waiters();
+                self.notify_all_waiters();
             }
         } else {
             self.has_head_ceiling.store(false, Ordering::Release);
         }
-    }
-
-    /// Whether the window has room for one more probe now (lock-free).
-    #[inline]
-    fn has_room(&self) -> bool {
-        self.units.load(Ordering::Relaxed) < self.cap_units.load(Ordering::Acquire)
     }
 
     /// Record a censored lower-bound latency from a slow attempt that was
@@ -769,11 +798,11 @@ impl Window {
 
         // Fast exit for abandoned/dropped permits with no congestion signal.
         let Some(outcome) = outcome else {
-            self.freed.notify_one();
+            self.notify_available();
             return;
         };
         if outcome == Outcome::Abandoned {
-            self.freed.notify_one();
+            self.notify_available();
             return;
         }
 
@@ -806,12 +835,17 @@ impl Window {
                         let us = ((new_avg.max(0.0) * 1000.0).round() as u64).max(1);
                         self.cached_latency_us.store(us, Ordering::Release);
                     }
-                    s.answered += 1;
-                    if s.answered >= (s.limit as usize).max(1) && s.limit < s.max as f64 {
-                        // CUBIC-inspired concave recovery toward `w_max` when well below the
-                        // previous sustainable ceiling, smoothly tapering to +1 near the knee.
+                    // Weight answers by slot units so 1/3-unit probes do not
+                    // accelerate congestion-window growth 3x faster than pages.
+                    s.answered += kind.units();
+                    let threshold = (s.limit as usize).max(1) * PAGE_UNITS;
+                    if s.answered >= threshold && s.limit < s.max as f64 {
+                        // Concave recovery toward `w_max` when well below the
+                        // previous sustainable knee, smoothly tapering to +1
+                        // near `w_max`. Uncapped above 8 so wide windows (e.g.
+                        // 1024) recover in a few RTTs instead of 25-50s.
                         let step = if s.limit < s.w_max * 0.9 {
-                            ((s.w_max - s.limit) * 0.25).clamp(1.0, 8.0)
+                            ((s.w_max - s.limit) * 0.25).max(1.0)
                         } else {
                             1.0
                         };
@@ -824,7 +858,14 @@ impl Window {
                         (s.latency_ms.unwrap_or(100.0) * 2.0 / 1000.0).max(0.1),
                     );
                     if s.last_decrease.is_none_or(|t| t.elapsed() >= round) {
-                        s.w_max = s.limit;
+                        // Preserve `w_max` across consecutive decreases during
+                        // the same drain episode (< 3 rounds) so a brief burst
+                        // does not permanently collapse the recovery target.
+                        let in_drain_burst =
+                            s.last_decrease.is_some_and(|t| t.elapsed() < round * 3);
+                        if !in_drain_burst {
+                            s.w_max = s.limit;
+                        }
                         s.limit = (s.limit * DECREASE).max(1.0);
                         let now = Instant::now();
                         s.last_decrease = Some(now);
@@ -845,11 +886,10 @@ impl Window {
         };
 
         if grew > 1.0 {
-            self.freed.notify_waiters();
-        } else if grew > 0.0 {
-            self.freed.notify_one();
+            self.notify_all_waiters();
+        } else {
+            self.notify_available();
         }
-        self.freed.notify_one();
     }
 
     /// Without `-c`, how many requests the endpoint's latency so far calls

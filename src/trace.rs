@@ -155,32 +155,69 @@ pub trait S3TraceWriter: Send + Sync {
 
 // ── JsonlTraceWriter ───────────────────────────────────────
 
-/// Writes one JSON line per event to a file.  Thread-safe via internal
-/// `Mutex<BufWriter<File>>`.  Flushes after every line so no events are
-/// lost on crash.
+/// Writes one JSON line per event to a file via a dedicated background writer
+/// thread so `--trace` never blocks Tokio worker threads on disk I/O.
+/// All queued events are flushed and synced cleanly when the writer is dropped.
 pub struct JsonlTraceWriter {
-    inner: Mutex<std::io::BufWriter<std::fs::File>>,
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl JsonlTraceWriter {
     pub fn new(path: &str) -> Result<Self, std::io::Error> {
         let file = std::fs::File::create(path)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4096);
+        let handle = std::thread::Builder::new()
+            .name("s3tl-trace".to_string())
+            .spawn(move || {
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+                while let Ok(line) = rx.recv() {
+                    if writer.write_all(&line).is_err() {
+                        break;
+                    }
+                    // Drain any immediately queued lines before flushing.
+                    while let Ok(more) = rx.try_recv() {
+                        if writer.write_all(&more).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = writer.flush();
+                }
+                let _ = writer.flush();
+            })?;
         Ok(Self {
-            inner: Mutex::new(std::io::BufWriter::new(file)),
+            tx: Mutex::new(Some(tx)),
+            handle: Mutex::new(Some(handle)),
         })
     }
 }
 
 impl S3TraceWriter for JsonlTraceWriter {
     fn write_event(&self, event: S3CompatEvent) {
-        let json = serde_json::to_string(&event).unwrap_or_default();
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return, // poisoned — best effort
+        let Ok(mut buf) = serde_json::to_vec(&event) else {
+            return;
         };
-        let _ = guard.write_all(json.as_bytes());
-        let _ = guard.write_all(b"\n");
-        let _ = guard.flush();
+        buf.push(b'\n');
+        let tx = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(buf);
+        }
+    }
+}
+
+impl Drop for JsonlTraceWriter {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut guard) = self.handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -304,10 +341,44 @@ mod tests {
         let writer = JsonlTraceWriter::new(path_str).unwrap();
         let event = S3CompatEvent::new("HeadBucket", "http://x", "b", "/");
         writer.write_event(event);
+        drop(writer);
 
         let content = std::fs::read_to_string(path_str).unwrap();
         assert!(content.contains("\"operation\":\"HeadBucket\""));
         assert!(content.ends_with('\n'));
+    }
+
+    #[test]
+    fn test_jsonl_trace_writer_flushes_concurrent_burst_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("burst.jsonl");
+        let path_str = path.to_str().unwrap();
+
+        let writer = std::sync::Arc::new(JsonlTraceWriter::new(path_str).unwrap());
+        let mut threads = Vec::new();
+        for t in 0..4 {
+            let w = std::sync::Arc::clone(&writer);
+            threads.push(std::thread::spawn(move || {
+                for i in 0..125 {
+                    let mut evt =
+                        S3CompatEvent::new("ListObjectsV2", "http://x", "b", &format!("t{t}/k{i}"));
+                    evt.http_status = 200;
+                    w.write_event(evt);
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        drop(writer);
+
+        let content = std::fs::read_to_string(path_str).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 500);
+        for line in lines {
+            let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(parsed["operation"], "ListObjectsV2");
+        }
     }
 
     #[test]
@@ -319,6 +390,7 @@ mod tests {
         let p_str = p.to_str().unwrap();
         let w = trace_writer_for_target(Some(p_str)).unwrap().unwrap();
         w.write_event(S3CompatEvent::new("X", "e", "b", "/"));
+        drop(w);
         assert!(
             std::fs::read_to_string(p_str)
                 .unwrap()

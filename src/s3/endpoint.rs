@@ -4,6 +4,7 @@
 //! once per `S3Client` so hot-path requests construct their target URI with a
 //! single stack/buffer write.
 
+use http::HeaderValue;
 use std::fmt::Write as _;
 
 /// Precomputed bucket endpoint target.
@@ -11,13 +12,15 @@ use std::fmt::Write as _;
 pub struct BucketEndpoint {
     /// `"http"` or `"https"`.
     pub scheme: &'static str,
-    /// Hostname (without brackets for IPv6) used for TCP/TLS connection.
+    /// Lowercased hostname (without brackets for IPv6) used for TCP/TLS connection.
     pub host: String,
     /// TCP port (80/443 when default).
     pub port: u16,
     /// Exact `Host` header value per RFC 9110 & AWS SigV4 (omits default ports
     /// 80 for http and 443 for https; brackets IPv6 literals).
     pub host_header: String,
+    /// Pre-validated HTTP `Host` header value (zero per-request allocation).
+    pub host_header_value: HeaderValue,
     /// Base path prefix before object keys:
     /// - virtual-hosted: `""` or `"/custom/base"` (no trailing slash)
     /// - path-style: `"/bucket"` or `"/custom/base/bucket"` (no trailing slash)
@@ -66,6 +69,9 @@ impl BucketEndpoint {
         } else {
             (format!("{bucket}.s3.{region}.{dns_suffix}"), String::new())
         };
+        let host_header = host.clone();
+        let host_header_value = HeaderValue::from_str(&host_header)
+            .map_err(|e| format!("invalid S3 Host header '{host_header}': {e}"))?;
         let request_url = if base_path.is_empty() {
             format!("https://{host}/")
         } else {
@@ -73,7 +79,8 @@ impl BucketEndpoint {
         };
         Ok(Self {
             scheme: "https",
-            host_header: host.clone(),
+            host_header,
+            host_header_value,
             host,
             port: 443,
             base_path,
@@ -90,29 +97,33 @@ impl BucketEndpoint {
         raw_ep: &str,
         force_path_style: bool,
     ) -> Result<Self, String> {
+        let safe_ep = crate::redact::redact_url(raw_ep);
         let uri: http::Uri = raw_ep
             .parse()
-            .map_err(|e| format!("invalid endpoint URL '{}': {}", raw_ep, e))?;
+            .map_err(|e| format!("invalid endpoint URL '{}': {}", safe_ep, e))?;
         let scheme: &'static str = match uri.scheme_str() {
-            Some("http") => "http",
-            Some("https") => "https",
+            Some(s) if s.eq_ignore_ascii_case("http") => "http",
+            Some(s) if s.eq_ignore_ascii_case("https") => "https",
             Some(other) => {
                 return Err(format!(
                     "unsupported endpoint scheme '{}' in '{}'",
-                    other, raw_ep
+                    other, safe_ep
                 ));
             }
-            None => return Err(format!("endpoint URL '{}' is missing a scheme", raw_ep)),
+            None => return Err(format!("endpoint URL '{}' is missing a scheme", safe_ep)),
         };
         let authority = uri
             .authority()
-            .ok_or_else(|| format!("endpoint URL '{}' is missing a host", raw_ep))?;
+            .ok_or_else(|| format!("endpoint URL '{}' is missing a host", safe_ep))?;
         let raw_host = authority.host();
+        if raw_host.is_empty() {
+            return Err(format!("endpoint URL '{}' is missing a host", safe_ep));
+        }
         let is_ipv6 = raw_host.starts_with('[') && raw_host.ends_with(']');
         let host_unbracketed = if is_ipv6 {
-            &raw_host[1..raw_host.len() - 1]
+            raw_host[1..raw_host.len() - 1].to_ascii_lowercase()
         } else {
-            raw_host
+            raw_host.to_ascii_lowercase()
         };
         let default_port = if scheme == "https" { 443 } else { 80 };
         let port = authority.port_u16().unwrap_or(default_port);
@@ -127,7 +138,7 @@ impl BucketEndpoint {
             bp.push_str(ep_path);
             bp.push('/');
             bp.push_str(&encode_path_segment(bucket));
-            (host_unbracketed.to_string(), bp)
+            (host_unbracketed, bp)
         } else {
             let vhost = format!("{bucket}.{host_unbracketed}");
             (vhost, ep_path.to_string())
@@ -143,6 +154,8 @@ impl BucketEndpoint {
         } else {
             format!("{host_for_header}:{port}")
         };
+        let host_header_value = HeaderValue::from_str(&host_header)
+            .map_err(|e| format!("invalid endpoint host in '{}': {}", safe_ep, e))?;
         let request_url = if base_path.is_empty() {
             format!("{scheme}://{host_header}/")
         } else {
@@ -154,6 +167,7 @@ impl BucketEndpoint {
             host,
             port,
             host_header,
+            host_header_value,
             base_path,
             request_url,
             region: region.to_string(),
@@ -216,13 +230,23 @@ pub fn resolve_request_url(
             .map(|ep| ep.request_url)
     } else if let Some(raw_ep) = endpoint_url.filter(|s| !s.is_empty()) {
         let uri: http::Uri = raw_ep.parse().ok()?;
-        let scheme = uri.scheme_str()?;
+        let scheme = match uri.scheme_str()? {
+            s if s.eq_ignore_ascii_case("http") => "http",
+            s if s.eq_ignore_ascii_case("https") => "https",
+            other => other,
+        };
         let authority = uri.authority()?;
+        let host = authority.host().to_ascii_lowercase();
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let host_port = match authority.port_u16() {
+            Some(port) if port != default_port => format!("{host}:{port}"),
+            _ => host,
+        };
         let path = uri.path();
         if path.is_empty() {
-            Some(format!("{scheme}://{authority}/"))
+            Some(format!("{scheme}://{host_port}/"))
         } else {
-            Some(format!("{scheme}://{authority}{path}"))
+            Some(format!("{scheme}://{host_port}{path}"))
         }
     } else {
         let region = if region.is_empty() {
@@ -267,6 +291,9 @@ fn is_virtual_host_compatible(bucket: &str) -> bool {
 fn is_virtual_host_compatible_custom(bucket: &str) -> bool {
     let bytes = bucket.as_bytes();
     if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
         return false;
     }
     bytes
@@ -376,5 +403,23 @@ mod tests {
         assert_eq!(prefixed.host_header, "proxy.example.com:8443");
         assert_eq!(prefixed.base_path, "/s3gw/b");
         assert_eq!(prefixed.object_path("k/1"), "/s3gw/b/k/1");
+
+        // Legacy bucket names with leading or trailing '-' are invalid DNS
+        // labels (rejected by rustls SNI) and must fall back to path style.
+        for bad_bucket in ["-bad", "bad-", "-"] {
+            let ep = BucketEndpoint::resolve(
+                bad_bucket,
+                "us-east-1",
+                Some("https://s3.example.com"),
+                false,
+            )
+            .unwrap();
+            assert!(
+                ep.path_style,
+                "bucket '{bad_bucket}' must fall back to path style"
+            );
+            assert_eq!(ep.host, "s3.example.com");
+            assert_eq!(ep.base_path, format!("/{bad_bucket}"));
+        }
     }
 }

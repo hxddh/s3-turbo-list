@@ -154,8 +154,8 @@ pub(super) async fn flat_list_run_to_complete(
                     start_after,
                     err
                 );
-                ctx.g_state.record_fatal_error(
-                    err.errno(),
+                ctx.g_state.record_fatal_kind(
+                    err.kind(),
                     format!("bucket '{}': {}", ctx.s3_bucket_name, err.summary()),
                 );
                 ctx.g_state.quit();
@@ -180,21 +180,29 @@ pub(super) async fn quit_signalled(ctx: &S3TaskContext) {
 /// all — at which point waiting longer neither helps it nor hurts a run that
 /// is going to fail anyway, while unbounded growth would stall the reactor's
 /// view of a segment that is still nominally alive.
-/// Lock-free xorshift64* jitter source (avoids global mutex & extra RNG deps).
+/// Per-thread xorshift64* jitter source seeded from `RandomState` (zero
+/// cross-core atomic contention, unique sequence per worker thread).
 fn jitter_u64() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-    let mut cur = STATE.load(Ordering::Relaxed);
-    loop {
-        let mut x = cur;
+    use std::cell::Cell;
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    thread_local! {
+        static RNG: Cell<u64> = Cell::new({
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9E37_79B9_7F4A_7C15);
+            let s = h.finish();
+            if s == 0 { 0x9E37_79B9_7F4A_7C15 } else { s }
+        });
+    }
+    RNG.with(|cell| {
+        let mut x = cell.get();
         x ^= x >> 12;
         x ^= x << 25;
         x ^= x >> 27;
-        match STATE.compare_exchange_weak(cur, x, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return x.wrapping_mul(0x2545_F491_4F6C_DD1D),
-            Err(actual) => cur = actual,
-        }
-    }
+        cell.set(x);
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    })
 }
 
 /// Equal-jitter scaling of a backoff ceiling `cap`: uniform in `[cap / 2, cap]`.

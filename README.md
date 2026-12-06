@@ -120,31 +120,35 @@ import duckdb
 duckdb.sql("select count(*), sum(size) from 'out/part-*.parquet'")
 ```
 
-`list` columns (`s3tl.list/1`, recorded in each file's metadata):
+`list` columns (`s3tl.list/2`, recorded in each file's metadata):
 
 | Column | Type | |
 |---|---|---|
 | `key` | string | |
 | `size` | uint64 | bytes |
 | `last_modified` | timestamp (ms, UTC) | null for folder rows |
-| `etag` | string | hex MD5, with `-N` for multipart uploads; another vendor's form verbatim (quotes removed); null when the endpoint sent none |
-| `storage_class` | string | null when the endpoint sent none |
+| `etag_md5` | fixed_size_binary(16) | raw 16-byte MD5 for standard single-part and multipart (`<32hex>-N`) ETags; null when absent or non-MD5 |
+| `etag_parts` | uint16 | multipart part count (`N`), null for single-part or non-MD5 ETags |
+| `etag_other` | string | non-MD5 / vendor-specific ETag verbatim (quotes removed); null when `etag_md5` is populated or ETag is absent |
+| `storage_class` | dictionary(uint8, string) | null when the endpoint sent none |
 
 A `--delimiter` listing adds one row per folder: the key ends with the
 delimiter, size is 0, and the other columns are null.
 
-`list --versions` (`s3tl.list-versions/1`) adds three columns: `version_id`
+`list --versions` (`s3tl.list-versions/2`) adds three columns: `version_id`
 (string; `"null"` for an object written before versioning was enabled),
 `is_latest` (bool) and `is_delete_marker` (bool). A delete marker has size
-0 and a null `etag` and `storage_class`. Rows of a key are newest first.
+0 and a null `etag_md5`, `etag_parts`, `etag_other` and `storage_class`. Rows of a key are newest first.
 
 `diff` compares keys relative to each side's prefix, so
 `s3tl diff s3://a/2025/ s3://b/archive/2025/` matches `a/2025/x` with
-`b/archive/2025/x`. It writes only the keys that differ (`s3tl.diff/1`):
+`b/archive/2025/x`. It writes only the keys that differ (`s3tl.diff/2`):
 `key` (relative to the prefixes), `status`
-(`left_only`, `right_only` or `changed`), then `left_size`,
-`left_last_modified`, `left_etag`, `right_size`, `right_last_modified`,
-`right_etag` (null for the side a key is missing from). Equal keys are only
+(`dictionary(uint8, string)`: `left_only`, `right_only` or `changed`), then
+`left_size`, `left_last_modified`, `left_etag_md5`, `left_etag_parts`,
+`left_etag_other`, `right_size`, `right_last_modified`, `right_etag_md5`,
+`right_etag_parts`, `right_etag_other` (null for the side a key is missing
+from). Equal keys are only
 counted, in the result's `diff.equal`. `--compare` decides when a key is
 `changed`:
 
@@ -188,7 +192,8 @@ uploads covers a run that is killed outright.
 
 Ctrl-C or SIGTERM stops a `list -o DIR` or `diff -o DIR` run gracefully:
 the parts written so far are committed, the key ranges not yet written are
-saved in `DIR/_checkpoint.json`, and the run exits 130. A run that fails on the
+saved in `DIR/_checkpoint.json` (backed by the append-only crash-recovery WAL
+`DIR/_manifest.jsonl`), and the run exits 130. A run that fails on the
 network or on its setup (exit 4 or 3: throttled until the retry budget ran
 out, an expired token) after listing something — objects, or the folder
 rows of a `--delimiter` listing — keeps its progress the same way; a

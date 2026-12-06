@@ -118,9 +118,23 @@ impl<T> Inner<T> {
         false
     }
 
-    /// Wake the segment that would take the next page (the lowest waiting).
-    fn wake_lowest(&self) {
-        if let Some(n) = self.waiters.values().next() {
+    /// Whether segment `id` is currently eligible to receive a page permit
+    /// under `budget`.
+    fn can_grant_lowest(&self, id: usize, budget: usize) -> bool {
+        budget == 0
+            || self.closed
+            || self.reached.or(self.first) == Some(id)
+            || self.pages < budget / 2
+            || (self.pages < budget && self.within(id, NEAR_SEGMENTS))
+    }
+
+    /// Wake the lowest waiting segment only if it is actually eligible to take
+    /// a page right now. Avoids a live-wakeup mutex thrash storm when `pages`
+    /// sits between `budget / 2` and `budget` and only far segments are queued.
+    fn wake_lowest(&self, budget: usize) {
+        if let Some(((_, id), n)) = self.waiters.iter().next()
+            && self.can_grant_lowest(*id, budget)
+        {
             n.notify_one();
         }
     }
@@ -163,7 +177,7 @@ impl<T> Drop for Waiting<'_, T> {
             let mut inner = self.order.inner.lock().unwrap();
             self.leave(&mut inner);
             // It may have been woken for a page: pass it on.
-            inner.wake_lowest();
+            inner.wake_lowest(self.order.budget);
         }
     }
 }
@@ -269,7 +283,7 @@ impl<T> SegmentOrder<T> {
             let mut inner = self.inner.lock().unwrap();
             inner.sealed.insert(id);
             // A finished segment frees its place near the merge.
-            inner.wake_lowest();
+            inner.wake_lowest(self.budget);
         }
         self.changed.notify_waiters();
     }
@@ -329,7 +343,7 @@ impl<T> SegmentOrder<T> {
         {
             n.notify_one();
         }
-        inner.wake_lowest();
+        inner.wake_lowest(self.budget);
         inner.receivers.remove(&id)
     }
 
@@ -373,7 +387,7 @@ impl<T> SegmentOrder<T> {
                     });
                     // Room may be left for the next one.
                     if inner.pages < self.budget {
-                        inner.wake_lowest();
+                        inner.wake_lowest(self.budget);
                     }
                     drop(inner);
                     if was_queued {
@@ -415,7 +429,7 @@ impl<T> SegmentOrder<T> {
         }
         let mut inner = self.inner.lock().unwrap();
         inner.pages = inner.pages.saturating_sub(1);
-        inner.wake_lowest();
+        inner.wake_lowest(self.budget);
     }
 
     /// The merge is gone (finished or failed): pages are no longer limited.

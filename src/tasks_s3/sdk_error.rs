@@ -91,10 +91,10 @@ pub(super) fn handle_sdk_error(
             ..
         } => {
             ctx.g_state.mark_answered();
-            let errno = service_error_errno(code.as_deref(), status);
-            let retryable = is_retryable(errno);
+            let kind = ErrorKind::from_errno(service_error_errno(code.as_deref(), status));
+            let retryable = kind.is_retryable();
 
-            if is_throttle(errno) || is_throttle_response(code.as_deref(), Some(status)) {
+            if kind.is_throttle() || is_throttle_response(code.as_deref(), Some(status)) {
                 ctx.g_state.inc_throttled();
             }
 
@@ -114,8 +114,8 @@ pub(super) fn handle_sdk_error(
                 code, message, status
             );
 
-            Err(FlatRuntimeError::new(
-                errno,
+            Err(FlatRuntimeError::new_kind(
+                kind,
                 message.unwrap_or_else(|| "Unknown S3 error".into()),
                 next_start.into(),
             )
@@ -133,8 +133,8 @@ pub(super) fn handle_sdk_error(
                     false,
                 ),
             );
-            Err(FlatRuntimeError::new(
-                ERROR_S3_MISSING_CREDENTIALS,
+            Err(FlatRuntimeError::new_kind(
+                ErrorKind::MissingCredentials,
                 msg,
                 next_start.into(),
             ))
@@ -150,25 +150,25 @@ pub(super) fn handle_sdk_error(
                     0,
                     Some("ConnectionTimeout".into()),
                     Some(msg.clone()),
-                    is_retryable(ERROR_S3_CLIENT_CONNECTION_TIMEOUT),
+                    ErrorKind::ClientConnectionTimeout.is_retryable(),
                 ),
             );
-            Err(FlatRuntimeError::new(
-                ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
+            Err(FlatRuntimeError::new_kind(
+                ErrorKind::ClientConnectionTimeout,
                 msg,
                 next_start.into(),
             ))
         }
         S3Error::Connect(cause) => {
             debug!("Connect error: {cause}");
-            let errno = if !ctx.g_state.has_answered() {
-                ERROR_ENDPOINT_UNREACHABLE
+            let kind = if !ctx.g_state.has_answered() {
+                ErrorKind::EndpointUnreachable
             } else {
                 ctx.g_state.inc_s3_client_generic_error();
-                ERROR_S3_CLIENT_GENERIC
+                ErrorKind::ClientGeneric
             };
-            let retryable = is_retryable(errno);
-            let (code, msg) = if errno == ERROR_ENDPOINT_UNREACHABLE {
+            let retryable = kind.is_retryable();
+            let (code, msg) = if kind == ErrorKind::EndpointUnreachable {
                 (
                     "EndpointUnreachable",
                     format!("cannot connect to {}: {}", ctx.endpoint_url, cause),
@@ -180,9 +180,45 @@ pub(super) fn handle_sdk_error(
                 ctx,
                 traced.failure(ctx, 0, Some(code.into()), Some(msg.clone()), retryable),
             );
-            Err(FlatRuntimeError::new(errno, msg, next_start.into()))
+            Err(FlatRuntimeError::new_kind(kind, msg, next_start.into()))
         }
-        S3Error::Credentials(msg) | S3Error::Transport(msg) | S3Error::XmlParse(msg) => {
+        S3Error::ProxyConfig(msg) => {
+            debug!("Proxy configuration/auth error: {msg}");
+            write_trace(
+                ctx,
+                traced.failure(
+                    ctx,
+                    0,
+                    Some("ProxyConfigError".into()),
+                    Some(msg.clone()),
+                    false,
+                ),
+            );
+            Err(FlatRuntimeError::new_kind(
+                ErrorKind::EndpointUnreachable,
+                msg,
+                next_start.into(),
+            ))
+        }
+        S3Error::Credentials(msg) => {
+            debug!("Credential provider error: {msg}");
+            write_trace(
+                ctx,
+                traced.failure(
+                    ctx,
+                    0,
+                    Some("CredentialsProviderError".into()),
+                    Some(msg.clone()),
+                    false,
+                ),
+            );
+            Err(FlatRuntimeError::new_kind(
+                ErrorKind::AccessDenied,
+                msg,
+                next_start.into(),
+            ))
+        }
+        S3Error::Transport(msg) | S3Error::XmlParse(msg) => {
             debug!("Transport/XML error: {msg}");
             ctx.g_state.inc_s3_client_generic_error();
             write_trace(
@@ -192,11 +228,11 @@ pub(super) fn handle_sdk_error(
                     0,
                     Some("TransportFailure".into()),
                     Some(msg.clone()),
-                    is_retryable(ERROR_S3_CLIENT_GENERIC),
+                    ErrorKind::ClientGeneric.is_retryable(),
                 ),
             );
-            Err(FlatRuntimeError::new(
-                ERROR_S3_CLIENT_GENERIC,
+            Err(FlatRuntimeError::new_kind(
+                ErrorKind::ClientGeneric,
                 msg,
                 next_start.into(),
             ))

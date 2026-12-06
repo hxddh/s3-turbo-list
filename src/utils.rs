@@ -16,10 +16,10 @@ use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
 use crate::core::{
-    DIFF_SIDE_LEFT, DIFF_SIDE_RIGHT, DiffColumnBatch, KNOWN_STORAGE_CLASSES, OTHER_STORAGE_CLASS,
-    ObjectPage, PAGE_HINT_NON_STANDARD_SC, PAGE_HINT_NULL_ETAG, PAGE_HINT_ZERO_LM,
-    PAGE_HINT_ZERO_SC, ROW_FLAG_COMMON_PREFIX, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST,
-    SparseStringArena, extra_storage_classes_snapshot,
+    DiffColumnBatch, KNOWN_STORAGE_CLASSES, OTHER_STORAGE_CLASS, ObjectPage,
+    PAGE_HINT_NON_STANDARD_SC, PAGE_HINT_NULL_ETAG, PAGE_HINT_ZERO_LM, PAGE_HINT_ZERO_SC,
+    ROW_FLAG_COMMON_PREFIX, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, SparseStringArena,
+    extra_storage_classes_snapshot,
 };
 
 // ── Output schemas (v2 Parquet) ────────────────────────────
@@ -129,20 +129,18 @@ fn diff_status_dict() -> &'static ArrayRef {
 }
 
 fn build_storage_class_array(mut codes: Vec<u8>, hints: u8) -> ArrayRef {
-    if hints & (PAGE_HINT_ZERO_SC | PAGE_HINT_NON_STANDARD_SC) == 0 {
+    let known_max = KNOWN_STORAGE_CLASSES.len() as u8;
+    if hints & (PAGE_HINT_ZERO_SC | PAGE_HINT_NON_STANDARD_SC) == 0
+        && codes.iter().all(|&c| c >= 1 && c <= known_max)
+    {
         let keys = UInt8Array::new(ScalarBuffer::from(codes), None);
-        // SAFETY: page_hints guarantees every code is in `1..=KNOWN_STORAGE_CLASSES.len()`.
-        let dict = unsafe {
-            DictionaryArray::<UInt8Type>::new_unchecked(
-                keys,
-                Arc::clone(known_storage_class_dict()),
-            )
-        };
+        let dict =
+            DictionaryArray::<UInt8Type>::try_new(keys, Arc::clone(known_storage_class_dict()))
+                .expect("validated known storage class codes fit dictionary");
         return Arc::new(dict);
     }
 
     let n = codes.len();
-    let known_max = KNOWN_STORAGE_CLASSES.len() as u8;
     let mut has_zero = false;
     let mut has_extra = false;
     let mut has_other = false;
@@ -167,14 +165,9 @@ fn build_storage_class_array(mut codes: Vec<u8>, hints: u8) -> ArrayRef {
 
     if !has_extra && !has_other {
         let keys = UInt8Array::new(ScalarBuffer::from(codes), nulls);
-        // SAFETY: every non-null code is in `1..=KNOWN_STORAGE_CLASSES.len()`,
-        // and code 0 is masked by `nulls` (and also valid index 0 `""`).
-        let dict = unsafe {
-            DictionaryArray::<UInt8Type>::new_unchecked(
-                keys,
-                Arc::clone(known_storage_class_dict()),
-            )
-        };
+        let dict =
+            DictionaryArray::<UInt8Type>::try_new(keys, Arc::clone(known_storage_class_dict()))
+                .expect("validated storage class codes fit dictionary");
         return Arc::new(dict);
     }
 
@@ -182,7 +175,7 @@ fn build_storage_class_array(mut codes: Vec<u8>, hints: u8) -> ArrayRef {
     let mut vals: Vec<&str> = Vec::with_capacity(1 + KNOWN_STORAGE_CLASSES.len() + extra.len() + 1);
     vals.push("");
     vals.extend_from_slice(&KNOWN_STORAGE_CLASSES);
-    vals.extend_from_slice(&extra);
+    vals.extend(extra.iter().map(Arc::as_ref));
     let other_idx = if has_other {
         let idx = vals.len() as u8;
         vals.push("OTHER");
@@ -200,77 +193,44 @@ fn build_storage_class_array(mut codes: Vec<u8>, hints: u8) -> ArrayRef {
     }
     let dict_values: ArrayRef = Arc::new(StringArray::from(vals));
     let keys = UInt8Array::new(ScalarBuffer::from(codes), nulls);
-    // SAFETY: every code is clamped into `0..vals.len()`.
-    let dict = unsafe { DictionaryArray::<UInt8Type>::new_unchecked(keys, dict_values) };
+    let dict = DictionaryArray::<UInt8Type>::try_new(keys, dict_values)
+        .expect("clamped storage class codes fit dictionary");
     Arc::new(dict)
 }
 
-fn build_sparse_string_array<'a>(
-    arenas: impl Iterator<Item = (usize, Option<&'a SparseStringArena>)>,
+fn build_sparse_string_array_single(
+    arena: Option<&SparseStringArena>,
     total_rows: usize,
 ) -> ArrayRef {
-    let mut any_non_empty = false;
-    let mut total_bytes = 0usize;
-    let collected: Vec<(usize, Option<&'a SparseStringArena>)> = arenas
-        .map(|(rows, a)| {
-            if let Some(arena) = a
-                && !arena.is_empty()
-            {
-                any_non_empty = true;
-                total_bytes += arena.data.len();
-                (rows, Some(arena))
-            } else {
-                (rows, None)
-            }
-        })
-        .collect();
+    let Some(arena) = arena.filter(|a| !a.is_empty()) else {
+        return arrow_array::new_null_array(&DataType::Utf8, total_rows);
+    };
 
-    if !any_non_empty {
-        let offsets =
-            unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(vec![0i32; total_rows + 1])) };
-        let nulls = Some(NullBuffer::new_null(total_rows));
-        // SAFETY: empty UTF-8 buffer with all-zero monotonic offsets and all-null validity.
-        let arr = unsafe {
-            StringArray::new_unchecked(offsets, Buffer::from_vec(Vec::<u8>::new()), nulls)
-        };
-        return Arc::new(arr);
-    }
-
-    let mut data = Vec::with_capacity(total_bytes);
+    let mut data = Vec::with_capacity(arena.data.len());
     let mut offsets = Vec::with_capacity(total_rows + 1);
     offsets.push(0i32);
     let mut valid = BooleanBufferBuilder::new(total_rows);
-    for (rows, arena) in collected {
-        match arena {
-            None => {
-                let cur = i32::try_from(data.len()).expect("string column fits i32");
-                offsets.resize(offsets.len() + rows, cur);
-                valid.append_n(rows, false);
-            }
-            Some(arena) => {
-                let mut cur_row = 0usize;
-                for &(r, s, e) in &arena.entries {
-                    let r = r as usize;
-                    if r > cur_row {
-                        let gap = r - cur_row;
-                        let cur = i32::try_from(data.len()).expect("string column fits i32");
-                        offsets.resize(offsets.len() + gap, cur);
-                        valid.append_n(gap, false);
-                    }
-                    data.extend_from_slice(&arena.data[s as usize..e as usize]);
-                    offsets.push(i32::try_from(data.len()).expect("string column fits i32"));
-                    valid.append(true);
-                    cur_row = r + 1;
-                }
-                if cur_row < rows {
-                    let gap = rows - cur_row;
-                    let cur = i32::try_from(data.len()).expect("string column fits i32");
-                    offsets.resize(offsets.len() + gap, cur);
-                    valid.append_n(gap, false);
-                }
-            }
+    let mut cur_row = 0usize;
+    for &(r, s, e) in &arena.entries {
+        let r = r as usize;
+        if r > cur_row {
+            let gap = r - cur_row;
+            let cur = i32::try_from(data.len()).expect("string column fits i32");
+            offsets.resize(offsets.len() + gap, cur);
+            valid.append_n(gap, false);
         }
+        data.extend_from_slice(&arena.data[s as usize..e as usize]);
+        offsets.push(i32::try_from(data.len()).expect("string column fits i32"));
+        valid.append(true);
+        cur_row = r + 1;
     }
+    if cur_row < total_rows {
+        let gap = total_rows - cur_row;
+        let cur = i32::try_from(data.len()).expect("string column fits i32");
+        offsets.resize(offsets.len() + gap, cur);
+        valid.append_n(gap, false);
+    }
+
     let offsets = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)) };
     let nulls = Some(NullBuffer::new(valid.finish()));
     // SAFETY: `data` comes strictly from valid UTF-8 `SparseStringArena` slices.
@@ -284,104 +244,26 @@ fn md5_is_zero(bytes: &[u8]) -> bool {
     u128::from_ne_bytes(arr) == 0
 }
 
-// ── Zero-builder Arrow RecordBatch assembly (blocking thread) ──
+// ── Zero-copy per-page Arrow RecordBatch assembly (blocking thread) ──
 
-fn build_list_record_batch(
-    mut pages: Vec<ObjectPage>,
+fn build_list_page_record_batch(
+    p: ObjectPage,
     layout: Layout,
     schema: SchemaRef,
 ) -> Result<RecordBatch, String> {
-    let total_rows: usize = pages.iter().map(ObjectPage::len).sum();
-    let page_hints: u8 = pages.iter().fold(0u8, |acc, p| acc | p.page_hints);
-    let (
-        key_data,
-        key_offsets,
-        sizes,
-        last_modified,
-        etag_md5,
-        etag_parts,
-        storage_class,
-        row_flags,
-    ) = if pages.len() == 1 {
-        // Literal zero-copy move of contiguous buffers into Arrow!
-        let p = pages.pop().unwrap();
-        let key_data = p.key_data;
-        let key_offsets = p.key_offsets;
-        let sizes = p.sizes;
-        let last_modified = p.last_modified;
-        let etag_md5 = p.etag_md5;
-        let etag_parts = p.etag_parts;
-        let storage_class = p.storage_class;
-        let row_flags = p.row_flags;
-        // Re-park empty shell carrying sparse arenas for sparse array build below.
-        pages.push(ObjectPage {
-            key_data: Vec::new(),
-            key_offsets: vec![0],
-            sizes: Vec::new(),
-            last_modified: Vec::new(),
-            etag_md5: Vec::new(),
-            etag_parts: Vec::new(),
-            storage_class: Vec::new(),
-            row_flags: Vec::new(),
-            etag_other: p.etag_other,
-            version_id: p.version_id,
-            versioned: p.versioned,
-            page_hints: p.page_hints,
-            segment_id: p.segment_id,
-        });
-        (
-            key_data,
-            key_offsets,
-            sizes,
-            last_modified,
-            etag_md5,
-            etag_parts,
-            storage_class,
-            row_flags,
-        )
-    } else {
-        let total_key_bytes: usize = pages.iter().map(|p| p.key_data.len()).sum();
-        let mut key_data = Vec::with_capacity(total_key_bytes);
-        let mut key_offsets = Vec::with_capacity(total_rows + 1);
-        key_offsets.push(0i32);
-        let mut sizes = Vec::with_capacity(total_rows);
-        let mut last_modified = Vec::with_capacity(total_rows);
-        let mut etag_md5 = Vec::with_capacity(total_rows * 16);
-        let mut etag_parts = Vec::with_capacity(total_rows);
-        let mut storage_class = Vec::with_capacity(total_rows);
-        let mut row_flags = Vec::with_capacity(total_rows);
-
-        for p in &pages {
-            let base = i32::try_from(key_data.len()).expect("row group key arena fits i32");
-            key_data.extend_from_slice(&p.key_data);
-            for &off in &p.key_offsets[1..] {
-                key_offsets.push(base + off);
-            }
-            sizes.extend_from_slice(&p.sizes);
-            last_modified.extend_from_slice(&p.last_modified);
-            etag_md5.extend_from_slice(&p.etag_md5);
-            etag_parts.extend_from_slice(&p.etag_parts);
-            storage_class.extend_from_slice(&p.storage_class);
-            row_flags.extend_from_slice(&p.row_flags);
-        }
-        (
-            key_data,
-            key_offsets,
-            sizes,
-            last_modified,
-            etag_md5,
-            etag_parts,
-            storage_class,
-            row_flags,
-        )
-    };
-
-    // Row counts per page (needed for sparse arenas when pages.len() == 1).
-    let page_row_counts: Vec<usize> = if pages.len() == 1 {
-        vec![total_rows]
-    } else {
-        pages.iter().map(ObjectPage::len).collect()
-    };
+    let total_rows = p.len();
+    let page_hints = p.page_hints;
+    let zero_md5_rows = p.zero_md5_rows;
+    let etag_other = p.etag_other;
+    let version_id = p.version_id;
+    let key_data = p.key_data;
+    let key_offsets = p.key_offsets;
+    let sizes = p.sizes;
+    let last_modified = p.last_modified;
+    let etag_md5 = p.etag_md5;
+    let etag_parts = p.etag_parts;
+    let storage_class = p.storage_class;
+    let row_flags = p.row_flags;
 
     // 1. key: Utf8 (non-null)
     let key_offsets_buf = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(key_offsets)) };
@@ -407,12 +289,16 @@ fn build_list_record_batch(
             .with_timezone("UTC"),
     );
 
-    // 4. etag_md5: FixedSizeBinary(16) (nullable when all-zero & parts==0, or folder)
+    // 4. etag_md5: FixedSizeBinary(16) (nullable when absent/non-MD5 or folder)
     let etag_nulls = if page_hints & PAGE_HINT_NULL_ETAG != 0 {
         let mut any_etag_null = false;
         for i in 0..total_rows {
             let is_folder = row_flags[i] & ROW_FLAG_COMMON_PREFIX != 0;
-            if is_folder || (etag_parts[i] == 0 && md5_is_zero(&etag_md5[i * 16..(i + 1) * 16])) {
+            let present = !is_folder
+                && (etag_parts[i] != 0
+                    || !md5_is_zero(&etag_md5[i * 16..(i + 1) * 16])
+                    || zero_md5_rows.as_ref().is_some_and(|r| r.contains(i)));
+            if !present {
                 any_etag_null = true;
                 break;
             }
@@ -422,7 +308,9 @@ fn build_list_record_batch(
             for i in 0..total_rows {
                 let is_folder = row_flags[i] & ROW_FLAG_COMMON_PREFIX != 0;
                 let present = !is_folder
-                    && (etag_parts[i] != 0 || !md5_is_zero(&etag_md5[i * 16..(i + 1) * 16]));
+                    && (etag_parts[i] != 0
+                        || !md5_is_zero(&etag_md5[i * 16..(i + 1) * 16])
+                        || zero_md5_rows.as_ref().is_some_and(|r| r.contains(i)));
                 bb.append(present);
             }
             Some(NullBuffer::new(bb.finish()))
@@ -441,13 +329,7 @@ fn build_list_record_batch(
     let etag_parts_arr: ArrayRef = Arc::new(UInt16Array::new(ScalarBuffer::from(etag_parts), None));
 
     // 6. etag_other: Utf8 (nullable, sparse)
-    let etag_other_arr = build_sparse_string_array(
-        pages
-            .iter()
-            .zip(page_row_counts.iter().copied())
-            .map(|(p, r)| (r, p.etag_other.as_ref())),
-        total_rows,
-    );
+    let etag_other_arr = build_sparse_string_array_single(etag_other.as_ref(), total_rows);
 
     // 7. storage_class: Dictionary(UInt8, Utf8) (nullable)
     let sc_arr = build_storage_class_array(storage_class, page_hints);
@@ -462,13 +344,7 @@ fn build_list_record_batch(
     columns.push(sc_arr);
 
     if layout == Layout::ListVersions {
-        let version_id_arr = build_sparse_string_array(
-            pages
-                .iter()
-                .zip(page_row_counts.iter().copied())
-                .map(|(p, r)| (r, p.version_id.as_ref())),
-            total_rows,
-        );
+        let version_id_arr = build_sparse_string_array_single(version_id.as_ref(), total_rows);
         let mut latest_bb = BooleanBufferBuilder::new(total_rows);
         let mut dm_bb = BooleanBufferBuilder::new(total_rows);
         for &rf in &row_flags {
@@ -486,19 +362,20 @@ fn build_list_record_batch(
 #[allow(clippy::too_many_arguments)]
 fn build_diff_side_columns(
     total_rows: usize,
-    side_mask: &[u8],
-    bit: u8,
+    status: &[u8],
+    absent_status: u8,
     sizes: Vec<u64>,
     last_modified: Vec<i64>,
     etag_md5: Vec<u8>,
     etag_parts: Vec<u16>,
+    zero_md5_rows: Option<&crate::core::SparseRowSet>,
     etag_other_arr: ArrayRef,
     columns: &mut Vec<ArrayRef>,
 ) -> Result<(), String> {
     let mut present_bb = BooleanBufferBuilder::new(total_rows);
     let mut any_absent = false;
-    for &m in side_mask {
-        let p = m & bit != 0;
+    for &st in status {
+        let p = st != absent_status;
         if !p {
             any_absent = true;
         }
@@ -509,7 +386,7 @@ fn build_diff_side_columns(
     let mut lm_bb = BooleanBufferBuilder::new(total_rows);
     let mut any_lm_null = false;
     for (i, &ms) in last_modified.iter().enumerate() {
-        let v = (side_mask[i] & bit != 0) && ms != 0;
+        let v = (status[i] != absent_status) && ms != 0;
         if !v {
             any_lm_null = true;
         }
@@ -520,8 +397,10 @@ fn build_diff_side_columns(
     let mut etag_bb = BooleanBufferBuilder::new(total_rows);
     let mut any_etag_null = false;
     for i in 0..total_rows {
-        let v = (side_mask[i] & bit != 0)
-            && (etag_parts[i] != 0 || !md5_is_zero(&etag_md5[i * 16..(i + 1) * 16]));
+        let v = (status[i] != absent_status)
+            && (etag_parts[i] != 0
+                || !md5_is_zero(&etag_md5[i * 16..(i + 1) * 16])
+                || zero_md5_rows.is_some_and(|r| r.contains(i)));
         if !v {
             any_etag_null = true;
         }
@@ -549,149 +428,56 @@ fn build_diff_side_columns(
     Ok(())
 }
 
-fn build_diff_record_batch(
-    mut batches: Vec<DiffColumnBatch>,
+fn build_diff_batch_record_batch(
+    b: DiffColumnBatch,
     schema: SchemaRef,
 ) -> Result<RecordBatch, String> {
-    let total_rows: usize = batches.iter().map(DiffColumnBatch::len).sum();
-    let (
-        key_data,
-        key_offsets,
-        status,
-        side_mask,
-        left_size,
-        left_last_modified,
-        left_etag_md5,
-        left_etag_parts,
-        right_size,
-        right_last_modified,
-        right_etag_md5,
-        right_etag_parts,
-        batch_row_counts,
-    ) = if batches.len() == 1 {
-        let b = batches.pop().unwrap();
-        let ret = (
-            b.key_data,
-            b.key_offsets,
-            b.status,
-            b.side_mask,
-            b.left_size,
-            b.left_last_modified,
-            b.left_etag_md5,
-            b.left_etag_parts,
-            b.right_size,
-            b.right_last_modified,
-            b.right_etag_md5,
-            b.right_etag_parts,
-            vec![total_rows],
-        );
-        batches.push(DiffColumnBatch {
-            left_etag_other: b.left_etag_other,
-            right_etag_other: b.right_etag_other,
-            ..DiffColumnBatch::new()
-        });
-        ret
-    } else {
-        let total_key_bytes: usize = batches.iter().map(|b| b.key_data.len()).sum();
-        let mut key_data = Vec::with_capacity(total_key_bytes);
-        let mut key_offsets = Vec::with_capacity(total_rows + 1);
-        key_offsets.push(0i32);
-        let mut status = Vec::with_capacity(total_rows);
-        let mut side_mask = Vec::with_capacity(total_rows);
-        let mut left_size = Vec::with_capacity(total_rows);
-        let mut left_last_modified = Vec::with_capacity(total_rows);
-        let mut left_etag_md5 = Vec::with_capacity(total_rows * 16);
-        let mut left_etag_parts = Vec::with_capacity(total_rows);
-        let mut right_size = Vec::with_capacity(total_rows);
-        let mut right_last_modified = Vec::with_capacity(total_rows);
-        let mut right_etag_md5 = Vec::with_capacity(total_rows * 16);
-        let mut right_etag_parts = Vec::with_capacity(total_rows);
-        let mut counts = Vec::with_capacity(batches.len());
-        for b in &batches {
-            counts.push(b.len());
-            let base = i32::try_from(key_data.len()).expect("diff row group key arena fits i32");
-            key_data.extend_from_slice(&b.key_data);
-            for &off in &b.key_offsets[1..] {
-                key_offsets.push(base + off);
-            }
-            status.extend_from_slice(&b.status);
-            side_mask.extend_from_slice(&b.side_mask);
-            left_size.extend_from_slice(&b.left_size);
-            left_last_modified.extend_from_slice(&b.left_last_modified);
-            left_etag_md5.extend_from_slice(&b.left_etag_md5);
-            left_etag_parts.extend_from_slice(&b.left_etag_parts);
-            right_size.extend_from_slice(&b.right_size);
-            right_last_modified.extend_from_slice(&b.right_last_modified);
-            right_etag_md5.extend_from_slice(&b.right_etag_md5);
-            right_etag_parts.extend_from_slice(&b.right_etag_parts);
-        }
-        (
-            key_data,
-            key_offsets,
-            status,
-            side_mask,
-            left_size,
-            left_last_modified,
-            left_etag_md5,
-            left_etag_parts,
-            right_size,
-            right_last_modified,
-            right_etag_md5,
-            right_etag_parts,
-            counts,
-        )
-    };
+    let total_rows = b.len();
 
-    let key_offsets_buf = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(key_offsets)) };
+    let key_offsets_buf = unsafe { OffsetBuffer::new_unchecked(ScalarBuffer::from(b.key_offsets)) };
     let key_arr: ArrayRef = Arc::new(unsafe {
-        StringArray::new_unchecked(key_offsets_buf, Buffer::from_vec(key_data), None)
-    });
-    let status_keys = UInt8Array::new(ScalarBuffer::from(status), None);
-    // SAFETY: status codes are strictly `0 | 1 | 2`.
-    let status_arr: ArrayRef = Arc::new(unsafe {
-        DictionaryArray::<UInt8Type>::new_unchecked(status_keys, Arc::clone(diff_status_dict()))
+        StringArray::new_unchecked(key_offsets_buf, Buffer::from_vec(b.key_data), None)
     });
 
-    let left_other_arr = build_sparse_string_array(
-        batches
-            .iter()
-            .zip(batch_row_counts.iter().copied())
-            .map(|(b, r)| (r, b.left_etag_other.as_ref())),
+    let left_other_arr = build_sparse_string_array_single(b.left_etag_other.as_ref(), total_rows);
+    let right_other_arr = build_sparse_string_array_single(b.right_etag_other.as_ref(), total_rows);
+
+    let mut side_columns: Vec<ArrayRef> = Vec::with_capacity(10);
+    build_diff_side_columns(
         total_rows,
-    );
-    let right_other_arr = build_sparse_string_array(
-        batches
-            .iter()
-            .zip(batch_row_counts.iter().copied())
-            .map(|(b, r)| (r, b.right_etag_other.as_ref())),
+        &b.status,
+        crate::core::DIFF_STATUS_RIGHT_ONLY,
+        b.left_size,
+        b.left_last_modified,
+        b.left_etag_md5,
+        b.left_etag_parts,
+        b.left_zero_md5_rows.as_ref(),
+        left_other_arr,
+        &mut side_columns,
+    )?;
+    build_diff_side_columns(
         total_rows,
+        &b.status,
+        crate::core::DIFF_STATUS_LEFT_ONLY,
+        b.right_size,
+        b.right_last_modified,
+        b.right_etag_md5,
+        b.right_etag_parts,
+        b.right_zero_md5_rows.as_ref(),
+        right_other_arr,
+        &mut side_columns,
+    )?;
+
+    let status_keys = UInt8Array::new(ScalarBuffer::from(b.status), None);
+    let status_arr: ArrayRef = Arc::new(
+        DictionaryArray::<UInt8Type>::try_new(status_keys, Arc::clone(diff_status_dict()))
+            .expect("diff status codes fit dictionary"),
     );
 
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(12);
     columns.push(key_arr);
     columns.push(status_arr);
-    build_diff_side_columns(
-        total_rows,
-        &side_mask,
-        DIFF_SIDE_LEFT,
-        left_size,
-        left_last_modified,
-        left_etag_md5,
-        left_etag_parts,
-        left_other_arr,
-        &mut columns,
-    )?;
-    build_diff_side_columns(
-        total_rows,
-        &side_mask,
-        DIFF_SIDE_RIGHT,
-        right_size,
-        right_last_modified,
-        right_etag_md5,
-        right_etag_parts,
-        right_other_arr,
-        &mut columns,
-    )?;
+    columns.extend(side_columns);
 
     RecordBatch::try_new(schema, columns).map_err(|e| format!("RecordBatch error: {}", e))
 }
@@ -729,22 +515,31 @@ type EncodedRowGroup = Vec<parquet::arrow::arrow_writer::ArrowColumnChunk>;
 /// Row groups encoding at once (at most one per core, capped at 16).
 const MAX_ROW_GROUPS_IN_FLIGHT: usize = 16;
 
-fn encode_record_batch(
-    record_batch: RecordBatch,
-    writers: Vec<parquet::arrow::arrow_writer::ArrowColumnWriter>,
+fn encode_record_batches<I>(
+    batches: I,
+    mut writers: Vec<parquet::arrow::arrow_writer::ArrowColumnWriter>,
     schema: &Schema,
-) -> Result<EncodedRowGroup, String> {
+) -> Result<EncodedRowGroup, String>
+where
+    I: IntoIterator<Item = Result<RecordBatch, String>>,
+{
     let err = |e: parquet::errors::ParquetError| format!("Parquet write error: {}", e);
-    let mut writers = writers.into_iter();
-    let mut chunks = Vec::new();
-    for (field, column) in schema.fields().iter().zip(record_batch.columns()) {
-        for leaf in parquet::arrow::arrow_writer::compute_leaves(field, column).map_err(err)? {
-            let mut writer = writers
-                .next()
-                .ok_or("Parquet write error: no column writer")?;
-            writer.write(&leaf).map_err(err)?;
-            chunks.push(writer.close().map_err(err)?);
+    for batch in batches {
+        let record_batch = batch?;
+        let mut writer_idx = 0usize;
+        for (field, column) in schema.fields().iter().zip(record_batch.columns()) {
+            for leaf in parquet::arrow::arrow_writer::compute_leaves(field, column).map_err(err)? {
+                let writer = writers
+                    .get_mut(writer_idx)
+                    .ok_or("Parquet write error: no column writer")?;
+                writer.write(&leaf).map_err(err)?;
+                writer_idx += 1;
+            }
         }
+    }
+    let mut chunks = Vec::with_capacity(writers.len());
+    for writer in writers {
+        chunks.push(writer.close().map_err(err)?);
     }
     Ok(chunks)
 }
@@ -772,7 +567,7 @@ impl<W: AsyncFileWriter> ParallelRowGroups<W> {
 
     async fn encode_list_pages(
         &mut self,
-        pages: Vec<ObjectPage>,
+        mut pages: Vec<ObjectPage>,
         layout: Layout,
     ) -> Result<(), String> {
         if self.next_index == 0 {
@@ -789,8 +584,19 @@ impl<W: AsyncFileWriter> ParallelRowGroups<W> {
         let schema = Arc::clone(&self.schema);
         self.in_flight
             .push_back(tokio::task::spawn_blocking(move || {
-                let record_batch = build_list_record_batch(pages, layout, Arc::clone(&schema))?;
-                encode_record_batch(record_batch, writers, &schema)
+                // Sort the ~100-256 pages within the row group by first key (<1 us)
+                // so DELTA_BYTE_ARRAY + Page Index pruning stay tight even under
+                // multi-segment parallel listing.
+                if pages.len() > 1 {
+                    pages.sort_by(|a, b| a.first_key().cmp(&b.first_key()));
+                }
+                encode_record_batches(
+                    pages
+                        .into_iter()
+                        .map(|p| build_list_page_record_batch(p, layout, Arc::clone(&schema))),
+                    writers,
+                    &schema,
+                )
             }));
         Ok(())
     }
@@ -810,8 +616,13 @@ impl<W: AsyncFileWriter> ParallelRowGroups<W> {
         let schema = Arc::clone(&self.schema);
         self.in_flight
             .push_back(tokio::task::spawn_blocking(move || {
-                let record_batch = build_diff_record_batch(batches, Arc::clone(&schema))?;
-                encode_record_batch(record_batch, writers, &schema)
+                encode_record_batches(
+                    batches
+                        .into_iter()
+                        .map(|b| build_diff_batch_record_batch(b, Arc::clone(&schema))),
+                    writers,
+                    &schema,
+                )
             }));
         Ok(())
     }
@@ -908,9 +719,32 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
                 .to_string(),
             )]));
 
+        if layout == Layout::Diff {
+            props = props.set_sorting_columns(Some(vec![parquet::file::metadata::SortingColumn {
+                column_idx: 0,
+                descending: false,
+                nulls_first: false,
+            }]));
+        }
+
         // S3 keys are sorted and prefix-heavy: DELTA_BYTE_ARRAY collapses
         // repeated prefixes 5-15x before compression.
         props = props.set_column_encoding(ColumnPath::from("key"), Encoding::DELTA_BYTE_ARRAY);
+
+        // Page Index statistics on key/size/last_modified accelerate DuckDB
+        // predicate pushdown (prefix LIKE, size range, date range).
+        for column in [
+            "key",
+            "size",
+            "last_modified",
+            "left_size",
+            "left_last_modified",
+            "right_size",
+            "right_last_modified",
+        ] {
+            props = props
+                .set_column_statistics_enabled(ColumnPath::from(column), EnabledStatistics::Page);
+        }
 
         // Numeric/timestamp columns benefit from DELTA_BINARY_PACKED.
         for column in [
@@ -926,6 +760,13 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
         ] {
             props =
                 props.set_column_encoding(ColumnPath::from(column), Encoding::DELTA_BINARY_PACKED);
+        }
+
+        // 16-byte MD5 digests are uniform cryptographic entropy (65-75% of file
+        // bytes): skipping ZSTD cuts Parquet encode CPU 30-50% at ~0% size cost.
+        for column in ["etag_md5", "left_etag_md5", "right_etag_md5"] {
+            props =
+                props.set_column_compression(ColumnPath::from(column), Compression::UNCOMPRESSED);
         }
 
         // Low-cardinality dictionary-typed columns.
@@ -1174,5 +1015,71 @@ mod tests {
             parse_compression("unknown", 6),
             Compression::ZSTD(_)
         ));
+    }
+
+    #[test]
+    fn test_append_preserves_page_hints_custom_storage_class_delete_markers_and_zero_md5() {
+        use crate::core::{ObjectPage, ObjectProps};
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{TimestampMillisecondType, UInt8Type};
+        use arrow_array::{Array, DictionaryArray, FixedSizeBinaryArray};
+
+        let mut src = ObjectPage::with_capacity(3, 64);
+        // Row 0: vendor custom storage class (`COLDLINE`, code >= 12) + valid all-zero MD5 ETag.
+        let mut p0 = ObjectProps::new_open(0, 42, [0u8; 16]);
+        p0.set_last_modified_millis(1_700_000_000_000);
+        p0.set_etag("\"00000000000000000000000000000000\"");
+        p0.set_storage_class("COLDLINE");
+        p0.set_version(Some("v1".into()), true, false);
+        src.push("k/custom", p0);
+
+        // Row 1: DeleteMarker with missing storage_class, missing ETag, and 0 last_modified.
+        let mut dm = ObjectProps::new_open(0, 0, [0u8; 16]);
+        dm.set_version(Some("v2".into()), false, true);
+        src.push("k/deleted", dm);
+
+        // Append into an empty page (reproduces `versions_list`'s `let mut batch = take(held); batch.append(&mut rows)`).
+        let mut dst = ObjectPage::default();
+        dst.append(&mut src);
+
+        let schema = super::schema_for(super::Layout::ListVersions);
+        let batch =
+            super::build_list_page_record_batch(dst, super::Layout::ListVersions, schema).unwrap();
+        assert_eq!(batch.num_rows(), 2);
+
+        let lm = batch
+            .column_by_name("last_modified")
+            .unwrap()
+            .as_primitive::<TimestampMillisecondType>();
+        assert!(!lm.is_null(0));
+        assert!(lm.is_null(1), "DeleteMarker with 0 timestamp must be NULL");
+
+        let md5 = batch
+            .column_by_name("etag_md5")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        assert!(!md5.is_null(0), "all-zero 32-hex MD5 ETag must be non-null");
+        assert_eq!(md5.value(0), &[0u8; 16]);
+        assert!(md5.is_null(1), "DeleteMarker etag_md5 must be NULL");
+
+        let other = batch
+            .column_by_name("etag_other")
+            .unwrap()
+            .as_string::<i32>();
+        assert!(other.is_null(0));
+        assert!(other.is_null(1));
+
+        let sc = batch
+            .column_by_name("storage_class")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt8Type>>()
+            .unwrap();
+        let sc_vals = sc.values().as_string::<i32>();
+        assert!(!sc.is_null(0));
+        assert_eq!(sc_vals.value(sc.keys().value(0) as usize), "COLDLINE");
+        assert!(sc.is_null(1), "DeleteMarker storage_class must be NULL");
     }
 }

@@ -124,50 +124,92 @@ fn infer_alphabet(lo_run: &str, hi_run: &str) -> Vec<u8> {
     alphabet
 }
 
+/// Locate a standard 36-byte `8-4-4-4-12` UUID slice in `b` containing `d`,
+/// bounded on both ends by string boundaries or non-alphanumeric bytes (so
+/// preceding prefixes like `2026-12-06-`, `db-`, `ca-`, or `DB-` are excluded).
+fn uuid_containing(b: &[u8], d: usize) -> Option<&[u8]> {
+    if !b.get(d).is_some_and(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let g_start = d - b[..d]
+        .iter()
+        .rev()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .count();
+    let g_end = d + b[d..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+    let g_len = g_end - g_start;
+    let offsets: &[usize] = match g_len {
+        8 => &[0],
+        4 => &[9, 14, 19],
+        12 => &[24],
+        _ => return None,
+    };
+    for &off in offsets {
+        let Some(u_start) = g_start.checked_sub(off) else {
+            continue;
+        };
+        let u_end = u_start + 36;
+        if u_end > b.len() {
+            continue;
+        }
+        // Must not be fused directly to adjacent alphanumeric characters.
+        if u_start > 0 && b[u_start - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        if b.get(u_end).is_some_and(u8::is_ascii_alphanumeric) {
+            continue;
+        }
+        let candidate = &b[u_start..u_end];
+        let valid = candidate.iter().enumerate().all(|(i, c)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        });
+        if valid {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Whether `key` reads as hex in one case at `d`, where a run's page ends
 /// first differ, as UUIDs and hashes are written.  The token around `d` —
-/// hex digits and `-`, ending at the end of the key or at a character that
-/// is not alphanumeric — is hex when the `-`-free group holding `d` has a
-/// letter (`00a3f1b2…`), or when the token is laid out as a UUID
-/// (8-4-4-4-12): its letters may all lie in later groups
-/// (`00032917-c0de-…`), and the leading group alone would read as decimal
-/// and put no cut among the keys that start with a letter.  The keys'
-/// other shared text does not count: `ca-0000000123` and
-/// `part-000000000-c000` are decimal, `event-0c1d…` is hex.  `Some(true)`
-/// for upper case.
+/// either a `-`-free hex group holding `d` that contains a letter
+/// (`00a3f1b2…`), or a 36-byte UUID (`8-4-4-4-12`) containing `d` whose
+/// letters may all lie in later groups (`00032917-c0de-…`) — must be bounded
+/// by non-alphanumeric characters and use a single letter case.  Unrelated
+/// hyphen-separated prefixes (such as `2026-12-06-{uuid}`, `db-{uuid}`,
+/// `DB-{uuid}`, `ca-0000000123`, `part-000000000-c000`) do not affect either
+/// the UUID layout check or the letter-case check.  `Some(true)` for upper case.
 fn hex_shaped(key: &str, d: usize) -> Option<bool> {
     let b = key.as_bytes();
-    let hexish = |c: u8| c.is_ascii_hexdigit() || c == b'-';
-    let mut start = d - b[..d].iter().rev().take_while(|c| hexish(**c)).count();
-    while start < d && b[start] == b'-' {
-        start += 1;
-    }
-    let len = b[start..].iter().take_while(|c| hexish(**c)).count();
-    let token = &b[start..start + len];
-    if b.get(start + len).is_some_and(u8::is_ascii_alphanumeric) || d >= start + len {
+    if !b.get(d).is_some_and(u8::is_ascii_hexdigit) {
         return None;
     }
-    let at = d - start;
-    let group_start = token[..at]
-        .iter()
-        .rposition(|c| *c == b'-')
-        .map_or(0, |i| i + 1);
-    let group_end = token[at..]
-        .iter()
-        .position(|c| *c == b'-')
-        .map_or(len, |i| at + i);
-    let lettered = |t: &[u8]| t.iter().any(u8::is_ascii_alphabetic);
-    let uuid = len >= 36
-        && (len == 36 || token[36] == b'-')
-        && token[..36]
+    let slice = if let Some(uuid) = uuid_containing(b, d) {
+        uuid
+    } else {
+        let g_start = d - b[..d]
             .iter()
-            .enumerate()
-            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) == (*c == b'-'));
-    if !lettered(&token[group_start..group_end]) && !uuid {
-        return None;
-    }
-    let lower = token.iter().any(u8::is_ascii_lowercase);
-    let upper = token.iter().any(u8::is_ascii_uppercase);
+            .rev()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .count();
+        let g_end = d + b[d..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        if (g_start > 0 && b[g_start - 1].is_ascii_alphanumeric())
+            || b.get(g_end).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return None;
+        }
+        let group = &b[g_start..g_end];
+        if !group.iter().any(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        group
+    };
+    let lower = slice.iter().any(u8::is_ascii_lowercase);
+    let upper = slice.iter().any(u8::is_ascii_uppercase);
     match (lower, upper) {
         (true, false) => Some(false),
         (false, true) => Some(true),
@@ -1019,10 +1061,20 @@ where
         }))
 }
 
+/// Result of sizing a flat run: `(reached, next)` page spans plus all real
+/// keys returned by the sizing probes (which can be emitted immediately as
+/// early boundaries instead of discarded).
+pub(crate) struct SizedRunPages {
+    pub reached: u64,
+    pub next: u64,
+    pub sample_keys: Vec<String>,
+}
+
 /// How many page spans past `first` a flat run reaches: `(reached, next)`,
 /// the farthest point of `SIZE_POINTS` a probe still found the run at and
 /// the first one it did not (the run ends between them).  One concurrent
 /// round of probes; `None` when the keys have no numeric reading.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn size_run_pages<F, Fut>(
     first: &str,
     last: &str,
@@ -1033,9 +1085,28 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
+    Ok(size_run_pages_with_samples(first, last, floor, probe)
+        .await?
+        .map(|s| (s.reached, s.next)))
+}
+
+/// Like [`size_run_pages`], also returning the sorted distinct real keys
+/// discovered by the sizing probes so callers can hand them to the reactor
+/// immediately instead of discarding them.
+pub(crate) async fn size_run_pages_with_samples<F, Fut>(
+    first: &str,
+    last: &str,
+    floor: &str,
+    probe: &F,
+) -> Result<Option<SizedRunPages>, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+{
     let Some(scale) = RunScale::new(first, last, floor) else {
         return Ok(None);
     };
+    let mut sample_keys: Vec<String> = Vec::new();
     // The farthest of `points` the run still reaches (1 when none).
     let farthest = |points: &'static [u64]| {
         let scale = &scale;
@@ -1049,33 +1120,44 @@ where
             let found =
                 futures::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
             let mut reached = 1u64;
+            let mut hits = Vec::new();
             for ((m, _), key) in points.iter().zip(found) {
                 // A probe that failed or gave up says nothing: the run is
                 // sized by the points that answered (a failed probe must not
                 // hold back or void the round).
-                if key
+                if let Some(k) = key
                     .ok()
                     .flatten()
-                    .is_some_and(|k| k.starts_with(&scale.scope))
+                    .filter(|k| k.as_str() > first && k.starts_with(&scale.scope))
                 {
                     reached = reached.max(*m);
+                    hits.push(k);
                 }
             }
-            reached
+            (reached, hits)
         }
     };
-    let mut reached = farthest(&SIZE_POINTS).await;
-    let last = SIZE_POINTS[SIZE_POINTS.len() - 1];
-    if reached == last {
-        reached = reached.max(farthest(&SIZE_FAR_POINTS).await);
+    let (mut reached, hits) = farthest(&SIZE_POINTS).await;
+    sample_keys.extend(hits);
+    let last_pt = SIZE_POINTS[SIZE_POINTS.len() - 1];
+    if reached == last_pt {
+        let (far_reached, far_hits) = farthest(&SIZE_FAR_POINTS).await;
+        reached = reached.max(far_reached);
+        sample_keys.extend(far_hits);
     }
+    sample_keys.sort();
+    sample_keys.dedup();
     let next = SIZE_POINTS
         .iter()
         .chain(&SIZE_FAR_POINTS)
         .copied()
         .find(|&m| m > reached)
         .unwrap_or(reached * 4);
-    Ok(Some((reached, next)))
+    Ok(Some(SizedRunPages {
+        reached,
+        next,
+        sample_keys,
+    }))
 }
 
 /// Candidates `scale_cuts` probes for `target` cuts: two per cut, one round
@@ -1099,17 +1181,11 @@ pub(crate) fn second_round_candidates(target: usize) -> usize {
 /// measured no faster for 5M keys and cost a third more requests.
 pub(crate) const MAX_SCALE_CANDIDATES: usize = 512;
 
-/// Up to `target` cuts of a flat run in one round, read off its scale:
-/// `candidates` (`scale_candidates` for a first round)
-/// spread over the `upto` page spans past `first`
-/// the run may reach (sizing's upper bound, at most four times its lower
-/// one, so at least half of `target` fall inside the run; the caller makes
-/// up a shortfall with a second round over the extent the first one found),
-/// each probed for the first real key after it; those still in the run are
-/// thinned evenly to `target`.
-/// Every cut is a real key after `first` under the run's scope.  `None` when
-/// the keys have no numeric reading (bisect instead).
-pub(crate) async fn scale_cuts<F, Fut>(
+/// Up to `target` cuts of a flat run in one round, read off its scale, also
+/// returning the 1-indexed farthest candidate position (`1..=candidates`) that
+/// landed inside the run so a second round estimates the true extent even if
+/// intermediate candidates fell in a gap.
+pub(crate) async fn scale_cuts_with_extent<F, Fut>(
     first: &str,
     last: &str,
     floor: &str,
@@ -1117,7 +1193,7 @@ pub(crate) async fn scale_cuts<F, Fut>(
     target: usize,
     candidates: usize,
     probe: &F,
-) -> Result<Option<Vec<String>>, String>
+) -> Result<Option<(Vec<String>, usize)>, String>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
@@ -1126,23 +1202,29 @@ where
         return Ok(None);
     };
     if target == 0 {
-        return Ok(Some(Vec::new()));
+        return Ok(Some((Vec::new(), 0)));
     }
     let n = candidates.max(1) as u128;
-    let mut candidates: Vec<String> = (1..=n)
-        .filter_map(|j| scale.at_fraction(u128::from(upto.max(1)) * j, n + 1))
-        .filter(|c| c.as_str() > first)
-        .collect();
-    candidates.dedup();
-    let found = futures::future::join_all(candidates.into_iter().map(probe)).await;
+    let mut probe_points: Vec<(usize, String)> = Vec::new();
+    for j in 1..=n {
+        if let Some(c) = scale.at_fraction(u128::from(upto.max(1)) * j, n + 1)
+            && c.as_str() > first
+            && probe_points.last().is_none_or(|(_, prev)| prev != &c)
+        {
+            probe_points.push((j as usize, c));
+        }
+    }
+    let found = futures::future::join_all(probe_points.iter().map(|(_, c)| probe(c.clone()))).await;
     let mut cuts: Vec<String> = Vec::new();
-    for key in found {
+    let mut farthest_pos: usize = 0;
+    for ((pos, _), key) in probe_points.iter().zip(found) {
         // A probe that failed or gave up is a cut fewer, not a failed round.
         if let Some(key) = key
             .ok()
             .flatten()
             .filter(|k| k.as_str() > first && k.starts_with(&scale.scope))
         {
+            farthest_pos = farthest_pos.max(*pos);
             cuts.push(key);
         }
     }
@@ -1156,7 +1238,7 @@ where
             .map(|i| cuts[i * len / target - 1].clone())
             .collect();
     }
-    Ok(Some(cuts))
+    Ok(Some((cuts, farthest_pos)))
 }
 
 #[cfg(test)]
@@ -1664,6 +1746,46 @@ mod tests {
         let cand_b62 = scale_b62.at_fraction(500 * 512, 513).unwrap();
         assert!(cand_b62.starts_with("k/"), "{cand_b62}");
         assert!(cand_b62.as_str() > last_b62, "{cand_b62} <= {last_b62}");
+    }
+
+    #[test]
+    fn test_hex_shaped_ignores_date_and_hex_hyphen_prefixes_before_uuid() {
+        // Pure-digit first UUID group (`00032917`) with preceding date or hex
+        // hyphen prefixes must still recognize the 8-4-4-4-12 UUID and use the
+        // full hex alphabet (`0..=f`) without absorbing the prefix into case checks.
+        let lower_cases = [
+            "2026-12-06-00032917-c0de-4f1a-8b2c-1234567890ab",
+            "db-00032917-c0de-4f1a-8b2c-1234567890ab",
+            "ca-00032917-c0de-4f1a-8b2c-1234567890ab",
+            "DB-00032917-c0de-4f1a-8b2c-1234567890ab",
+            "2026-12-06-00032917-c0de-4f1a-8b2c-1234567890ab.json",
+        ];
+        for key in lower_cases {
+            let d = key.find("00032917").unwrap() + 3;
+            assert_eq!(
+                super::hex_shaped(key, d),
+                Some(false),
+                "expected lowercase hex for {key}"
+            );
+            // Also verify RunScale uses full hex alphabet (`a..f` covered).
+            let last = key.replacen("00032917", "00999999", 1);
+            let scale = RunScale::new(key, &last, "").unwrap();
+            assert_eq!(
+                scale.alphabet.len(),
+                16,
+                "expected 16-char hex alphabet for {key}"
+            );
+            assert_eq!(scale.alphabet.last(), Some(&b'f'));
+        }
+
+        // Uppercase UUID with lowercase hex prefix `db-` still detects uppercase.
+        let upper_key = "db-00032917-C0DE-4F1A-8B2C-1234567890AB";
+        let d = upper_key.find("00032917").unwrap() + 2;
+        assert_eq!(super::hex_shaped(upper_key, d), Some(true));
+
+        // Decimal runs adjacent to hex labels remain decimal (None).
+        assert_eq!(super::hex_shaped("ca-0000000123", 5), None);
+        assert_eq!(super::hex_shaped("part-000000000-c000", 8), None);
     }
 }
 
