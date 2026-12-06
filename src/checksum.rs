@@ -42,7 +42,9 @@ pub fn settle(left: &Checksums, right: &Checksums) -> Option<bool> {
         if left.is_full_object(value) && right.is_full_object(other) {
             return Some(false);
         }
-        return None;
+        // Two composite checksums can differ simply because of part sizes;
+        // keep checking any remaining shared algorithms (e.g. FULL_OBJECT).
+        continue;
     }
     None
 }
@@ -628,5 +630,15 @@ mod tests {
         let a = sums(&[("SHA256", "s"), ("CRC32", "c")], None);
         let b = sums(&[("CRC32", "c")], None);
         assert_eq!(settle(&a, &b), Some(true));
+    }
+
+    #[test]
+    fn composite_mismatch_falls_through_to_next_shared_algorithm() {
+        let a = sums(&[("SHA256", "AAA=-3"), ("CRC64NVME", "SAME==")], None);
+        let b = sums(&[("SHA256", "BBB=-4"), ("CRC64NVME", "SAME==")], None);
+        assert_eq!(settle(&a, &b), Some(true));
+
+        let c = sums(&[("SHA256", "CCC=-4"), ("CRC64NVME", "DIFF==")], None);
+        assert_eq!(settle(&a, &c), Some(false));
     }
 }

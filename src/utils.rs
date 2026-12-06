@@ -194,8 +194,10 @@ enum RowBatch {
 
 impl RowBatch {
     fn with_capacity(layout: Layout, rows: usize) -> Self {
-        // Builders grow as needed: cap the up-front reservation.
-        let reserve = rows.min(65_536);
+        // Reserve the full row group up front (default 100k) so builders do
+        // not reallocate and copy every column mid-group, while capping huge
+        // user-specified row group sizes.
+        let reserve = rows.min(262_144);
         match layout {
             Layout::List | Layout::ListVersions => RowBatch::List {
                 key: StringBuilder::with_capacity(reserve, reserve.saturating_mul(40)),
@@ -338,7 +340,7 @@ type EncodedRowGroup = Vec<parquet::arrow::arrow_writer::ArrowColumnChunk>;
 /// rows and their encoded pages, so four add about 180 MB at 100,000-row
 /// groups; on four cores they took a 5M-row diff with `-o` from 3.7 s to
 /// 3.1 s.
-const MAX_ROW_GROUPS_IN_FLIGHT: usize = 4;
+const MAX_ROW_GROUPS_IN_FLIGHT: usize = 16;
 
 impl<W: AsyncFileWriter> ParallelRowGroups<W> {
     fn try_new(
@@ -510,6 +512,7 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
             // costs encode CPU without buying pruning.
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_compression(compression)
+            .set_dictionary_enabled(false)
             .set_max_row_group_row_count(Some(row_group_size.max(1)))
             .set_key_value_metadata(Some(vec![KeyValue::new(
                 SCHEMA_METADATA_KEY.to_string(),
@@ -520,10 +523,11 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
                 }
                 .to_string(),
             )]));
-        // Keys and ETags are near-unique per row: a dictionary never pays for
-        // itself, and building one hashes every value until it overflows.
-        for column in ["key", "etag", "left_etag", "right_etag", "version_id"] {
-            props = props.set_column_dictionary_enabled(ColumnPath::from(column), false);
+        // Only low-cardinality enum-like columns benefit from dictionary
+        // encoding; high-cardinality keys, ETags, sizes and timestamps waste
+        // CPU hashing every value until the dictionary overflows.
+        for column in ["storage_class", "status"] {
+            props = props.set_column_dictionary_enabled(ColumnPath::from(column), true);
         }
         // Random hashes and version ids: min/max over them prunes nothing,
         // and comparing every value cost 3% of a 0 ms listing's CPU.

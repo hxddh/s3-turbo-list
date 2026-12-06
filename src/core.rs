@@ -171,11 +171,33 @@ pub struct ObjectExtra {
 }
 
 /// `ObjectProps::vflags`: the newest version of its key.
-const VFLAG_LATEST: u8 = 0b01;
+const VFLAG_LATEST: u8 = 0b0000_0001;
 /// `ObjectProps::vflags`: a delete marker, not an object.
-const VFLAG_DELETE_MARKER: u8 = 0b10;
+const VFLAG_DELETE_MARKER: u8 = 0b0000_0010;
 /// The row came from ListObjectVersions (`list --versions`).
-const VFLAG_VERSIONED: u8 = 0b100;
+const VFLAG_VERSIONED: u8 = 0b0000_0100;
+/// `ObjectProps::vflags` upper 5 bits: `<ChecksumAlgorithm>` values reported
+/// by `ListObjectsV2` (0 means none reported or an unknown algorithm was
+/// present, so pre-filtering stays conservative).
+const CFLAG_MASK: u8 = 0b1111_1000;
+const CFLAG_CRC32: u8 = 1 << 3;
+const CFLAG_CRC32C: u8 = 1 << 4;
+const CFLAG_SHA1: u8 = 1 << 5;
+const CFLAG_SHA256: u8 = 1 << 6;
+const CFLAG_CRC64NVME: u8 = 1 << 7;
+
+/// Bit in `ObjectProps::vflags` for an S3 `<ChecksumAlgorithm>` name, or `0`
+/// when unknown.
+pub(crate) fn checksum_algorithm_bit(name: &str) -> u8 {
+    match name {
+        "CRC32" => CFLAG_CRC32,
+        "CRC32C" => CFLAG_CRC32C,
+        "SHA1" => CFLAG_SHA1,
+        "SHA256" => CFLAG_SHA256,
+        "CRC64NVME" => CFLAG_CRC64NVME,
+        _ => 0,
+    }
+}
 
 impl ObjectProps {
     /// Create a new ObjectProps with OPEN status and the given direction flags.
@@ -232,11 +254,30 @@ impl ObjectProps {
         self.storage_class = storage_class_code(name);
     }
 
+    /// Bitmask of known `<ChecksumAlgorithm>` values reported in ListObjectsV2
+    /// (`0` if none were reported or an unknown algorithm was seen).
+    #[inline]
+    pub(crate) fn checksum_alg_mask(&self) -> u8 {
+        self.vflags & CFLAG_MASK
+    }
+
+    #[inline]
+    pub(crate) fn set_checksum_alg_mask(&mut self, mask: u8) {
+        self.vflags = (self.vflags & !CFLAG_MASK) | (mask & CFLAG_MASK);
+    }
+
+    /// Whether `HeadObject` checksum comparison could possibly find a shared
+    /// algorithm: `false` only when BOTH objects reported non-empty known
+    /// `<ChecksumAlgorithm>` sets with zero overlap.
+    #[inline]
+    pub(crate) fn checksum_algorithms_compatible(&self, other: &Self) -> bool {
+        let l = self.checksum_alg_mask();
+        let r = other.checksum_alg_mask();
+        l == 0 || r == 0 || (l & r) != 0
+    }
+
     pub fn is_etag_not_avail(&self) -> bool {
-        let (prefix, aligned, suffix) = unsafe { self.etag_md5.align_to::<u128>() };
-        prefix.iter().all(|&x| x == 0)
-            && suffix.iter().all(|&x| x == 0)
-            && aligned.iter().all(|&x| x == 0)
+        u128::from_ne_bytes(self.etag_md5) == 0
             && self.etag_parts == 0
             && self.etag_other().is_none()
     }
@@ -326,15 +367,25 @@ impl ObjectProps {
     }
 
     pub(crate) fn write_etag_to_buffer<'a>(&self, buf: &'a mut [u8; 43]) -> &'a str {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
+        const HEX_PAIRS: [[u8; 2]; 256] = {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut table = [[0u8; 2]; 256];
+            let mut i = 0;
+            while i < 256 {
+                table[i] = [HEX[i >> 4], HEX[i & 0x0f]];
+                i += 1;
+            }
+            table
+        };
         if self.is_common_prefix() {
             return "";
         }
 
         let mut pos = 0usize;
         for byte in self.etag_md5 {
-            buf[pos] = HEX[(byte >> 4) as usize];
-            buf[pos + 1] = HEX[(byte & 0x0f) as usize];
+            let pair = HEX_PAIRS[byte as usize];
+            buf[pos] = pair[0];
+            buf[pos + 1] = pair[1];
             pos += 2;
         }
 
@@ -359,7 +410,8 @@ impl ObjectProps {
             }
         }
 
-        std::str::from_utf8(&buf[..pos]).expect("ETag formatter emits ASCII")
+        // SAFETY: every byte written above is ASCII hex (`0-9a-f`), `-`, or ASCII digit (`0-9`).
+        unsafe { std::str::from_utf8_unchecked(&buf[..pos]) }
     }
 
     pub(crate) fn include_in_list_output(&self) -> bool {
@@ -584,13 +636,22 @@ impl From<&aws_sdk_s3::types::Object> for ObjectProps {
                 version_id: None,
             })
         });
+        let mut checksum_mask = 0u8;
+        for alg in item.checksum_algorithm() {
+            let bit = checksum_algorithm_bit(alg.as_str());
+            if bit == 0 {
+                checksum_mask = 0;
+                break;
+            }
+            checksum_mask |= bit;
+        }
         Self {
             flags: OBJECT_PROPS_FLAG_S3_GP_BUCKET,
             status: OBJECT_PROPS_STATUS_OPEN,
             storage_class: item
                 .storage_class()
                 .map_or(0, |c| storage_class_code(c.as_str())),
-            vflags: 0,
+            vflags: checksum_mask,
             etag_parts,
             last_modified: item
                 .last_modified()
@@ -1073,6 +1134,7 @@ impl S3TaskContext {
                     .operation_attempt_timeout(ceiling)
                     .build()
             })
+            .http_client(crate::http_client::build_shared_http_client())
             .app_name(
                 aws_sdk_s3::config::AppName::new("s3tl")
                     .expect("static app name is a valid AppName"),

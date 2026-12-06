@@ -347,10 +347,19 @@ fn timestamps_match_the_sdk_parser() {
             .map(|d| d.to_millis().unwrap_or(0));
         assert_eq!(parse_timestamp_millis(s), sdk, "{s}");
     }
-    // Canonical values really take the fast path.
+    // Canonical values really take the fast path (and exercise DateCache hit + miss).
+    let mut cache = DateCache::default();
     assert_eq!(
-        parse_canonical_timestamp(b"2026-05-17T00:00:00.123Z"),
+        parse_canonical_timestamp(b"2026-05-17T00:00:00.123Z", &mut cache),
         Some(1_778_976_000_123)
+    );
+    assert_eq!(
+        parse_canonical_timestamp(b"2026-05-17T01:02:03.456Z", &mut cache),
+        Some(1_778_979_723_456)
+    );
+    assert_eq!(
+        parse_canonical_timestamp(b"2026-05-18T00:00:00.000Z", &mut cache),
+        Some(1_779_062_400_000)
     );
 }
 

@@ -258,7 +258,8 @@ pub async fn versions_page(
     bucket: &str,
     query: VersionsQuery<'_>,
 ) -> Result<VersionsPage, String> {
-    let response = send(window, timeout_secs, || {
+    let (response, slot) = send_with(window, timeout_secs, || {
+        let slot = crate::list_page::ParsedVersionsSlot::default();
         let mut request = client
             .list_object_versions()
             .encoding_type(aws_sdk_s3::types::EncodingType::Url)
@@ -276,18 +277,32 @@ pub async fn versions_page(
         if let Some(max_keys) = query.max_keys {
             request = request.max_keys(max_keys);
         }
-        request.send()
+        let fut = request
+            .customize()
+            .interceptor(crate::list_page::FastContentsInterceptor::versions(
+                slot.clone(),
+            ))
+            .send();
+        async move { (fut.await, slot) }
     })
     .await?;
     let url = response.encoding_type() == Some(&aws_sdk_s3::types::EncodingType::Url);
     let decode = |k: &str| crate::list_page::response_key(url, k);
-    let mut keys: Vec<String> = response
-        .versions()
-        .iter()
-        .filter_map(|v| v.key())
-        .chain(response.delete_markers().iter().filter_map(|m| m.key()))
-        .map(decode)
-        .collect();
+    let mut keys: Vec<String> = match slot.take() {
+        Some(fast) => fast
+            .versions
+            .into_iter()
+            .chain(fast.markers)
+            .map(|(k, _, _)| decode(&k))
+            .collect(),
+        None => response
+            .versions()
+            .iter()
+            .filter_map(|v| v.key())
+            .chain(response.delete_markers().iter().filter_map(|m| m.key()))
+            .map(decode)
+            .collect(),
+    };
     let rows = keys.len();
     keys.sort_unstable();
     keys.dedup();
