@@ -198,52 +198,81 @@ pub fn s3_output_url(url: &S3Url) -> String {
 /// checkpoints name the endpoint actually used).
 fn resolve_endpoint(explicit: Option<&str>) -> Result<Option<String>, Failure> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
-    let endpoint = match explicit {
+    let raw = match explicit {
         Some(e) => Some(e.to_string()),
         None => env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL")),
     };
-    if let Some(e) = &endpoint {
-        let trimmed = e.trim();
-        let has_http_scheme = trimmed.split_once("://").is_some_and(|(s, _)| {
-            s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")
-        });
-        if !has_http_scheme {
-            return Err(Failure::usage(
-                "usage.invalid_endpoint",
-                format!(
-                    "endpoint '{}' must start with http:// or https://",
-                    s3tl::redact::redact_url(e)
-                ),
-            )
-            .hint("e.g. --endpoint-url https://s3.example.com"));
-        }
-        if let Err(err) =
-            s3tl::s3::BucketEndpoint::resolve("validate", "us-east-1", Some(trimmed), false)
+    let Some(e) = raw else {
+        return Ok(None);
+    };
+    let trimmed = e.trim();
+    let has_http_scheme = trimmed
+        .split_once("://")
+        .is_some_and(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"));
+    if !has_http_scheme {
+        return Err(Failure::usage(
+            "usage.invalid_endpoint",
+            format!(
+                "endpoint '{}' must start with http:// or https://",
+                s3tl::redact::redact_url(trimmed)
+            ),
+        )
+        .hint("e.g. --endpoint-url https://s3.example.com"));
+    }
+    if let Err(err) =
+        s3tl::s3::BucketEndpoint::resolve("validate", "us-east-1", Some(trimmed), false)
+    {
+        return Err(Failure::usage(
+            "usage.invalid_endpoint",
+            format!(
+                "invalid endpoint '{}': {}",
+                s3tl::redact::redact_url(trimmed),
+                err
+            ),
+        )
+        .hint("e.g. --endpoint-url https://s3.example.com"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Validate `--region` (if explicitly passed) and any `AWS_REGION` /
+/// `AWS_DEFAULT_REGION` environment variable so malformed values fail with
+/// exit code 2 in both `--dry-run` and real runs instead of panicking later.
+/// Returns `(explicit_region, effective_region_for_validation)`.
+fn resolve_and_validate_region(
+    explicit: Option<&str>,
+) -> Result<(Option<String>, String), Failure> {
+    if let Some(region) = explicit {
+        s3tl::s3::endpoint::validate_region(region).map_err(|err| {
+            Failure::usage("usage.invalid_region", format!("invalid --region: {err}"))
+                .hint("pass an ASCII region name such as us-east-1")
+        })?;
+        return Ok((Some(region.to_string()), region.to_string()));
+    }
+    for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.is_empty()
         {
-            return Err(Failure::usage(
-                "usage.invalid_endpoint",
-                format!(
-                    "invalid endpoint '{}': {}",
-                    s3tl::redact::redact_url(e),
-                    err
-                ),
-            )
-            .hint("e.g. --endpoint-url https://s3.example.com"));
+            s3tl::s3::endpoint::validate_region(&val).map_err(|err| {
+                Failure::usage("usage.invalid_region", format!("invalid {var}: {err}"))
+                    .hint("set AWS_REGION to a valid ASCII region name such as us-east-1")
+            })?;
+            return Ok((None, val));
         }
     }
-    Ok(endpoint)
+    Ok((None, "us-east-1".to_string()))
 }
 
 /// Path-style addressing is automatic for endpoints a virtual-hosted name
 /// can never resolve against: IP literals and localhost.
 fn needs_path_style(endpoint: Option<&str>) -> bool {
-    let Some(endpoint) = endpoint else {
+    let Some(endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
     let authority = endpoint
         .split_once("://")
         .map_or(endpoint, |(_, rest)| rest)
-        .split('/')
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or("");
     let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
@@ -256,30 +285,59 @@ fn needs_path_style(endpoint: Option<&str>) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok()
 }
 
+fn validate_side_endpoint(
+    bucket: &str,
+    eff_region: &str,
+    endpoint: Option<&str>,
+    path_style: bool,
+) -> Result<(), Failure> {
+    s3tl::s3::BucketEndpoint::resolve(bucket, eff_region, endpoint, path_style)
+        .map(|_| ())
+        .map_err(|err| {
+            Failure::usage(
+                "usage.invalid_endpoint",
+                format!("invalid S3 target: {err}"),
+            )
+            .hint("check the bucket name, --region and --endpoint-url")
+        })
+}
+
 fn side(url: &str, endpoint: Option<&str>, cli: &Cli) -> Result<SideSpec, Failure> {
     let url = S3Url::parse(url).map_err(|m| {
         Failure::usage("usage.invalid_url", m).hint("pass s3://BUCKET or s3://BUCKET/PREFIX/")
     })?;
     let endpoint = resolve_endpoint(endpoint)?;
+    let (region, eff_region) = resolve_and_validate_region(cli.global.region.as_deref())?;
+    let path_style = cli.global.path_style || needs_path_style(endpoint.as_deref());
+    validate_side_endpoint(&url.bucket, &eff_region, endpoint.as_deref(), path_style)?;
     Ok(SideSpec {
-        path_style: cli.global.path_style || needs_path_style(endpoint.as_deref()),
+        path_style,
         url,
         endpoint,
-        region: cli.global.region.clone(),
+        region,
     })
 }
 
 /// The side `check` inspects (an empty bucket when it has no S3 URL).
 pub fn side_for_check(url: Option<S3Url>, cli: &Cli) -> Result<SideSpec, Failure> {
     let endpoint = resolve_endpoint(cli.global.endpoint_url.as_deref())?;
+    let (region, eff_region) = resolve_and_validate_region(cli.global.region.as_deref())?;
+    let path_style = cli.global.path_style || needs_path_style(endpoint.as_deref());
+    let bucket_for_check = url.as_ref().map_or("validate", |u| u.bucket.as_str());
+    validate_side_endpoint(
+        bucket_for_check,
+        &eff_region,
+        endpoint.as_deref(),
+        path_style,
+    )?;
     Ok(SideSpec {
         url: url.unwrap_or(S3Url {
             bucket: String::new(),
             prefix: String::new(),
         }),
-        path_style: cli.global.path_style || needs_path_style(endpoint.as_deref()),
+        path_style,
         endpoint,
-        region: cli.global.region.clone(),
+        region,
     })
 }
 
@@ -726,7 +784,9 @@ mod tests {
     #[test]
     fn path_style_is_automatic_for_ip_and_localhost() {
         assert!(needs_path_style(Some("http://localhost:9000")));
-        assert!(needs_path_style(Some("http://127.0.0.1:9000/")));
+        assert!(needs_path_style(Some(" http://127.0.0.1:9000/ ")));
+        assert!(needs_path_style(Some("http://127.0.0.1?foo=bar")));
+        assert!(needs_path_style(Some("http://localhost#frag")));
         assert!(needs_path_style(Some("http://user:pw@10.0.0.1")));
         assert!(needs_path_style(Some("http://[::1]:9000")));
         assert!(!needs_path_style(Some("https://s3.example.com")));
@@ -735,12 +795,23 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_must_be_a_url() {
+    fn endpoint_must_be_a_url_and_is_trimmed() {
         assert!(resolve_endpoint(Some("localhost:9000")).is_err());
         assert_eq!(
-            resolve_endpoint(Some("http://h")).unwrap().as_deref(),
-            Some("http://h")
+            resolve_endpoint(Some("  http://127.0.0.1:9000  "))
+                .unwrap()
+                .as_deref(),
+            Some("http://127.0.0.1:9000")
         );
+        assert!(resolve_endpoint(Some("http://127.0.0.1:9000\n/bad")).is_err());
+    }
+
+    #[test]
+    fn region_validation_rejects_control_chars_and_whitespace() {
+        assert!(resolve_and_validate_region(Some("us-east-1")).is_ok());
+        assert!(resolve_and_validate_region(Some("us-east-1\n")).is_err());
+        assert!(resolve_and_validate_region(Some(" us-east-1")).is_err());
+        assert!(resolve_and_validate_region(Some("")).is_err());
     }
 
     #[test]

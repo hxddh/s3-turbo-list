@@ -222,11 +222,17 @@ pub(super) async fn resolve_region(
         Ok(response) => response,
         Err(_) => return Ok(fallback),
     };
+    let sanitize_region = |raw: Option<&str>| -> Option<String> {
+        let trimmed = raw?.trim();
+        s3tl::s3::endpoint::validate_region(trimmed)
+            .ok()
+            .map(|()| trimmed.to_string())
+    };
     match response {
-        Ok(out) => Ok(out.bucket_region.unwrap_or(fallback)),
+        Ok(out) => Ok(sanitize_region(out.bucket_region.as_deref()).unwrap_or(fallback)),
         Err(err) => {
-            if let Some(region) = err.bucket_region() {
-                return Ok(region.to_string());
+            if let Some(region) = sanitize_region(err.bucket_region()) {
+                return Ok(region);
             }
             if err.is_missing_credentials() {
                 return Err(Failure::from_error_kind(
@@ -1040,6 +1046,7 @@ fn finish(
     let mut s3_committed: Option<Vec<CommittedObject>> = None;
     if let Some(out) = &listing.s3_output {
         if failure.is_none() {
+            out.enter_commit();
             match rt.block_on(out.commit(&data.parts)) {
                 Ok(objects) => s3_committed = Some(objects),
                 Err(e) => failure = Some(Failure::output(e)),

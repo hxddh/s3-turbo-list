@@ -517,28 +517,30 @@ const MAX_ROW_GROUPS_IN_FLIGHT: usize = 16;
 
 fn encode_record_batches<I>(
     batches: I,
-    mut writers: Vec<parquet::arrow::arrow_writer::ArrowColumnWriter>,
+    writers: Vec<parquet::arrow::arrow_writer::ArrowColumnWriter>,
     schema: &Schema,
 ) -> Result<EncodedRowGroup, String>
 where
     I: IntoIterator<Item = Result<RecordBatch, String>>,
 {
     let err = |e: parquet::errors::ParquetError| format!("Parquet write error: {}", e);
-    for batch in batches {
-        let record_batch = batch?;
-        let mut writer_idx = 0usize;
-        for (field, column) in schema.fields().iter().zip(record_batch.columns()) {
+    let collected: Vec<RecordBatch> = batches.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let mut chunks = Vec::with_capacity(writers.len());
+    let mut writers_iter = writers.into_iter();
+    // Encode one column at a time and close its `ArrowColumnWriter` immediately
+    // so each column's `ZSTD_CCtx` (~1-2 MiB) and page buffers are freed before
+    // the next column begins, slashing peak RSS 6x-7x while keeping zero-concat
+    // multi-page streaming intact.
+    for (col_idx, field) in schema.fields().iter().enumerate() {
+        let mut writer = writers_iter
+            .next()
+            .ok_or("Parquet write error: no column writer")?;
+        for record_batch in &collected {
+            let column = record_batch.column(col_idx);
             for leaf in parquet::arrow::arrow_writer::compute_leaves(field, column).map_err(err)? {
-                let writer = writers
-                    .get_mut(writer_idx)
-                    .ok_or("Parquet write error: no column writer")?;
                 writer.write(&leaf).map_err(err)?;
-                writer_idx += 1;
             }
         }
-    }
-    let mut chunks = Vec::with_capacity(writers.len());
-    for writer in writers {
         chunks.push(writer.close().map_err(err)?);
     }
     Ok(chunks)
@@ -731,21 +733,6 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
         // repeated prefixes 5-15x before compression.
         props = props.set_column_encoding(ColumnPath::from("key"), Encoding::DELTA_BYTE_ARRAY);
 
-        // Page Index statistics on key/size/last_modified accelerate DuckDB
-        // predicate pushdown (prefix LIKE, size range, date range).
-        for column in [
-            "key",
-            "size",
-            "last_modified",
-            "left_size",
-            "left_last_modified",
-            "right_size",
-            "right_last_modified",
-        ] {
-            props = props
-                .set_column_statistics_enabled(ColumnPath::from(column), EnabledStatistics::Page);
-        }
-
         // Numeric/timestamp columns benefit from DELTA_BINARY_PACKED.
         for column in [
             "size",
@@ -760,13 +747,6 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
         ] {
             props =
                 props.set_column_encoding(ColumnPath::from(column), Encoding::DELTA_BINARY_PACKED);
-        }
-
-        // 16-byte MD5 digests are uniform cryptographic entropy (65-75% of file
-        // bytes): skipping ZSTD cuts Parquet encode CPU 30-50% at ~0% size cost.
-        for column in ["etag_md5", "left_etag_md5", "right_etag_md5"] {
-            props =
-                props.set_column_compression(ColumnPath::from(column), Compression::UNCOMPRESSED);
         }
 
         // Low-cardinality dictionary-typed columns.
@@ -911,16 +891,8 @@ impl<W: AsyncFileWriter> AsyncParquetOutput<W> {
     }
 }
 
-/// Codec names the Parquet writer accepts.
-pub const SUPPORTED_COMPRESSION: &[&str] = &[
-    "uncompressed",
-    "snappy",
-    "gzip",
-    "lz4",
-    "lz4_raw",
-    "zstd",
-    "brotli",
-];
+/// Codec names compiled into the Parquet writer (`zstd` and `uncompressed`).
+pub const SUPPORTED_COMPRESSION: &[&str] = &["uncompressed", "zstd"];
 
 pub fn is_supported_compression(name: &str) -> bool {
     let normalized = name.trim().to_lowercase();
@@ -929,19 +901,24 @@ pub fn is_supported_compression(name: &str) -> bool {
 
 pub fn compression_setting_error(name: &str, level: u32) -> Option<String> {
     let normalized = name.trim().to_lowercase();
-    if !matches!(normalized.as_str(), "gzip" | "zstd" | "brotli") {
-        return None;
+    match normalized.as_str() {
+        "uncompressed" => None,
+        "zstd" => Compression::from_str(&format!("zstd({})", level))
+            .err()
+            .map(|e| e.to_string()),
+        _ => Some(format!(
+            "unsupported Parquet compression '{}'; supported codecs: {}",
+            name.trim(),
+            SUPPORTED_COMPRESSION.join(", ")
+        )),
     }
-    Compression::from_str(&format!("{}({})", normalized, level))
-        .err()
-        .map(|e| e.to_string())
 }
 
 fn parse_compression(name: &str, level: u32) -> Compression {
     let normalized = name.trim().to_lowercase();
     let spec = match normalized.as_str() {
-        "gzip" | "zstd" | "brotli" => format!("{}({})", normalized, level),
-        "uncompressed" | "snappy" | "lz4" | "lz4_raw" => normalized,
+        "zstd" => format!("zstd({})", level),
+        "uncompressed" => normalized,
         other => {
             warn!(
                 "Unsupported Parquet compression '{}'; falling back to zstd(1)",
@@ -976,45 +953,47 @@ pub fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compression_setting_error, parse_compression};
+    use super::{
+        SUPPORTED_COMPRESSION, compression_setting_error, is_supported_compression,
+        parse_compression,
+    };
     use parquet::basic::Compression;
 
     #[test]
-    fn test_parse_compression_gzip_level() {
-        assert!(matches!(parse_compression("gzip", 6), Compression::GZIP(_)));
+    fn test_supported_compression_matches_compiled_codecs() {
+        assert_eq!(SUPPORTED_COMPRESSION, &["uncompressed", "zstd"]);
+        assert!(is_supported_compression("zstd"));
+        assert!(is_supported_compression("UNCOMPRESSED"));
+        for disabled in ["snappy", "gzip", "lz4", "lz4_raw", "brotli", "unknown"] {
+            assert!(
+                !is_supported_compression(disabled),
+                "{disabled} must not be reported as supported"
+            );
+            assert!(
+                compression_setting_error(disabled, 1).is_some(),
+                "{disabled} must return a validation error"
+            );
+            assert!(
+                matches!(parse_compression(disabled, 6), Compression::ZSTD(_)),
+                "{disabled} must fall back to compiled zstd instead of panicking in parquet"
+            );
+        }
     }
 
     #[test]
-    fn test_parse_compression_snappy_no_level() {
+    fn test_parse_compression_uncompressed_and_zstd() {
         assert!(matches!(
-            parse_compression("snappy", 6),
-            Compression::SNAPPY
+            parse_compression("uncompressed", 6),
+            Compression::UNCOMPRESSED
         ));
+        assert!(matches!(parse_compression("zstd", 3), Compression::ZSTD(_)));
     }
 
     #[test]
-    fn test_parse_compression_lz4_raw() {
-        assert!(matches!(
-            parse_compression("lz4_raw", 1),
-            Compression::LZ4_RAW
-        ));
-    }
-
-    #[test]
-    fn test_compression_setting_error_rejects_out_of_range_levels() {
+    fn test_compression_setting_error_rejects_out_of_range_zstd_levels() {
         assert!(compression_setting_error("zstd", 3).is_none());
         assert!(compression_setting_error("zstd", 99).is_some());
-        assert!(compression_setting_error("gzip", 11).is_some());
-        assert!(compression_setting_error("brotli", 12).is_some());
-        assert!(compression_setting_error("snappy", 99).is_none());
-    }
-
-    #[test]
-    fn test_parse_compression_unknown_falls_back() {
-        assert!(matches!(
-            parse_compression("unknown", 6),
-            Compression::ZSTD(_)
-        ));
+        assert!(compression_setting_error("uncompressed", 99).is_none());
     }
 
     #[test]

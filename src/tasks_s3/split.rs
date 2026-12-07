@@ -188,16 +188,33 @@ impl SegmentControl {
         self.try_accept_split()
     }
 
-    /// `accept_split_now` for a split probe of segment `index`: the children
-    /// are sent before the shaping section is left. Sent after it, the
-    /// segment could trim its last page at the cut, finish and be joined
-    /// while the children were only in the probe, and the reactor — seeing
-    /// no child queued and no segment running — completed the listing
-    /// without them (their keys missing, the run successful).
-    pub(super) fn accept_split_now_into(&self, index: usize, split_tx: &SplitSender) -> usize {
+    /// Accept runtime split cuts for segment `index` directly under `shaping`:
+    /// children are sent onto `split_tx` BEFORE releasing `shaping` so every
+    /// split of a parent enters the single FIFO channel in strict descending
+    /// order of `start` (matching `SegmentOrder::insert_after`'s LIFO invariant).
+    /// When no proposed cut falls inside the remaining range, advances
+    /// `next_probe_page` atomically BEFORE releasing `splitting` so no newer
+    /// probe's `splitting` flag can ever be clobbered.
+    pub(super) fn accept_split_now_into(
+        &self,
+        index: usize,
+        proposed: Vec<String>,
+        split_tx: &SplitSender,
+    ) -> usize {
         let _shaping = self.shaping();
-        let children = self.try_accept_split();
+        let twin = self.twin.as_ref();
+        let _twin_shaping = twin.map(|t| t.control.shaping());
+        if self.finished.load(Ordering::Acquire) {
+            self.splitting.store(false, Ordering::Release);
+            return 0;
+        }
+        let children = self.apply_cuts_locked(proposed);
         let accepted = children.len();
+        if accepted == 0 {
+            self.record_too_short();
+            return 0;
+        }
+        self.splitting.store(false, Ordering::Release);
         for mut child in children {
             child.parent = index;
             info!(
@@ -396,10 +413,39 @@ impl SegmentControl {
     }
 
     /// Apply external cuts (from startup discovery) directly under `shaping`
-    /// without being blocked by an in-flight runtime split probe. If a runtime
-    /// probe is concurrently running, its later `try_accept_split()` filters
-    /// against the already-shrunk `end_before` and cleanly discards obsolete
-    /// cuts. Returns the created children last-first.
+    /// and push every created child onto `split_tx` BEFORE releasing `shaping`
+    /// so discovery hand-overs share the exact same FIFO ordering guarantee as
+    /// runtime splits (never inverting `SegmentOrder::insert_after`).
+    pub(super) fn apply_cuts_now_into(
+        &self,
+        parent: usize,
+        cuts: &[String],
+        split_tx: &SplitSender,
+    ) -> usize {
+        if cuts.is_empty() || self.finished.load(Ordering::Acquire) {
+            return 0;
+        }
+        let _shaping = self.shaping();
+        let twin = self.twin.as_ref();
+        let _twin_shaping = twin.map(|t| t.control.shaping());
+        if self.finished.load(Ordering::Acquire) {
+            return 0;
+        }
+        // Note: if `twin` (the right side of a diff) already finished, its
+        // final cursor `twin_inner.cursor` bounds every right key it sent;
+        // `apply_cuts_locked` filters cuts strictly past `twin_cursor`, so
+        // every right key stays in the parent range and left-heavy diff
+        // tails still parallelize cleanly.
+        let children = self.apply_cuts_locked(cuts.iter().cloned());
+        let count = children.len();
+        for mut child in children {
+            child.parent = parent;
+            let _ = split_tx.send(child);
+        }
+        count
+    }
+
+    #[cfg(test)]
     pub(super) fn apply_cuts_now(&self, cuts: &[String]) -> Vec<SplitRange> {
         if cuts.is_empty() || self.finished.load(Ordering::Acquire) {
             return Vec::new();
@@ -410,11 +456,6 @@ impl SegmentControl {
         if self.finished.load(Ordering::Acquire) {
             return Vec::new();
         }
-        // Note: if `twin` (the right side of a diff) already finished, its
-        // final cursor `twin_inner.cursor` bounds every right key it sent;
-        // `apply_cuts_locked` filters cuts strictly past `twin_cursor`, so
-        // every right key stays in the parent range and left-heavy diff
-        // tails still parallelize cleanly.
         self.apply_cuts_locked(cuts.iter().cloned())
     }
 
@@ -544,10 +585,13 @@ impl SegmentControl {
             .collect();
         cuts_right.sort();
         cuts_right.dedup();
-        twin.control.splitting.store(false, Ordering::Release);
         let Some(first_right) = cuts_right.first().cloned() else {
+            drop(right_inner);
+            drop(left_inner);
+            twin.control.record_too_short();
             return 0;
         };
+        twin.control.splitting.store(false, Ordering::Release);
         let first_left = twin.keys.to_left(&first_right);
         right_inner.end_before = Some(first_right);
         let old_left_end = left_inner.end_before.replace(first_left);
@@ -639,15 +683,8 @@ async fn probe_split_candidate(
     // The deepest rung's page, when it is a full page of keys inside the
     // range with more to follow: a sample of the flat run the range lists.
     let mut leaf: Option<FlatRun> = None;
-    let rung_dirs: Vec<String> = dirs.into_iter().take(SPLIT_PROBE_MAX_RUNGS).collect();
-    let rung_results = futures::future::join_all(
-        rung_dirs
-            .iter()
-            .map(|dir| rung_page(ctx, dir.as_str(), cursor)),
-    )
-    .await;
-    for (rung, (dir, rung_res)) in rung_dirs.into_iter().zip(rung_results).enumerate() {
-        let rung_page = match rung_res {
+    for (rung, dir) in dirs.into_iter().take(SPLIT_PROBE_MAX_RUNGS).enumerate() {
+        let rung_page = match rung_page(ctx, dir.as_str(), cursor).await {
             Ok(page) => page,
             Err(e) => {
                 debug!("Split probe failed for prefix '{}': {}", dir, e);
@@ -1172,19 +1209,10 @@ pub(super) fn maybe_start_split_probes(
                         cuts[0]
                     );
                     control.probe_failures.store(0, Ordering::Relaxed);
-                    control.inner.lock().unwrap().pending_split = Some(cuts);
-                    // Accepted at once, not at the segment's next page
-                    // boundary: a segment waiting on a slow page hands its
-                    // remaining range to the children now. Its page in flight
-                    // started at its cursor, before every accepted cut, and is
-                    // trimmed at the new end when it arrives. (If the segment
-                    // reaches a page boundary first, it takes the proposal
-                    // itself and this finds nothing.)
-                    if control.accept_split_now_into(index, &split_tx) == 0
-                        && !control.finished.load(Ordering::Acquire)
-                    {
-                        control.record_too_short();
-                    }
+                    // Accepted at once under `shaping` and queued onto `split_tx`
+                    // before releasing `shaping` (or backing off `next_probe_page`
+                    // atomically before releasing `splitting` if no cut fits).
+                    control.accept_split_now_into(index, cuts, &split_tx);
                 }
                 SplitProbe::Failed => {
                     debug!(
@@ -1308,11 +1336,7 @@ pub(super) fn maybe_start_right_split_probes(
                         cuts_right[0]
                     );
                     twin_control.probe_failures.store(0, Ordering::Relaxed);
-                    if control.accept_right_split_now_into(index, cuts_right, &split_tx) == 0
-                        && !twin_control.finished.load(Ordering::Acquire)
-                    {
-                        twin_control.record_too_short();
-                    }
+                    control.accept_right_split_now_into(index, cuts_right, &split_tx);
                 }
                 SplitProbe::Failed => {
                     twin_control.record_probe_failure();
@@ -1498,11 +1522,10 @@ mod tests {
         for _ in 0..20_000 {
             let control = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
             control.splitting.store(true, Ordering::Relaxed);
-            control.inner.lock().unwrap().pending_split = Some(vec!["m".into()]);
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let probe = {
                 let control = Arc::clone(&control);
-                std::thread::spawn(move || control.accept_split_now_into(0, &tx))
+                std::thread::spawn(move || control.accept_split_now_into(0, vec!["m".into()], &tx))
             };
             control.mark_finished();
             let queued = std::iter::from_fn(|| rx.try_recv().ok()).count();
@@ -1514,6 +1537,46 @@ mod tests {
                 queued
             );
         }
+    }
+
+    #[test]
+    fn test_discovery_apply_cuts_and_runtime_split_preserve_segment_order() {
+        // Reproduces the v2.1.0 intermittent `diff` out-of-order bug:
+        // A runtime split accepts a higher cut (`"m"`) into `split_tx` and then
+        // startup discovery hands over lower cuts (`"d"`, `"h"`). Because both
+        // enqueue onto the single FIFO `split_tx` while holding `shaping()`,
+        // draining `split_tx` and calling `SegmentOrder::insert_after(parent, child)`
+        // MUST yield strictly ascending key order with zero inversions!
+        let parent = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
+        parent.record_page("b");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Runtime split fires first on [a, z) -> cuts at "m", shrinking parent to [a, m).
+        parent.splitting.store(true, Ordering::Relaxed);
+        let accepted = parent.accept_split_now_into(0, vec!["m".into()], &tx);
+        assert_eq!(accepted, 1);
+
+        // Discovery handover arrives next on the same parent (now [a, m)) with ["d", "h"].
+        let cuts = parent.apply_cuts_now_into(0, &["d".into(), "h".into()], &tx);
+        assert_eq!(cuts, 2);
+
+        // Drain FIFO and link into SegmentOrder just like `reactor.rs`.
+        let mut order: Vec<(usize, String, Option<String>)> =
+            vec![(0, "a".into(), parent.current_end())];
+        let mut next_id = 1usize;
+        while let Ok(sr) = rx.try_recv() {
+            let id = next_id;
+            next_id += 1;
+            let parent_pos = order
+                .iter()
+                .position(|(sid, _, _)| *sid == sr.parent)
+                .unwrap();
+            // `SegmentOrder::insert_after(parent, child)` inserts immediately after `parent`.
+            order.insert(parent_pos + 1, (id, sr.start, sr.end));
+        }
+        // Final linked order must be strictly ascending: [a,d), [d,h), [h,m), [m,z).
+        let starts: Vec<&str> = order.iter().map(|(_, s, _)| s.as_str()).collect();
+        assert_eq!(starts, vec!["a", "d", "h", "m"]);
     }
 
     #[test]

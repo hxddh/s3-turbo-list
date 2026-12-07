@@ -598,6 +598,12 @@ impl Checkpoint {
     /// fsync, rename, and dir sync. A crash at any point leaves either the
     /// previous checkpoint or a newer WAL record intact.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        let wal_path = ManifestWal::path(dir);
+        let prior_wal_len = match std::fs::metadata(&wal_path) {
+            Ok(m) => Some(m.len()),
+            Err(_) => None,
+        };
+        let mut appended_wal = false;
         if let Some(parts) = &self.parts {
             ManifestWal::append_commit_with_seq(
                 dir,
@@ -609,10 +615,11 @@ impl Checkpoint {
             .map_err(|e| {
                 format!(
                     "could not write checkpoint WAL {}: {}",
-                    ManifestWal::path(dir).display(),
+                    wal_path.display(),
                     e
                 )
             })?;
+            appended_wal = true;
         }
         let path = Self::path(dir);
         let tmp = Self::tmp_path(dir);
@@ -627,6 +634,22 @@ impl Checkpoint {
         })();
         result.map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
+            // Roll back the WAL append we just made so a caller that unpublishes
+            // `self.parts` never leaves `_manifest.jsonl` pointing to deleted files.
+            if appended_wal {
+                match prior_wal_len {
+                    None => {
+                        let _ = std::fs::remove_file(&wal_path);
+                    }
+                    Some(len) => {
+                        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&wal_path) {
+                            let _ = file.set_len(len);
+                            let _ = file.sync_data();
+                        }
+                    }
+                }
+                let _ = crate::utils::sync_dir(dir);
+            }
             format!("could not write checkpoint {}: {}", path.display(), e)
         })
     }
@@ -710,7 +733,7 @@ struct TrackedSegment {
 /// for either by a durably committed Parquet part (`<= durable_cursor` or a
 /// pruned completed segment) OR by exactly one range in `remaining`
 /// (`unstarted_hints` + `pending_children` + active/unflushed `segments`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ListWalTracker {
     unstarted_hints: std::collections::BTreeMap<usize, ResumeRange>,
     pending_children: std::collections::HashMap<usize, ResumeRange>,
@@ -965,10 +988,11 @@ impl WalCommitter {
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
         let mut state = self.state.lock().unwrap();
-        let remaining = state
-            .list_tracker
-            .advance_durable_and_remaining(seg_max_keys);
-        self.publish_renamed_and_append_locked(part_index, &mut state, remaining)
+        let mut next_tracker = state.list_tracker.clone();
+        let remaining = next_tracker.advance_durable_and_remaining(seg_max_keys);
+        self.publish_renamed_and_append_locked(part_index, &mut state, remaining)?;
+        state.list_tracker = next_tracker;
+        Ok(())
     }
 
     /// Publish a closed `diff -o DIR` part file and fsync a `WalRecord::Commit`
@@ -1034,23 +1058,29 @@ impl WalCommitter {
     /// cleanly to its pre-run state).
     pub fn rollback(&self) {
         let mut state = self.state.lock().unwrap();
-        let had_commits = !state.published_this_run.is_empty();
         for path in state.published_this_run.drain(..) {
             let _ = std::fs::remove_file(path);
         }
-        if had_commits {
-            let wal_path = ManifestWal::path(&self.dir);
-            match self.initial_wal_len {
-                None => {
-                    let _ = std::fs::remove_file(&wal_path);
-                }
-                Some(len) => {
-                    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&wal_path) {
-                        let _ = file.set_len(len);
-                        let _ = file.sync_data();
-                    }
+        let wal_path = ManifestWal::path(&self.dir);
+        let mut touched_wal = false;
+        match self.initial_wal_len {
+            None => {
+                if std::fs::remove_file(&wal_path).is_ok() {
+                    touched_wal = true;
                 }
             }
+            Some(len) => {
+                if let Ok(meta) = std::fs::metadata(&wal_path)
+                    && meta.len() > len
+                    && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&wal_path)
+                {
+                    let _ = file.set_len(len);
+                    let _ = file.sync_data();
+                    touched_wal = true;
+                }
+            }
+        }
+        if touched_wal {
             let _ = crate::utils::sync_dir(&self.dir);
         }
     }
@@ -1491,5 +1521,53 @@ mod tests {
         wal.rollback();
         assert!(!dir.path().join("part-00000.parquet").exists());
         assert!(!ManifestWal::path(dir.path()).exists());
+    }
+
+    #[test]
+    fn wal_committer_rollback_restores_wal_even_with_zero_midrun_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalCommitter::new(dir.path().to_path_buf(), identity(), 0, 0, Vec::new(), 100);
+        // Simulate a WAL entry appended outside mid-run rotation (e.g. final commit attempt).
+        ManifestWal::append_commit_with_seq(
+            dir.path(),
+            &identity(),
+            1,
+            &["part-00000.parquet".into()],
+            &[range("k", None)],
+        )
+        .unwrap();
+        assert!(ManifestWal::path(dir.path()).exists());
+        // Even though `published_this_run` is empty, rollback must restore WAL to initial state.
+        wal.rollback();
+        assert!(!ManifestWal::path(dir.path()).exists());
+    }
+
+    #[test]
+    fn checkpoint_save_rolls_back_wal_when_checkpoint_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed a valid initial checkpoint (seq 1).
+        let mut cp1 = Checkpoint::new(identity(), vec![range("a", None)]).with_seq(1);
+        cp1.parts = Some(vec!["part-00000.parquet".into()]);
+        cp1.save(dir.path()).unwrap();
+        let wal_before = std::fs::read(ManifestWal::path(dir.path())).unwrap();
+
+        // Block `_checkpoint.json.tmp` creation by placing a directory at that path.
+        let tmp_path = dir.path().join("_checkpoint.json.tmp");
+        std::fs::create_dir(&tmp_path).unwrap();
+
+        let mut cp2 = Checkpoint::new(identity(), vec![range("m", None)]).with_seq(2);
+        cp2.parts = Some(vec![
+            "part-00000.parquet".into(),
+            "part-00001.parquet".into(),
+        ]);
+        assert!(cp2.save(dir.path()).is_err());
+        let _ = std::fs::remove_dir(&tmp_path);
+
+        // `_manifest.jsonl` must have been rolled back to its exact pre-save state so
+        // seq 2 does not leak into WAL and shadow seq 1 on `--resume`.
+        let wal_after = std::fs::read(ManifestWal::path(dir.path())).unwrap();
+        assert_eq!(wal_after, wal_before);
+        let loaded = Checkpoint::load(dir.path(), &identity()).unwrap();
+        assert_eq!(loaded.seq, 1);
     }
 }

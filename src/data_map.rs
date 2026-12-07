@@ -426,9 +426,11 @@ async fn list_output_worker(
         .await;
         busy_nanos.fetch_add(work_start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if let Err(e) = result {
-            g_state.note_output_error(format!("{}: {}", part_path, e));
             output_ok = false;
-            g_state.inc_output_error();
+            if !g_state.is_quit() {
+                g_state.note_output_error(format!("{}: {}", part_path, e));
+                g_state.inc_output_error();
+            }
             break;
         }
         if let (Some(wal_ref), Some((seg_id, last_key))) = (&wal, seg_cursor) {
@@ -446,6 +448,7 @@ async fn list_output_worker(
             if open_rows >= wal_ref.rotate_rows() && !seg_max_keys.is_empty() {
                 let closing = parquet.take().expect("open parquet writer");
                 if let Err(e) = closing.close().await {
+                    sink.discard(current_index).await;
                     g_state.note_output_error(format!("{}: {}", part_path, e));
                     output_ok = false;
                     g_state.inc_output_error();
@@ -461,6 +464,7 @@ async fn list_output_worker(
                 .map_err(|e| format!("WAL commit task failed: {}", e))
                 .and_then(|r| r);
                 if let Err(e) = commit_res {
+                    sink.discard(finished_idx).await;
                     g_state.note_output_error(e);
                     output_ok = false;
                     g_state.inc_output_error();
@@ -490,17 +494,26 @@ async fn list_output_worker(
     }
 
     if let Some(closing) = parquet.take() {
-        let final_rows = closing.total_rows();
-        if let Err(e) = closing.close().await {
-            g_state.note_output_error(format!("{}: {}", part_path, e));
-            output_ok = false;
-            g_state.inc_output_error();
+        let skip_s3_close_on_quit = matches!(sink, PartSink::S3(_)) && g_state.is_quit();
+        if output_ok && !skip_s3_close_on_quit {
+            let final_rows = closing.total_rows();
+            if let Err(e) = closing.close().await {
+                output_ok = false;
+                if !g_state.is_quit() {
+                    g_state.note_output_error(format!("{}: {}", part_path, e));
+                    g_state.inc_output_error();
+                }
+            } else {
+                parts.push(core::OutputPart {
+                    index: current_index,
+                    rows: final_rows,
+                });
+                total_parquet_rows += final_rows;
+            }
+        } else {
+            drop(closing);
+            sink.discard(current_index).await;
         }
-        parts.push(core::OutputPart {
-            index: current_index,
-            rows: final_rows,
-        });
-        total_parquet_rows += final_rows;
     }
 
     ListWorkerResult {
@@ -702,7 +715,6 @@ pub async fn data_map_task_list_streaming_with_wal(
             coordinator_finalize(senders, handles, &ctx.g_state, started_at, write_started_at)
                 .await;
             ctx.complete();
-            ctx.quit();
             return;
         }
 
@@ -842,7 +854,6 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
             info!("Data Map Task — list summary-only all list tasks done, finalizing");
             finalize_list_summary_only(&ctx.g_state, &prefix_stats, stats, started_at);
             ctx.complete();
-            ctx.quit();
             return;
         }
 
@@ -1012,7 +1023,6 @@ where
             info!("Data Map Task — list stdout all list tasks done, finalizing");
             finalize_list_stdout(&ctx.g_state, &mut writer, &prefix_stats, stats, started_at).await;
             ctx.complete();
-            ctx.quit();
             return;
         }
 
@@ -2398,6 +2408,14 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
                 write_error = Some(DIFF_ABORTED.to_string());
                 break;
             };
+            // `started.settle()` can return in microseconds when a HeadObject
+            // task hits a fatal error or sees `quit_signalled()` — beating the
+            // 50 ms `aborted_signal` timer. Never write unverified aborted
+            // pairs as `changed` or advance `DiffProgress::resume_after()` past them!
+            if writer_aborted() {
+                write_error = Some(DIFF_ABORTED.to_string());
+                break;
+            }
             verified_equal += proven;
             unverified += unsettled;
             let n = batch.len();
@@ -2739,8 +2757,10 @@ pub async fn data_map_task_diff_streaming_with_wal(
         );
     }
 
+    if !output_ok {
+        g_state.quit();
+    }
     g_state.data_map_task_complete();
-    g_state.quit();
 }
 
 // ── Range-aligned diff ─────────────────────────────────────

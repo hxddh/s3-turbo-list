@@ -432,10 +432,12 @@ impl<T> SegmentOrder<T> {
         inner.wake_lowest(self.budget);
     }
 
-    /// The merge is gone (finished or failed): pages are no longer limited.
+    /// The merge is gone (finished or failed): pages are no longer limited
+    /// and any unconsumed range channels are dropped so producers exit promptly.
     pub fn close(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.closed = true;
+        inner.receivers.clear();
         for n in inner.waiters.values() {
             n.notify_one();
         }

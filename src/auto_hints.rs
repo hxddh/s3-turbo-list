@@ -182,7 +182,7 @@ pub async fn discover_startup_boundaries_sized(
     let target_window = std::sync::Arc::clone(window);
     let dynamic_target = move || -> usize {
         if latency_sized && let Some(cap) = target_window.latency_target() {
-            return target_boundaries.max(cap.saturating_mul(2).min(2048));
+            return target_boundaries.max(cap.saturating_mul(2).min(512));
         }
         target_boundaries
     };
@@ -249,7 +249,7 @@ pub async fn discover_startup_boundaries_sized(
                         early_window
                             .latency_target()
                             .map_or(target_boundaries, |c| {
-                                target_boundaries.max(c.saturating_mul(2).min(2048))
+                                target_boundaries.max(c.saturating_mul(2).min(512))
                             })
                     } else {
                         target_boundaries
@@ -781,39 +781,18 @@ where
     };
     // One concurrent round sizes every run: how far along its number it
     // reaches. The sizes share the budget, and bound the one-round cuts.
-    let sized = futures::future::join_all(runs.iter().map(|run| {
+    let spans: Vec<Option<(u64, u64)>> = futures::future::join_all(runs.iter().map(|run| {
         let probe = scoped(run);
         async move {
-            crate::flat_cut::size_run_pages_with_samples(
-                &run.first_key,
-                &run.last_key,
-                &run.prefix,
-                &probe,
-            )
-            .await
-            .unwrap_or_else(|e| {
-                log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
-                None
-            })
+            crate::flat_cut::size_run_pages(&run.first_key, &run.last_key, &run.prefix, &probe)
+                .await
+                .unwrap_or_else(|e| {
+                    log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
+                    None
+                })
         }
     }))
     .await;
-    // Emit the real keys already fetched by the sizing round immediately so
-    // the reactor can fan out on RTT 2 instead of waiting for scale_cuts.
-    let mut sizing_keys: Vec<String> = sized
-        .iter()
-        .flatten()
-        .flat_map(|s| s.sample_keys.iter().cloned())
-        .collect();
-    if !sizing_keys.is_empty() {
-        sizing_keys.sort();
-        sizing_keys.dedup();
-        emit(&sizing_keys);
-    }
-    let spans: Vec<Option<(u64, u64)>> = sized
-        .into_iter()
-        .map(|s| s.map(|s| (s.reached, s.next)))
-        .collect();
     let sizes: Vec<Option<u64>> = runs
         .iter()
         .zip(&spans)
@@ -1719,22 +1698,17 @@ mod tests {
                 "{n} keys, {budget} cuts: last at {last}"
             );
             let emitted = emitted.into_inner().unwrap();
-            // RTT 2 sizing probes emit real sample keys early before scale_cuts.
-            assert!(
-                !emitted.is_empty() && emitted[0] > 0 && emitted[0] < cuts.len(),
-                "{n}: expected early sizing emit before scale cuts, got {emitted:?}"
-            );
             if budget <= 256 {
-                // Early sizing emit, plus at most one round-1 emit if a 2nd scale round ran.
-                assert!(emitted.len() <= 2, "{n}: unexpected emits {emitted:?}");
+                // Single scale round: returned directly without a second round.
+                assert!(emitted.is_empty(), "{n}: unexpected emits {emitted:?}");
             } else {
-                // Early sizing emit + round-1 emit handed over before round 2.
+                // Round-1 scale cuts are handed over before round 2 runs.
                 assert_eq!(
                     emitted.len(),
-                    2,
-                    "{n}: early sizing and first round are handed over: {emitted:?}"
+                    1,
+                    "{n}: first scale round should be handed over before round 2: {emitted:?}"
                 );
-                assert!(emitted[1] > emitted[0] && emitted[1] < cuts.len());
+                assert!(emitted[0] > 0 && emitted[0] < cuts.len());
             }
         }
     }
@@ -2001,10 +1975,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_partition_flat_runs_streaming_emits_sizing_samples_early() {
-        // Sizing probes return real keys on RTT 2; streaming must emit those
-        // samples via `emit` before returning the full scale-cut partition.
-        let n = 500_000u64;
+    async fn test_partition_flat_runs_streaming_emits_round_one_before_round_two() {
+        // When a flat run requires two scale rounds (budget > 256), streaming
+        // must hand over Round-1's ~256 cuts via `emit` before Round-2 runs.
+        let n = 5_000_000u64;
         let run = FlatRun {
             prefix: String::new(),
             first_key: "obj-000000000".into(),
@@ -2015,7 +1989,7 @@ mod tests {
         let sink = std::sync::Arc::clone(&batches);
         let cuts = partition_flat_runs_emitting(
             &[run],
-            64,
+            512,
             |_p, sa| std::future::ready(Ok(decimal_after(n, &sa.unwrap_or_default()))),
             move |batch| {
                 if !batch.is_empty() {
@@ -2025,19 +1999,20 @@ mod tests {
         )
         .await;
         let recorded = batches.lock().unwrap();
-        assert!(
-            !recorded.is_empty(),
-            "expected early sizing batch to be emitted before returning cuts"
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected one Round-1 handover batch before Round-2"
         );
         assert!(
-            !recorded[0].is_empty() && recorded[0].len() < cuts.len(),
-            "first emitted batch should be early sizing samples (got {} vs total {})",
+            recorded[0].len() >= 200 && recorded[0].len() < cuts.len(),
+            "first emitted batch should be Round-1 cuts (got {} vs total {})",
             recorded[0].len(),
             cuts.len()
         );
         assert!(
             recorded[0].windows(2).all(|w| w[0] < w[1]),
-            "emitted sizing samples must be strictly sorted"
+            "emitted Round-1 cuts must be strictly sorted"
         );
     }
 }

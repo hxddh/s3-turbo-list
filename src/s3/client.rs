@@ -6,8 +6,8 @@ use crate::s3::endpoint::BucketEndpoint;
 use crate::s3::pool::{OriginPool, PooledBody, RawResponse, S3Transport, TransportError};
 use crate::s3::sigv4::{EMPTY_PAYLOAD_SHA256, ExtraHeader, SigV4Signer, build_canonical_query};
 use crate::s3::xml::{
-    CompleteMultipartOutcome, ListV2Page, ListV2StreamParser, ListVersionsPage,
-    ListVersionsStreamParser, parse_complete_multipart_xml, parse_error_xml, parse_upload_id_xml,
+    CompleteMultipartOutcome, CompleteMultipartStreamParser, ListV2Page, ListV2StreamParser,
+    ListVersionsPage, ListVersionsStreamParser, parse_error_xml, parse_upload_id_xml,
 };
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue, USER_AGENT};
@@ -49,7 +49,10 @@ impl S3Shared {
     pub async fn from_env(connect_timeout: Duration) -> Self {
         let sdk = aws_config::from_env().load().await;
         let credentials = Arc::new(CredentialsCache::new(sdk.credentials_provider()));
-        let default_region = sdk.region().map(|r| r.to_string());
+        let default_region = sdk
+            .region()
+            .map(|r| r.as_ref().trim().to_string())
+            .filter(|r| super::endpoint::validate_region(r).is_ok());
         let transport = S3Transport::new(connect_timeout);
         Self {
             transport,
@@ -689,22 +692,52 @@ impl S3Client {
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
-        // S3 returns HTTP 200 immediately and streams keep-alive whitespace
-        // during assembly, then emits either `<CompleteMultipartUploadResult>`
-        // or an embedded `<Error ...>` (which may carry `xmlns` attributes or
-        // namespace prefixes). Truncated/empty 200 bodies MUST NOT succeed.
-        let bytes = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES).await?;
-        match parse_complete_multipart_xml(&bytes) {
+        // S3 returns HTTP 200 immediately, emits `<?xml ...?>`, streams
+        // keep-alive whitespace (possibly >= 64 KiB on large multipart assemblies),
+        // and then emits either `<CompleteMultipartUploadResult>` or an embedded
+        // `<Error ...>`. Streaming directly into `CompleteMultipartStreamParser`
+        // handles arbitrary keep-alive whitespace before AND after `<?xml ...?>`
+        // in O(1) memory while still rejecting truncated/empty 200 bodies.
+        let mut parser = CompleteMultipartStreamParser::new();
+        let mut excerpt_buf = Vec::new();
+        stream_into_parser(resp.body, |chunk| {
+            if excerpt_buf.len() < ERROR_EXCERPT_BYTES {
+                for &b in chunk {
+                    if !excerpt_buf.is_empty() || !b.is_ascii_whitespace() {
+                        excerpt_buf.push(b);
+                        if excerpt_buf.len() >= ERROR_EXCERPT_BYTES {
+                            break;
+                        }
+                    }
+                }
+            }
+            parser.feed(chunk)
+        })
+        .await?;
+        match parser.finish() {
             Ok(CompleteMultipartOutcome::Ok) => Ok(()),
-            Ok(CompleteMultipartOutcome::Error(err)) => Err(S3Error::Service {
-                status: 500,
-                code: err.code.or_else(|| Some("InternalError".to_string())),
-                message: err.message,
-                request_id: err.request_id.or(request_id),
-                request_id_2: err.host_id.or(request_id_2),
-                bucket_region: None,
-                body_excerpt: excerpt_of(&bytes),
-            }),
+            Ok(CompleteMultipartOutcome::Error(err)) => {
+                let code = err.code.or_else(|| Some("InternalError".to_string()));
+                let errno = crate::error::s3_error_code_to_errno(code.as_deref());
+                // Only mark retryable/unknown-server codes as HTTP 500; permanent
+                // client/state errors (`NoSuchUpload`, `InvalidPart`, `EntityTooSmall`,
+                // `MalformedXML`, `AccessDenied`) get HTTP 400 so callers don't
+                // wastefully retry them 5 times.
+                let status = if crate::error::is_retryable(errno) {
+                    500
+                } else {
+                    400
+                };
+                Err(S3Error::Service {
+                    status,
+                    code,
+                    message: err.message,
+                    request_id: err.request_id.or(request_id),
+                    request_id_2: err.host_id.or(request_id_2),
+                    bucket_region: None,
+                    body_excerpt: excerpt_of(&excerpt_buf),
+                })
+            }
             Err(e) => Err(S3Error::XmlParse(format!(
                 "invalid CompleteMultipartUpload response: {e}"
             ))),
@@ -772,11 +805,6 @@ impl S3Client {
             computed_sha = Self::compute_payload_sha256(&body).await;
             &computed_sha
         };
-
-        let idempotent = matches!(
-            method,
-            Method::GET | Method::HEAD | Method::PUT | Method::DELETE
-        );
 
         for attempt in 0..2 {
             let creds = self
@@ -877,7 +905,12 @@ impl S3Client {
                 .await
                 .map_err(map_transport_error)?;
 
-            if attempt == 0 && idempotent && matches!(resp.status.as_u16(), 400 | 403) {
+            // HTTP 400/403 with ExpiredToken / InvalidToken / TokenRefreshRequired
+            // means S3 rejected the request at SigV4 auth before executing any
+            // state mutation, so refreshing credentials and re-signing once is
+            // safe even for non-idempotent POST requests (e.g. CreateMultipartUpload
+            // and CompleteMultipartUpload).
+            if attempt == 0 && matches!(resp.status.as_u16(), 400 | 403) {
                 let err = read_service_error(resp).await;
                 let expired = matches!(
                     err.code(),
