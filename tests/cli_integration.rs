@@ -14,7 +14,7 @@ use std::path::Path;
 const ENDPOINT: &str = "http://127.0.0.1:9";
 
 /// Every top-level key of `s3tl.result/1`, always present.
-const RESULT_KEYS: [&str; 16] = [
+const RESULT_KEYS: [&str; 18] = [
     "schema",
     "version",
     "command",
@@ -24,6 +24,8 @@ const RESULT_KEYS: [&str; 16] = [
     "error",
     "source",
     "target",
+    "versions",
+    "compare",
     "output",
     "stats",
     "diff",
@@ -132,26 +134,32 @@ fn plan(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Value {
     result
 }
 
-/// Write `DIR/_checkpoint.json` for `s3://b/<prefix>` against `ENDPOINT`.
+/// Write `DIR/_checkpoint.wal` for `s3://b/<prefix>` against `ENDPOINT`.
 fn write_checkpoint(dir: &Path, prefix: &str, ranges: &[(&str, Option<&str>)]) {
     std::fs::create_dir_all(dir).unwrap();
-    let remaining: Vec<Value> = ranges
+    let remaining: Vec<s3tl::checkpoint::ResumeRange> = ranges
         .iter()
-        .map(|(start_after, end)| json!({"start_after": start_after, "end": end}))
+        .map(|(start_after, end)| s3tl::checkpoint::ResumeRange {
+            start_after: (*start_after).to_string(),
+            end: end.map(str::to_string),
+            prefix: None,
+            end_exclusive: false,
+        })
         .collect();
-    let checkpoint = json!({
-        "schema": "s3tl.checkpoint/2",
-        "identity": {
-            "bucket": "b",
-            "prefix": prefix,
-            "endpoint_url": ENDPOINT,
-            "delimiter": "",
-            "max_keys": null,
+    let cp = s3tl::checkpoint::Checkpoint::new(
+        s3tl::checkpoint::CheckpointIdentity {
+            bucket: "b".to_string(),
+            prefix: prefix.to_string(),
+            endpoint_url: Some(ENDPOINT.to_string()),
+            delimiter: String::new(),
+            max_keys: None,
+            versions: false,
+            target: None,
+            compare: None,
         },
-        "remaining": remaining,
-        "updated_at": "2026-05-17T00:00:00Z",
-    });
-    std::fs::write(dir.join("_checkpoint.json"), checkpoint.to_string()).unwrap();
+        remaining,
+    );
+    cp.save(dir).unwrap();
 }
 
 // ── Help and version ────────────────────────────────────────
@@ -462,7 +470,7 @@ fn resume_needs_a_matching_checkpoint() {
     // An unreadable checkpoint.
     let broken = dir.path().join("broken");
     std::fs::create_dir(&broken).unwrap();
-    std::fs::write(broken.join("_checkpoint.json"), b"not json").unwrap();
+    std::fs::write(broken.join("_checkpoint.wal"), b"not wal").unwrap();
     usage_error(
         &[
             &e[..],
@@ -474,8 +482,8 @@ fn resume_needs_a_matching_checkpoint() {
     );
     // Validation touched none of them.
     assert_eq!(
-        std::fs::read(broken.join("_checkpoint.json")).unwrap(),
-        b"not json"
+        std::fs::read(broken.join("_checkpoint.wal")).unwrap(),
+        b"not wal"
     );
 }
 
@@ -710,7 +718,7 @@ fn resume_dry_run_plans_the_checkpoint_ranges() {
         result["resume"],
         json!({
             "resumed": true,
-            "checkpoint": out.join("_checkpoint.json").display().to_string(),
+            "checkpoint": out.join("_checkpoint.wal").display().to_string(),
             "remaining_ranges": 2,
         })
     );
@@ -718,7 +726,7 @@ fn resume_dry_run_plans_the_checkpoint_ranges() {
     assert_eq!(files.len(), 2, "{}", result);
     // A dry run removes nothing, not even a stale temp part.
     assert!(out.join(".part-00003.parquet.tmp").exists());
-    assert!(out.join("_checkpoint.json").exists());
+    assert!(out.join("_checkpoint.wal").exists());
 }
 
 #[test]
@@ -929,12 +937,12 @@ fn check_validates_trace_path_even_on_dry_run() {
 }
 
 #[test]
-fn resume_rejects_v1_checkpoint_schema() {
+fn resume_rejects_non_wal_checkpoint_schema() {
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("v1-run");
+    let out = dir.path().join("legacy-run");
     std::fs::create_dir_all(&out).unwrap();
     let cp = json!({
-        "schema": "s3tl.checkpoint/1",
+        "schema": "s3tl.checkpoint/2",
         "identity": {
             "bucket": "b",
             "prefix": "",
@@ -945,7 +953,7 @@ fn resume_rejects_v1_checkpoint_schema() {
         "remaining": [{"start_after": "k1", "end": null}],
         "updated_at": "2026-05-17T00:00:00Z",
     });
-    std::fs::write(out.join("_checkpoint.json"), cp.to_string()).unwrap();
+    std::fs::write(out.join("_checkpoint.wal"), cp.to_string()).unwrap();
     usage_error(
         &[
             "list",
@@ -959,5 +967,24 @@ fn resume_rejects_v1_checkpoint_schema() {
         ],
         dir.path(),
         "usage.checkpoint_unreadable",
+    );
+}
+
+#[test]
+fn diff_rejects_stdout_output() {
+    let dir = tempfile::tempdir().unwrap();
+    usage_error(
+        &[
+            "diff",
+            "s3://a/",
+            "s3://b/",
+            "--endpoint-url",
+            ENDPOINT,
+            "-o",
+            "-",
+            "--dry-run",
+        ],
+        dir.path(),
+        "usage.invalid_output",
     );
 }

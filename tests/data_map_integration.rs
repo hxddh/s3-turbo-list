@@ -103,10 +103,7 @@ async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
         parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std_file).unwrap();
     let row_groups = builder.metadata().num_row_groups();
     let reader = builder.build().unwrap();
-    use arrow::array::{
-        Array, DictionaryArray, FixedSizeBinaryArray, StringArray, UInt16Array, UInt64Array,
-    };
-    use arrow::datatypes::UInt8Type;
+    use arrow::array::{Array, FixedSizeBinaryArray, StringArray, UInt16Array, UInt64Array};
     let mut rows = Vec::new();
     for batch in reader {
         let batch = batch.unwrap();
@@ -116,19 +113,6 @@ async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
             let a = c.as_any().downcast_ref::<StringArray>().unwrap().clone();
             (0..a.len())
                 .map(|i| (!a.is_null(i)).then(|| a.value(i).to_string()))
-                .collect::<Vec<_>>()
-        };
-        let dict_strings = |name: &str| {
-            let c = col(name);
-            let a = c
-                .as_any()
-                .downcast_ref::<DictionaryArray<UInt8Type>>()
-                .unwrap();
-            let vals = a.values().as_any().downcast_ref::<StringArray>().unwrap();
-            (0..a.len())
-                .map(|i| {
-                    (!a.is_null(i)).then(|| vals.value(a.keys().value(i) as usize).to_string())
-                })
                 .collect::<Vec<_>>()
         };
         let sizes = |name: &str| {
@@ -166,7 +150,7 @@ async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
                 })
                 .collect::<Vec<_>>()
         };
-        let (keys, statuses) = (strings("key"), dict_strings("status"));
+        let (keys, statuses) = (strings("key"), strings("status"));
         let (left_size, right_size) = (sizes("left_size"), sizes("right_size"));
         let (left_etag, right_etag) = (etags("left_"), etags("right_"));
         for i in 0..batch.num_rows() {
@@ -420,7 +404,7 @@ async fn test_merge_under_a_tight_page_budget_does_not_deadlock() {
     const BUDGET: usize = 4;
 
     fn build_side(is_left: bool) -> Arc<SegmentOrder> {
-        let order = Arc::new(SegmentOrder::new(SEGMENTS, 2).with_page_budget(BUDGET));
+        let order = Arc::new(SegmentOrder::new(SEGMENTS).with_page_budget(BUDGET));
         // Highest first, so the segments the merge reads last ask first.
         for seg in (0..SEGMENTS).rev() {
             let tx = order.take_sender(seg).unwrap();
@@ -434,7 +418,7 @@ async fn test_merge_under_a_tight_page_budget_does_not_deadlock() {
                     } else {
                         right_obj(&key, 100, [7; 16])
                     };
-                    if tx.send(Batch::from(vec![obj])).await.is_err() {
+                    if tx.send(Batch::from(vec![obj])).is_err() {
                         return;
                     }
                 }
@@ -445,8 +429,8 @@ async fn test_merge_under_a_tight_page_budget_does_not_deadlock() {
     }
 
     let sides = DiffStreamSides {
-        left: build_side(true),
-        right: build_side(false),
+        left: build_side(true).into(),
+        right: build_side(false).into(),
         left_prefix: String::new(),
         right_prefix: String::new(),
     };
@@ -616,25 +600,23 @@ async fn test_list_streaming_quit_drains_buffered_batches() {
 // later (or never, when a diff filter ignores every remaining pair).
 #[tokio::test]
 async fn test_merge_stops_consuming_input_after_writer_failure() {
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Poll};
 
     struct FailingWriter;
-    impl tokio::io::AsyncWrite for FailingWriter {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            Poll::Ready(Err(std::io::Error::other("injected write failure")))
+    impl s3tl::utils::AsyncByteSink for FailingWriter {
+        fn write(
+            &mut self,
+            _bs: bytes::Bytes,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+            Box::pin(std::future::ready(
+                Err("injected write failure".to_string()),
+            ))
         }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Err(std::io::Error::other("injected write failure")))
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
+        fn complete(&mut self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+            Box::pin(std::future::ready(
+                Err("injected write failure".to_string()),
+            ))
         }
     }
 
@@ -846,7 +828,6 @@ async fn test_compare_modes_size_and_checksum() {
         run_diff_merge_with::<tokio::io::Sink>(
             DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
             None,
-            None,
             options,
             || false,
         )
@@ -954,25 +935,23 @@ fn hanging_verifier(
 async fn test_checksum_verification_stops_when_the_writer_fails() {
     use s3tl::core::CompareMode;
     use s3tl::data_map::{DiffOptions, run_diff_merge_with};
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::{Context, Poll};
 
     struct FailingWriter;
-    impl tokio::io::AsyncWrite for FailingWriter {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            _buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            Poll::Ready(Err(std::io::Error::other("injected write failure")))
+    impl s3tl::utils::AsyncByteSink for FailingWriter {
+        fn write(
+            &mut self,
+            _bs: bytes::Bytes,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+            Box::pin(std::future::ready(
+                Err("injected write failure".to_string()),
+            ))
         }
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Err(std::io::Error::other("injected write failure")))
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
+        fn complete(&mut self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+            Box::pin(std::future::ready(
+                Err("injected write failure".to_string()),
+            ))
         }
     }
 
@@ -987,7 +966,6 @@ async fn test_checksum_verification_stops_when_the_writer_fails() {
         std::time::Duration::from_secs(600),
         run_diff_merge_with(
             DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
-            None,
             Some(&mut parquet),
             DiffOptions {
                 compare: CompareMode::Checksum,
@@ -1036,7 +1014,6 @@ async fn test_checksum_verification_stops_when_the_run_aborts() {
         run_diff_merge_with::<tokio::io::Sink>(
             DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
             None,
-            None,
             DiffOptions {
                 compare: CompareMode::Checksum,
                 verifier: Some(hanging_verifier(0, calls.clone(), dropped.clone())),
@@ -1067,31 +1044,21 @@ async fn test_checksum_verification_stops_when_the_run_aborts() {
 
 /// A writer whose writes fail (`Some(..)`) or never complete (`None`).
 struct TestWriter(Option<&'static str>);
-impl tokio::io::AsyncWrite for TestWriter {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        _buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
+impl s3tl::utils::AsyncByteSink for TestWriter {
+    fn write(
+        &mut self,
+        _bs: bytes::Bytes,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
         match self.0 {
-            Some(e) => std::task::Poll::Ready(Err(std::io::Error::other(e))),
-            None => std::task::Poll::Pending,
+            Some(e) => Box::pin(std::future::ready(Err(e.to_string()))),
+            None => Box::pin(std::future::pending()),
         }
     }
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
+    fn complete(&mut self) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
         match self.0 {
-            Some(e) => std::task::Poll::Ready(Err(std::io::Error::other(e))),
-            None => std::task::Poll::Pending,
+            Some(e) => Box::pin(std::future::ready(Err(e.to_string()))),
+            None => Box::pin(std::future::pending()),
         }
-    }
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
     }
 }
 
@@ -1163,7 +1130,6 @@ async fn test_a_failed_write_does_not_wait_for_a_slow_side() {
             std::time::Duration::from_secs(600),
             run_diff_merge_with(
                 DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
-                None,
                 Some(&mut parquet),
                 options,
                 || false,
@@ -1213,7 +1179,6 @@ async fn test_a_stopping_run_does_not_wait_for_a_stalled_write() {
             std::time::Duration::from_secs(600),
             run_diff_merge_with(
                 DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
-                None,
                 Some(&mut parquet),
                 options,
                 move || quit.load(Ordering::SeqCst),

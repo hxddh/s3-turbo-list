@@ -8,22 +8,22 @@
 //! later one fails), a failed or interrupted run aborts them all.
 
 use crate::core::OutputPart;
+use crate::error::ErrorKind;
 use crate::s3::{CompletedPart, ListObjectsV2Request, S3Client, S3Error};
+use crate::utils::AsyncByteSink;
 use bytes::{Bytes, BytesMut};
-use futures::StreamExt;
-use futures::future::BoxFuture;
-use parquet::arrow::async_writer::AsyncFileWriter;
-use parquet::errors::ParquetError;
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 
 /// Upload parts in flight per writer.
-const UPLOADS_IN_FLIGHT: usize = 4;
+const UPLOADS_IN_FLIGHT: usize = 8;
 /// Maximum upload parts in flight across all writers of one `S3Output`
 /// (16 × 16 MiB = 256 MiB max in-flight buffers, matching the local writer
 /// pool budget instead of scaling to 32 × 4 × 16 MiB = 2+ GiB).
@@ -44,26 +44,26 @@ impl DirectLocalFileWriter {
     }
 }
 
-impl AsyncFileWriter for DirectLocalFileWriter {
-    fn write(&mut self, bs: Bytes) -> BoxFuture<'_, parquet::errors::Result<()>> {
+impl AsyncByteSink for DirectLocalFileWriter {
+    fn write(&mut self, bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             use std::io::Write;
             let mut file = self
                 .file
                 .take()
-                .ok_or_else(|| ParquetError::General("local file writer already closed".into()))?;
+                .ok_or_else(|| "local file writer already closed".to_string())?;
             let (file, res) = tokio::task::spawn_blocking(move || {
                 let res = file.write_all(&bs);
                 (file, res)
             })
             .await
-            .map_err(|e| ParquetError::External(Box::new(e)))?;
+            .map_err(|e| format!("local file write task failed: {e}"))?;
             self.file = Some(file);
-            res.map_err(|e| ParquetError::External(Box::new(e)))
+            res.map_err(|e| e.to_string())
         })
     }
 
-    fn complete(&mut self) -> BoxFuture<'_, parquet::errors::Result<()>> {
+    fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             use std::io::Write;
             let Some(mut file) = self.file.take() else {
@@ -71,14 +71,14 @@ impl AsyncFileWriter for DirectLocalFileWriter {
             };
             tokio::task::spawn_blocking(move || file.flush())
                 .await
-                .map_err(|e| ParquetError::External(Box::new(e)))?
-                .map_err(|e| ParquetError::External(Box::new(e)))
+                .map_err(|e| format!("local file flush task failed: {e}"))?
+                .map_err(|e| e.to_string())
         })
     }
 }
 
 /// A part writer, local or S3.
-pub type PartWriter = Box<dyn AsyncFileWriter>;
+pub type PartWriter = Box<dyn AsyncByteSink>;
 
 /// The destination of a run's Parquet parts.
 #[derive(Clone)]
@@ -178,9 +178,9 @@ pub struct S3Output {
     part_bytes: usize,
     /// Global cap on concurrent UploadPart calls across all writers.
     upload_slots: Arc<Semaphore>,
-    /// Optional run-level quit flag so Ctrl-C cancels in-flight uploads and
-    /// retry sleeps promptly instead of waiting out the full 60s timeout.
-    quit: OnceLock<Arc<AtomicBool>>,
+    /// Optional run-level quit signal so Ctrl-C cancels in-flight uploads and
+    /// retry sleeps immediately without polling timers.
+    quit: OnceLock<(Arc<AtomicBool>, Arc<Notify>)>,
     /// Set once `finish()` decides to commit a completed run (`failure.is_none()`),
     /// so a late Ctrl-C after listing finished or normal shutdown never aborts commit.
     committing: AtomicBool,
@@ -190,13 +190,12 @@ pub struct S3Output {
 
 /// Retryability of a failed S3 output call: `(retryable, throttled)`.
 fn output_error_retryable(err: &S3Error) -> (bool, bool) {
-    use crate::error as e;
     match err {
         S3Error::Service { status, code, .. } => {
-            let errno = e::service_error_errno(code.as_deref(), *status);
-            let throttled =
-                e::is_throttle(errno) || e::is_throttle_response(code.as_deref(), Some(*status));
-            (e::is_retryable(errno), throttled)
+            let kind = ErrorKind::from_service_response(code.as_deref(), *status);
+            let throttled = kind.is_throttle()
+                || crate::error::is_throttle_response(code.as_deref(), Some(*status));
+            (kind.is_retryable(), throttled)
         }
         S3Error::MissingCredentials(_) | S3Error::Credentials(_) | S3Error::ProxyConfig(_) => {
             (false, false)
@@ -240,25 +239,6 @@ enum OutputCallError {
 }
 
 impl S3Output {
-    pub fn new(
-        client: S3Client,
-        bucket: &str,
-        prefix: &str,
-        timeout_secs: u64,
-        part_bytes: usize,
-    ) -> Arc<Self> {
-        let defaults = crate::config::S3Config::default();
-        Self::new_with_retry(
-            client,
-            bucket,
-            prefix,
-            timeout_secs,
-            part_bytes,
-            defaults.max_attempts,
-            defaults.initial_backoff_secs,
-        )
-    }
-
     pub fn new_with_retry(
         client: S3Client,
         bucket: &str,
@@ -293,36 +273,42 @@ impl S3Output {
         })
     }
 
-    /// Attach the run's global quit flag so active uploads and retry sleeps
-    /// stop promptly on `Ctrl-C` / fatal listing errors while cleanup calls
-    /// (`abort_all`, `unpublish`) still run to completion within their deadline.
-    pub fn set_quit_flag(&self, quit: Arc<AtomicBool>) {
-        let _ = self.quit.set(quit);
+    /// Attach the run's global quit flag + notifier so active uploads and retry
+    /// sleeps wake immediately on `Ctrl-C` / fatal listing errors.
+    pub fn set_quit_signal(&self, quit: Arc<AtomicBool>, notify: Arc<Notify>) {
+        let _ = self.quit.set((quit, notify));
     }
 
     /// Enter the final commit phase after listing succeeded cleanly, disarming
-    /// `quit_flag` cancellation for `commit()` and `put_result()`.
+    /// `quit` cancellation for `commit()` and `put_result()`.
     pub fn enter_commit(&self) {
         self.committing.store(true, Ordering::Release);
     }
 
     fn is_quit(&self) -> bool {
         !self.committing.load(Ordering::Acquire)
-            && self.quit.get().is_some_and(|f| f.load(Ordering::Relaxed))
+            && self
+                .quit
+                .get()
+                .is_some_and(|(f, _)| f.load(Ordering::Relaxed))
     }
 
     async fn wait_quit(&self) {
         if self.committing.load(Ordering::Acquire) {
             return std::future::pending().await;
         }
-        let Some(flag) = self.quit.get() else {
+        let Some((flag, notify)) = self.quit.get() else {
             return std::future::pending().await;
         };
-        while !flag.load(Ordering::Relaxed) {
+        loop {
+            let notified = notify.notified();
             if self.committing.load(Ordering::Acquire) {
                 return std::future::pending().await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            if flag.load(Ordering::Relaxed) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -434,10 +420,8 @@ impl S3Output {
     }
 
     /// Whether the output prefix holds no objects. An error carries its
-    /// class (`crate::error` errno: a missing bucket, refused or expired
-    /// credentials, a timeout) so the run reports it like a listing would.
-    pub async fn is_empty(&self) -> Result<bool, (u8, String)> {
-        use crate::error as e;
+    /// [`ErrorKind`] so the run reports it like a listing would.
+    pub async fn is_empty(&self) -> Result<bool, (ErrorKind, String)> {
         let out = self
             .retry_call(self.timeout, || async {
                 let req = ListObjectsV2Request {
@@ -450,28 +434,28 @@ impl S3Output {
             .await
             .map_err(|err| match err {
                 OutputCallError::Interrupted => (
-                    e::ERROR_UNKNOWN,
+                    ErrorKind::Unknown,
                     format!("listing the output {} interrupted", self.root_url()),
                 ),
                 OutputCallError::TimedOut => (
-                    e::ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
+                    ErrorKind::ClientConnectionTimeout,
                     format!("listing the output {} timed out", self.root_url()),
                 ),
                 OutputCallError::S3 { err, .. } => {
                     let message = format!("cannot list the output {}: {}", self.root_url(), err);
-                    let errno = match &err {
-                        S3Error::MissingCredentials(_) => e::ERROR_S3_MISSING_CREDENTIALS,
-                        S3Error::Credentials(_) => e::ERROR_ACCESS_DENIED,
+                    let kind = match &err {
+                        S3Error::MissingCredentials(_) => ErrorKind::MissingCredentials,
+                        S3Error::Credentials(_) => ErrorKind::AccessDenied,
                         S3Error::Connect(_) | S3Error::ProxyConfig(_) => {
-                            e::ERROR_ENDPOINT_UNREACHABLE
+                            ErrorKind::EndpointUnreachable
                         }
                         S3Error::Service { status, code, .. } => {
-                            e::service_error_errno(code.as_deref(), *status)
+                            ErrorKind::from_service_response(code.as_deref(), *status)
                         }
-                        S3Error::Timeout(_) => e::ERROR_S3_CLIENT_CONNECTION_TIMEOUT,
-                        _ => e::ERROR_UNKNOWN,
+                        S3Error::Timeout(_) => ErrorKind::ClientConnectionTimeout,
+                        _ => ErrorKind::Unknown,
                     };
-                    (errno, message)
+                    (kind, message)
                 }
             })?;
         Ok(out.page.objects.is_empty())
@@ -560,7 +544,7 @@ impl S3Output {
         if uploads.is_empty() {
             return;
         }
-        let work = futures::stream::iter(uploads).for_each_concurrent(
+        let work = futures_util::stream::iter(uploads).for_each_concurrent(
             CONTROL_CONCURRENCY,
             |upload| async move {
                 self.abort_upload(&upload).await;
@@ -587,18 +571,34 @@ impl S3Output {
         }
     }
 
-    /// Remove committed objects again (a later commit step failed), concurrently.
+    /// Remove committed objects again (a later commit step failed), concurrently,
+    /// within a bounded deadline so rollback against an unreachable endpoint never hangs.
     pub async fn unpublish(&self, objects: &[CommittedObject]) {
+        const UNPUBLISH_DEADLINE: Duration = Duration::from_secs(15);
+        if objects.is_empty() {
+            return;
+        }
         let prefix = format!("s3://{}/", self.bucket);
         let keys: Vec<&str> = objects
             .iter()
             .map(|o| o.url.strip_prefix(&prefix).unwrap_or(&o.url))
             .collect();
-        futures::stream::iter(keys)
-            .for_each_concurrent(CONTROL_CONCURRENCY, |key| async move {
+        let work = futures_util::stream::iter(keys).for_each_concurrent(
+            CONTROL_CONCURRENCY,
+            |key| async move {
                 self.delete(key).await;
-            })
-            .await;
+            },
+        );
+        if tokio::time::timeout(UNPUBLISH_DEADLINE, work)
+            .await
+            .is_err()
+        {
+            log::warn!(
+                "unpublishing {} rolled-back object(s) timed out after {}s",
+                objects.len(),
+                UNPUBLISH_DEADLINE.as_secs()
+            );
+        }
     }
 
     /// Commit `parts`, all or nothing, concurrently. Small parts use a single
@@ -627,7 +627,7 @@ impl S3Output {
 
         if let Some(e) = missing {
             to_abort.extend(to_complete.into_iter().map(|(_, _, u)| u));
-            futures::stream::iter(to_abort)
+            futures_util::stream::iter(to_abort)
                 .for_each_concurrent(CONTROL_CONCURRENCY, |u| async move {
                     self.abort_upload(&u).await;
                 })
@@ -644,7 +644,7 @@ impl S3Output {
             },
         }
 
-        let results: Vec<CommitOutcome> = futures::stream::iter(to_complete)
+        let results: Vec<CommitOutcome> = futures_util::stream::iter(to_complete)
             .map(|(order, part, upload)| async move {
                 match upload {
                     Upload::Small { key, body } => {
@@ -779,7 +779,7 @@ impl S3Output {
             }
         }
 
-        futures::stream::iter(to_abort)
+        futures_util::stream::iter(to_abort)
             .for_each_concurrent(CONTROL_CONCURRENCY, |u| async move {
                 self.abort_upload(&u).await;
             })
@@ -852,10 +852,6 @@ pub struct S3PartWriter {
     in_flight: JoinSet<Result<CompletedPart, String>>,
     done: Vec<CompletedPart>,
     bytes: u64,
-}
-
-fn external(message: String) -> ParquetError {
-    ParquetError::External(message.into())
 }
 
 const MAX_S3_MULTIPART_PARTS: i32 = 10_000;
@@ -947,20 +943,41 @@ impl S3PartWriter {
     }
 }
 
-impl AsyncFileWriter for S3PartWriter {
-    fn write(&mut self, bs: Bytes) -> BoxFuture<'_, parquet::errors::Result<()>> {
+impl AsyncByteSink for S3PartWriter {
+    fn write(&mut self, mut bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            self.buf.extend_from_slice(&bs);
             let part_bytes = self.out.part_bytes;
-            while self.buf.len() >= part_bytes {
-                let body = self.buf.split_to(part_bytes).freeze();
-                self.upload(body).await.map_err(external)?;
+            // Fast path: when buffer is empty, slice whole parts directly out of
+            // `bs` with zero copy and zero slab pinning.
+            while self.buf.is_empty() && bs.len() >= part_bytes {
+                let body = bs.split_to(part_bytes);
+                self.upload(body).await?;
+            }
+            while !bs.is_empty() {
+                let need = part_bytes.saturating_sub(self.buf.len());
+                if bs.len() >= need {
+                    if self.buf.capacity() < part_bytes {
+                        self.buf.reserve(need);
+                    }
+                    self.buf.extend_from_slice(&bs.split_to(need));
+                    // Freeze an exact-sized owned buffer and start a fresh empty
+                    // `BytesMut` so the uploaded part never pins future chunks.
+                    let body = std::mem::take(&mut self.buf).freeze();
+                    self.upload(body).await?;
+                    while bs.len() >= part_bytes {
+                        let body = bs.split_to(part_bytes);
+                        self.upload(body).await?;
+                    }
+                } else {
+                    self.buf.extend_from_slice(&bs);
+                    break;
+                }
             }
             Ok(())
         })
     }
 
-    fn complete(&mut self) -> BoxFuture<'_, parquet::errors::Result<()>> {
+    fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             if self.upload_id.is_none() {
                 // Entire part fit below `part_bytes`: defer to 1-RTT PutObject in commit().
@@ -977,12 +994,12 @@ impl AsyncFileWriter for S3PartWriter {
             }
             if !self.buf.is_empty() {
                 let body = std::mem::take(&mut self.buf).freeze();
-                self.upload(body).await.map_err(external)?;
+                self.upload(body).await?;
             }
             while !self.in_flight.is_empty() {
                 if let Err(e) = self.join_one().await {
                     self.in_flight.shutdown().await;
-                    return Err(external(e));
+                    return Err(e);
                 }
             }
             let mut parts = std::mem::take(&mut self.done);

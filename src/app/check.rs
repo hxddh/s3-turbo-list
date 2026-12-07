@@ -108,7 +108,8 @@ pub fn run(cli: &Cli) -> Outcome {
             let found = credentials["found"].as_bool().unwrap_or(false);
             let region = match (&url, dry_run) {
                 (Some(_), false) if found => {
-                    super::run::resolve_region(&shared, &side, cfg.s3.operation_timeout_secs).await
+                    super::run::resolve_region(&shared, &side, cfg.s3.operation_timeout_secs, None)
+                        .await
                 }
                 _ => Ok(side.region.clone().unwrap_or_else(|| {
                     shared
@@ -222,13 +223,13 @@ pub fn run(cli: &Cli) -> Outcome {
                             message,
                         )
                     } else if probe.failures_are_setup_errors() {
-                        let errno = probe
+                        let kind = probe
                             .tests
                             .iter()
                             .filter(|t| t.status == "error")
                             .find_map(|t| {
                                 t.s3_error_code.as_deref().map(|code| {
-                                    s3tl::error::service_error_errno(
+                                    s3tl::error::ErrorKind::from_service_response(
                                         Some(code),
                                         t.http_status.unwrap_or(0),
                                     )
@@ -241,18 +242,20 @@ pub fn run(cli: &Cli) -> Outcome {
                                     .filter(|t| t.status == "error")
                                     .find_map(|t| match t.diagnostic_code.as_deref() {
                                         Some("credentials_missing") => {
-                                            Some(s3tl::error::ERROR_S3_MISSING_CREDENTIALS)
+                                            Some(s3tl::error::ErrorKind::MissingCredentials)
                                         }
                                         Some("proxy_config") => {
-                                            Some(s3tl::error::ERROR_ENDPOINT_UNREACHABLE)
+                                            Some(s3tl::error::ErrorKind::EndpointUnreachable)
                                         }
                                         _ => t.http_status.map(|status| {
-                                            s3tl::error::service_error_errno(None, status)
+                                            s3tl::error::ErrorKind::from_service_response(
+                                                None, status,
+                                            )
                                         }),
                                     })
                             })
-                            .unwrap_or(s3tl::error::ERROR_ACCESS_DENIED);
-                        let f = Failure::from_errno(errno, message.clone());
+                            .unwrap_or(s3tl::error::ErrorKind::AccessDenied);
+                        let f = Failure::from_error_kind(kind, message.clone());
                         if f.exit == ExitCode::Setup {
                             f
                         } else {

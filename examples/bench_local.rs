@@ -178,7 +178,7 @@ fn main() {
                 // and `ParallelRowGroups` when changed rows exceed one row group.
                 let n_ranges = left.len().clamp(1, 8);
                 let order = Arc::new(
-                    data_map::RangeOrder::new(n_ranges, 16)
+                    data_map::RangeOrder::new(n_ranges)
                         .with_page_budget(s3tl::tasks_s3::DIFF_OUTPUT_BUDGET),
                 );
                 let tally = Arc::new(std::sync::Mutex::new(data_map::DiffTally::default()));

@@ -24,8 +24,7 @@
 //! law); what such a queue cost was the probes partitioning sized to `-c`,
 //! which partitioning no longer does. Reading latency as a queue was tried
 //! and measured: latency also rises with jitter, with the client's own CPU
-//! and at the end of a run, and shrinking for those made runs slower
-//! (`docs/validation-results/capacity-sizing-20261118.md`).
+//! and at the end of a run, and shrinking for those made runs slower.
 //!
 //! The window also times requests: a page may take ten times the side's
 //! typical latency (never less than the configured floor, never more than a
@@ -69,9 +68,11 @@ const RECHECK: Duration = Duration::from_millis(50);
 /// `AUTO_CEILING`.
 pub const AUTO_START: usize = 100;
 pub const AUTO_CEILING: usize = 1024;
-/// Listing pages a core decodes and writes per second, with room to spare
-/// (measured: about 1,500 of 1,000 keys).
-const PAGES_PER_CORE_SECOND: f64 = 1000.0;
+/// Listing pages a core decodes and writes per second end-to-end over HTTP,
+/// XML parsing, and Parquet encoding, sizing auto-concurrency by Little's Law
+/// (`cores * 1,200 * RTT`, up to `AUTO_CEILING = 1,024`) without over-allocating
+/// sockets or boundary-overshoot segments on low-core hosts.
+const PAGES_PER_CORE_SECOND: f64 = 1200.0;
 /// A listing page sent with at most this many pages in flight is quiet:
 /// its latency is the endpoint's, not a queue's (the listing starts as one
 /// segment while discovery runs, so its first pages are quiet).
@@ -452,6 +453,7 @@ pub struct Window {
     probes: AtomicU64,
     head_requests: AtomicU64,
     hedged: AtomicU64,
+    probe_hedged: AtomicU64,
     head_hedged: AtomicU64,
     probes_throttled: AtomicU64,
     /// Cached EMA latency in microseconds (`0` = none yet).
@@ -573,6 +575,7 @@ impl Window {
             probes: AtomicU64::new(0),
             head_requests: AtomicU64::new(0),
             hedged: AtomicU64::new(0),
+            probe_hedged: AtomicU64::new(0),
             head_hedged: AtomicU64::new(0),
             probes_throttled: AtomicU64::new(0),
             cached_latency_us: AtomicU64::new(0),
@@ -638,9 +641,10 @@ impl Window {
     }
 
     #[inline]
-    fn sync_cap_units(&self, limit: f64) {
+    fn sync_cap_units(&self, limit: f64) -> usize {
         let cap = (limit.floor() as usize).max(1) * PAGE_UNITS;
         self.cap_units.store(cap, Ordering::Release);
+        cap
     }
 
     #[inline]
@@ -849,13 +853,17 @@ impl Window {
             return;
         }
 
-        let grew = {
+        let cap_grew = {
             let mut s = self.state.lock().unwrap();
             let before = s.limit;
+            let before_cap = self.cap_units.load(Ordering::Relaxed);
             match outcome {
                 Outcome::Answered(latency) => {
                     let ms = latency.as_secs_f64() * 1000.0;
-                    if kind == Kind::List {
+                    // Count both quiet `List` pages and quiet startup `Probe`s
+                    // so `open_auto` opens at RTT 1 (when root probe + page 1
+                    // answer) instead of waiting until RTT 2.
+                    if kind == Kind::List || (kind == Kind::Probe && quiet) {
                         s.record_page(ms, quiet);
                     }
                     if kind != Kind::Probe
@@ -926,12 +934,16 @@ impl Window {
                 Outcome::Abandoned => {}
             }
             if (s.limit - before).abs() > f64::EPSILON {
-                self.sync_cap_units(s.limit);
+                let after_cap = self.sync_cap_units(s.limit);
+                after_cap > before_cap
+            } else {
+                false
             }
-            s.limit - before
         };
 
-        if grew > 1.0 {
+        // Any integer slot growth (+1.0 AIMD or auto-cap jump) frees both the
+        // returning request's slot and the newly added slot(s): wake all waiters.
+        if cap_grew {
             self.notify_all_waiters();
         } else {
             self.notify_available();
@@ -942,6 +954,19 @@ impl Window {
     /// for in flight (see `State::latency_target`); `None` with `-c`.
     pub fn latency_target(&self) -> Option<usize> {
         self.state.lock().unwrap().latency_target()
+    }
+
+    /// Current smoothed endpoint latency in milliseconds — lock-free.
+    #[inline]
+    pub fn latency_ms(&self) -> Option<f64> {
+        let us = self.cached_latency_us.load(Ordering::Acquire);
+        (us > 0).then(|| us as f64 / 1000.0)
+    }
+
+    /// Whether this side's endpoint has pushed back (throttled or timed out) — lock-free.
+    #[inline]
+    pub fn is_throttled(&self) -> bool {
+        self.last_decrease_rel_ns.load(Ordering::Acquire) != NO_DECREASE_SENTINEL
     }
 
     /// The window (requests the run may have in flight now) — lock-free.
@@ -977,6 +1002,8 @@ impl Window {
     }
 
     /// Take one hedge from the side's budget — lock-free CAS.
+    /// `List`, `Probe`, and `Head` each maintain independent budgets so a burst
+    /// of probe hedges can never exhaust the listing page hedge budget.
     pub fn claim_hedge(&self, kind: Kind) -> bool {
         if self.pushed_back_recently_fast(kind) {
             return false;
@@ -986,11 +1013,13 @@ impl Window {
                 self.head_requests.load(Ordering::Relaxed) as f64,
                 &self.head_hedged,
             ),
-            Kind::List | Kind::Probe => (
-                self.list_requests.load(Ordering::Relaxed) as f64
-                    + self.probes.load(Ordering::Relaxed) as f64 * PROBE_UNITS as f64
-                        / PAGE_UNITS as f64,
+            Kind::List => (
+                self.list_requests.load(Ordering::Relaxed) as f64,
                 &self.hedged,
+            ),
+            Kind::Probe => (
+                self.probes.load(Ordering::Relaxed) as f64,
+                &self.probe_hedged,
             ),
         };
         let budget = HEDGE_BASE + (requests * HEDGE_SHARE) as u64;
@@ -1010,7 +1039,8 @@ impl Window {
     pub fn unclaim_hedge(&self, kind: Kind) {
         let counter = match kind {
             Kind::Head => &self.head_hedged,
-            Kind::List | Kind::Probe => &self.hedged,
+            Kind::List => &self.hedged,
+            Kind::Probe => &self.probe_hedged,
         };
         let mut cur = counter.load(Ordering::Relaxed);
         while cur > 0 {
@@ -1044,7 +1074,9 @@ impl Window {
         WindowStats {
             list_requests: self.list_requests.load(Ordering::Relaxed),
             probes: self.probes.load(Ordering::Relaxed),
-            hedged: self.hedged.load(Ordering::Relaxed) + self.head_hedged.load(Ordering::Relaxed),
+            hedged: self.hedged.load(Ordering::Relaxed)
+                + self.probe_hedged.load(Ordering::Relaxed)
+                + self.head_hedged.load(Ordering::Relaxed),
             head_requests: self.head_requests.load(Ordering::Relaxed),
             probes_throttled: self.probes_throttled.load(Ordering::Relaxed),
             peak_concurrency: self.peak_units.load(Ordering::Relaxed).div_ceil(PAGE_UNITS),
@@ -1284,16 +1316,26 @@ mod tests {
     async fn without_c_the_cap_rises_to_the_endpoint_latency() {
         let w = open_auto(AUTO_CEILING);
         assert_eq!(w.limit(), AUTO_START);
-        // Three quiet pages at 200 ms: enough in flight to keep every core
-        // busy (1,000 pages a second each), within the ceiling.
+        // Quiet samples at 200 ms: enough in flight to keep every core busy
+        // (`PAGES_PER_CORE_SECOND`), within the ceiling.
         for _ in 0..AUTO_SAMPLES {
             w.acquire(Kind::List)
                 .await
                 .finish(Outcome::Answered(Duration::from_millis(200)));
         }
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let expected = (cores * 200).clamp(AUTO_START, AUTO_CEILING);
+        let expected = ((cores as f64 * PAGES_PER_CORE_SECOND * 0.2).round() as usize)
+            .clamp(AUTO_START, AUTO_CEILING);
         assert_eq!(w.limit(), expected);
+        // Quiet probe + quiet list page open the cap in a single RTT.
+        let rtt1 = open_auto(AUTO_CEILING);
+        rtt1.acquire(Kind::Probe)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(200)));
+        rtt1.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(200)));
+        assert_eq!(rtt1.limit(), expected);
         // A fast endpoint keeps the start.
         let fast = open_auto(AUTO_CEILING);
         for _ in 0..AUTO_SAMPLES {
@@ -1344,13 +1386,13 @@ mod tests {
         let started = tokio::time::Instant::now();
         // Pages wait for a slot; the first HEAD then opens the window. It
         // takes a slot at once, and wakes the pages, not after a recheck.
-        let waiting = futures::future::join_all((0..50).map(|_| w.acquire(Kind::List)));
+        let waiting = futures_util::future::join_all((0..50).map(|_| w.acquire(Kind::List)));
         let head = async {
             tokio::task::yield_now().await;
             w.try_acquire(Kind::Head)
                 .expect("the first HEAD opens a full window")
         };
-        let (pages, head) = futures::join!(waiting, head);
+        let (pages, head) = tokio::join!(waiting, head);
         assert_eq!(started.elapsed(), Duration::ZERO, "waiters were not woken");
         assert_eq!(w.limit(), AUTO_CEILING);
         drop((held, pages, head));
@@ -1366,7 +1408,10 @@ mod tests {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         assert_eq!(
             w.latency_target(),
-            Some((cores * 1000).clamp(AUTO_START, AUTO_CEILING))
+            Some(
+                ((cores as f64 * PAGES_PER_CORE_SECOND).round() as usize)
+                    .clamp(AUTO_START, AUTO_CEILING)
+            )
         );
         // A fast endpoint: never below the start.
         let fast = open_auto(AUTO_CEILING);
@@ -1396,14 +1441,14 @@ mod tests {
         // Pages wait; the held pages answer at 1 s, which sets the cap (and
         // opens the window past the waiters, on any core count) once enough
         // have answered.
-        let waiting = futures::future::join_all((0..200).map(|_| w.acquire(Kind::List)));
+        let waiting = futures_util::future::join_all((0..200).map(|_| w.acquire(Kind::List)));
         let answer = async {
             tokio::task::yield_now().await;
             for permit in held {
                 permit.finish(Outcome::Answered(Duration::from_secs(1)));
             }
         };
-        let (pages, ()) = futures::join!(waiting, answer);
+        let (pages, ()) = tokio::join!(waiting, answer);
         assert!(w.limit() >= AUTO_START + 200, "window {}", w.limit());
         assert_eq!(started.elapsed(), Duration::ZERO, "waiters were not woken");
         drop(pages);
@@ -1417,20 +1462,64 @@ mod tests {
             .collect();
         let started = tokio::time::Instant::now();
         // Three probes wait; one page's release frees room for all three.
-        let waiting = futures::future::join_all((0..3).map(|_| w.acquire(Kind::Probe)));
+        let waiting = futures_util::future::join_all((0..3).map(|_| w.acquire(Kind::Probe)));
         let release = async {
             tokio::task::yield_now().await;
             let mut pages = pages;
             pages.pop().unwrap().finish(Outcome::Abandoned);
             pages
         };
-        let (probes, pages) = futures::join!(waiting, release);
+        let (probes, pages) = tokio::join!(waiting, release);
         assert_eq!(
             started.elapsed(),
             Duration::ZERO,
             "probes waited for a recheck"
         );
         drop((probes, pages));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aimd_single_slot_growth_wakes_both_waiting_pages_immediately() {
+        let w = Window::new(4);
+        w.acquire(Kind::List).await.finish(Outcome::Throttled);
+        assert_eq!(w.limit(), 2);
+        // Prime answered counter to 1 page away from +1 AIMD growth.
+        w.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(5)));
+        let held1 = w.try_acquire(Kind::List).expect("slot 1");
+        let held2 = w.try_acquire(Kind::List).expect("slot 2");
+        assert!(w.try_acquire(Kind::List).is_none());
+        let started = tokio::time::Instant::now();
+        let waiting = futures_util::future::join_all((0..2).map(|_| w.acquire(Kind::List)));
+        let release = async {
+            tokio::task::yield_now().await;
+            // Finishing held2 releases 1 slot AND triggers +1 AIMD growth -> 2 free slots!
+            held2.finish(Outcome::Answered(Duration::from_millis(5)));
+        };
+        let (acquired, ()) = tokio::join!(waiting, release);
+        assert_eq!(w.limit(), 3);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "second waiter must wake immediately on +1 AIMD growth"
+        );
+        drop((held1, acquired));
+    }
+
+    #[tokio::test]
+    async fn probes_and_pages_have_independent_hedge_budgets() {
+        let w = Window::new(8);
+        for _ in 0..HEDGE_SAMPLES {
+            w.acquire(Kind::List)
+                .await
+                .finish(Outcome::Answered(Duration::from_millis(50)));
+        }
+        // Exhaust probe hedge budget completely.
+        while w.claim_hedge(Kind::Probe) {}
+        assert!(!w.claim_hedge(Kind::Probe));
+        // Listing page hedge budget must remain completely untouched.
+        assert!(w.claim_hedge(Kind::List));
     }
 
     #[tokio::test]

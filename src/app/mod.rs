@@ -141,7 +141,7 @@ fn usage_error(err: clap::Error) -> i32 {
         Failure::usage("usage.invalid_argument", message).hint("run `s3tl --help` for usage"),
     );
     eprint!("{}", rendered);
-    if output_is_stdout(std::env::args().skip(1)) {
+    if command == "list" && output_is_stdout(std::env::args().skip(1)) {
         // `list -o -`: stdout carries rows only, the result is the last
         // line of stderr — also when the rest of the command line is wrong.
         eprintln!(
@@ -226,12 +226,18 @@ fn emit(mut outcome: Outcome) -> i32 {
 fn write_result_file(dir: &std::path::Path, result: &RunResult) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = dir.join(format!(".{}.tmp", RESULT_FILE));
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(result.to_json().as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, dir.join(RESULT_FILE))?;
-    s3tl::utils::sync_dir(dir)
+    let res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(result.to_json().as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, dir.join(RESULT_FILE))?;
+        s3tl::utils::sync_dir(dir)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 static PANIC_MESSAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);

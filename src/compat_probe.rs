@@ -64,10 +64,10 @@ impl CompatProbeReport {
                 // status and no code: 301/307/308 is region, 400 is auth/region
                 // header setup, 401/403 is access, 404 is bucket.
                 (None, Some(301 | 307 | 308 | 400 | 401 | 403 | 404)) => true,
-                (code, status) => crate::error::is_setup_error(crate::error::service_error_errno(
-                    code,
-                    status.unwrap_or(0),
-                )),
+                (code, status) => {
+                    crate::error::ErrorKind::from_service_response(code, status.unwrap_or(0))
+                        .is_setup_error()
+                }
             })
     }
 
@@ -114,9 +114,6 @@ pub struct ProbeTestResult {
     pub next_continuation_token_present: Option<bool>,
 }
 
-/// Default per-request timeout for `run_compat_probe`.
-const DEFAULT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
 /// What every probe request is sent to, as recorded in its trace event.
 struct ProbeTarget<'a> {
     endpoint_url: &'a str,
@@ -127,33 +124,9 @@ struct ProbeTarget<'a> {
     timeout: std::time::Duration,
 }
 
-/// Probe an endpoint with a handful of requests: HeadBucket, a one-key
-/// ListObjectsV2, a delimiter listing, a two-page pagination check, a
-/// `start-after` ordering check, and a `ListObjectVersions` capability check.
+/// Probe an endpoint with HeadBucket, one-key ListObjectsV2, delimiter listing,
+/// two-page pagination, `start-after` ordering, and `ListObjectVersions`.
 /// Every request is traced to `trace_writer`.
-pub async fn run_compat_probe(
-    client: &S3Client,
-    endpoint_url: &str,
-    region: &str,
-    bucket: &str,
-    prefix: &str,
-    path_style: bool,
-    trace_writer: &dyn S3TraceWriter,
-) -> CompatProbeReport {
-    run_compat_probe_with_timeout(
-        client,
-        endpoint_url,
-        region,
-        bucket,
-        prefix,
-        path_style,
-        trace_writer,
-        DEFAULT_PROBE_TIMEOUT,
-    )
-    .await
-}
-
-/// Same as [`run_compat_probe`], with an explicit per-request `timeout`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_compat_probe_with_timeout(
     client: &S3Client,
@@ -192,6 +165,7 @@ pub async fn run_compat_probe_with_timeout(
                 .list_objects_v2(&ListObjectsV2Request {
                     prefix,
                     max_keys: Some(1),
+                    want_trace_headers: true,
                     ..Default::default()
                 })
                 .await
@@ -209,6 +183,7 @@ pub async fn run_compat_probe_with_timeout(
                     prefix,
                     delimiter: Some("/"),
                     max_keys: Some(1),
+                    want_trace_headers: true,
                     ..Default::default()
                 })
                 .await
@@ -225,6 +200,7 @@ pub async fn run_compat_probe_with_timeout(
                 .list_objects_v2(&ListObjectsV2Request {
                     prefix,
                     max_keys: Some(3),
+                    want_trace_headers: true,
                     ..Default::default()
                 })
                 .await
@@ -241,6 +217,7 @@ pub async fn run_compat_probe_with_timeout(
                 .list_object_versions(&ListVersionsRequest {
                     prefix,
                     max_keys: Some(1),
+                    want_trace_headers: true,
                     ..Default::default()
                 })
                 .await
@@ -380,6 +357,7 @@ async fn start_after_capability(
                     prefix: target.prefix,
                     start_after: Some(first_key),
                     max_keys: Some(1),
+                    want_trace_headers: true,
                     ..Default::default()
                 })
                 .await
@@ -570,6 +548,7 @@ async fn pagination_second_page_result(
                                 prefix: target.prefix,
                                 continuation_token: Some(token_for_request.as_str()),
                                 max_keys: Some(3),
+                                want_trace_headers: true,
                                 ..Default::default()
                             })
                             .await
@@ -797,6 +776,27 @@ fn diagnostic_for(
                 "Check credentials, region, endpoint URL, clock skew, and addressing style",
             );
         }
+        Some("ExpiredToken")
+        | Some("ExpiredTokenException")
+        | Some("InvalidToken")
+        | Some("TokenRefreshRequired") => {
+            return (
+                "expired_token",
+                "Session credentials expired or invalid; refresh credentials (e.g. `aws sso login`)",
+            );
+        }
+        Some("RequestTimeTooSkewed") => {
+            return (
+                "clock_skew",
+                "Local system clock is too far from the endpoint clock; synchronize with NTP",
+            );
+        }
+        Some(code) if crate::error::THROTTLE_CODES.contains(&code) => {
+            return (
+                "throttled",
+                "Endpoint rate-limited the probe request; retry later or reduce concurrency",
+            );
+        }
         Some("InvalidAccessKeyId") | Some("AccessDenied") => {
             return ("access_denied", "Check credentials, bucket permissions");
         }
@@ -842,6 +842,10 @@ fn diagnostic_for(
             "operation_not_supported",
             "Endpoint responded but does not support this S3 operation or option",
         ),
+        Some(429) => (
+            "throttled",
+            "Endpoint rate-limited the probe request (HTTP 429); retry later or reduce concurrency",
+        ),
         Some(status) if status >= 500 => (
             "server_error",
             "Endpoint returned a server-side error; retry later or check provider status/logs",
@@ -874,10 +878,6 @@ fn diagnostic_for(
             Some("response") => (
                 "invalid_response",
                 "Endpoint responded with data the S3 client could not parse; check S3 compatibility and error body format",
-            ),
-            Some("construction") => (
-                "request_construction",
-                "Check local configuration values used to construct the S3 request",
             ),
             _ => (
                 "unknown_error",

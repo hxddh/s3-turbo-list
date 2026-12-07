@@ -157,27 +157,30 @@ pub trait S3TraceWriter: Send + Sync {
 
 /// Writes one JSON line per event to a file via a dedicated background writer
 /// thread so `--trace` never blocks Tokio worker threads on disk I/O.
-/// All queued events are flushed and synced cleanly when the writer is dropped.
+/// All queued events are flushed cleanly when the writer is dropped.
 pub struct JsonlTraceWriter {
     tx: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    dropped: std::sync::atomic::AtomicUsize,
 }
 
 impl JsonlTraceWriter {
     pub fn new(path: &str) -> Result<Self, std::io::Error> {
         let file = std::fs::File::create(path)?;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4096);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16_384);
         let handle = std::thread::Builder::new()
             .name("s3tl-trace".to_string())
             .spawn(move || {
                 let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
                 while let Ok(line) = rx.recv() {
-                    if writer.write_all(&line).is_err() {
-                        break;
+                    if let Err(e) = writer.write_all(&line) {
+                        log::warn!("trace writer failed: {}", e);
+                        return;
                     }
                     // Drain any immediately queued lines before flushing.
                     while let Ok(more) = rx.try_recv() {
-                        if writer.write_all(&more).is_err() {
+                        if let Err(e) = writer.write_all(&more) {
+                            log::warn!("trace writer failed: {}", e);
                             return;
                         }
                     }
@@ -188,6 +191,7 @@ impl JsonlTraceWriter {
         Ok(Self {
             tx: Mutex::new(Some(tx)),
             handle: Mutex::new(Some(handle)),
+            dropped: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 }
@@ -202,8 +206,11 @@ impl S3TraceWriter for JsonlTraceWriter {
             let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
         };
-        if let Some(tx) = tx {
-            let _ = tx.send(buf);
+        if let Some(tx) = tx
+            && tx.try_send(buf).is_err()
+        {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -217,6 +224,13 @@ impl Drop for JsonlTraceWriter {
             && let Some(handle) = guard.take()
         {
             let _ = handle.join();
+        }
+        let dropped = self.dropped.load(std::sync::atomic::Ordering::Relaxed);
+        if dropped > 0 {
+            log::warn!(
+                "trace writer dropped {} event(s) due to backpressure or I/O error",
+                dropped
+            );
         }
     }
 }

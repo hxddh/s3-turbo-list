@@ -26,6 +26,7 @@ pub mod error; // FlatRuntimeError, error code constants
 mod flat_cut; // flat key-range cut search (startup bisection + runtime splits)
 mod hedge; // hedged listing requests (pages and probes)
 pub mod mon;
+mod parquet_v2; // direct native Parquet v2 columnar encoder (zero Arrow runtime dep)
 pub mod probe; // bounded, retried partitioning probes
 pub mod redact; // redact_url
 pub mod s3; // direct hyper/h2/rustls/SigV4/streaming-XML S3 transport

@@ -91,7 +91,7 @@ pub(super) fn handle_sdk_error(
             ..
         } => {
             ctx.g_state.mark_answered();
-            let kind = ErrorKind::from_errno(service_error_errno(code.as_deref(), status));
+            let kind = ErrorKind::from_service_response(code.as_deref(), status);
             let retryable = kind.is_retryable();
 
             if kind.is_throttle() || is_throttle_response(code.as_deref(), Some(status)) {
@@ -114,7 +114,7 @@ pub(super) fn handle_sdk_error(
                 code, message, status
             );
 
-            Err(FlatRuntimeError::new_kind(
+            Err(FlatRuntimeError::new(
                 kind,
                 message.unwrap_or_else(|| "Unknown S3 error".into()),
                 next_start.into(),
@@ -133,7 +133,7 @@ pub(super) fn handle_sdk_error(
                     false,
                 ),
             );
-            Err(FlatRuntimeError::new_kind(
+            Err(FlatRuntimeError::new(
                 ErrorKind::MissingCredentials,
                 msg,
                 next_start.into(),
@@ -153,7 +153,7 @@ pub(super) fn handle_sdk_error(
                     ErrorKind::ClientConnectionTimeout.is_retryable(),
                 ),
             );
-            Err(FlatRuntimeError::new_kind(
+            Err(FlatRuntimeError::new(
                 ErrorKind::ClientConnectionTimeout,
                 msg,
                 next_start.into(),
@@ -180,7 +180,7 @@ pub(super) fn handle_sdk_error(
                 ctx,
                 traced.failure(ctx, 0, Some(code.into()), Some(msg.clone()), retryable),
             );
-            Err(FlatRuntimeError::new_kind(kind, msg, next_start.into()))
+            Err(FlatRuntimeError::new(kind, msg, next_start.into()))
         }
         S3Error::ProxyConfig(msg) => {
             debug!("Proxy configuration/auth error: {msg}");
@@ -194,7 +194,7 @@ pub(super) fn handle_sdk_error(
                     false,
                 ),
             );
-            Err(FlatRuntimeError::new_kind(
+            Err(FlatRuntimeError::new(
                 ErrorKind::EndpointUnreachable,
                 msg,
                 next_start.into(),
@@ -212,7 +212,7 @@ pub(super) fn handle_sdk_error(
                     false,
                 ),
             );
-            Err(FlatRuntimeError::new_kind(
+            Err(FlatRuntimeError::new(
                 ErrorKind::AccessDenied,
                 msg,
                 next_start.into(),
@@ -231,7 +231,7 @@ pub(super) fn handle_sdk_error(
                     ErrorKind::ClientGeneric.is_retryable(),
                 ),
             );
-            Err(FlatRuntimeError::new_kind(
+            Err(FlatRuntimeError::new(
                 ErrorKind::ClientGeneric,
                 msg,
                 next_start.into(),

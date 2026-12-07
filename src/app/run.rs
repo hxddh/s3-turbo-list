@@ -24,14 +24,19 @@ pub fn plan(job: &Job, result: &mut RunResult) {
     result.status = Status::Planned;
     result.source = Some(job.describe_source(job.source.region.as_deref()));
     result.target = job.target.as_ref().map(|t| t.describe(t.region.as_deref()));
+    result.versions = job.target.is_none().then_some(job.versions);
+    result.compare = job
+        .target
+        .as_ref()
+        .map(|_| format!("{:?}", job.compare).to_lowercase());
     result.output = Some(job.output_info());
     let (partitioning, reason) = job.partitioning();
     result.plan = Some(serde_json::json!({
         "partitioning": partitioning,
         "partitioning_reason": reason,
         "concurrency": job.concurrency,
-        "compare": job.target.as_ref().map(|_| format!("{:?}", job.compare).to_lowercase()),
-        "versions": job.target.is_none().then_some(job.versions),
+        "compare": result.compare.clone(),
+        "versions": result.versions,
         "max_keys": job.max_keys,
         "resume_ranges": job.resume_from.as_ref().map(|c| c.remaining.len()),
         "first_part": job.first_part,
@@ -49,14 +54,10 @@ pub fn plan(job: &Job, result: &mut RunResult) {
     if let Some(cp) = &job.resume_from {
         result.resume = Some(ResumeInfo {
             resumed: true,
-            checkpoint: job.output.dir().map(|d| {
-                let cp_path = Checkpoint::path(d);
-                if cp_path.exists() {
-                    cp_path.display().to_string()
-                } else {
-                    s3tl::checkpoint::ManifestWal::path(d).display().to_string()
-                }
-            }),
+            checkpoint: job
+                .output
+                .dir()
+                .map(|d| Checkpoint::path(d).display().to_string()),
             remaining_ranges: cp.remaining.len(),
         });
     }
@@ -85,8 +86,8 @@ pub(super) async fn wait_for_interrupt() {
     }
 }
 
-/// Ctrl-C / SIGTERM: stop the listing gracefully. Quitting through the
-/// global state wakes every task waiting on it at once.
+/// Ctrl-C / SIGTERM: stop the listing gracefully on the first signal; a second
+/// signal forces immediate exit if graceful cleanup is stuck.
 fn install_interrupt_handler(
     rt: &tokio::runtime::Runtime,
     g_state: &core::GlobalState,
@@ -97,6 +98,8 @@ fn install_interrupt_handler(
         wait_for_interrupt().await;
         i.store(true, Ordering::SeqCst);
         g.quit();
+        wait_for_interrupt().await;
+        std::process::exit(ExitCode::Interrupted.code());
     });
     interrupted
 }
@@ -125,6 +128,11 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
     let stdout_is_data = matches!(job.output, Output::Stdout);
     result.source = Some(job.describe_source(job.source.region.as_deref()));
     result.target = job.target.as_ref().map(|t| t.describe(t.region.as_deref()));
+    result.versions = job.target.is_none().then_some(job.versions);
+    result.compare = job
+        .target
+        .as_ref()
+        .map(|_| format!("{:?}", job.compare).to_lowercase());
     let fail = |mut result: RunResult, failure: Failure| {
         result.fail(failure);
         Outcome {
@@ -195,6 +203,7 @@ pub(super) async fn resolve_region(
     shared: &s3tl::s3::S3Shared,
     side: &SideSpec,
     timeout_secs: u64,
+    g_state: Option<&core::GlobalState>,
 ) -> Result<String, Failure> {
     if let Some(region) = &side.region {
         return Ok(region.clone());
@@ -206,6 +215,9 @@ pub(super) async fn resolve_region(
     if side.endpoint.is_some() {
         return Ok(fallback);
     }
+    if g_state.is_some_and(core::GlobalState::is_quit) {
+        return Err(Failure::interrupted("interrupted by a signal"));
+    }
     let client = core::build_s3_client(
         shared,
         &side.url.bucket,
@@ -213,14 +225,22 @@ pub(super) async fn resolve_region(
         None,
         side.path_style,
     );
-    let response = match tokio::time::timeout(
+    let head_fut = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
         client.head_bucket(),
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(_) => return Ok(fallback),
+    );
+    let response = match g_state {
+        Some(g) => tokio::select! {
+            _ = g.quit_signalled() => return Err(Failure::interrupted("interrupted by a signal")),
+            res = head_fut => match res {
+                Ok(r) => r,
+                Err(_) => return Ok(fallback),
+            },
+        },
+        None => match head_fut.await {
+            Ok(r) => r,
+            Err(_) => return Ok(fallback),
+        },
     };
     let sanitize_region = |raw: Option<&str>| -> Option<String> {
         let trimmed = raw?.trim();
@@ -312,11 +332,14 @@ async fn run_listing(
     let shared = core::S3TaskContext::load_s3_shared(&cfg.s3).await;
     let timeout = cfg.s3.operation_timeout_secs;
     let (source_region, target_region) = match &job.target {
-        None => (resolve_region(&shared, &job.source, timeout).await?, None),
+        None => (
+            resolve_region(&shared, &job.source, timeout, Some(g_state)).await?,
+            None,
+        ),
         Some(target) => {
             let (s, t) = tokio::join!(
-                resolve_region(&shared, &job.source, timeout),
-                resolve_region(&shared, target, timeout)
+                resolve_region(&shared, &job.source, timeout, Some(g_state)),
+                resolve_region(&shared, target, timeout, Some(g_state))
             );
             (s?, Some(t?))
         }
@@ -420,7 +443,7 @@ async fn open_s3_output(
     g_state: &core::GlobalState,
 ) -> Result<Arc<S3Output>, Failure> {
     let timeout = cfg.s3.operation_timeout_secs;
-    let region = resolve_region(shared, spec, timeout).await?;
+    let region = resolve_region(shared, spec, timeout, Some(g_state)).await?;
     let client = core::build_s3_client(
         shared,
         &spec.url.bucket,
@@ -437,7 +460,7 @@ async fn open_s3_output(
         cfg.s3.max_attempts,
         cfg.s3.initial_backoff_secs,
     );
-    out.set_quit_flag(g_state.quit_flag());
+    out.set_quit_signal(g_state.quit_flag(), g_state.quit_notify());
     match out.is_empty().await {
         Ok(true) => Ok(out),
         Ok(false) => Err(Failure::usage(
@@ -449,8 +472,8 @@ async fn open_s3_output(
         // and a timeout read as they would for a listing; an interrupt returns
         // exit 130; anything else is the output failing.
         Err(_) if g_state.is_quit() => Err(Failure::interrupted("interrupted by a signal")),
-        Err((errno, message)) if errno != s3tl::error::ERROR_UNKNOWN => {
-            Err(Failure::from_errno(errno, message))
+        Err((kind, message)) if kind != s3tl::error::ErrorKind::Unknown => {
+            Err(Failure::from_error_kind(kind, message))
         }
         Err((_, message)) => Err(Failure::output(message)),
     }
@@ -490,7 +513,7 @@ fn list_partition(
     let window = Arc::clone(window);
     let (structural, flat) = startup::startup_targets(job.concurrency);
     let discovery = tasks_s3::LateBoundaries::new(|early| async move {
-        let boundaries = startup::startup_boundaries(
+        let batch = startup::startup_boundaries(
             &client,
             &bucket,
             &prefix,
@@ -506,8 +529,16 @@ fn list_partition(
         )
         .await
         .unwrap_or_default();
-        info!("Startup discovery: {} boundaries", boundaries.len());
-        boundaries
+        info!(
+            "Startup discovery: {} boundaries{}",
+            batch.boundaries.len(),
+            if batch.exact_leaf_prefixes {
+                " (exact leaf prefixes)"
+            } else {
+                ""
+            }
+        );
+        batch
     });
     (core::KeySpaceHints::new_from(&[]), Some(discovery))
 }
@@ -561,15 +592,8 @@ async fn spawn_list(
     data_ctx.start();
     let wal_reactor = contexts.wal.clone();
     set.spawn(async move {
-        tasks_s3::flat_list_main_task_with_wal(
-            &task_ctx,
-            &prefix,
-            concurrency,
-            hints,
-            late,
-            wal_reactor,
-        )
-        .await
+        tasks_s3::flat_list_main_task(&task_ctx, &prefix, concurrency, hints, late, wal_reactor)
+            .await
     });
 
     match &job.output {
@@ -621,62 +645,44 @@ async fn spawn_diff(
     let progress = matches!(job.output, Output::Dir(_))
         .then(|| Arc::new(data_map::DiffProgress::new(&job.source.url.prefix, &start)));
     let resume_slot: Option<ResumeSlot> = progress.as_ref().map(|_| Arc::default());
-    // Each side lists from its first key at once, as one segment; its
-    // startup discovery runs alongside and splits that segment when it
-    // returns (the children are linked in key order, as runtime splits are).
-    // Each side has its own request window: one endpoint throttling (a
-    // diff may compare two providers) does not slow the other.
+    // Each side lists from its first key at once, as one segment; paired
+    // startup discovery runs alongside and splits that segment as boundaries
+    // arrive (single-primary flat discovery when both sides are flat, merged
+    // structural discovery otherwise). Each side keeps its own request window.
     let left_window = open_window(job, contexts.trace.clone());
     let right_window = open_window(job, contexts.trace.clone());
     let (left_prefix, right_prefix) = (job.source.url.prefix.clone(), target.url.prefix.clone());
     let key_map = tasks_s3::KeyMap::new(&left_prefix, &right_prefix);
     let left_start = (!start.is_empty()).then(|| start.clone());
     let right_start = left_start.as_deref().map(|k| key_map.to_right(k));
-    let side_discovery = |side: &SideSpec,
-                          region: &str,
-                          name: &'static str,
-                          window: &Arc<s3tl::window::Window>,
-                          start_after: Option<String>| {
-        let window = Arc::clone(window);
-        let side = side.clone();
-        let region = region.to_string();
-        let cfg = contexts.cfg.clone();
-        let shared = contexts.shared.clone();
-        let g_state = contexts.g_state.clone();
-        let (no_auto_hints, max_keys) = (job.no_auto_hints, job.max_keys);
-        tasks_s3::LateBoundaries::new(|early| async move {
-            let bounds = startup::diff_side_boundaries_from(
-                &side.url.bucket,
-                Some(&region),
-                side.endpoint.as_deref(),
-                side.path_style,
-                &side.url.prefix,
-                start_after.as_deref(),
-                &cfg,
-                no_auto_hints,
-                "",
-                max_keys,
-                &shared,
-                &g_state,
-                &window,
-                &early,
-            )
-            .await;
-            info!("Diff segments: {} {}", name, bounds.len() + 1);
-            bounds
-        })
-    };
-    let left_discovery =
-        side_discovery(&job.source, source_region, "left", &left_window, left_start);
-    let right_discovery =
-        side_discovery(target, target_region, "right", &right_window, right_start);
-    // Ranges are cut wherever either side has structure.
-    let discovery = tasks_s3::LateBoundaries::merged(left_discovery, right_discovery, key_map);
-    // A range's channel holds as much as the budget (see DIFF_OUTPUT_BUDGET).
-    let ranges = Arc::new(
-        data_map::RangeOrder::new(1, tasks_s3::DIFF_OUTPUT_BUDGET)
-            .with_page_budget(tasks_s3::DIFF_OUTPUT_BUDGET),
+    let discovery = startup::diff_boundaries_pair(
+        startup::DiffDiscoverySide {
+            bucket: job.source.url.bucket.clone(),
+            region: source_region.to_string(),
+            endpoint: job.source.endpoint.clone(),
+            force_path_style: job.source.path_style,
+            prefix: left_prefix.clone(),
+            start_after: left_start,
+            window: Arc::clone(&left_window),
+        },
+        startup::DiffDiscoverySide {
+            bucket: target.url.bucket.clone(),
+            region: target_region.to_string(),
+            endpoint: target.endpoint.clone(),
+            force_path_style: target.path_style,
+            prefix: right_prefix.clone(),
+            start_after: right_start,
+            window: Arc::clone(&right_window),
+        },
+        key_map,
+        contexts.cfg.clone(),
+        job.no_auto_hints,
+        job.max_keys,
+        contexts.shared.clone(),
+        contexts.g_state.clone(),
     );
+    let ranges =
+        Arc::new(data_map::RangeOrder::new(1).with_page_budget(tasks_s3::DIFF_OUTPUT_BUDGET));
     let tally = Arc::new(std::sync::Mutex::new(data_map::DiffTally::default()));
     // Each range task takes its own channels.
     let (placeholder, _) = tokio::sync::mpsc::channel(1);
@@ -724,12 +730,12 @@ async fn spawn_diff(
         )
         .await
     });
-    let input = data_map::DiffInput::Ranges(data_map::DiffRanges {
+    let ranges_input = data_map::DiffRanges {
         order: ranges,
         head: Some(head_tx),
         tally,
         progress,
-    });
+    };
     let sink = contexts.sink.clone();
     let output = contexts.cfg.output.clone();
     let verifier = (job.compare == core::CompareMode::Checksum).then(|| {
@@ -767,7 +773,14 @@ async fn spawn_diff(
     let wal_diff = contexts.wal.clone();
     set.spawn(async move {
         data_map::data_map_task_diff_streaming_with_wal(
-            g_state, input, sink, output, options, part, slot, wal_diff,
+            g_state,
+            ranges_input,
+            sink,
+            output,
+            options,
+            part,
+            slot,
+            wal_diff,
         )
         .await
     });
@@ -906,15 +919,8 @@ fn finish(
     // Commit (or discard) the dataset and the checkpoint.
     let mut checkpoint_saved: Option<(String, usize)> = None;
     let mut finished_parts: Option<Vec<PathBuf>> = None;
+    let mut output_kept = true;
     if let Some(dir) = job.output.dir() {
-        // A list run that stops part-way keeps what it wrote and saves a
-        // checkpoint, so `--resume` continues: interrupted, or failed on the
-        // network or on its setup (an expired token, a revoked permission)
-        // after listing something (objects, or the folder rows of a
-        // `--delimiter` listing). A run that failed before listing
-        // anything, or on its output, leaves the directory as it was.
-        // A diff keeps its part when it got somewhere (`resume_slot` holds
-        // where it stopped, see `data_map::DiffProgress`).
         let keep = match &failure {
             None => true,
             Some(f) => {
@@ -943,6 +949,7 @@ fn finish(
                         wal.rollback();
                     }
                     cleanup_failed_output(&job, &data.parts);
+                    output_kept = false;
                     if job.resume_from.is_some() {
                         result_dir = Some(dir.to_path_buf());
                     }
@@ -950,10 +957,6 @@ fn finish(
                 Ok(published) => {
                     result_dir = Some(dir.to_path_buf());
                     if failure.is_none() {
-                        // Finished below, once the result is complete: its
-                        // `_result.json` is written before the checkpoint
-                        // goes, and a run that cannot write it takes its
-                        // parts back.
                         finished_parts = Some(published);
                     } else {
                         let progress = listing
@@ -985,14 +988,11 @@ fn finish(
                                     Some((Checkpoint::path(dir).display().to_string(), remaining))
                             }
                             Err(e) => {
-                                // The checkpoint did not advance: published parts
-                                // would be listed again by the next --resume, so
-                                // the dataset goes back to what that checkpoint
-                                // describes.
                                 unpublish(dir, &published);
                                 if let Some(wal) = &listing.wal {
                                     wal.rollback();
                                 }
+                                output_kept = false;
                                 let resumable = job.resume_from.is_some();
                                 if !resumable {
                                     result_dir = None;
@@ -1018,6 +1018,7 @@ fn finish(
                 wal.rollback();
             }
             cleanup_failed_output(&job, &data.parts);
+            output_kept = false;
             // A failed resume leaves the earlier runs' parts and checkpoint.
             if job.resume_from.is_some() {
                 result_dir = Some(dir.to_path_buf());
@@ -1025,23 +1026,13 @@ fn finish(
         }
     }
 
-    // The checkpoint left in the directory for `--resume`: the one this run
-    // saved, else — a failed resume that saved none — the one it started
-    // from, which every path above leaves in place with the dataset it
-    // describes. Reporting `null` for it made a caller following the
-    // recipe drop `--resume` and hit `usage.output_not_empty`.
     let checkpoint_left = checkpoint_saved.clone().or_else(|| {
         let (dir, cp) = (job.output.dir()?, job.resume_from.as_ref()?);
         failure.as_ref()?;
         let cp_path = Checkpoint::path(dir);
-        if cp_path.exists() {
-            Some((cp_path.display().to_string(), cp.remaining.len()))
-        } else {
-            let wal_path = s3tl::checkpoint::ManifestWal::path(dir);
-            wal_path
-                .exists()
-                .then(|| (wal_path.display().to_string(), cp.remaining.len()))
-        }
+        cp_path
+            .exists()
+            .then(|| (cp_path.display().to_string(), cp.remaining.len()))
     });
 
     // An S3 dataset commits only a fully successful run.
@@ -1051,15 +1042,19 @@ fn finish(
             out.enter_commit();
             match rt.block_on(out.commit(&data.parts)) {
                 Ok(objects) => s3_committed = Some(objects),
-                Err(e) => failure = Some(Failure::output(e)),
+                Err(e) => {
+                    failure = Some(Failure::output(e));
+                    output_kept = false;
+                }
             }
         } else {
             rt.block_on(out.abort_all());
+            output_kept = false;
         }
     }
 
     let mut output = job.output_info();
-    output.rows = data.rows_written;
+    output.rows = if output_kept { data.rows_written } else { 0 };
     if let Some(objects) = &s3_committed {
         output.files = objects
             .iter()
@@ -1077,8 +1072,6 @@ fn finish(
         folders: data.folders,
         bytes: data.bytes,
         elapsed_secs: (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-        // Pages and HEADs are counted by their callers; probes by the
-        // windows they were sent through.
         throttled: metrics.throttled_responses + window.probes_throttled as usize,
         timeouts: metrics.s3_client_timeouts + metrics.stream_timeouts,
         top_prefixes: data.top_prefixes.clone(),
@@ -1127,7 +1120,6 @@ fn finish(
                 .as_deref()
                 .is_some_and(|h| h.contains("--resume"))
         {
-            // A failed run that kept its progress: fix the cause, then resume.
             let then = format!(
                 "then rerun the same command with --resume ({} key range(s) left)",
                 remaining
@@ -1157,10 +1149,6 @@ fn finish(
         }
         result.fail(f);
     }
-    // A local dataset that finished: `_result.json` first, then the
-    // checkpoint goes. Written after the checkpoint was removed, a result
-    // that could not be written left a complete dataset that neither read
-    // as complete nor could be resumed.
     if let (Some(published), Some(dir)) = (finished_parts.take(), job.output.dir()) {
         let resumed = job.resume_from.as_ref();
         match super::write_result_file(dir, &result) {
@@ -1176,6 +1164,7 @@ fn finish(
                     output
                         .files
                         .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
+                    output.rows = 0;
                 }
                 result_dir = None;
                 result.fail(
@@ -1195,9 +1184,6 @@ fn finish(
             Ok(()) => {
                 result_dir = None;
                 if let Err(e) = Checkpoint::remove(dir) {
-                    // A checkpoint left behind would make a later --resume
-                    // list its ranges again: take this run's parts back so
-                    // the dataset still matches it, and say so in the result.
                     unpublish(dir, &published);
                     if let Some(wal) = &listing.wal {
                         wal.rollback();
@@ -1206,6 +1192,7 @@ fn finish(
                         output
                             .files
                             .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
+                        output.rows = 0;
                     }
                     if let Some(cp) = resumed {
                         result.resume = Some(ResumeInfo {
@@ -1234,19 +1221,17 @@ fn finish(
         let body = format!("{}\n", result.to_json()).into_bytes();
         let stored = match rt.block_on(out.put_result(body)) {
             Ok(()) => Ok(()),
-            // The write may have landed with its response lost: a stored
-            // marker means the dataset is committed.
             Err(e) => match rt.block_on(out.result_exists()) {
                 Some(true) => Ok(()),
                 _ => Err(e),
             },
         };
         if let Err(e) = stored {
-            // The marker goes first, so it never names deleted parts.
             rt.block_on(out.remove_result());
             rt.block_on(out.unpublish(objects));
             if let Some(output) = result.output.as_mut() {
                 output.files.clear();
+                output.rows = 0;
             }
             result.fail(Failure::output(format!(
                 "{}; the committed parts were removed",

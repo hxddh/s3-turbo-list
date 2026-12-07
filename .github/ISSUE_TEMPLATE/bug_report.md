@@ -25,7 +25,7 @@ assignees: ''
 <!-- What happened instead. Include error messages, exit codes, logs. -->
 
 **Trace excerpt (sanitised)**
-<!-- If available, paste relevant lines from `--trace-compat` output.  Remove bucket names, account IDs, and credentials. -->
+<!-- If available, paste relevant lines from `--trace` output. Remove bucket names, account IDs, and credentials. -->
 
 **Sanitisation checklist**
 - [ ] Bucket names have been replaced with placeholders.

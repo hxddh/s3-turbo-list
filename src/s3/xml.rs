@@ -29,7 +29,6 @@ pub struct ListV2Page {
     pub is_truncated_reported: Option<bool>,
     pub next_continuation_token: Option<String>,
     pub key_count: Option<i32>,
-    pub encoding_type_url: bool,
 }
 
 /// Parsed `ListObjectVersions` page.
@@ -43,7 +42,6 @@ pub struct ListVersionsPage {
     pub is_truncated: bool,
     pub next_key_marker: Option<String>,
     pub next_version_id_marker: Option<String>,
-    pub encoding_type_url: bool,
 }
 
 /// Parsed S3 `<Error>` XML body.
@@ -59,18 +57,18 @@ pub struct S3ErrorXml {
 /// return empty fields so HTTP status classification still succeeds).
 pub fn parse_error_xml(body: &[u8]) -> S3ErrorXml {
     let mut sink = ErrorSink::default();
-    let mut parser = StreamingXml::new(&mut sink);
-    let _ = parser.feed(body);
-    let _ = parser.finish();
+    let mut xml = XmlState::new();
+    let _ = xml.feed(body, &mut sink);
+    let _ = xml.finish(&mut sink);
     sink.out
 }
 
 /// Parse `<InitiateMultipartUploadResult><UploadId>...</UploadId></InitiateMultipartUploadResult>`.
 pub fn parse_upload_id_xml(body: &[u8]) -> Result<String, String> {
     let mut sink = UploadIdSink::default();
-    let mut parser = StreamingXml::new(&mut sink);
-    parser.feed(body)?;
-    parser.finish()?;
+    let mut xml = XmlState::new();
+    xml.feed(body, &mut sink)?;
+    xml.finish(&mut sink)?;
     sink.upload_id
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "InitiateMultipartUploadResult missing UploadId".to_string())
@@ -127,6 +125,7 @@ impl CompleteMultipartStreamParser {
 }
 
 /// Strictly parse an HTTP 200 `CompleteMultipartUpload` response body.
+#[cfg(test)]
 pub fn parse_complete_multipart_xml(body: &[u8]) -> Result<CompleteMultipartOutcome, String> {
     let mut parser = CompleteMultipartStreamParser::new();
     parser.feed(body)?;
@@ -208,10 +207,22 @@ trait XmlSink {
     /// Called on `<name .../>` (self-closing empty element).
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String>;
 
+    /// Optional zero-scan fast path for complete inline leaves `<Name>raw</Name>`.
+    /// Returning `Some(res)` consumes the leaf directly (caller guarantees `raw`
+    /// contains no `<`); returning `None` falls back to SWAR validation + `on_end`.
+    #[inline]
+    fn on_inline_leaf_bytes(
+        &mut self,
+        _depth: usize,
+        _name: &[u8],
+        _raw: &[u8],
+    ) -> Option<Result<(), String>> {
+        None
+    }
+
     /// Called on `</name>` with the raw (possibly entity-escaped or CDATA-expanded)
-    /// text accumulated if `on_start` returned `true`. `has_cdata` indicates
-    /// CDATA sections were already expanded into `text` (so entity unescaping
-    /// was already applied to non-CDATA parts).
+    /// text accumulated if `on_start` returned `true`. `already_unescaped` indicates
+    /// CDATA sections were already expanded or SWAR verified zero `&` bytes.
     fn on_end(
         &mut self,
         depth: usize,
@@ -552,6 +563,9 @@ impl XmlState {
                         (gt, raw_name, local_name(raw_name), self_closing)
                     };
 
+                    if self.depth == 0 && self.saw_root {
+                        return Err("multiple root XML elements".to_string());
+                    }
                     self.saw_root = true;
                     let next_depth = self.depth + 1;
                     if self_closing {
@@ -575,8 +589,15 @@ impl XmlState {
                                     && data[expect_gt] == b'>'
                                     && &data[close_start..expect_gt] == raw_name
                                 {
-                                    let (text, has_amp) =
-                                        scan_leaf_text_no_cdata(&data[body_start..lt])?;
+                                    let raw_leaf = &data[body_start..lt];
+                                    if let Some(res) =
+                                        sink.on_inline_leaf_bytes(next_depth, name, raw_leaf)
+                                    {
+                                        res?;
+                                        pos = expect_gt + 1;
+                                        continue;
+                                    }
+                                    let (text, has_amp) = scan_leaf_text_no_cdata(raw_leaf)?;
                                     sink.on_end(next_depth, name, text, !has_amp)?;
                                     pos = expect_gt + 1;
                                     continue;
@@ -620,28 +641,6 @@ impl XmlState {
             }
         }
         Ok(pos)
-    }
-}
-
-struct StreamingXml<'a, S: XmlSink> {
-    state: XmlState,
-    sink: &'a mut S,
-}
-
-impl<'a, S: XmlSink> StreamingXml<'a, S> {
-    fn new(sink: &'a mut S) -> Self {
-        Self {
-            state: XmlState::new(),
-            sink,
-        }
-    }
-
-    fn feed(&mut self, chunk: &[u8]) -> Result<(), String> {
-        self.state.feed(chunk, self.sink)
-    }
-
-    fn finish(mut self) -> Result<(), String> {
-        self.state.finish(self.sink)
     }
 }
 
@@ -833,6 +832,95 @@ fn scan_leaf_text_no_cdata(bytes: &[u8]) -> Result<(&str, bool), String> {
     }
     let s = validate_xml_text_no_cdata_str(bytes)?;
     Ok((s, memchr(b'&', bytes).is_some()))
+}
+
+/// Fused single-pass SWAR scanner for `<Key>` leaves: checks clean printable
+/// ASCII (`0x20..=0x7F`), `]`, `&`, `%`, and `+` in one 8-byte-at-a-time loop
+/// so clean keys skip both `memchr(b'&')` and `memchr2(b'%', b'+')`.
+/// Returns `(text, has_amp, has_url_escape)`.
+#[inline]
+fn scan_leaf_key_no_cdata(bytes: &[u8]) -> Result<(&str, bool, bool), String> {
+    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut non_clean = 0u64;
+    let mut rbracket = 0u64;
+    let mut amp = 0u64;
+    let mut url = 0u64;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &ch in chunks {
+        let w = u64::from_ne_bytes(ch);
+        non_clean |= (w | w.wrapping_sub(0x2020_2020_2020_2020)) & HIGH_BITS;
+        let xr = w ^ 0x5d5d_5d5d_5d5d_5d5d;
+        rbracket |= xr.wrapping_sub(LOW_ONES) & !xr & HIGH_BITS;
+        let xa = w ^ 0x2626_2626_2626_2626;
+        amp |= xa.wrapping_sub(LOW_ONES) & !xa & HIGH_BITS;
+        let xp = w ^ 0x2525_2525_2525_2525; // '%'
+        let xpl = w ^ 0x2b2b_2b2b_2b2b_2b2b; // '+'
+        url |= (xp.wrapping_sub(LOW_ONES) & !xp & HIGH_BITS)
+            | (xpl.wrapping_sub(LOW_ONES) & !xpl & HIGH_BITS);
+    }
+    let mut rem_non_clean = false;
+    let mut rem_rbracket = false;
+    let mut rem_amp = false;
+    let mut rem_url = false;
+    for &b in remainder {
+        rem_non_clean |= !(0x20..0x80).contains(&b);
+        rem_rbracket |= b == b']';
+        rem_amp |= b == b'&';
+        rem_url |= b == b'%' || b == b'+';
+    }
+    if non_clean == 0 && !rem_non_clean {
+        if (rbracket != 0 || rem_rbracket) && contains_cdata_end(bytes) {
+            return Err("unexpected ']]>' in XML text".to_string());
+        }
+        // SAFETY: every byte was verified in `0x20..=0x7F` (valid UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+        return Ok((s, amp != 0 || rem_amp, url != 0 || rem_url));
+    }
+    let s = validate_xml_text_no_cdata_str(bytes)?;
+    Ok((
+        s,
+        memchr(b'&', bytes).is_some(),
+        memchr2(b'%', b'+', bytes).is_some(),
+    ))
+}
+
+#[inline]
+fn parse_u64_ascii_fast(raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 18 {
+        return None;
+    }
+    let mut n = 0u64;
+    for &c in raw {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        n = n * 10 + u64::from(d);
+    }
+    Some(n)
+}
+
+#[inline]
+fn parse_storage_class_ascii_fast(raw: &[u8]) -> Option<u8> {
+    // All matched constants are pure ASCII uppercase/underscore (valid XML text, no `&`/`]]>`).
+    if raw == b"STANDARD" {
+        return Some(storage_class_code("STANDARD"));
+    }
+    match raw {
+        b"STANDARD_IA" => Some(storage_class_code("STANDARD_IA")),
+        b"ONEZONE_IA" => Some(storage_class_code("ONEZONE_IA")),
+        b"INTELLIGENT_TIERING" => Some(storage_class_code("INTELLIGENT_TIERING")),
+        b"GLACIER" => Some(storage_class_code("GLACIER")),
+        b"DEEP_ARCHIVE" => Some(storage_class_code("DEEP_ARCHIVE")),
+        b"GLACIER_IR" => Some(storage_class_code("GLACIER_IR")),
+        b"REDUCED_REDUNDANCY" => Some(storage_class_code("REDUCED_REDUNDANCY")),
+        b"OUTPOSTS" => Some(storage_class_code("OUTPOSTS")),
+        b"SNOW" => Some(storage_class_code("SNOW")),
+        b"EXPRESS_ONEZONE" => Some(storage_class_code("EXPRESS_ONEZONE")),
+        b"FSX_OPENZFS" => Some(storage_class_code("FSX_OPENZFS")),
+        _ => None,
+    }
 }
 
 #[cold]
@@ -1325,11 +1413,42 @@ struct ListV2Sink {
     scratch: String,
 }
 
+thread_local! {
+    /// Adaptive per-thread estimate of average key length (bytes/row) so
+    /// buckets with long keys avoid repeated `key_data` reallocations.
+    static LOCAL_KEY_BYTES_PER_ROW: std::cell::Cell<usize> = const { std::cell::Cell::new(64) };
+}
+
+#[inline]
+fn adaptive_key_bytes(cap: usize) -> usize {
+    let avg = LOCAL_KEY_BYTES_PER_ROW.with(|c| c.get());
+    cap.saturating_mul(avg)
+}
+
+#[inline]
+fn record_page_key_bytes(rows: usize, bytes: usize) {
+    if rows >= 64 {
+        let observed = (bytes / rows).clamp(32, 512);
+        LOCAL_KEY_BYTES_PER_ROW.with(|c| {
+            let prev = c.get();
+            // Add 12.5% headroom on top of smoothed average to avoid late realloc.
+            let next = ((prev * 3 + observed + 2) / 4).clamp(32, 512);
+            c.set(next + (next / 8));
+        });
+    }
+}
+
 impl ListV2Sink {
     fn new(summary_only: bool, cap: usize) -> Self {
+        let key_bytes = adaptive_key_bytes(cap);
+        let objects = if summary_only {
+            ObjectPage::with_summary_capacity(cap, key_bytes)
+        } else {
+            ObjectPage::with_capacity(cap, key_bytes)
+        };
         Self {
             summary_only,
-            objects: ObjectPage::with_capacity(cap, cap * 48),
+            objects,
             common_prefixes: Vec::new(),
             is_truncated: false,
             is_truncated_reported: None,
@@ -1359,6 +1478,7 @@ impl ListV2Sink {
                 }
             }
         }
+        record_page_key_bytes(self.objects.len(), self.objects.key_data().len());
         Ok(ListV2Page {
             objects: self.objects,
             common_prefixes: self.common_prefixes,
@@ -1366,7 +1486,6 @@ impl ListV2Sink {
             is_truncated_reported: self.is_truncated_reported,
             next_continuation_token: self.next_continuation_token,
             key_count: self.key_count,
-            encoding_type_url: self.encoding_type_url,
         })
     }
 }
@@ -1463,6 +1582,74 @@ impl XmlSink for ListV2Sink {
         Ok(())
     }
 
+    #[inline]
+    fn on_inline_leaf_bytes(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        raw: &[u8],
+    ) -> Option<Result<(), String>> {
+        if depth != 3 || self.container != ListV2Container::Contents {
+            return None;
+        }
+        match name {
+            b"Key" => {
+                let (text, has_amp, has_url) = match scan_leaf_key_no_cdata(raw) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                if self.active.has_key {
+                    self.objects.key_buf_mut().truncate(self.active.key_start);
+                }
+                if !has_amp {
+                    if !self.encoding_type_url || !has_url {
+                        self.objects
+                            .key_buf_mut()
+                            .extend_from_slice(text.as_bytes());
+                    } else {
+                        push_key_decoded(self.objects.key_buf_mut(), text, true);
+                    }
+                } else {
+                    let s = match unescape_into_scratch(text, false, &mut self.scratch) {
+                        Ok(s) => s,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    push_key_decoded(self.objects.key_buf_mut(), s, self.encoding_type_url);
+                }
+                self.active.has_key = true;
+                Some(Ok(()))
+            }
+            b"Size" => {
+                let n = parse_u64_ascii_fast(raw)?;
+                self.active.size = n;
+                Some(Ok(()))
+            }
+            b"LastModified" if !self.summary_only => {
+                let ms = parse_canonical_timestamp(raw, &mut self.date_cache)?;
+                self.active.last_modified = epoch_millis_u64(ms) as i64;
+                Some(Ok(()))
+            }
+            b"ETag" if !self.summary_only => {
+                let inner = raw
+                    .strip_prefix(b"&quot;")
+                    .and_then(|r| r.strip_suffix(b"&quot;"))?;
+                let (md5, parts) = parse_etag_inner(inner)?;
+                let parts_u16 = u16::try_from(parts).ok()?;
+                self.active.etag_md5 = md5;
+                self.active.etag_parts = parts_u16;
+                self.active.etag_has_md5 = true;
+                self.active.etag_other = None;
+                Some(Ok(()))
+            }
+            b"StorageClass" if !self.summary_only => {
+                let code = parse_storage_class_ascii_fast(raw)?;
+                self.active.storage_class = code;
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+
     fn on_end(
         &mut self,
         depth: usize,
@@ -1474,17 +1661,21 @@ impl XmlSink for ListV2Sink {
             2 => match name {
                 b"Contents" => {
                     if self.active.has_key {
-                        self.objects.commit_columns(
-                            self.active.size,
-                            self.active.last_modified,
-                            self.active.etag_md5,
-                            self.active.etag_parts,
-                            self.active.etag_has_md5,
-                            self.active.storage_class,
-                            self.active.checksum_mask,
-                            self.active.etag_other.as_deref(),
-                            None,
-                        );
+                        if self.summary_only {
+                            self.objects.commit_summary_row(self.active.size);
+                        } else {
+                            self.objects.commit_columns(
+                                self.active.size,
+                                self.active.last_modified,
+                                self.active.etag_md5,
+                                self.active.etag_parts,
+                                self.active.etag_has_md5,
+                                self.active.storage_class,
+                                self.active.checksum_mask,
+                                self.active.etag_other.as_deref(),
+                                None,
+                            );
+                        }
                         if !self.encoding_type_url {
                             self.rows_before_encoding = self.objects.len();
                         }
@@ -1707,7 +1898,6 @@ impl ListVersionsSink {
             is_truncated: self.is_truncated,
             next_key_marker: self.next_key_marker,
             next_version_id_marker: self.next_version_id_marker,
-            encoding_type_url: self.encoding_type_url,
         })
     }
 }
@@ -1814,6 +2004,54 @@ impl XmlSink for ListVersionsSink {
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn on_inline_leaf_bytes(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        raw: &[u8],
+    ) -> Option<Result<(), String>> {
+        if depth != 3
+            || !matches!(
+                self.container,
+                VersionsContainer::Version | VersionsContainer::DeleteMarker
+            )
+        {
+            return None;
+        }
+        match name {
+            b"Size" => {
+                let n = parse_u64_ascii_fast(raw)?;
+                self.active.size = n;
+                Some(Ok(()))
+            }
+            b"LastModified" => {
+                let ms = parse_canonical_timestamp(raw, &mut self.date_cache)?;
+                self.active.raw_ms = ms;
+                self.active.last_modified = epoch_millis_u64(ms) as i64;
+                Some(Ok(()))
+            }
+            b"ETag" => {
+                let inner = raw
+                    .strip_prefix(b"&quot;")
+                    .and_then(|r| r.strip_suffix(b"&quot;"))?;
+                let (md5, parts) = parse_etag_inner(inner)?;
+                let parts_u16 = u16::try_from(parts).ok()?;
+                self.active.etag_md5 = md5;
+                self.active.etag_parts = parts_u16;
+                self.active.etag_has_md5 = true;
+                self.active.etag_other = None;
+                Some(Ok(()))
+            }
+            b"StorageClass" => {
+                let code = parse_storage_class_ascii_fast(raw)?;
+                self.active.storage_class = code;
+                Some(Ok(()))
+            }
+            _ => None,
+        }
     }
 
     fn on_end(
@@ -3122,5 +3360,21 @@ mod tests {
         );
         let mut v2 = ListV2StreamParser::new(false, Some(10));
         assert!(v2.feed(b"garbage<ListBucketResult/>").is_err());
+    }
+
+    #[test]
+    fn rejects_multiple_root_xml_elements() {
+        assert!(
+            parse_complete_multipart_xml(
+                b"<CompleteMultipartUploadResult/><Error><Code>InternalError</Code></Error>"
+            )
+            .is_err()
+        );
+        let mut v2 = ListV2StreamParser::new(false, Some(10));
+        assert!(
+            v2.feed(b"<ListBucketResult/><ListBucketResult/>")
+                .and_then(|_| v2.finish().map(|_| ()))
+                .is_err()
+        );
     }
 }

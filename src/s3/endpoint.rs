@@ -5,7 +5,6 @@
 //! single stack/buffer write.
 
 use http::HeaderValue;
-use std::fmt::Write as _;
 
 /// Precomputed bucket endpoint target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,26 +232,6 @@ impl BucketEndpoint {
         out.push_str(&self.base_path);
         out.push('/');
         encode_s3_path_into(key, &mut out);
-        out
-    }
-
-    /// Origin key for connection pooling `(scheme, host, port)`.
-    #[inline]
-    pub fn origin_key(&self) -> (&'static str, &str, u16) {
-        (self.scheme, &self.host, self.port)
-    }
-
-    /// Build an absolute-form URI (`http://host[:port]/path?query`) for plain
-    /// HTTP proxy requests.
-    pub fn absolute_uri(&self, path_and_query: &str) -> String {
-        let mut out = String::with_capacity(
-            self.scheme.len() + 3 + self.host_header.len() + path_and_query.len(),
-        );
-        let _ = write!(
-            out,
-            "{}://{}{}",
-            self.scheme, self.host_header, path_and_query
-        );
         out
     }
 }

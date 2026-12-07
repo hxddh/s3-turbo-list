@@ -99,11 +99,6 @@ impl Failure {
         self
     }
 
-    /// A listing error, classified by the engine's errno.
-    pub fn from_errno(errno: u8, message: impl Into<String>) -> Self {
-        Self::from_error_kind(e::ErrorKind::from_errno(errno), message)
-    }
-
     /// Exhaustive mapping from typed [`e::ErrorKind`] to exit code, stable
     /// JSON error code, and operator hint (compiler-verified: no wildcard arm).
     pub fn from_error_kind(kind: e::ErrorKind, message: impl Into<String>) -> Self {
@@ -225,9 +220,7 @@ pub struct Side {
     /// The endpoint, credentials redacted (`null`: AWS S3).
     pub endpoint_url: Option<String>,
     pub path_style: bool,
-    /// `list`: its `--delimiter` (`""` for a recursive listing), so a
-    /// finished dataset says which listing it holds; `null` for `diff` and
-    /// `check` (added in 1.6.1).
+    /// `list`: its `--delimiter` (`""` for a recursive listing); `null` for `diff` and `check`.
     pub delimiter: Option<String>,
 }
 
@@ -268,20 +261,15 @@ pub struct Stats {
     pub requests: u64,
     /// Partitioning probes sent (startup discovery and runtime splits).
     pub probes: u64,
-    /// Requests sent again because the first was slow (hedged listing pages,
-    /// counted in `requests`, and probes, counted in `probes`). Added in 1.7.
-    /// Since 1.9 also hedged HeadObject requests, counted in
-    /// `head_requests`.
+    /// Hedged duplicate requests sent for slow responses.
     pub hedged: u64,
-    /// `diff --compare checksum`: HeadObject requests, and the one-key
-    /// listings that check a refused one (not in `requests`). Added in 1.7.1.
+    /// `diff --compare checksum`: HeadObject and one-key verification requests.
     pub head_requests: u64,
     /// Segments listed: startup partitions and runtime split children.
     pub segments: usize,
-    /// Request slots in use on average over the run (time-weighted; a
-    /// listing page takes a slot, a probe a third).
+    /// Time-weighted average active request slots.
     pub avg_concurrency: f64,
-    /// Most request slots in use at once (at most `-c`).
+    /// Most request slots in use at once.
     pub peak_concurrency: usize,
 }
 
@@ -307,6 +295,10 @@ pub struct RunResult {
     pub error: Option<ErrorInfo>,
     pub source: Option<Side>,
     pub target: Option<Side>,
+    /// `list`: whether `--versions` was enabled (`null` for `diff`/`check`).
+    pub versions: Option<bool>,
+    /// `diff`: the `--compare` mode (`etag`, `size`, or `checksum`; `null` for `list`/`check`).
+    pub compare: Option<String>,
     pub output: Option<OutputInfo>,
     pub stats: Option<Stats>,
     pub diff: Option<DiffCounts>,
@@ -330,6 +322,8 @@ impl RunResult {
             error: None,
             source: None,
             target: None,
+            versions: None,
+            compare: None,
             output: None,
             stats: None,
             diff: None,
@@ -380,6 +374,8 @@ mod tests {
             "error",
             "source",
             "target",
+            "versions",
+            "compare",
             "output",
             "stats",
             "diff",
@@ -397,14 +393,17 @@ mod tests {
     #[test]
     fn failures_carry_exit_class_and_retryability() {
         let mut result = RunResult::new("list");
-        result.fail(Failure::from_errno(e::ERROR_EXPIRED_TOKEN, "expired"));
+        result.fail(Failure::from_error_kind(
+            e::ErrorKind::ExpiredToken,
+            "expired",
+        ));
         assert_eq!(result.exit_code, 3);
         let error = result.error.as_ref().unwrap();
         assert_eq!(error.code, "auth.expired_token");
         assert!(!error.retryable);
         assert!(error.hint.is_some());
 
-        let throttled = Failure::from_errno(e::ERROR_SLOW_DOWN, "slow");
+        let throttled = Failure::from_error_kind(e::ErrorKind::SlowDown, "slow");
         assert_eq!(throttled.exit, ExitCode::Retryable);
         assert!(throttled.error.retryable);
 
@@ -416,23 +415,24 @@ mod tests {
     }
 
     #[test]
-    fn every_setup_errno_maps_to_exit_3() {
-        for errno in [
-            e::ERROR_S3_MISSING_CREDENTIALS,
-            e::ERROR_EXPIRED_TOKEN,
-            e::ERROR_INVALID_ACCESS_KEY,
-            e::ERROR_ACCESS_DENIED,
-            e::ERROR_SIGNATURE_DOES_NOT_MATCH,
-            e::ERROR_PERMANENT_REDIRECT,
-            e::ERROR_AUTH_HEADER_MALFORMED,
-            e::ERROR_S3_MISSING_REGION,
-            e::ERROR_NO_BUCKET,
-            e::ERROR_INCONSISTENT_LISTING,
-            e::ERROR_NOT_IMPLEMENTED,
-            e::ERROR_CLOCK_SKEW,
+    fn every_setup_error_kind_maps_to_exit_3() {
+        for kind in [
+            e::ErrorKind::MissingCredentials,
+            e::ErrorKind::ExpiredToken,
+            e::ErrorKind::InvalidAccessKey,
+            e::ErrorKind::AccessDenied,
+            e::ErrorKind::SignatureDoesNotMatch,
+            e::ErrorKind::PermanentRedirect,
+            e::ErrorKind::AuthHeaderMalformed,
+            e::ErrorKind::MissingRegion,
+            e::ErrorKind::NoSuchBucket,
+            e::ErrorKind::InconsistentListing,
+            e::ErrorKind::NotImplemented,
+            e::ErrorKind::ClockSkew,
+            e::ErrorKind::EndpointUnreachable,
         ] {
-            assert!(e::is_setup_error(errno), "errno {errno:#x}");
-            assert_eq!(Failure::from_errno(errno, "x").exit, ExitCode::Setup);
+            assert!(kind.is_setup_error(), "kind {kind:?}");
+            assert_eq!(Failure::from_error_kind(kind, "x").exit, ExitCode::Setup);
         }
     }
 }
