@@ -187,89 +187,116 @@ pub async fn discover_startup_boundaries_sized(
         target_boundaries
     };
     let early_target_window = std::sync::Arc::clone(window);
-    discover_with_paged_probe(prefix, &dynamic_target, emit, |p, max_pages| {
+    let first_key_probe = {
         let client = client.clone();
         let window = std::sync::Arc::clone(window);
-        let early_window = std::sync::Arc::clone(&early_target_window);
         let bucket = bucket.to_string();
-        let page_start_after = (p == root_prefix)
-            .then(|| root_start_after.clone())
-            .flatten();
-        async move {
-            if versions {
-                return versions_probe_page(&client, &bucket, &window, &p, max_pages, timeout_secs)
-                    .await;
-            }
-            let mut prefixes: Vec<String> = Vec::new();
-            let mut total_keys = 0usize;
-            let mut first: Option<String> = None;
-            let mut last: Option<String> = None;
-            let mut token: Option<String> = None;
-            let mut pages = 0usize;
-            loop {
-                let response = crate::probe::send(&window, timeout_secs, || {
-                    let client = client.clone();
-                    let req = crate::s3::ListObjectsV2Request {
-                        prefix: &p,
-                        start_after: if token.is_none() {
-                            page_start_after.as_deref()
-                        } else {
-                            None
-                        },
-                        continuation_token: token.as_deref(),
-                        delimiter: Some("/"),
-                        max_keys: None,
-                        summary_only: true,
-                    };
-                    async move { client.list_objects_v2(&req).await }
-                })
-                .await?;
-                pages += 1;
-                let page = response.page;
-                let keys = page.objects.len();
-                let first_key = page.objects.first_key().map(str::to_string);
-                let last_key = page.objects.last_key().map(str::to_string);
-                total_keys += keys;
-                if first.is_none() {
-                    first = first_key;
-                }
-                if last_key.is_some() {
-                    last = last_key;
-                }
-                let page_prefixes = page.common_prefixes;
-                let truncated = page.is_truncated;
-                let more = !page_prefixes.is_empty();
-                token = page.next_continuation_token;
-                let will_continue = truncated && more && pages < max_pages && token.is_some();
-                if will_continue && pages == 1 {
-                    let mut early_bounds = page_prefixes.clone();
-                    early_bounds.sort();
-                    early_bounds.dedup();
-                    let cap = if latency_sized {
-                        early_window
-                            .latency_target()
-                            .map_or(target_boundaries, |c| {
-                                target_boundaries.max(c.saturating_mul(2).min(512))
-                            })
-                    } else {
-                        target_boundaries
-                    };
-                    emit(&cap_boundaries(early_bounds, cap));
-                }
-                prefixes.extend(page_prefixes);
-                if will_continue {
-                    continue;
-                }
-                break Ok(ProbePage {
-                    prefixes,
-                    truncated,
-                    keys: total_keys,
-                    first_key: first,
-                    last_key: last,
-                });
+        move |p: String| {
+            let client = client.clone();
+            let window = std::sync::Arc::clone(&window);
+            let bucket = bucket.clone();
+            async move {
+                crate::probe::first_key(&window, timeout_secs, &client, &bucket, &p, None, versions)
+                    .await
             }
         }
-    })
+    };
+    discover_with_paged_probe(
+        prefix,
+        &dynamic_target,
+        emit,
+        |p, max_pages| {
+            let client = client.clone();
+            let window = std::sync::Arc::clone(window);
+            let early_window = std::sync::Arc::clone(&early_target_window);
+            let bucket = bucket.to_string();
+            let page_start_after = (p == root_prefix)
+                .then(|| root_start_after.clone())
+                .flatten();
+            async move {
+                if versions {
+                    return versions_probe_page(
+                        &client,
+                        &bucket,
+                        &window,
+                        &p,
+                        max_pages,
+                        timeout_secs,
+                    )
+                    .await;
+                }
+                let mut prefixes: Vec<String> = Vec::new();
+                let mut total_keys = 0usize;
+                let mut first: Option<String> = None;
+                let mut last: Option<String> = None;
+                let mut token: Option<String> = None;
+                let mut pages = 0usize;
+                loop {
+                    let response = crate::probe::send(&window, timeout_secs, || {
+                        let client = client.clone();
+                        let req = crate::s3::ListObjectsV2Request {
+                            prefix: &p,
+                            start_after: if token.is_none() {
+                                page_start_after.as_deref()
+                            } else {
+                                None
+                            },
+                            continuation_token: token.as_deref(),
+                            delimiter: Some("/"),
+                            max_keys: None,
+                            summary_only: true,
+                        };
+                        async move { client.list_objects_v2(&req).await }
+                    })
+                    .await?;
+                    pages += 1;
+                    let page = response.page;
+                    let keys = page.objects.len();
+                    let first_key = page.objects.first_key().map(str::to_string);
+                    let last_key = page.objects.last_key().map(str::to_string);
+                    total_keys += keys;
+                    if first.is_none() {
+                        first = first_key;
+                    }
+                    if last_key.is_some() {
+                        last = last_key;
+                    }
+                    let page_prefixes = page.common_prefixes;
+                    let truncated = page.is_truncated;
+                    let more = !page_prefixes.is_empty();
+                    token = page.next_continuation_token;
+                    let will_continue = truncated && more && pages < max_pages && token.is_some();
+                    if will_continue && pages == 1 {
+                        let mut early_bounds = page_prefixes.clone();
+                        early_bounds.sort();
+                        early_bounds.dedup();
+                        let cap = if latency_sized {
+                            early_window
+                                .latency_target()
+                                .map_or(target_boundaries, |c| {
+                                    target_boundaries.max(c.saturating_mul(2).min(512))
+                                })
+                        } else {
+                            target_boundaries
+                        };
+                        emit(&cap_boundaries(early_bounds, cap));
+                    }
+                    prefixes.extend(page_prefixes);
+                    if will_continue {
+                        continue;
+                    }
+                    break Ok(ProbePage {
+                        prefixes,
+                        truncated,
+                        keys: total_keys,
+                        first_key: first,
+                        last_key: last,
+                    });
+                }
+            }
+        },
+        Some(&first_key_probe),
+    )
     .await
 }
 
@@ -388,9 +415,14 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<ProbePage, String>>,
 {
-    discover_with_paged_probe(prefix, &move || target_boundaries, &|_| {}, |p, _pages| {
-        probe(p)
-    })
+    let no_first_key = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+    discover_with_paged_probe(
+        prefix,
+        &move || target_boundaries,
+        &|_| {},
+        |p, _pages| probe(p),
+        Some(&no_first_key),
+    )
     .await
 }
 
@@ -398,18 +430,23 @@ where
 /// follow up to `STARTUP_DISCOVERY_ROOT_MAX_PAGES` pages, deeper probes one.
 /// The boundaries found so far are handed to `emit` after each level, so the
 /// listing can fan out a round trip in instead of after the whole discovery.
-async fn discover_with_paged_probe<F, Fut>(
+async fn discover_with_paged_probe<F, Fut, FK, FKFut>(
     prefix: &str,
     target_fn: &(dyn Fn() -> usize + Sync),
     emit: &(dyn Fn(&[String]) + Sync),
     probe: F,
+    first_key_probe: Option<&FK>,
 ) -> StartupDiscovery
 where
     F: Fn(String, usize) -> Fut,
     Fut: std::future::Future<Output = Result<ProbePage, String>>,
+    FK: Fn(String) -> FKFut,
+    FKFut: std::future::Future<Output = Result<Option<String>, String>>,
 {
     let mut boundaries: BTreeSet<String> = BTreeSet::new();
     let mut frontier: Vec<String> = vec![prefix.to_string()];
+    let mut probed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut fast_forwarded = false;
     // Assume more pages until the root probe says otherwise: a failed probe
     // must not be read as "this bucket is tiny".
     let mut root_page_truncated = true;
@@ -434,6 +471,9 @@ where
             std::mem::take(&mut frontier),
             STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL,
         );
+        for p in &level {
+            probed.insert(p.clone());
+        }
         let pages = if depth == 0 {
             STARTUP_DISCOVERY_ROOT_MAX_PAGES
         } else {
@@ -521,7 +561,11 @@ where
                     for child in &page.prefixes {
                         boundaries.insert(child.clone());
                     }
-                    frontier.extend(page.prefixes);
+                    for child in page.prefixes {
+                        if !probed.contains(&child) {
+                            frontier.push(child);
+                        }
+                    }
                 }
                 Err(e) => {
                     log::warn!(
@@ -531,6 +575,40 @@ where
                         e
                     );
                 }
+            }
+        }
+        // Single-child deep-chain fast-forward: after two consecutive
+        // single-child levels (depth >= 1, avoiding any extra probe on simple
+        // 1-folder buckets like `data/obj-*`), one `max-keys=1` probe reveals
+        // the full nested directory path so all remaining ancestor levels can
+        // be probed concurrently in a single RTT instead of walking 1 level/RTT.
+        if !fast_forwarded
+            && depth >= 1
+            && level_len == 1
+            && frontier.len() == 1
+            && boundaries.len() <= 2
+            && let Some(fk_probe) = first_key_probe
+            && let Ok(Some(deep_key)) = fk_probe(frontier[0].clone()).await
+        {
+            let base = &frontier[0];
+            let mut chain = Vec::new();
+            if deep_key.starts_with(base.as_str()) {
+                let mut pos = base.len();
+                while let Some(rel) = deep_key[pos..].find('/') {
+                    let dir_end = pos + rel + 1;
+                    let dir = deep_key[..dir_end].to_string();
+                    if !probed.contains(&dir) {
+                        chain.push(dir);
+                    }
+                    pos = dir_end;
+                    if chain.len() >= STARTUP_DISCOVERY_NARROW_MAX_DEPTH {
+                        break;
+                    }
+                }
+            }
+            if !chain.is_empty() {
+                fast_forwarded = true;
+                frontier.extend(chain);
             }
         }
         let target_boundaries = target_fn();
@@ -780,16 +858,28 @@ where
         }
     };
     // One concurrent round sizes every run: how far along its number it
-    // reaches. The sizes share the budget, and bound the one-round cuts.
+    // reaches. Single flat runs use 1.5x dense points (covering up to 1B keys
+    // in one RTT) so Round 1 hits 67%–100% of candidates inside the run.
+    let single_run = runs.len() == 1;
     let spans: Vec<Option<(u64, u64)>> = futures::future::join_all(runs.iter().map(|run| {
         let probe = scoped(run);
         async move {
-            crate::flat_cut::size_run_pages(&run.first_key, &run.last_key, &run.prefix, &probe)
+            let res = if single_run {
+                crate::flat_cut::size_run_pages_dense(
+                    &run.first_key,
+                    &run.last_key,
+                    &run.prefix,
+                    &probe,
+                )
                 .await
-                .unwrap_or_else(|e| {
-                    log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
-                    None
-                })
+            } else {
+                crate::flat_cut::size_run_pages(&run.first_key, &run.last_key, &run.prefix, &probe)
+                    .await
+            };
+            res.unwrap_or_else(|e| {
+                log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
+                None
+            })
         }
     }))
     .await;
@@ -845,8 +935,7 @@ where
                         // Short of the share: the run ends before sizing's
                         // upper bound, and the farthest candidate that hit
                         // says where (even when intermediate candidates fell
-                        // in a sparse gap). A second round spread over that
-                        // extent lands nearly all inside.
+                        // in a sparse gap).
                         if let Ok(Some((found, farthest_pos))) = &cuts
                             && !found.is_empty()
                             && found.len() < share
@@ -854,23 +943,90 @@ where
                             let n = first_round as u64;
                             let hit_span = (*farthest_pos).max(found.len()) as u64;
                             let extent = (upto * (hit_span + 1)).div_ceil(n + 1).max(reached);
-                            // More cuts, not over less of the run: a round
-                            // that stops short (by more than the first
-                            // round's spacing) leaves the rest to one
-                            // segment.
-                            if extent < upto {
+                            let target_r2 = share.min(crate::flat_cut::MAX_SCALE_CANDIDATES);
+                            if found.len() * 2 >= target_r2 && found.len() < target_r2 {
+                                // Round 1 already covered the run densely
+                                // (>= 50% of the scale cap). Emit Round-1 cuts
+                                // immediately and refine ONLY the missing
+                                // `need` slots by bisecting evenly spaced
+                                // Round-1 intervals at their midpoints: zero
+                                // beat-frequency slivers and 50%–95% fewer
+                                // Round-2 probes.
                                 emit(found);
-                            }
-                            if extent < upto
-                                && let Ok(Some((more, more_pos))) = scale_round(
+                                let need = target_r2 - found.len();
+                                let intervals = found.len();
+                                let mut mid_candidates: Vec<String> = Vec::with_capacity(need + 1);
+                                for j in 0..need {
+                                    let idx = j * intervals / need;
+                                    let lo = if idx == 0 {
+                                        run.first_key.as_str()
+                                    } else {
+                                        found[idx - 1].as_str()
+                                    };
+                                    let hi = found[idx].as_str();
+                                    if let Some(c) =
+                                        crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi)
+                                    {
+                                        mid_candidates.push(c);
+                                    }
+                                }
+                                // Also probe once into the tail past the last
+                                // Round-1 cut up to `extent` so tail coverage
+                                // stays >= 99%.
+                                if let Some(scale) = crate::flat_cut::RunScale::new(
+                                    &run.first_key,
+                                    &run.last_key,
+                                    &run.prefix,
+                                ) && let Some(tail_hi) = scale.at(extent)
+                                    && let Some(last_cut) = found.last()
+                                    && let Some(c) = crate::flat_cut::flat_cut_candidate(
+                                        last_cut,
+                                        &run.prefix,
+                                        &tail_hi,
+                                    )
+                                {
+                                    mid_candidates.push(c);
+                                }
+                                mid_candidates.sort();
+                                mid_candidates.dedup();
+                                let extra = futures::future::join_all(
+                                    mid_candidates.into_iter().map(&scoped),
+                                )
+                                .await;
+                                let scope_prefix = crate::flat_cut::RunScale::new(
+                                    &run.first_key,
+                                    &run.last_key,
+                                    &run.prefix,
+                                )
+                                .map(|s| s.scope);
+                                let mut merged = found.clone();
+                                for key in extra {
+                                    if let Some(k) = key.ok().flatten().filter(|k| {
+                                        k.as_str() > run.first_key.as_str()
+                                            && scope_prefix
+                                                .as_deref()
+                                                .is_none_or(|sp| k.starts_with(sp))
+                                    }) {
+                                        merged.push(k);
+                                    }
+                                }
+                                merged.sort();
+                                merged.dedup();
+                                if merged.len() > found.len() {
+                                    cuts = Ok(Some((merged, *farthest_pos)));
+                                }
+                            } else if extent < upto {
+                                emit(found);
+                                if let Ok(Some((more, more_pos))) = scale_round(
                                     extent,
                                     crate::flat_cut::second_round_candidates(share),
                                 )
                                 .await
-                                && more.len() > found.len()
-                                && more.last() >= found.iter().nth_back(1)
-                            {
-                                cuts = Ok(Some((more, more_pos)));
+                                    && more.len() > found.len()
+                                    && more.last() >= found.iter().nth_back(1)
+                                {
+                                    cuts = Ok(Some((more, more_pos)));
+                                }
                             }
                         }
                         if let Ok(Some((cuts, _))) = cuts
@@ -1276,22 +1432,29 @@ mod tests {
         // The root follows pages; a truncated page with prefixes is a tail
         // after its last entry; deeper probes get one page.
         let asked = std::sync::Mutex::new(Vec::new());
-        let discovery = discover_with_paged_probe("", &|| 4, &|_| {}, |p: String, pages: usize| {
-            asked.lock().unwrap().push((p.clone(), pages));
-            async move {
-                Ok(ProbePage {
-                    prefixes: if p.is_empty() {
-                        vec!["a/".into(), "b/".into()]
-                    } else {
-                        Vec::new()
-                    },
-                    truncated: p.is_empty(),
-                    keys: 0,
-                    first_key: None,
-                    last_key: None,
-                })
-            }
-        })
+        let no_first_key = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+        let discovery = discover_with_paged_probe(
+            "",
+            &|| 4,
+            &|_| {},
+            |p: String, pages: usize| {
+                asked.lock().unwrap().push((p.clone(), pages));
+                async move {
+                    Ok(ProbePage {
+                        prefixes: if p.is_empty() {
+                            vec!["a/".into(), "b/".into()]
+                        } else {
+                            Vec::new()
+                        },
+                        truncated: p.is_empty(),
+                        keys: 0,
+                        first_key: None,
+                        last_key: None,
+                    })
+                }
+            },
+            Some(&no_first_key),
+        )
         .await;
         let asked = asked.into_inner().unwrap();
         assert_eq!(asked[0], (String::new(), STARTUP_DISCOVERY_ROOT_MAX_PAGES));
@@ -2013,6 +2176,56 @@ mod tests {
         assert!(
             recorded[0].windows(2).all(|w| w[0] < w[1]),
             "emitted Round-1 cuts must be strictly sorted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deep_single_child_chain_fast_forwards_in_parallel_rtt() {
+        let leaves: Vec<String> = (0..16).map(|i| format!("a/b/c/d/e/f/g/p{i:02}/")).collect();
+        let leaf_refs: Vec<&str> = leaves.iter().map(String::as_str).collect();
+        let tree = fake_tree(&[
+            ("", &["a/"]),
+            ("a/", &["a/b/"]),
+            ("a/b/", &["a/b/c/"]),
+            ("a/b/c/", &["a/b/c/d/"]),
+            ("a/b/c/d/", &["a/b/c/d/e/"]),
+            ("a/b/c/d/e/", &["a/b/c/d/e/f/"]),
+            ("a/b/c/d/e/f/", &["a/b/c/d/e/f/g/"]),
+            ("a/b/c/d/e/f/g/", &leaf_refs),
+        ]);
+        let fk_calls = std::sync::atomic::AtomicUsize::new(0);
+        let fk_probe = |p: String| {
+            fk_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(Ok::<Option<String>, String>(Some(format!(
+                "{}c/d/e/f/g/p00/obj-0001",
+                p
+            ))))
+        };
+        let disc = discover_with_paged_probe(
+            "",
+            &|| 16,
+            &|_| {},
+            |p: String, _pages| {
+                let prefixes = tree.get(&p).cloned().unwrap_or_default();
+                async move {
+                    Ok(ProbePage {
+                        prefixes,
+                        truncated: false,
+                        keys: 0,
+                        first_key: None,
+                        last_key: None,
+                    })
+                }
+            },
+            Some(&fk_probe),
+        )
+        .await;
+        assert_eq!(fk_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(disc.boundaries.len(), 16);
+        assert!(
+            disc.boundaries
+                .iter()
+                .any(|b| b.starts_with("a/b/c/d/e/f/g/p"))
         );
     }
 }

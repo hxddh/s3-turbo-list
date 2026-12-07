@@ -5,6 +5,47 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-06
+
+### Fixed
+- **`-o s3://` late-interrupt safety & output error attribution (`src/core.rs`, `src/data_map.rs`, `src/app/run.rs`)**:
+  - Tracked `GlobalState::list_output_complete` so `listing_finished()` is only true when the output pipeline actually finished cleanly without discarding an interrupted S3 part; late Ctrl-C during `list -o s3://` now cleanly aborts and rolls back with exit code 130 instead of falsely committing a truncated dataset with exit code 0.
+  - Guarded `inc_output_error()` against quit-cancelled S3 writes and mapped interrupted `open_s3_output` failures to `Failure::interrupted` (exit 130 instead of exit 5).
+  - Discarded partial/failed Parquet outputs via `sink.discard()` when `Parquet::close()` errors in `list_output_worker`.
+- **Startup discovery, WAL, & diff correctness (`src/tasks_s3/reactor.rs`, `src/checkpoint.rs`, `src/startup.rs`, `src/tasks_s3/split.rs`)**:
+  - Extended `hand_over` to split queued `pending_children` (shrinking `child.end` and emitting sub-children in descending order onto `split_tx` after draining `split_rx`) and updated `ListWalTracker::link_children` to shrink parent `end` in `pending_children` when not yet started, preventing lost cuts and duplicate ranges under low `-c`.
+  - Anchored `diff --resume` flat fallback on `start_after` when `root_first_key` is absent.
+  - Enabled `WakeOn::quit = true` unconditionally and guarded `split_check.tick()` `try_steal_work` with `!ctx.is_quit()` so an idle reactor wakes immediately on Ctrl-C without launching post-quit split probes.
+  - Fixed `local_cuts` returning `None` (falling back to probe) instead of `TooShort` when synthetic candidates are empty, and scaled `cut_flat_run` spans by `run.keys / ctx.max_keys`.
+- **Direct S3 transport, STS auth, proxy & `s3tl check` reliability (`src/s3/client.rs`, `src/s3/pool.rs`, `src/compat_probe.rs`, `src/app/check.rs`, `src/checksum.rs`, `src/s3/xml.rs`)**:
+  - Enabled 1× `refresh_after_expiry` on bodyless `HEAD` HTTP 400/403 responses when STS `session_token` is present.
+  - Added `NO_PROXY` / `no_proxy` bypass handling for wildcard `*` and bracketed/canonical IPv6 literals (`[::1]`, `[::1]:port`, `0:0:0:0:0:0:0:1`) in `S3Transport`.
+  - Tracked `timed_out` across RFC 8305 Happy Eyeballs `connect_tcp` so connect deadline timeouts return retryable `ConnectTimeout` instead of masking behind an earlier IPv6 `ENETUNREACH`.
+  - Restricted `diff --compare checksum` `BUCKET_REFUSALS` (`auth.access_denied` abort) to HTTP 401/403 so SSE-C HTTP 400 objects never false-abort a checksum diff.
+  - Classified bodyless HTTP 400 as a setup error in `compat_probe` and prioritized probe failures carrying a parsed `s3_error_code` over bodyless `HeadBucket` for `s3tl check` diagnostics.
+  - Pruned closed H2 connections when all P2C candidates are excluded/closed in `OriginPool::pick_h2_excluding`, cleared stale ETag on self-closing `<ETag/>` in `ListVersionsSink`, and retired completed diff range entries in `DiffProgress`.
+- **Congestion window & hedging (`src/window.rs`, `src/hedge.rs`, `src/probe.rs`, `src/sdk_error.rs`)**:
+  - Decayed `w_max` during multi-step throttle drain bursts so concave CUBIC recovery does not spike back to a stale pre-collapse ceiling.
+  - Marked `Window::has_answered()` on answered/service probes so startup probes count as endpoint reachability.
+  - Clamped full-window hedge backoff to `RECHECK.min(delay)` instead of overshooting by a full `delay`.
+
+### Performance & Architecture
+- **Parquet & Storage Pipeline (`src/utils.rs`, `src/core.rs`, `src/data_map.rs`)**:
+  - Replaced intermediate `RecordBatch` assembly with direct column-by-column `encode_list_row_group` / `encode_diff_row_group` encoding, freeing `key` buffers first, moving `create_column_writers` onto the `spawn_blocking` thread, reusing a cached null `StringArray` (`OnceLock`), and using `DiffColumnBatch::hints` bitmasks to skip null-bitmap scans.
+  - Tuned Parquet writer properties (`data_page_row_count_limit = row_group_size`, `write_batch_size = 8192`) and tight linear flush buffer reservation (`len + len/8`), shrinking Parquet output size by **32%–60%** across flat, wide, deep, and heavy-diff datasets with lower RSS.
+  - Switched `EXTRA_STORAGE_CLASSES` to lock-free `ArcSwap`, eliminated per-eviction heap allocations in `PrefixStats::add_run`, persisted `PrefixRunFolder` across list modes, reused WAL cursor scratch buffers, and dynamically scaled worker-0 Parquet in-flight row groups (`cores.clamp(2, 8)` → `2` when governor adds workers).
+- **Diff Pipeline & Turbo NDJSON (`src/data_map.rs`, `src/core.rs`)**:
+  - Added `DiffRowSink::for_compare` with lazy `reserve_rows(256)` and conditional checksum tracking, hoisted `strip == (0, 0)` and `ObjectPage::has_fast_md5()` outside the inner merge loop, pinned `abort_fut` once with non-blocking `try_next` draining, and passed `DiffColumnBatch` zero-copy into `RangeOut::send` (+25–40% `bench_local diff` throughput).
+  - Upgraded NDJSON serialization with per-second RFC 3339 prefix caching, direct `HEX_PAIRS` MD5 formatting, pre-quoted `KNOWN_STORAGE_CLASS_JSON`, SWAR 8-byte JSON string scanning, and 512 KiB `try_recv()` batch coalescing (+15–20% `bench_local ndjson` throughput).
+- **Streaming XML & Direct HTTP/2 + SigV4 Hot Path (`src/s3/xml.rs`, `src/s3/sigv4.rs`, `src/s3/endpoint.rs`, `src/s3/pool.rs`, `src/s3/client.rs`)**:
+  - Fused XML leaf scanning into a single-pass SWAR scanner, added a per-second timestamp cache + 24-byte canonical fast path, decoded `<Key>` directly into `ObjectPage::key_buf_mut()`, and deferred `memchr(b'&')` on clean ETags.
+  - Switched `OriginPool::h2_conns` to lock-free `ArcSwap`, pre-parsed `Scheme`/`Authority` on `BucketEndpoint`, built `PathAndQuery` + canonical query in a single allocation (`build_path_and_query`), cached per-second `x-amz-date` `HeaderValue`s, formatted `StringToSign` on the stack, and passed borrowed stack header slices directly to H1/H2 senders (eliminating `HeaderMap` clones, H2 `HOST` insert/remove, and H2 URI re-parsing).
+- **WAN Startup Discovery & Runtime Splitting (`src/window.rs`, `src/flat_cut.rs`, `src/auto_hints.rs`, `src/tasks_s3/split.rs`, `src/tasks_s3/reactor.rs`)**:
+  - Lowered `AUTO_SAMPLES` from `3` to `2` (taking `min` of the first two quiet pages to reject cold-handshake spikes and open WAN auto-concurrency 1 RTT earlier).
+  - Added single-RTT ~1.5× dense flat sizing (`size_run_pages_dense`) covering up to ~1B keys in one RTT and replaced Round-2 full grid re-probing with exact interval-midpoint refinement, cutting `flat-5m` startup probes by **~49%** (`1,059 → 545`) and eliminating beat-frequency slivers.
+  - Added `SplitRange::from_discovery` so startup discovery segments wait `SPLIT_MIN_PAGES = 4` before runtime split probing (cutting `wide-1k` probes from `2,449 → 1` and wall time by **26%**, and `deep-chain` probes from `584 → 10`), while runtime-split children keep `SPLIT_CHILD_MIN_PAGES = 1` and `SPLIT_MAX_CUTS = 64`.
+  - Added single-child deep-chain fast-forward in `discover_with_paged_probe` (**1.82×** faster on 7-level narrow prefix chains), pruned impossible ancestor rungs and probed remaining rungs concurrently in `probe_split_candidate`, and made diff `pending_children` selection O(1) via descending-start ordering.
+
 ## [2.1.1] - 2026-12-06
 
 ### Fixed

@@ -16,9 +16,10 @@ use crate::s3::endpoint::encode_uri_component_into;
 use arc_swap::ArcSwapOption;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use hmac::{Hmac, KeyInit, Mac};
+use http::HeaderValue;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -27,6 +28,44 @@ pub const EMPTY_PAYLOAD_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+
+struct CachedAmzSecond {
+    unix_sec: u64,
+    date_stamp: [u8; 8],
+    amz_date: [u8; 16],
+    amz_date_header: HeaderValue,
+}
+
+static AMZ_SECOND_CACHE: OnceLock<ArcSwapOption<CachedAmzSecond>> = OnceLock::new();
+
+#[inline]
+fn amz_timestamps_cached(now: SystemTime) -> ([u8; 8], [u8; 16], HeaderValue) {
+    if let Ok(dur) = now.duration_since(UNIX_EPOCH) {
+        let unix_sec = dur.as_secs();
+        let slot = AMZ_SECOND_CACHE.get_or_init(ArcSwapOption::empty);
+        if let Some(c) = slot.load().as_deref()
+            && c.unix_sec == unix_sec
+        {
+            return (c.date_stamp, c.amz_date, c.amz_date_header.clone());
+        }
+        let dt: DateTime<Utc> = now.into();
+        let (date_stamp, amz_date) = format_amz_timestamps(&dt);
+        let amz_date_header =
+            HeaderValue::from_bytes(&amz_date).expect("ASCII amz date is valid HeaderValue");
+        slot.store(Some(Arc::new(CachedAmzSecond {
+            unix_sec,
+            date_stamp,
+            amz_date,
+            amz_date_header: amz_date_header.clone(),
+        })));
+        return (date_stamp, amz_date, amz_date_header);
+    }
+    let dt: DateTime<Utc> = now.into();
+    let (date_stamp, amz_date) = format_amz_timestamps(&dt);
+    let amz_date_header =
+        HeaderValue::from_bytes(&amz_date).expect("ASCII amz date is valid HeaderValue");
+    (date_stamp, amz_date, amz_date_header)
+}
 
 #[derive(Clone)]
 struct DailySigningKey {
@@ -58,6 +97,7 @@ pub struct SigV4Signer {
 #[derive(Debug, Clone)]
 pub struct SignedHeaders {
     pub amz_date: [u8; 16],
+    pub amz_date_header: HeaderValue,
     pub authorization: String,
 }
 
@@ -114,8 +154,7 @@ impl SigV4Signer {
         extra_headers: &[ExtraHeader<'_>],
         now: SystemTime,
     ) -> SignedHeaders {
-        let dt: DateTime<Utc> = now.into();
-        let (date_stamp, amz_date) = format_amz_timestamps(&dt);
+        let (date_stamp, amz_date, amz_date_header) = amz_timestamps_cached(now);
         let date_str = unsafe { std::str::from_utf8_unchecked(&date_stamp) };
         let amz_date_str = unsafe { std::str::from_utf8_unchecked(&amz_date) };
 
@@ -176,15 +215,36 @@ impl SigV4Signer {
         req_hasher.update(payload_sha256.as_bytes());
         let canonical_req_hash = hex_lower_32_bytes(&req_hasher.finalize());
 
-        // 2. Compute Signature = HMAC-SHA256(kSigning, StringToSign) directly.
-        mac.update(b"AWS4-HMAC-SHA256\n");
-        mac.update(&amz_date);
-        mac.update(b"\n");
-        mac.update(&date_stamp);
-        mac.update(b"/");
-        mac.update(region.as_bytes());
-        mac.update(b"/s3/aws4_request\n");
-        mac.update(&canonical_req_hash);
+        // 2. Compute Signature = HMAC-SHA256(kSigning, StringToSign) via one
+        // contiguous stack buffer (avoids 8 separate HMAC update calls).
+        let region_bytes = region.as_bytes();
+        let sts_len = 17 + 16 + 1 + 8 + 1 + region_bytes.len() + 17 + 64;
+        if sts_len <= 256 {
+            let mut sts = [0u8; 256];
+            let mut p = 0usize;
+            let mut push = |s: &[u8]| {
+                sts[p..p + s.len()].copy_from_slice(s);
+                p += s.len();
+            };
+            push(b"AWS4-HMAC-SHA256\n");
+            push(&amz_date);
+            push(b"\n");
+            push(&date_stamp);
+            push(b"/");
+            push(region_bytes);
+            push(b"/s3/aws4_request\n");
+            push(&canonical_req_hash);
+            mac.update(&sts[..p]);
+        } else {
+            mac.update(b"AWS4-HMAC-SHA256\n");
+            mac.update(&amz_date);
+            mac.update(b"\n");
+            mac.update(&date_stamp);
+            mac.update(b"/");
+            mac.update(region_bytes);
+            mac.update(b"/s3/aws4_request\n");
+            mac.update(&canonical_req_hash);
+        }
         let signature = hex_lower_32_bytes(&mac.finalize().into_bytes());
         let sig_str = unsafe { std::str::from_utf8_unchecked(&signature) };
 
@@ -204,6 +264,7 @@ impl SigV4Signer {
 
         SignedHeaders {
             amz_date,
+            amz_date_header,
             authorization,
         }
     }
@@ -238,29 +299,25 @@ impl SigV4Signer {
     }
 }
 
-/// Build a canonical SigV4 query string from `(name, value)` pairs.
-/// Fast-paths strictly ascending pure-unreserved parameter names with a single
-/// allocation (used by `ListObjectsV2`, `ListObjectVersions`, and multipart ops).
-pub fn build_canonical_query(params: &[(&str, &str)]) -> String {
+/// Append a canonical SigV4 query string directly into `out`.
+fn append_canonical_query_into(params: &[(&str, &str)], out: &mut String) {
     if params.is_empty() {
-        return String::new();
+        return;
     }
     let strictly_sorted_simple = params
         .iter()
         .all(|(k, _)| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         && params.windows(2).all(|w| w[0].0 < w[1].0);
     if strictly_sorted_simple {
-        let cap: usize = params.iter().map(|(k, v)| k.len() + v.len() + 8).sum();
-        let mut out = String::with_capacity(cap);
         for (i, &(k, v)) in params.iter().enumerate() {
             if i > 0 {
                 out.push('&');
             }
             out.push_str(k);
             out.push('=');
-            encode_uri_component_into(v, &mut out);
+            encode_uri_component_into(v, out);
         }
-        return out;
+        return;
     }
 
     let mut encoded: Vec<(String, String)> = Vec::with_capacity(params.len());
@@ -272,8 +329,6 @@ pub fn build_canonical_query(params: &[(&str, &str)]) -> String {
         encoded.push((ek, ev));
     }
     encoded.sort_unstable();
-    let total_len: usize = encoded.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
-    let mut out = String::with_capacity(total_len);
     for (i, (k, v)) in encoded.iter().enumerate() {
         if i > 0 {
             out.push('&');
@@ -282,7 +337,38 @@ pub fn build_canonical_query(params: &[(&str, &str)]) -> String {
         out.push('=');
         out.push_str(v);
     }
+}
+
+/// Build a canonical SigV4 query string from `(name, value)` pairs.
+/// Fast-paths strictly ascending pure-unreserved parameter names with a single
+/// allocation (used by `ListObjectsV2`, `ListObjectVersions`, and multipart ops).
+pub fn build_canonical_query(params: &[(&str, &str)]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let cap: usize = params.iter().map(|(k, v)| k.len() + v.len() + 8).sum();
+    let mut out = String::with_capacity(cap);
+    append_canonical_query_into(params, &mut out);
     out
+}
+
+/// Build `canonical_uri[?canonical_query]` in one allocation and return
+/// `(path_and_query, query_start)` so `&path_and_query[query_start..]` is the
+/// exact canonical SigV4 query string and `Bytes::from(path_and_query)` feeds
+/// `PathAndQuery::from_maybe_shared` with zero copies.
+pub fn build_path_and_query(canonical_uri: &str, params: &[(&str, &str)]) -> (String, usize) {
+    if params.is_empty() {
+        let out = canonical_uri.to_string();
+        let len = out.len();
+        return (out, len);
+    }
+    let qcap: usize = params.iter().map(|(k, v)| k.len() + v.len() + 8).sum();
+    let mut out = String::with_capacity(canonical_uri.len() + 1 + qcap);
+    out.push_str(canonical_uri);
+    out.push('?');
+    let query_start = out.len();
+    append_canonical_query_into(params, &mut out);
+    (out, query_start)
 }
 
 fn derive_signing_key(date_stamp: &[u8; 8], region: &str, secret: &str) -> [u8; 32] {

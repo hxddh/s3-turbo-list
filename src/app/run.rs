@@ -446,8 +446,9 @@ async fn open_s3_output(
         )
         .hint("write to a new prefix, or delete the objects under this one")),
         // The output bucket's setup (missing, refused, expired credentials)
-        // and a timeout read as they would for a listing; anything else is
-        // the output failing.
+        // and a timeout read as they would for a listing; an interrupt returns
+        // exit 130; anything else is the output failing.
+        Err(_) if g_state.is_quit() => Err(Failure::interrupted("interrupted by a signal")),
         Err((errno, message)) if errno != s3tl::error::ERROR_UNKNOWN => {
             Err(Failure::from_errno(errno, message))
         }
@@ -876,12 +877,13 @@ fn listing_finished(job: &Job, g_state: &core::GlobalState, listing: &Listing) -
     if job.mode == RunMode::BiDir {
         return g_state.diff_merge_complete();
     }
-    listing.resume_slot.as_ref().is_some_and(|slot| {
-        slot.lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|p| p.remaining.is_empty())
-    })
+    g_state.list_output_complete()
+        && listing.resume_slot.as_ref().is_some_and(|slot| {
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.remaining.is_empty())
+        })
 }
 
 fn finish(

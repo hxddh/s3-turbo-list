@@ -61,8 +61,9 @@ impl CompatProbeReport {
                     true
                 }
                 // HEAD responses carry no body, so HeadBucket's refusal has a
-                // status and no code: 301/307/308 is region, 401/403 is access, 404 is bucket.
-                (None, Some(301 | 307 | 308 | 401 | 403 | 404)) => true,
+                // status and no code: 301/307/308 is region, 400 is auth/region
+                // header setup, 401/403 is access, 404 is bucket.
+                (None, Some(301 | 307 | 308 | 400 | 401 | 403 | 404)) => true,
                 (code, status) => crate::error::is_setup_error(crate::error::service_error_errno(
                     code,
                     status.unwrap_or(0),

@@ -2,7 +2,7 @@ use log::info;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
@@ -90,24 +90,30 @@ impl PrefixStats {
             return;
         }
         // Classic Space-Saving (Metwally et al.): unconditionally replace the
-        // minimum-estimate slot with `min_est + objects` so a large prefix
-        // arriving in 1,000-key pages after 256 small prefixes (>1,000 keys
-        // each) always enters the sketch and accumulates all subsequent pages.
-        if let Some((min_key, min_est)) = self
+        // minimum-estimate slot with `min_est + objects`, reusing the evicted
+        // key's heap buffer via `remove_entry`.
+        let min_key_ptr: Option<(*const str, usize)> = self
             .entries
             .iter()
             .min_by_key(|(_, a)| (a.est_objects, a.objects, a.bytes))
-            .map(|(k, a)| (k.clone(), a.est_objects))
-        {
-            self.entries.remove(&min_key);
-            self.entries.insert(
-                prefix.to_owned(),
-                PrefixAggregate {
-                    est_objects: min_est.saturating_add(objects),
-                    objects,
-                    bytes,
-                },
-            );
+            .map(|(k, a)| (k.as_str() as *const str, a.est_objects));
+        if let Some((key_ptr, min_est)) = min_key_ptr {
+            // SAFETY: `key_ptr` points to a key currently stored in `self.entries`;
+            // we borrow it strictly for the lookup inside `remove_entry` before
+            // the map mutates or drops the key.
+            let removed = unsafe { self.entries.remove_entry(&*key_ptr) };
+            if let Some((mut reused_key, _)) = removed {
+                reused_key.clear();
+                reused_key.push_str(prefix);
+                self.entries.insert(
+                    reused_key,
+                    PrefixAggregate {
+                        est_objects: min_est.saturating_add(objects),
+                        objects,
+                        bytes,
+                    },
+                );
+            }
         }
     }
 
@@ -342,8 +348,9 @@ fn open_list_parquet(
     writer: crate::s3_output::PartWriter,
     worker_idx: usize,
     output_config: &OutputConfig,
+    worker_0_in_flight: Option<Arc<AtomicUsize>>,
 ) -> crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter> {
-    crate::utils::AsyncParquetOutput::with_settings(
+    let out = crate::utils::AsyncParquetOutput::with_settings(
         writer,
         if output_config.versions {
             crate::utils::Layout::ListVersions
@@ -353,14 +360,20 @@ fn open_list_parquet(
         output_config.row_group_size,
         &output_config.compression,
         output_config.compression_level,
-    )
-    .with_max_in_flight(if worker_idx == 0 {
-        std::thread::available_parallelism()
-            .map_or(2, |n| n.get())
-            .clamp(2, 4)
+    );
+    if worker_idx == 0
+        && let Some(shared) = worker_0_in_flight
+    {
+        out.with_shared_max_in_flight(shared)
     } else {
-        1
-    })
+        out.with_max_in_flight(if worker_idx == 0 {
+            std::thread::available_parallelism()
+                .map_or(2, |n| n.get())
+                .clamp(2, 8)
+        } else {
+            1
+        })
+    }
 }
 
 /// A single Parquet output worker: owns its current output file and
@@ -377,6 +390,7 @@ async fn list_output_worker(
     g_state: core::GlobalState,
     busy_nanos: Arc<AtomicU64>,
     wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+    worker_0_in_flight: Option<Arc<AtomicUsize>>,
 ) -> ListWorkerResult {
     let mut stats = ListStreamingStats {
         received_batches: 0,
@@ -385,6 +399,7 @@ async fn list_output_worker(
         bytes_total: 0,
     };
     let mut prefix_stats = PrefixStats::default();
+    let mut prefix_folder = PrefixRunFolder::default();
     let mut output_ok = true;
     let mut parts: Vec<core::OutputPart> = Vec::new();
     let mut total_parquet_rows: usize = 0;
@@ -407,19 +422,32 @@ async fn list_output_worker(
             };
         }
     };
-    let mut parquet = Some(open_list_parquet(writer, worker_idx, &output_config));
+    let mut parquet = Some(open_list_parquet(
+        writer,
+        worker_idx,
+        &output_config,
+        worker_0_in_flight.clone(),
+    ));
     let mut seg_max_keys: HashMap<u32, String> = HashMap::new();
+    let mut seg_cursor_scratch = String::new();
 
     while let Some(batch) = rx.recv().await {
-        let seg_cursor = wal
-            .as_ref()
-            .and_then(|_| batch.last_key().map(|k| (batch.segment_id, k.to_string())));
+        let seg_id_for_wal = if wal.is_some() {
+            batch.last_key().map(|k| {
+                seg_cursor_scratch.clear();
+                seg_cursor_scratch.push_str(k);
+                batch.segment_id
+            })
+        } else {
+            None
+        };
         // Time the encode+compress so the coordinator can see when writers are
         // the bottleneck and add another.
         let work_start = Instant::now();
         let result = ingest_list_streaming_batch(
             parquet.as_mut().expect("open parquet writer"),
             &mut prefix_stats,
+            &mut prefix_folder,
             &mut stats,
             batch,
         )
@@ -433,15 +461,16 @@ async fn list_output_worker(
             }
             break;
         }
-        if let (Some(wal_ref), Some((seg_id, last_key))) = (&wal, seg_cursor) {
+        if let (Some(wal_ref), Some(seg_id)) = (&wal, seg_id_for_wal) {
             match seg_max_keys.get_mut(&seg_id) {
                 Some(existing) => {
-                    if last_key.as_str() > existing.as_str() {
-                        *existing = last_key;
+                    if seg_cursor_scratch.as_str() > existing.as_str() {
+                        existing.clear();
+                        existing.push_str(&seg_cursor_scratch);
                     }
                 }
                 None => {
-                    seg_max_keys.insert(seg_id, last_key);
+                    seg_max_keys.insert(seg_id, seg_cursor_scratch.clone());
                 }
             }
             let open_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
@@ -480,7 +509,12 @@ async fn list_output_worker(
                 part_path = sink.describe(current_index);
                 match sink.open(current_index).await {
                     Ok(w) => {
-                        parquet = Some(open_list_parquet(w, worker_idx, &output_config));
+                        parquet = Some(open_list_parquet(
+                            w,
+                            worker_idx,
+                            &output_config,
+                            worker_0_in_flight.clone(),
+                        ));
                     }
                     Err(e) => {
                         g_state.note_output_error(e);
@@ -493,11 +527,14 @@ async fn list_output_worker(
         }
     }
 
+    prefix_folder.flush(&mut prefix_stats);
+
     if let Some(closing) = parquet.take() {
         let skip_s3_close_on_quit = matches!(sink, PartSink::S3(_)) && g_state.is_quit();
         if output_ok && !skip_s3_close_on_quit {
             let final_rows = closing.total_rows();
             if let Err(e) = closing.close().await {
+                sink.discard(current_index).await;
                 output_ok = false;
                 if !g_state.is_quit() {
                     g_state.note_output_error(format!("{}: {}", part_path, e));
@@ -511,6 +548,7 @@ async fn list_output_worker(
                 total_parquet_rows += final_rows;
             }
         } else {
+            output_ok = false;
             drop(closing);
             sink.discard(current_index).await;
         }
@@ -553,6 +591,14 @@ pub async fn data_map_task_list_streaming_with_wal(
     let worker_cap = list_output_worker_cap();
     // Shared CPU-busy accumulator across all writers (encode+compress nanos).
     let busy_nanos = Arc::new(AtomicU64::new(0));
+    // Worker 0 starts with up to 8 parallel ZSTD row-group encoders when
+    // running solo, and scales down to 2 if the governor spawns additional
+    // workers so aggregate memory stays tightly bounded.
+    let worker_0_in_flight = Arc::new(AtomicUsize::new(
+        std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 8),
+    ));
     let mut senders: Vec<tokio::sync::mpsc::Sender<ObjectPage>> = Vec::with_capacity(worker_cap);
     let mut handles: Vec<tokio::task::JoinHandle<ListWorkerResult>> =
         Vec::with_capacity(worker_cap);
@@ -578,6 +624,7 @@ pub async fn data_map_task_list_streaming_with_wal(
             ctx.g_state.clone(),
             Arc::clone(&busy_nanos),
             wal.clone(),
+            (worker_idx == 0).then(|| Arc::clone(&worker_0_in_flight)),
         ));
         senders.push(w_tx);
         handles.push(handle);
@@ -637,6 +684,9 @@ pub async fn data_map_task_list_streaming_with_wal(
                     let capacity_nanos = window.as_secs_f64() * senders.len() as f64 * 1e9;
                     let busy_fraction = busy_delta as f64 / capacity_nanos.max(1.0);
                     if output_should_grow(busy_fraction, batch_window, senders.len(), worker_cap) {
+                        // Throttle worker 0's per-file encoder fan-out before adding
+                        // extra workers so total in-flight row groups stays bounded.
+                        worker_0_in_flight.store(2, Ordering::Relaxed);
                         // Double: writers busy now stay busy, and adding one
                         // a window at a time took 7.75 s to fill 32 cores.
                         for _ in 0..output_grow_by(senders.len(), worker_cap) {
@@ -653,6 +703,7 @@ pub async fn data_map_task_list_streaming_with_wal(
                                 ctx.g_state.clone(),
                                 Arc::clone(&busy_nanos),
                                 wal.clone(),
+                                None,
                             )));
                             senders.push(w_tx);
                         }
@@ -754,6 +805,7 @@ async fn coordinator_finalize(
     let mut merged_prefix_stats = PrefixStats::default();
     let mut parquet_rows: usize = 0;
     let mut output_ok = true;
+    let mut worker_panicked = false;
     let mut parts: Vec<core::OutputPart> = Vec::with_capacity(handles.len());
 
     for handle in handles {
@@ -773,12 +825,16 @@ async fn coordinator_finalize(
             Err(e) => {
                 log::error!("Data Map Task — list streaming worker join error: {}", e);
                 output_ok = false;
+                worker_panicked = true;
             }
         }
     }
 
-    if !output_ok {
+    if worker_panicked || (!output_ok && !g_state.is_quit()) {
         g_state.inc_output_error();
+    }
+    if output_ok {
+        g_state.set_list_output_complete();
     }
 
     let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
@@ -820,14 +876,17 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
         bytes_total: 0,
     };
 
+    let mut prefix_folder = PrefixRunFolder::default();
+
     loop {
         let recv_result = ctx.data_map_channel.recv().await;
 
         match recv_result {
             Some(batch) => {
-                ingest_list_summary_batch(&mut prefix_stats, &mut stats, batch);
+                ingest_list_summary_batch(&mut prefix_stats, &mut prefix_folder, &mut stats, batch);
             }
             None => {
+                prefix_folder.flush(&mut prefix_stats);
                 info!("Data Map Task — list summary-only channel disconnected, finalizing");
                 finalize_list_summary_only(&ctx.g_state, &prefix_stats, stats, started_at);
                 ctx.complete();
@@ -840,8 +899,9 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
             // (and any checkpointed-completed segments) match received data.
             close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
-                ingest_list_summary_batch(&mut prefix_stats, &mut stats, batch);
+                ingest_list_summary_batch(&mut prefix_stats, &mut prefix_folder, &mut stats, batch);
             }
+            prefix_folder.flush(&mut prefix_stats);
             info!("Data Map Task — list summary-only force quit, finalizing");
             finalize_list_summary_only(&ctx.g_state, &prefix_stats, stats, started_at);
             ctx.complete();
@@ -849,8 +909,9 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
         } else if !ctx.all_list_tasks_is_running() {
             close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
-                ingest_list_summary_batch(&mut prefix_stats, &mut stats, batch);
+                ingest_list_summary_batch(&mut prefix_stats, &mut prefix_folder, &mut stats, batch);
             }
+            prefix_folder.flush(&mut prefix_stats);
             info!("Data Map Task — list summary-only all list tasks done, finalizing");
             finalize_list_summary_only(&ctx.g_state, &prefix_stats, stats, started_at);
             ctx.complete();
@@ -877,25 +938,30 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
 /// Stream a list run as NDJSON rows on stdout.
 pub async fn data_map_task_list_stdout(ctx: DataMapContext) {
     let stdout = tokio::io::stdout();
-    let writer = tokio::io::BufWriter::with_capacity(256 * 1024, stdout);
+    let writer = tokio::io::BufWriter::with_capacity(512 * 1024, stdout);
     data_map_task_list_text_writer(ctx, writer).await;
 }
 
-/// Single-slot `YYYY-MM-DDT` prefix cache for `push_rfc3339_millis`: most rows
-/// in a listing share dates, skipping calendar arithmetic per row.
+/// Per-second `YYYY-MM-DDTHH:MM:SS.` prefix cache for `push_rfc3339_millis_cached`:
+/// rows in a listing overwhelmingly cluster in time, avoiding both calendar
+/// math and hour/minute/second division per row.
 struct DatePrefixCache {
     day: i64,
-    prefix: [u8; 11],
+    sec: u64,
+    prefix: [u8; 20],
 }
 
 impl Default for DatePrefixCache {
     fn default() -> Self {
         Self {
             day: i64::MIN,
-            prefix: *b"1970-01-01T",
+            sec: u64::MAX,
+            prefix: *b"1970-01-01T00:00:00.",
         }
     }
 }
+
+const STDOUT_COALESCE_BYTES: usize = 512 * 1024;
 
 /// Stream a list run as NDJSON rows into `writer`.
 pub async fn data_map_task_list_text_writer<W>(mut ctx: DataMapContext, mut writer: W)
@@ -907,6 +973,7 @@ where
     info!("Data Map Task — list stdout started");
 
     let mut prefix_stats = PrefixStats::default();
+    let mut prefix_folder = PrefixRunFolder::default();
     let started_at = Instant::now();
     let mut last_ts = core::epoch_secs();
     let mut stats = ListStreamingStats {
@@ -915,24 +982,50 @@ where
         streamed_rows: 0,
         bytes_total: 0,
     };
-    let mut out_buf = Vec::with_capacity(256 * 1024);
+    let mut out_buf = Vec::with_capacity(STDOUT_COALESCE_BYTES + 128 * 1024);
     let mut date_cache = DatePrefixCache::default();
 
     loop {
         let recv_result = ctx.data_map_channel.recv().await;
 
         match recv_result {
-            Some(batch) => {
-                if !ingest_list_stdout_batch(
-                    &mut writer,
+            Some(first_batch) => {
+                out_buf.clear();
+                let mut ok = format_list_stdout_batch(
                     &mut prefix_stats,
+                    &mut prefix_folder,
                     &mut stats,
                     &mut out_buf,
                     &mut date_cache,
-                    batch,
-                )
-                .await
-                {
+                    first_batch,
+                );
+                let mut disconnected = false;
+                // Coalesce immediately available batches up to 512 KiB so
+                // `writer.write_all` runs once per multi-page burst.
+                while ok && out_buf.len() < STDOUT_COALESCE_BYTES && !ctx.is_quit() {
+                    match ctx.data_map_channel.try_recv() {
+                        Ok(next_batch) => {
+                            ok = format_list_stdout_batch(
+                                &mut prefix_stats,
+                                &mut prefix_folder,
+                                &mut stats,
+                                &mut out_buf,
+                                &mut date_cache,
+                                next_batch,
+                            );
+                        }
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if ok && !flush_stdout_buf(&mut writer, &out_buf).await {
+                    ok = false;
+                }
+                if !ok {
+                    prefix_folder.flush(&mut prefix_stats);
                     // Record what was streamed before stopping: the manifest
                     // otherwise reported zero rows for a run that wrote
                     // millions before the reader went away (`| head`).
@@ -947,8 +1040,23 @@ where
                     ctx.quit();
                     return;
                 }
+                if disconnected {
+                    prefix_folder.flush(&mut prefix_stats);
+                    info!("Data Map Task — list stdout channel disconnected, finalizing");
+                    finalize_list_stdout(
+                        &ctx.g_state,
+                        &mut writer,
+                        &prefix_stats,
+                        stats,
+                        started_at,
+                    )
+                    .await;
+                    ctx.complete();
+                    return;
+                }
             }
             None => {
+                prefix_folder.flush(&mut prefix_stats);
                 info!("Data Map Task — list stdout channel disconnected, finalizing");
                 finalize_list_stdout(&ctx.g_state, &mut writer, &prefix_stats, stats, started_at)
                     .await;
@@ -963,19 +1071,17 @@ where
             // truncate the streamed rows.
             close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
-                if !ingest_list_stdout_batch(
-                    &mut writer,
+                out_buf.clear();
+                if !format_list_stdout_batch(
                     &mut prefix_stats,
+                    &mut prefix_folder,
                     &mut stats,
                     &mut out_buf,
                     &mut date_cache,
                     batch,
-                )
-                .await
+                ) || !flush_stdout_buf(&mut writer, &out_buf).await
                 {
-                    // Record what was streamed before stopping: the manifest
-                    // otherwise reported zero rows for a run that wrote
-                    // millions before the reader went away (`| head`).
+                    prefix_folder.flush(&mut prefix_stats);
                     record_list_stdout_metrics(&ctx.g_state, &prefix_stats, &stats);
                     ctx.g_state.note_output_error(
                         "writing rows to stdout failed (a closed pipe, e.g. `| head`, or a \
@@ -988,6 +1094,7 @@ where
                     return;
                 }
             }
+            prefix_folder.flush(&mut prefix_stats);
             info!("Data Map Task — list stdout force quit, finalizing");
             finalize_list_stdout(&ctx.g_state, &mut writer, &prefix_stats, stats, started_at).await;
             ctx.complete();
@@ -995,19 +1102,17 @@ where
         } else if !ctx.all_list_tasks_is_running() {
             close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
-                if !ingest_list_stdout_batch(
-                    &mut writer,
+                out_buf.clear();
+                if !format_list_stdout_batch(
                     &mut prefix_stats,
+                    &mut prefix_folder,
                     &mut stats,
                     &mut out_buf,
                     &mut date_cache,
                     batch,
-                )
-                .await
+                ) || !flush_stdout_buf(&mut writer, &out_buf).await
                 {
-                    // Record what was streamed before stopping: the manifest
-                    // otherwise reported zero rows for a run that wrote
-                    // millions before the reader went away (`| head`).
+                    prefix_folder.flush(&mut prefix_stats);
                     record_list_stdout_metrics(&ctx.g_state, &prefix_stats, &stats);
                     ctx.g_state.note_output_error(
                         "writing rows to stdout failed (a closed pipe, e.g. `| head`, or a \
@@ -1020,6 +1125,7 @@ where
                     return;
                 }
             }
+            prefix_folder.flush(&mut prefix_stats);
             info!("Data Map Task — list stdout all list tasks done, finalizing");
             finalize_list_stdout(&ctx.g_state, &mut writer, &prefix_stats, stats, started_at).await;
             ctx.complete();
@@ -1046,6 +1152,7 @@ where
 async fn ingest_list_streaming_batch<W: parquet::arrow::async_writer::AsyncFileWriter>(
     parquet: &mut crate::utils::AsyncParquetOutput<W>,
     prefix_stats: &mut PrefixStats,
+    folder: &mut PrefixRunFolder,
     stats: &mut ListStreamingStats,
     batch: ObjectPage,
 ) -> Result<(), String> {
@@ -1053,25 +1160,31 @@ async fn ingest_list_streaming_batch<W: parquet::arrow::async_writer::AsyncFileW
     stats.received_batches += 1;
     stats.received_objects += n;
 
-    let mut folder = PrefixRunFolder::default();
     let mut bytes = 0u64;
-    for i in 0..n {
-        let size = batch.size(i);
-        bytes = bytes.saturating_add(size);
-        if !batch.is_common_prefix_at(i) {
+    if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 {
+        for i in 0..n {
+            let size = batch.size(i);
+            bytes = bytes.saturating_add(size);
             folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
         }
+    } else {
+        for i in 0..n {
+            let size = batch.size(i);
+            bytes = bytes.saturating_add(size);
+            if !batch.is_common_prefix_at(i) {
+                folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
+            }
+        }
     }
-    folder.flush(prefix_stats);
     let written = parquet.write_list_page(batch).await?;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);
     stats.streamed_rows += written;
     Ok(())
 }
 
-async fn ingest_list_stdout_batch<W: tokio::io::AsyncWrite + Unpin + Send>(
-    writer: &mut W,
+fn format_list_stdout_batch(
     prefix_stats: &mut PrefixStats,
+    folder: &mut PrefixRunFolder,
     stats: &mut ListStreamingStats,
     out: &mut Vec<u8>,
     date_cache: &mut DatePrefixCache,
@@ -1081,22 +1194,17 @@ async fn ingest_list_stdout_batch<W: tokio::io::AsyncWrite + Unpin + Send>(
     stats.received_batches += 1;
     stats.received_objects += n;
 
-    out.clear();
     let expected = n.saturating_mul(160).min(2 * 1024 * 1024);
-    if out.capacity() < expected {
-        out.reserve(expected - out.len());
-    }
-    let mut folder = PrefixRunFolder::default();
-    let mut rows = 0usize;
+    out.reserve(expected);
     let mut bytes = 0u64;
+    let no_folders = batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0;
 
     for i in 0..n {
         let key = batch.key(i);
         let size = batch.size(i);
-        if !batch.is_common_prefix_at(i) {
+        if no_folders || !batch.is_common_prefix_at(i) {
             folder.add(prefix_stats, core::key_prefix(key), size);
         }
-        rows += 1;
         bytes = bytes.saturating_add(size);
 
         if let Err(e) = render_text_row_at(out, &batch, i, date_cache) {
@@ -1105,70 +1213,135 @@ async fn ingest_list_stdout_batch<W: tokio::io::AsyncWrite + Unpin + Send>(
         }
     }
 
-    folder.flush(prefix_stats);
-    if !out.is_empty() {
-        if let Err(e) = writer.write_all(out).await {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                log::error!(
-                    "Stdout closed by its reader (e.g. `| head`); stopping the listing. \
-                     The output is partial and the run is reported as failed."
-                );
-            } else {
-                log::error!("Stdout write error: {}", e);
-            }
-            return false;
-        }
-    }
-
-    stats.streamed_rows += rows;
+    stats.streamed_rows += n;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);
     true
 }
 
-/// Write a JSON string literal: fast-paths strings without control bytes, `"`
-/// or `\` directly into `out`, falling back to `serde_json::to_writer` only
+async fn flush_stdout_buf<W: tokio::io::AsyncWrite + Unpin + Send>(
+    writer: &mut W,
+    out: &[u8],
+) -> bool {
+    if out.is_empty() {
+        return true;
+    }
+    if let Err(e) = writer.write_all(out).await {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            log::error!(
+                "Stdout closed by its reader (e.g. `| head`); stopping the listing. \
+                 The output is partial and the run is reported as failed."
+            );
+        } else {
+            log::error!("Stdout write error: {}", e);
+        }
+        return false;
+    }
+    true
+}
+
+/// SWAR 8-byte check: returns `true` iff any byte in `w` is `< 0x20`, `"` (`0x22`),
+/// or `\` (`0x5C`). Valid multi-byte UTF-8 (`>= 0x80`) never triggers a false positive.
+#[inline]
+fn word_needs_json_escape(w: u64) -> bool {
+    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let has_ctrl = (!w & w.wrapping_sub(0x2020_2020_2020_2020)) & HIGH_BITS;
+    let xq = w ^ 0x2222_2222_2222_2222;
+    let has_quote = xq.wrapping_sub(LOW_ONES) & !xq & HIGH_BITS;
+    let xs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let has_slash = xs.wrapping_sub(LOW_ONES) & !xs & HIGH_BITS;
+    (has_ctrl | has_quote | has_slash) != 0
+}
+
+/// Write a JSON string literal: SWAR 8-byte fast path for strings without
+/// control bytes, `"` or `\`, falling back to `serde_json::to_writer` only
 /// when escaping is needed.
 #[inline]
 fn push_json_str(out: &mut Vec<u8>, s: &str) -> Result<(), serde_json::Error> {
     let bytes = s.as_bytes();
-    let mut needs_escape = false;
-    for &b in bytes {
-        needs_escape |= (b < 0x20) | (b == b'"') | (b == b'\\');
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &ch in chunks {
+        if word_needs_json_escape(u64::from_ne_bytes(ch)) {
+            return serde_json::to_writer(&mut *out, s);
+        }
     }
-    if !needs_escape {
-        out.push(b'"');
-        out.extend_from_slice(bytes);
-        out.push(b'"');
-        Ok(())
-    } else {
-        serde_json::to_writer(&mut *out, s)
+    for &b in remainder {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return serde_json::to_writer(&mut *out, s);
+        }
     }
+    out.push(b'"');
+    out.extend_from_slice(bytes);
+    out.push(b'"');
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+static HEX_PAIRS: &[u8; 512] = b"\
+000102030405060708090a0b0c0d0e0f\
+101112131415161718191a1b1c1d1e1f\
+202122232425262728292a2b2c2d2e2f\
+303132333435363738393a3b3c3d3e3f\
+404142434445464748494a4b4c4d4e4f\
+505152535455565758595a5b5c5d5e5f\
+606162636465666768696a6b6c6d6e6f\
+707172737475767778797a7b7c7d7e7f\
+808182838485868788898a8b8c8d8e8f\
+909192939495969798999a9b9c9d9e9f\
+a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\
+b0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+c0c1c2c3c4c5c6c7c8c9cacbcccdcecf\
+d0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
+e0e1e2e3e4e5e6e7e8e9eaebecedeeef\
+f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+
+static TWO_DIGITS: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 #[inline]
-fn render_text_fields(
+fn push_md5_etag_quoted(out: &mut Vec<u8>, md5: &[u8; 16], parts: u32, ints: &mut itoa::Buffer) {
+    out.push(b'"');
+    let mut hex = [0u8; 32];
+    for (i, &b) in md5.iter().enumerate() {
+        let p = (b as usize) * 2;
+        hex[i * 2] = HEX_PAIRS[p];
+        hex[i * 2 + 1] = HEX_PAIRS[p + 1];
+    }
+    out.extend_from_slice(&hex);
+    if parts != 0 {
+        out.push(b'-');
+        out.extend_from_slice(ints.format(parts).as_bytes());
+    }
+    out.push(b'"');
+}
+
+/// Render row `idx` of a columnar `ObjectPage` directly to NDJSON with zero
+/// `ObjectProps` materialization, pre-quoted storage classes, and direct ETag
+/// / timestamp writing into `out`.
+#[inline]
+fn render_text_row_at(
     out: &mut Vec<u8>,
-    key: &str,
-    size: u64,
-    last_modified: u64,
-    etag: Option<&str>,
-    etag_is_other: bool,
-    storage_class: Option<&str>,
-    versioned: bool,
-    version_id: Option<&str>,
-    is_latest: bool,
-    is_delete_marker: bool,
+    batch: &ObjectPage,
+    idx: usize,
     date_cache: &mut DatePrefixCache,
 ) -> Result<(), serde_json::Error> {
+    let key = batch.key(idx);
     out.reserve(key.len() + 192);
     let mut ints = itoa::Buffer::new();
     out.extend_from_slice(b"{\"key\":");
     push_json_str(out, key)?;
     out.extend_from_slice(b",\"size\":");
-    out.extend_from_slice(ints.format(size).as_bytes());
+    out.extend_from_slice(ints.format(batch.size(idx)).as_bytes());
     out.extend_from_slice(b",\"last_modified\":");
-    match last_modified {
+    match batch.last_modified_millis(idx).max(0) as u64 {
         0 => out.extend_from_slice(b"null"),
         ms => {
             out.push(b'"');
@@ -1177,32 +1350,48 @@ fn render_text_fields(
         }
     }
     out.extend_from_slice(b",\"etag\":");
-    match etag {
-        None => out.extend_from_slice(b"null"),
-        Some(etag) if etag_is_other => push_json_str(out, etag)?,
-        Some(etag) => {
-            out.push(b'"');
-            out.extend_from_slice(etag.as_bytes());
-            out.push(b'"');
+    if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 && batch.etag_other.is_none() {
+        push_md5_etag_quoted(
+            out,
+            batch.etag_md5_at(idx),
+            batch.etag_parts_at(idx) as u32,
+            &mut ints,
+        );
+    } else if batch.is_common_prefix_at(idx) {
+        out.extend_from_slice(b"null");
+    } else if let Some(other) = batch.etag_other_at(idx) {
+        push_json_str(out, other)?;
+    } else {
+        let md5 = batch.etag_md5_at(idx);
+        let parts = batch.etag_parts_at(idx);
+        if parts == 0 && u128::from_ne_bytes(*md5) == 0 && !batch.is_zero_md5_at(idx) {
+            out.extend_from_slice(b"null");
+        } else {
+            push_md5_etag_quoted(out, md5, parts as u32, &mut ints);
         }
     }
     out.extend_from_slice(b",\"storage_class\":");
-    match storage_class {
-        None => out.extend_from_slice(b"null"),
-        Some(name) => push_json_str(out, name)?,
+    let sc_code = batch.storage_class_slice()[idx];
+    if (sc_code as usize) < core::KNOWN_STORAGE_CLASS_JSON.len() {
+        out.extend_from_slice(core::KNOWN_STORAGE_CLASS_JSON[sc_code as usize]);
+    } else {
+        match batch.storage_class_name_at(idx) {
+            None => out.extend_from_slice(b"null"),
+            Some(name) => push_json_str(out, &name)?,
+        }
     }
-    if versioned {
+    if batch.versioned {
         out.extend_from_slice(b",\"version_id\":");
-        match version_id {
+        match batch.version_id_at(idx) {
             None => out.extend_from_slice(b"null"),
             Some(id) => push_json_str(out, id)?,
         }
-        out.extend_from_slice(if is_latest {
+        out.extend_from_slice(if batch.is_latest_at(idx) {
             b",\"is_latest\":true"
         } else {
             b",\"is_latest\":false"
         });
-        out.extend_from_slice(if is_delete_marker {
+        out.extend_from_slice(if batch.is_delete_marker_at(idx) {
             b",\"is_delete_marker\":true"
         } else {
             b",\"is_delete_marker\":false"
@@ -1212,49 +1401,6 @@ fn render_text_fields(
     Ok(())
 }
 
-/// Render row `idx` of a columnar `ObjectPage` directly to NDJSON with zero
-/// `ObjectProps` materialization.
-#[inline]
-fn render_text_row_at(
-    out: &mut Vec<u8>,
-    batch: &ObjectPage,
-    idx: usize,
-    date_cache: &mut DatePrefixCache,
-) -> Result<(), serde_json::Error> {
-    let mut buf = [0u8; 43];
-    let (etag, etag_is_other) = if batch.is_common_prefix_at(idx) {
-        (None, false)
-    } else if let Some(other) = batch.etag_other_at(idx) {
-        (Some(other), true)
-    } else {
-        let md5 = batch.etag_md5_at(idx);
-        let parts = batch.etag_parts_at(idx);
-        if parts == 0 && u128::from_ne_bytes(*md5) == 0 && !batch.is_zero_md5_at(idx) {
-            (None, false)
-        } else {
-            (
-                Some(core::format_md5_etag(md5, parts as u32, &mut buf)),
-                false,
-            )
-        }
-    };
-    let sc = batch.storage_class_name_at(idx);
-    render_text_fields(
-        out,
-        batch.key(idx),
-        batch.size(idx),
-        batch.last_modified_millis(idx).max(0) as u64,
-        etag,
-        etag_is_other,
-        sc.as_deref(),
-        batch.versioned,
-        batch.version_id_at(idx),
-        batch.is_latest_at(idx),
-        batch.is_delete_marker_at(idx),
-        date_cache,
-    )
-}
-
 #[cfg(test)]
 fn render_text_row(
     out: &mut Vec<u8>,
@@ -1262,83 +1408,75 @@ fn render_text_row(
     props: &ObjectProps,
     date_cache: &mut DatePrefixCache,
 ) -> Result<(), serde_json::Error> {
-    let mut buf = [0u8; 43];
-    let sc = props.storage_class_name();
-    render_text_fields(
-        out,
-        key,
-        props.size(),
-        props.last_modified_millis(),
-        props.etag_text(&mut buf),
-        props.etag_other().is_some(),
-        sc.as_deref(),
-        props.is_versioned(),
-        props.version_id(),
-        props.is_latest(),
-        props.is_delete_marker(),
-        date_cache,
-    )
+    let mut page = ObjectPage::with_capacity(1, key.len());
+    page.push(key, props.clone());
+    render_text_row_at(out, &page, 0, date_cache)
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` of epoch milliseconds (civil-from-days,
-/// Howard Hinnant's algorithm), caching the 11-byte `YYYY-MM-DDT` prefix per
-/// UTC day and writing the 24-byte timestamp in one slice copy.
+/// Howard Hinnant's algorithm), caching the 20-byte `YYYY-MM-DDTHH:MM:SS.`
+/// prefix per UTC second and writing directly into `out`.
 #[inline]
 fn push_rfc3339_millis_cached(out: &mut Vec<u8>, ms: u64, cache: &mut DatePrefixCache) {
     let secs = ms / 1000;
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    if days != cache.day {
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = (doy - (153 * mp + 2) / 5 + 1) as u64;
-        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u64;
-        let year = (yoe + era * 400 + i64::from(month <= 2)).clamp(0, 9999) as u64;
-        let hi = year / 100;
-        let lo = year % 100;
-        cache.prefix = [
-            b'0' + (hi / 10) as u8,
-            b'0' + (hi % 10) as u8,
-            b'0' + (lo / 10) as u8,
-            b'0' + (lo % 10) as u8,
-            b'-',
-            b'0' + (month / 10) as u8,
-            b'0' + (month % 10) as u8,
-            b'-',
-            b'0' + (day / 10) as u8,
-            b'0' + (day % 10) as u8,
-            b'T',
-        ];
-        cache.day = days;
+    if secs != cache.sec {
+        let days = (secs / 86_400) as i64;
+        let rem = (secs % 86_400) as usize;
+        if days != cache.day {
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let day = (doy - (153 * mp + 2) / 5 + 1) as usize;
+            let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as usize;
+            let year = (yoe + era * 400 + i64::from(month <= 2)).clamp(0, 9999) as usize;
+            let hi = (year / 100) * 2;
+            let lo = (year % 100) * 2;
+            let mo = month * 2;
+            let dy = day * 2;
+            cache.prefix[0] = TWO_DIGITS[hi];
+            cache.prefix[1] = TWO_DIGITS[hi + 1];
+            cache.prefix[2] = TWO_DIGITS[lo];
+            cache.prefix[3] = TWO_DIGITS[lo + 1];
+            cache.prefix[4] = b'-';
+            cache.prefix[5] = TWO_DIGITS[mo];
+            cache.prefix[6] = TWO_DIGITS[mo + 1];
+            cache.prefix[7] = b'-';
+            cache.prefix[8] = TWO_DIGITS[dy];
+            cache.prefix[9] = TWO_DIGITS[dy + 1];
+            cache.prefix[10] = b'T';
+            cache.day = days;
+        }
+        let h = (rem / 3600) * 2;
+        let m = ((rem / 60) % 60) * 2;
+        let s = (rem % 60) * 2;
+        cache.prefix[11] = TWO_DIGITS[h];
+        cache.prefix[12] = TWO_DIGITS[h + 1];
+        cache.prefix[13] = b':';
+        cache.prefix[14] = TWO_DIGITS[m];
+        cache.prefix[15] = TWO_DIGITS[m + 1];
+        cache.prefix[16] = b':';
+        cache.prefix[17] = TWO_DIGITS[s];
+        cache.prefix[18] = TWO_DIGITS[s + 1];
+        cache.prefix[19] = b'.';
+        cache.sec = secs;
     }
-    let h = rem / 3600;
-    let m = (rem / 60) % 60;
-    let s = rem % 60;
-    let frac = ms % 1000;
-    let mut ts = [0u8; 24];
-    ts[..11].copy_from_slice(&cache.prefix);
-    ts[11] = b'0' + (h / 10) as u8;
-    ts[12] = b'0' + (h % 10) as u8;
-    ts[13] = b':';
-    ts[14] = b'0' + (m / 10) as u8;
-    ts[15] = b'0' + (m % 10) as u8;
-    ts[16] = b':';
-    ts[17] = b'0' + (s / 10) as u8;
-    ts[18] = b'0' + (s % 10) as u8;
-    ts[19] = b'.';
-    ts[20] = b'0' + (frac / 100) as u8;
-    ts[21] = b'0' + ((frac / 10) % 10) as u8;
-    ts[22] = b'0' + (frac % 10) as u8;
-    ts[23] = b'Z';
-    out.extend_from_slice(&ts);
+    let frac = (ms % 1000) as usize;
+    let lo2 = (frac % 100) * 2;
+    out.extend_from_slice(&cache.prefix);
+    out.extend_from_slice(&[
+        b'0' + (frac / 100) as u8,
+        TWO_DIGITS[lo2],
+        TWO_DIGITS[lo2 + 1],
+        b'Z',
+    ]);
 }
 
 fn ingest_list_summary_batch(
     prefix_stats: &mut PrefixStats,
+    folder: &mut PrefixRunFolder,
     stats: &mut ListStreamingStats,
     batch: ObjectPage,
 ) {
@@ -1346,16 +1484,22 @@ fn ingest_list_summary_batch(
     stats.received_batches += 1;
     stats.received_objects += n;
 
-    let mut folder = PrefixRunFolder::default();
     let mut bytes = 0u64;
-    for i in 0..n {
-        let size = batch.size(i);
-        if !batch.is_common_prefix_at(i) {
+    if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 {
+        for i in 0..n {
+            let size = batch.size(i);
             folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
+            bytes = bytes.saturating_add(size);
         }
-        bytes = bytes.saturating_add(size);
+    } else {
+        for i in 0..n {
+            let size = batch.size(i);
+            if !batch.is_common_prefix_at(i) {
+                folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
+            }
+            bytes = bytes.saturating_add(size);
+        }
     }
-    folder.flush(prefix_stats);
     stats.streamed_rows += n;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);
 }
@@ -1444,6 +1588,8 @@ async fn finalize_list_stdout<W: tokio::io::AsyncWrite + Unpin + Send>(
     if let Err(e) = writer.flush().await {
         g_state.note_output_error(format!("stdout flush failed: {}", e));
         g_state.inc_output_error();
+    } else {
+        g_state.set_list_output_complete();
     }
     let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
     record_list_stdout_metrics(g_state, prefix_stats, &stats);
@@ -1466,6 +1612,7 @@ fn finalize_list_summary_only(
     started_at: Instant,
 ) {
     let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+    g_state.set_list_output_complete();
     g_state.record_data(list_summary(prefix_stats, &stats, 0, Vec::new()));
     info!(
         "Data Map Task — list summary-only complete: streamed rows {}, received batches {}, received objects {}, unique prefixes {}, bytes {}, elapsed {:.3}s, {:.0} objects/sec",
@@ -1818,11 +1965,19 @@ const DIFF_WRITE_PIPELINE_CAP: usize = 4;
 type DiffWriteBatch = DiffColumnBatch;
 
 impl DiffRowSink {
-    fn new() -> Self {
+    fn for_compare(compare: core::CompareMode) -> Self {
         Self {
-            buf: DiffColumnBatch::new(),
+            buf: DiffColumnBatch::new_for(compare == core::CompareMode::Checksum),
             tally: DiffTally::default(),
             flush_rows: DIFF_SINK_FLUSH_ROWS,
+        }
+    }
+
+    #[inline]
+    fn ensure_reserved(&mut self) {
+        if self.buf.is_empty() && self.buf.status.capacity() == 0 {
+            let init = self.flush_rows.min(256);
+            self.buf.reserve_rows(init, init * 48);
         }
     }
 
@@ -1837,9 +1992,10 @@ impl DiffRowSink {
         if self.buf.len() >= self.flush_rows {
             let next_cap = self.flush_rows;
             let key_cap = self.buf.key_data.len();
+            let track_checksum = self.buf.track_checksum;
             let batch = std::mem::replace(
                 &mut self.buf,
-                DiffColumnBatch::with_capacity(next_cap, key_cap),
+                DiffColumnBatch::with_capacity_for(next_cap, key_cap, track_checksum),
             );
             writer_tx.send(batch).await?;
         }
@@ -1848,7 +2004,8 @@ impl DiffRowSink {
 
     async fn flush_all(&mut self, writer_tx: &mut impl RowOut) -> Result<(), String> {
         if !self.buf.is_empty() {
-            let batch = std::mem::take(&mut self.buf);
+            let track_checksum = self.buf.track_checksum;
+            let batch = std::mem::replace(&mut self.buf, DiffColumnBatch::new_for(track_checksum));
             writer_tx.send(batch).await?;
         }
         Ok(())
@@ -1883,6 +2040,7 @@ async fn merge_diff_streams(
     sink: &mut DiffRowSink,
     aborted: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
+    let no_strip = strip == (0, 0);
     loop {
         if aborted() {
             return Err(
@@ -1902,8 +2060,15 @@ async fn merge_diff_streams(
             (true, false) => {
                 let mut li = left.cursor;
                 let l_len = left.buf.len();
+                if li < l_len {
+                    sink.ensure_reserved();
+                }
                 while li < l_len && sink.buf.len() < sink.flush_rows {
-                    let rel = relative(left.buf.key(li), strip.0);
+                    let rel = if no_strip {
+                        left.buf.key(li)
+                    } else {
+                        relative(left.buf.key(li), strip.0)
+                    };
                     sink.tally.plus += 1;
                     sink.buf.push_left_only(&left.buf, li, rel);
                     li += 1;
@@ -1914,8 +2079,15 @@ async fn merge_diff_streams(
             (false, true) => {
                 let mut ri = right.cursor;
                 let r_len = right.buf.len();
+                if ri < r_len {
+                    sink.ensure_reserved();
+                }
                 while ri < r_len && sink.buf.len() < sink.flush_rows {
-                    let rel = relative(right.buf.key(ri), strip.1);
+                    let rel = if no_strip {
+                        right.buf.key(ri)
+                    } else {
+                        relative(right.buf.key(ri), strip.1)
+                    };
                     sink.tally.minus += 1;
                     sink.buf.push_right_only(&right.buf, ri, rel);
                     ri += 1;
@@ -1929,29 +2101,87 @@ async fn merge_diff_streams(
                 let l_len = left.buf.len();
                 let r_len = right.buf.len();
                 let flush_at = sink.flush_rows;
-                while li < l_len && ri < r_len && sink.buf.len() < flush_at {
-                    let lk = relative(left.buf.key(li), strip.0);
-                    let rk = relative(right.buf.key(ri), strip.1);
-                    match lk.cmp(rk) {
-                        std::cmp::Ordering::Less => {
-                            sink.tally.plus += 1;
-                            sink.buf.push_left_only(&left.buf, li, lk);
-                            li += 1;
-                        }
-                        std::cmp::Ordering::Greater => {
-                            sink.tally.minus += 1;
-                            sink.buf.push_right_only(&right.buf, ri, rk);
-                            ri += 1;
-                        }
-                        std::cmp::Ordering::Equal => {
-                            if ObjectPage::pair_is_equal(compare, &left.buf, li, &right.buf, ri) {
-                                sink.push_equal();
-                            } else {
-                                sink.tally.astrisk += 1;
-                                sink.buf.push_changed(&left.buf, li, &right.buf, ri, lk);
+                let fast_md5 = compare != core::CompareMode::Size
+                    && left.buf.has_fast_md5()
+                    && right.buf.has_fast_md5();
+                if no_strip && fast_md5 {
+                    while li < l_len && ri < r_len && sink.buf.len() < flush_at {
+                        let lk = left.buf.key(li);
+                        let rk = right.buf.key(ri);
+                        match lk.cmp(rk) {
+                            std::cmp::Ordering::Less => {
+                                sink.ensure_reserved();
+                                sink.tally.plus += 1;
+                                sink.buf.push_left_only(&left.buf, li, lk);
+                                li += 1;
                             }
-                            li += 1;
-                            ri += 1;
+                            std::cmp::Ordering::Greater => {
+                                sink.ensure_reserved();
+                                sink.tally.minus += 1;
+                                sink.buf.push_right_only(&right.buf, ri, rk);
+                                ri += 1;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                if left.buf.sizes[li] == right.buf.sizes[ri]
+                                    && left.buf.etag_parts[li] == right.buf.etag_parts[ri]
+                                    && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(ri)
+                                {
+                                    sink.push_equal();
+                                } else {
+                                    sink.ensure_reserved();
+                                    sink.tally.astrisk += 1;
+                                    sink.buf.push_changed(&left.buf, li, &right.buf, ri, lk);
+                                }
+                                li += 1;
+                                ri += 1;
+                            }
+                        }
+                    }
+                } else {
+                    while li < l_len && ri < r_len && sink.buf.len() < flush_at {
+                        let lk = if no_strip {
+                            left.buf.key(li)
+                        } else {
+                            relative(left.buf.key(li), strip.0)
+                        };
+                        let rk = if no_strip {
+                            right.buf.key(ri)
+                        } else {
+                            relative(right.buf.key(ri), strip.1)
+                        };
+                        match lk.cmp(rk) {
+                            std::cmp::Ordering::Less => {
+                                sink.ensure_reserved();
+                                sink.tally.plus += 1;
+                                sink.buf.push_left_only(&left.buf, li, lk);
+                                li += 1;
+                            }
+                            std::cmp::Ordering::Greater => {
+                                sink.ensure_reserved();
+                                sink.tally.minus += 1;
+                                sink.buf.push_right_only(&right.buf, ri, rk);
+                                ri += 1;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                let equal = if fast_md5 {
+                                    left.buf.sizes[li] == right.buf.sizes[ri]
+                                        && left.buf.etag_parts[li] == right.buf.etag_parts[ri]
+                                        && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(ri)
+                                } else {
+                                    ObjectPage::pair_is_equal(
+                                        compare, &left.buf, li, &right.buf, ri,
+                                    )
+                                };
+                                if equal {
+                                    sink.push_equal();
+                                } else {
+                                    sink.ensure_reserved();
+                                    sink.tally.astrisk += 1;
+                                    sink.buf.push_changed(&left.buf, li, &right.buf, ri, lk);
+                                }
+                                li += 1;
+                                ri += 1;
+                            }
                         }
                     }
                 }
@@ -2050,6 +2280,14 @@ enum WriterSource {
 }
 
 impl WriterSource {
+    #[inline]
+    fn try_next(&mut self) -> Result<VerifyingBatch, tokio::sync::mpsc::error::TryRecvError> {
+        match self {
+            WriterSource::Direct(rx) => rx.try_recv().map(VerifyingBatch::unverified),
+            WriterSource::Verified(rx) => rx.try_recv(),
+        }
+    }
+
     async fn next(&mut self) -> Option<VerifyingBatch> {
         match self {
             WriterSource::Direct(rx) => rx.recv().await.map(VerifyingBatch::unverified),
@@ -2196,7 +2434,7 @@ pub async fn run_diff_merge_with<W: parquet::arrow::async_writer::AsyncFileWrite
     let merge_task = tokio::spawn(async move {
         let mut left = DiffSideStream::new(sides.left, "left", left_head);
         let mut right = DiffSideStream::new(sides.right, "right", right_head);
-        let mut sink = DiffRowSink::new();
+        let mut sink = DiffRowSink::for_compare(compare);
 
         merge_diff_streams(
             &mut left,
@@ -2269,6 +2507,16 @@ impl<W: parquet::arrow::async_writer::AsyncFileWriter> DiffParquetOut<'_, W> {
             Self::Borrowed(_) => true,
             Self::Rotating(r) => r.writer.is_some(),
         }
+    }
+
+    #[inline]
+    fn needs_rotate(&self) -> bool {
+        let Self::Rotating(r) = self else {
+            return false;
+        };
+        r.writer
+            .as_ref()
+            .is_some_and(|p| p.total_rows() >= r.wal.rotate_rows())
     }
 
     async fn write_diff_batch(&mut self, batch: DiffColumnBatch) -> Result<(), String> {
@@ -2345,11 +2593,13 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
             return;
         };
         let slots = Arc::new(tokio::sync::Semaphore::new(CHECKSUM_VERIFY_CONCURRENCY));
+        let abort_fut = aborted_signal(&*issuer_aborted);
+        tokio::pin!(abort_fut);
         loop {
             let batch = tokio::select! {
                 batch = writer_rx.recv() => batch,
                 _ = verify_tx.closed() => None,
-                _ = aborted_signal(&*issuer_aborted) => None,
+                _ = &mut abort_fut => None,
             };
             let Some(batch) = batch else {
                 break;
@@ -2367,7 +2617,7 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
             }
             let sent = tokio::select! {
                 sent = verify_tx.send(started) => sent.is_ok(),
-                _ = aborted_signal(&*issuer_aborted) => false,
+                _ = &mut abort_fut => false,
             };
             if !sent {
                 break;
@@ -2382,12 +2632,26 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
     let mut written = DiffTally::default();
     let verifying = options.verifier.is_some();
     let writer = async {
+        // Pin a single `aborted_signal` timer across the whole writer loop
+        // instead of allocating & registering 3 Tokio timers per batch.
+        let abort_fut = aborted_signal(&*writer_aborted);
+        tokio::pin!(abort_fut);
         loop {
-            let next = tokio::select! {
-                next = source.next() => next,
-                _ = aborted_signal(&*writer_aborted) => {
-                    write_error = Some(DIFF_ABORTED.to_string());
-                    break;
+            if writer_aborted() {
+                write_error = Some(DIFF_ABORTED.to_string());
+                break;
+            }
+            let next = match source.try_next() {
+                Ok(b) => Some(b),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    tokio::select! {
+                        next = source.next() => next,
+                        _ = &mut abort_fut => {
+                            write_error = Some(DIFF_ABORTED.to_string());
+                            break;
+                        }
+                    }
                 }
             };
             let Some(started) = next else {
@@ -2400,9 +2664,13 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
                 write_error = Some(DIFF_ABORTED.to_string());
                 break;
             }
-            let settled = tokio::select! {
-                settled = started.settle() => Some(settled),
-                _ = aborted_signal(&*writer_aborted), if verifying => None,
+            let settled = if !verifying {
+                Some(started.settle().await)
+            } else {
+                tokio::select! {
+                    settled = started.settle() => Some(settled),
+                    _ = &mut abort_fut => None,
+                }
             };
             let Some((batch, proven, unsettled)) = settled else {
                 write_error = Some(DIFF_ABORTED.to_string());
@@ -2437,7 +2705,7 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
             } else {
                 tokio::select! {
                     written = parquet.write_diff_batch(batch) => written,
-                    _ = aborted_signal(&*writer_aborted) => Err(DIFF_ABORTED.to_string()),
+                    _ = &mut abort_fut => Err(DIFF_ABORTED.to_string()),
                 }
             };
             if let Err(e) = result {
@@ -2446,10 +2714,12 @@ async fn run_diff_pipeline<W: parquet::arrow::async_writer::AsyncFileWriter>(
             }
             if let Some(progress) = &progress {
                 progress.finished_batch();
-                let after = progress.resume_after();
-                if let Err(e) = parquet.maybe_rotate(&after).await {
-                    write_error = Some(e);
-                    break;
+                if parquet.needs_rotate() {
+                    let after = progress.resume_after();
+                    if let Err(e) = parquet.maybe_rotate(&after).await {
+                        write_error = Some(e);
+                        break;
+                    }
                 }
             }
         }
@@ -2874,6 +3144,12 @@ impl DiffProgress {
         self.completed.lock().unwrap().contains(&id)
     }
 
+    /// Release per-range tracking state once the emitter has moved past `id`.
+    fn retire(&self, id: usize) {
+        self.completed.lock().unwrap().remove(&id);
+        self.starts.lock().unwrap().remove(&id);
+    }
+
     /// Where range `id` starts, relative to the left prefix (`None`: at
     /// the first key).
     fn range_start(&self, id: usize) -> Option<String> {
@@ -2964,9 +3240,13 @@ impl RangeOut {
 
 impl RowOut for RangeOut {
     async fn send(&mut self, batch: DiffWriteBatch) -> Result<(), String> {
-        let key = batch.first_key().unwrap_or("").to_string();
         let waiting = Arc::clone(&self.waiting);
-        let permit = self.order.acquire(self.id, &key, move |w| waiting(w)).await;
+        let permit = self
+            .order
+            .acquire(self.id, batch.first_key().unwrap_or(""), move |w| {
+                waiting(w)
+            })
+            .await;
         self.tx
             .send(batch)
             .await
@@ -2995,7 +3275,7 @@ pub async fn merge_range(
 ) -> Result<DiffTally, String> {
     let mut left = DiffSideStream::of_range(left, "left");
     let mut right = DiffSideStream::of_range(right, "right");
-    let mut sink = DiffRowSink::new();
+    let mut sink = DiffRowSink::for_compare(compare);
     sink.flush_rows = DIFF_RANGE_FLUSH_ROWS;
     let merged = match merge_diff_streams(
         &mut left, &mut right, strip, compare, out, &mut sink, aborted,
@@ -3067,6 +3347,9 @@ async fn emit_ranges(
         let Some(batch) = batch else {
             if progress.is_some_and(|p| !p.is_completed(id)) {
                 return Err("a range of the diff stopped before its end".to_string());
+            }
+            if let Some(progress) = progress {
+                progress.retire(id);
             }
             current = order.successor(id).await;
             rx = current.and_then(|next| order.take_receiver(next));

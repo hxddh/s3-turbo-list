@@ -362,6 +362,11 @@ async fn flat_reactor_task(
                 }
                 pending.push((index, range));
             }
+            if linked.is_some() && pending.len() > 1 {
+                // Keep lowest-start child at the back for O(1) `next_child` pop
+                // and O(1) reach check in diff mode.
+                pending.sort_unstable_by(|a, b| b.1.start.cmp(&a.1.start).then(b.0.cmp(&a.0)));
+            }
             if let Some(wal) = &wal {
                 wal.link_list_children(&wal_batch);
             }
@@ -432,23 +437,23 @@ async fn flat_reactor_task(
             && set.len() < max_spawned
             && !ctx.is_quit()
         {
-            let (index, start, end, from_hints) = if let Some((index, child)) =
+            let (index, start, end, from_hints, from_discovery) = if let Some((index, child)) =
                 next_child(&mut pending_children, in_key_order, admit)
             {
-                (index, child.start, child.end, false)
+                (index, child.start, child.end, false, child.from_discovery)
             } else if let Some(pair) = held.take().or_else(|| hints.next()) {
                 if !admit(pair.index) {
                     held = Some(pair);
                     break;
                 }
-                (pair.index, pair.start, pair.end, true)
+                (pair.index, pair.start, pair.end, true, false)
             } else {
                 break;
             };
 
             let task_ctx = ctx.clone();
             let fresh = |end: Option<String>| {
-                if from_hints {
+                if from_hints || from_discovery {
                     SegmentControl::new(end)
                 } else {
                     SegmentControl::new_child(end)
@@ -588,21 +593,30 @@ async fn flat_reactor_task(
                 stats.probes.saturating_sub(start) <= 2 * cap as u64 + stats.list_requests / 8
             });
             let active = busy(set_len, controls);
+            let has_ready_child = if in_key_order {
+                pending_children
+                    .last()
+                    .is_some_and(|(index, _)| admit(*index))
+            } else {
+                !pending_children.is_empty()
+            };
             if allow_split
                 && !discovering
                 && within_budget
                 && active < cap
                 && set_len < max_spawned
-                && !children_to_start(pending_children, admit)
+                && !has_ready_child
                 && (held_present || hints_empty)
             {
                 let idle = (cap - active).min(max_spawned - set_len);
+                let deep_tail = !in_key_order && active <= 8 && active.saturating_mul(8) < cap;
                 maybe_start_split_probes(
                     ctx,
                     start_prefix,
                     controls,
                     idle,
                     in_key_order,
+                    deep_tail,
                     &flat_high,
                     &split_tx,
                     probes,
@@ -613,6 +627,7 @@ async fn flat_reactor_task(
                         &pairs.right_prefix,
                         controls,
                         idle,
+                        false,
                         &right_flat_high,
                         &split_tx,
                         probes,
@@ -728,11 +743,26 @@ async fn flat_reactor_task(
                         bounds
                     }
                 };
+                // First drain any already-queued runtime splits into
+                // `pending_children` so discovery boundaries can cut both
+                // running segments and queued children in a single FIFO order.
+                let mut pre_drained = Vec::new();
+                while let Ok(range) = split_rx.try_recv() {
+                    split_count += 1;
+                    pre_drained.push(range);
+                }
+                link_children_batch(pre_drained, &mut pending_children);
                 // Send discovery cuts into the single FIFO `split_tx` channel
                 // under each segment's `shaping` lock, then drain `split_rx`
                 // so discovery cuts NEVER leapfrog earlier runtime splits in
                 // `SegmentOrder::insert_after` or `WalCommitter`.
-                hand_over(&bounds, &controls, allow_split, &split_tx);
+                hand_over(
+                    &bounds,
+                    &controls,
+                    &mut pending_children,
+                    allow_split,
+                    &split_tx,
+                );
                 let mut drained = Vec::new();
                 while let Ok(range) = split_rx.try_recv() {
                     split_count += 1;
@@ -767,16 +797,18 @@ async fn flat_reactor_task(
                     );
                     last_ts = now;
                 }
-                try_steal_work(
-                    late.is_some(),
-                    &controls,
-                    set.len(),
-                    &pending_children,
-                    held.is_some(),
-                    hints.is_empty(),
-                    &mut probes_at_start,
-                    &mut probes,
-                );
+                if !ctx.is_quit() {
+                    try_steal_work(
+                        late.is_some(),
+                        &controls,
+                        set.len(),
+                        &pending_children,
+                        held.is_some(),
+                        hints.is_empty(),
+                        &mut probes_at_start,
+                        &mut probes,
+                    );
+                }
             },
         }
 
@@ -840,6 +872,7 @@ async fn flat_reactor_task(
         start: pair.start,
         end: pair.end,
         parent: pair.index,
+        from_discovery: false,
     }));
     *ctx.resume_progress.lock().unwrap() = Some(resume_progress(
         &controls,
@@ -1024,7 +1057,7 @@ impl WakeOn {
         Self {
             join: running > 0,
             merge: held || pending_children > 0,
-            quit: running == 0,
+            quit: true,
         }
     }
 }
@@ -1032,17 +1065,16 @@ impl WakeOn {
 /// Whether a split child waits that may start now: it takes the idle slots
 /// before any new split. A diff side's children past the merge's reach may
 /// not start yet, and do not count.
+#[cfg(test)]
 fn children_to_start(pending: &[(usize, SplitRange)], admit: impl Fn(usize) -> bool) -> bool {
     pending.iter().any(|(index, _)| admit(*index))
 }
 
 /// The waiting split child to start next. A diff merges each side in key
-/// order, so it starts the lowest: when one round of cuts splits many
-/// segments at once, starting their children in any other order let
-/// segments far ahead of the merge fill their buffers and stall while the
-/// one the merge waited for queued; and only when `admit` lets it (within
-/// reach of the merge). A listing starts the latest split's first child
-/// (the straggler just cut).
+/// order, so it starts the lowest: `pending` is maintained sorted descending
+/// by `start` in diff mode, so the lowest-start child sits at the back and is
+/// checked/popped in O(1) time. A listing starts the latest split's first
+/// child (the straggler just cut).
 fn next_child(
     pending: &mut Vec<(usize, SplitRange)>,
     in_key_order: bool,
@@ -1051,38 +1083,71 @@ fn next_child(
     if !in_key_order {
         return pending.pop();
     }
-    let lowest = pending
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| a.1.start.cmp(&b.1.start))?
-        .0;
-    admit(pending[lowest].0).then(|| pending.remove(lowest))
+    let last = pending.last()?;
+    admit(last.0).then(|| pending.pop().expect("non-empty pending_children"))
 }
 
 /// Startup boundaries become cuts of whatever is running (at first the one
 /// segment started at the beginning of the range; later batches cut the
-/// segments earlier batches made). Accepted at once, as runtime cuts are: a
-/// segment waiting on a slow first page hands the rest of its range over
-/// now (its page in flight is trimmed at its new end). A boundary already
-/// cut, or outside every running segment, changes nothing.
+/// segments earlier batches made) AND any queued `pending_children` (such as
+/// tail segments waiting behind `-c N`). Accepted at once, as runtime cuts
+/// are: a segment waiting on a slow first page hands the rest of its range
+/// over now (its page in flight is trimmed at its new end). A boundary
+/// already cut, or outside every running or pending segment, changes nothing.
 fn hand_over(
     bounds: &[String],
     controls: &HashMap<usize, Arc<SegmentControl>>,
+    pending_children: &mut [(usize, SplitRange)],
     allow_split: bool,
     split_tx: &SplitSender,
 ) {
-    let mut cut = 0usize;
-    if allow_split {
+    let mut cut_running = 0usize;
+    let mut cut_pending = 0usize;
+    if allow_split && !bounds.is_empty() {
         for (index, control) in controls {
             if control.apply_cuts_now_into(*index, bounds, split_tx) > 0 {
-                cut += 1;
+                cut_running += 1;
             }
+        }
+        for (child_id, child) in pending_children.iter_mut() {
+            let mut cuts: Vec<String> = bounds
+                .iter()
+                .filter(|b| {
+                    b.as_str() > child.start.as_str()
+                        && child.end.as_deref().is_none_or(|e| b.as_str() < e)
+                })
+                .cloned()
+                .collect();
+            if cuts.is_empty() {
+                continue;
+            }
+            cuts.sort();
+            cuts.dedup();
+            let old_end = child.end.replace(cuts[0].clone());
+            // Emit sub-children in descending start order so each
+            // `linked.insert_after(child_id, new_id, &start)` leaves the
+            // chain in exact key order, matching `apply_cuts_locked`.
+            for i in (0..cuts.len()).rev() {
+                let end = if i + 1 < cuts.len() {
+                    Some(cuts[i + 1].clone())
+                } else {
+                    old_end.clone()
+                };
+                let _ = split_tx.send(SplitRange {
+                    start: cuts[i].clone(),
+                    end,
+                    parent: *child_id,
+                    from_discovery: true,
+                });
+            }
+            cut_pending += 1;
         }
     }
     info!(
-        "Startup discovery: {} boundaries handed to {} running segment(s)",
+        "Startup discovery: {} boundaries handed to {} running and {} pending segment(s)",
         bounds.len(),
-        cut
+        cut_running,
+        cut_pending
     );
 }
 
@@ -1260,6 +1325,7 @@ mod tests {
                     parent: 0,
                     start: format!("k{index}"),
                     end: None,
+                    from_discovery: false,
                 },
             )
         };
@@ -1290,13 +1356,14 @@ mod tests {
                 }
             );
         }
-        // Running segments report themselves (and quit through their join).
+        // Running segments report themselves, and the reactor still listens
+        // on `quit_signalled()` so Ctrl-C aborts hung segments promptly.
         assert_eq!(
             WakeOn::new(4, false, 0),
             WakeOn {
                 join: true,
                 merge: false,
-                quit: false,
+                quit: true,
             }
         );
         assert!(WakeOn::new(1, false, 2).merge);
@@ -1361,5 +1428,43 @@ mod tests {
                 "l/obj-004000",
             ]
         );
+    }
+
+    #[test]
+    fn hand_over_splits_pending_children_in_descending_order() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let controls = std::collections::HashMap::new();
+        let mut pending = vec![(
+            7usize,
+            SplitRange {
+                start: "a/".to_string(),
+                end: Some("z/".to_string()),
+                parent: 0,
+                from_discovery: true,
+            },
+        )];
+        let bounds = vec![
+            "a/".to_string(),
+            "c/".to_string(),
+            "m/".to_string(),
+            "z/".to_string(),
+        ];
+        super::hand_over(&bounds, &controls, &mut pending, true, &tx);
+        // Existing pending child's end shrinks to the first interior cut.
+        assert_eq!(pending[0].1.end.as_deref(), Some("c/"));
+        let mut emitted = Vec::new();
+        while let Ok(r) = rx.try_recv() {
+            emitted.push(r);
+        }
+        // Emitted in descending start order so LIFO SegmentOrder::insert_after stays sorted.
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].start, "m/");
+        assert_eq!(emitted[0].end.as_deref(), Some("z/"));
+        assert_eq!(emitted[0].parent, 7);
+        assert!(emitted[0].from_discovery);
+        assert_eq!(emitted[1].start, "c/");
+        assert_eq!(emitted[1].end.as_deref(), Some("m/"));
+        assert_eq!(emitted[1].parent, 7);
+        assert!(emitted[1].from_discovery);
     }
 }

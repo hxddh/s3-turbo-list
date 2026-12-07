@@ -162,10 +162,10 @@ where
                         }
                     }
                     Some(None) => {
-                        // No free slot: give the claim back, ask again a
-                        // delay later.
+                        // No free slot right now: give the claim back and
+                        // recheck shortly rather than waiting a full hedge delay.
                         window.unclaim_hedge(kind);
-                        Next::Hedge(Instant::now() + delay, delay)
+                        Next::Hedge(Instant::now() + RECHECK.min(delay), delay)
                     }
                     // The budget is spent for now, or the endpoint pushed
                     // back: ask again shortly (the budget grows with the

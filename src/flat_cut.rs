@@ -838,6 +838,15 @@ const SIZE_POINTS: [u64; 14] = [
 /// Further 2x points, probed in a second round only for a run that reaches the
 /// last of `SIZE_POINTS`: up to about a million pages (a billion keys).
 const SIZE_FAR_POINTS: [u64; 6] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576];
+/// Single-round ~1.5x dense points covering 2..=1,048,576 pages (up to ~1B
+/// keys) in one RTT for single flat runs: guarantees `upto <= 1.5 * actual`,
+/// so Round 1 lands 67%–100% of cuts inside the run and avoids a second scale
+/// round and beat-frequency slivers.
+const SIZE_DENSE_POINTS: [u64; 33] = [
+    2, 3, 5, 8, 12, 18, 27, 40, 60, 90, 135, 200, 300, 450, 680, 1024, 1536, 2304, 3456, 5184,
+    7776, 11_664, 17_496, 26_244, 39_366, 59_049, 88_574, 132_860, 199_290, 298_935, 448_403,
+    672_604, 1_048_576,
+];
 /// Positions a radix run is read over, past the first differing one.
 const SIZE_EXTRA_POSITIONS: usize = 4;
 /// Most positions a radix value spans (62^20 fits in a u128).
@@ -1117,6 +1126,44 @@ where
         .copied()
         .find(|&m| m > reached)
         .unwrap_or(reached * 4);
+    Ok(Some((reached, next)))
+}
+
+/// Single-RTT ~1.5x sizing for a single flat run (covers 2..=1,048,576 pages
+/// in one concurrent round of at most 33 `max-keys=1` probes).
+pub(crate) async fn size_run_pages_dense<F, Fut>(
+    first: &str,
+    last: &str,
+    floor: &str,
+    probe: &F,
+) -> Result<Option<(u64, u64)>, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+{
+    let Some(scale) = RunScale::new(first, last, floor) else {
+        return Ok(None);
+    };
+    let points: Vec<(u64, String)> = SIZE_DENSE_POINTS
+        .iter()
+        .map_while(|&m| scale.at(m).map(|c| (m, c)))
+        .collect();
+    let found = futures::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
+    let mut reached = 1u64;
+    for ((m, _), key) in points.iter().zip(found) {
+        if key
+            .ok()
+            .flatten()
+            .is_some_and(|k| k.as_str() > first && k.starts_with(&scale.scope))
+        {
+            reached = reached.max(*m);
+        }
+    }
+    let next = SIZE_DENSE_POINTS
+        .iter()
+        .copied()
+        .find(|&m| m > reached)
+        .unwrap_or(reached * 2);
     Ok(Some((reached, next)))
 }
 
