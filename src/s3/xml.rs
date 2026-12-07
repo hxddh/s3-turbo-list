@@ -87,19 +87,50 @@ pub enum CompleteMultipartOutcome {
     Error(S3ErrorXml),
 }
 
-/// Strictly parse an HTTP 200 `CompleteMultipartUpload` response body.
-pub fn parse_complete_multipart_xml(body: &[u8]) -> Result<CompleteMultipartOutcome, String> {
-    let mut sink = CompleteMultipartSink::default();
-    let mut parser = StreamingXml::new(&mut sink);
-    parser.feed(body)?;
-    parser.finish()?;
-    match sink.kind {
-        CompleteMultipartKind::Result => Ok(CompleteMultipartOutcome::Ok),
-        CompleteMultipartKind::Error => Ok(CompleteMultipartOutcome::Error(sink.error)),
-        CompleteMultipartKind::Unknown => {
-            Err("CompleteMultipartUpload response missing result element".to_string())
+/// Incremental chunk-by-chunk parser for HTTP 200 `CompleteMultipartUpload` XML
+/// responses. Tolerates arbitrary keep-alive whitespace both before AND after
+/// `<?xml ...?>` in O(1) memory while still rejecting embedded `<Error>` or
+/// truncated/empty bodies.
+pub struct CompleteMultipartStreamParser {
+    sink: CompleteMultipartSink,
+    xml: XmlState,
+}
+
+impl Default for CompleteMultipartStreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompleteMultipartStreamParser {
+    pub fn new() -> Self {
+        Self {
+            sink: CompleteMultipartSink::default(),
+            xml: XmlState::new(),
         }
     }
+
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<(), String> {
+        self.xml.feed(chunk, &mut self.sink)
+    }
+
+    pub fn finish(mut self) -> Result<CompleteMultipartOutcome, String> {
+        self.xml.finish(&mut self.sink)?;
+        match self.sink.kind {
+            CompleteMultipartKind::Result => Ok(CompleteMultipartOutcome::Ok),
+            CompleteMultipartKind::Error => Ok(CompleteMultipartOutcome::Error(self.sink.error)),
+            CompleteMultipartKind::Unknown => {
+                Err("CompleteMultipartUpload response missing result element".to_string())
+            }
+        }
+    }
+}
+
+/// Strictly parse an HTTP 200 `CompleteMultipartUpload` response body.
+pub fn parse_complete_multipart_xml(body: &[u8]) -> Result<CompleteMultipartOutcome, String> {
+    let mut parser = CompleteMultipartStreamParser::new();
+    parser.feed(body)?;
+    parser.finish()
 }
 
 // ── Public streaming parsers for ListV2 & ListVersions ─────
@@ -387,6 +418,15 @@ impl XmlState {
                         append_unescaped_bytes(s, &mut self.text_buf)?;
                     } else {
                         self.text_buf.extend_from_slice(slice);
+                    }
+                } else if self.depth == 0 {
+                    if slice
+                        .iter()
+                        .any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    {
+                        return Err(
+                            "unexpected non-whitespace text outside XML root element".to_string()
+                        );
                     }
                 } else {
                     validate_xml_bytes_no_cdata(slice)?;
@@ -2961,5 +3001,30 @@ mod tests {
         let mut ok_v2 = ListV2StreamParser::new(false, Some(10));
         ok_v2.feed(b"<ListBucketResult/>").unwrap();
         assert!(ok_v2.finish().unwrap().objects.is_empty());
+    }
+
+    #[test]
+    fn complete_multipart_stream_tolerates_post_declaration_keepalive_ws_and_rejects_root_garbage()
+    {
+        let mut p = CompleteMultipartStreamParser::new();
+        p.feed(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+            .unwrap();
+        let spaces = vec![b' '; 8192];
+        for _ in 0..16 {
+            p.feed(&spaces).unwrap();
+        }
+        p.feed(
+            b"<CompleteMultipartUploadResult><ETag>\"ok\"</ETag></CompleteMultipartUploadResult>",
+        )
+        .unwrap();
+        assert!(matches!(p.finish().unwrap(), CompleteMultipartOutcome::Ok));
+
+        // Non-whitespace garbage outside the root element (depth == 0) must fail.
+        assert!(parse_complete_multipart_xml(b"garbage<CompleteMultipartUploadResult/>").is_err());
+        assert!(
+            parse_complete_multipart_xml(b"<CompleteMultipartUploadResult/>HTTP/1.1 500").is_err()
+        );
+        let mut v2 = ListV2StreamParser::new(false, Some(10));
+        assert!(v2.feed(b"garbage<ListBucketResult/>").is_err());
     }
 }

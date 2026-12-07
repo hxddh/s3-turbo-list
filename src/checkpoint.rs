@@ -733,7 +733,7 @@ struct TrackedSegment {
 /// for either by a durably committed Parquet part (`<= durable_cursor` or a
 /// pruned completed segment) OR by exactly one range in `remaining`
 /// (`unstarted_hints` + `pending_children` + active/unflushed `segments`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ListWalTracker {
     unstarted_hints: std::collections::BTreeMap<usize, ResumeRange>,
     pending_children: std::collections::HashMap<usize, ResumeRange>,
@@ -988,10 +988,11 @@ impl WalCommitter {
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
         let mut state = self.state.lock().unwrap();
-        let remaining = state
-            .list_tracker
-            .advance_durable_and_remaining(seg_max_keys);
-        self.publish_renamed_and_append_locked(part_index, &mut state, remaining)
+        let mut next_tracker = state.list_tracker.clone();
+        let remaining = next_tracker.advance_durable_and_remaining(seg_max_keys);
+        self.publish_renamed_and_append_locked(part_index, &mut state, remaining)?;
+        state.list_tracker = next_tracker;
+        Ok(())
     }
 
     /// Publish a closed `diff -o DIR` part file and fsync a `WalRecord::Commit`

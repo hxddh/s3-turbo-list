@@ -467,7 +467,8 @@ impl ProbeCallError {
             Self::S3(S3Error::Credentials(_)) => Some("credentials_provider"),
             Self::S3(S3Error::ProxyConfig(_)) => Some("proxy_config"),
             Self::S3(S3Error::Timeout(_)) | Self::Timeout(_) => Some("timeout"),
-            Self::S3(S3Error::Connect(_) | S3Error::Transport(_)) => Some("dispatch"),
+            Self::S3(S3Error::Connect(_)) => Some("connect"),
+            Self::S3(S3Error::Transport(_)) => Some("dispatch"),
             Self::S3(S3Error::XmlParse(_)) => Some("response"),
         }
     }
@@ -492,7 +493,12 @@ async fn pagination_probe_result(
             let key_count = resp.page.key_count.unwrap_or(0);
             let is_truncated = resp.page.is_truncated;
             let content_count = resp.page.objects.len() as i32;
-            let next_token = resp.page.next_continuation_token.clone();
+            let next_token = resp
+                .page
+                .next_continuation_token
+                .clone()
+                .filter(|t| !t.is_empty());
+            let page1_last_key = resp.page.objects.last_key().map(str::to_string);
             if !is_truncated && content_count < 3 {
                 ProbeTestResult {
                     test: "ListObjectsV2 pagination check".to_string(),
@@ -522,6 +528,7 @@ async fn pagination_probe_result(
                     evt,
                     key_count,
                     content_count,
+                    page1_last_key.as_deref(),
                     next_token,
                 )
                 .await
@@ -539,6 +546,7 @@ async fn pagination_probe_result(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pagination_second_page_result(
     client: &S3Client,
     target: &ProbeTarget<'_>,
@@ -546,6 +554,7 @@ async fn pagination_second_page_result(
     evt: &S3CompatEvent,
     key_count: i32,
     content_count: i32,
+    page1_last_key: Option<&str>,
     next_token: Option<String>,
 ) -> ProbeTestResult {
     let is_truncated = evt.is_truncated;
@@ -577,6 +586,33 @@ async fn pagination_second_page_result(
                 Ok(second_resp) => {
                     let second_key_count = second_resp.page.key_count.unwrap_or(0);
                     let second_content_count = second_resp.page.objects.len() as i32;
+                    if let (Some(p1_last), Some(p2_first)) =
+                        (page1_last_key, second_resp.page.objects.first_key())
+                        && p2_first <= p1_last
+                    {
+                        return ProbeTestResult {
+                            test: "ListObjectsV2 pagination check".to_string(),
+                            status: "error".to_string(),
+                            latency_ms: evt.latency_ms + second_evt.latency_ms,
+                            http_status: Some(200),
+                            s3_error_code: None,
+                            error_message: Some(format!(
+                                "page 2 did not advance past page 1 ('{}' <= '{}'): endpoint ignored continuation-token",
+                                p2_first, p1_last
+                            )),
+                            error_kind: Some("response".to_string()),
+                            diagnostic_code: Some("pagination_token_missing".to_string()),
+                            recommendation: Some(
+                                "Endpoint ignored continuation-token and repeated keys from page 1; check S3 ListObjectsV2 pagination compatibility".to_string(),
+                            ),
+                            request_id: second_evt.request_id.clone(),
+                            request_id_2: second_evt.request_id_2.clone(),
+                            is_truncated: Some(is_truncated),
+                            key_count: Some(key_count + second_key_count),
+                            contents_count: Some(content_count + second_content_count),
+                            next_continuation_token_present: Some(true),
+                        };
+                    }
                     ProbeTestResult {
                         test: "ListObjectsV2 pagination check".to_string(),
                         status: "ok".to_string(),
@@ -826,9 +862,13 @@ fn diagnostic_for(
                 "proxy_config",
                 "Proxy configuration or authentication failed: check HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY",
             ),
+            Some("connect") => (
+                "endpoint_unreachable",
+                "Check DNS, endpoint URL, port, and firewall/network reachability",
+            ),
             Some("dispatch") => (
                 "transport_failure",
-                "Check DNS, TLS certificates, proxy/firewall rules, and endpoint reachability",
+                "Transient HTTP/TLS transport failure: retry or check DNS, TLS certificates, proxy stability, and endpoint health",
             ),
             Some("response") => (
                 "invalid_response",

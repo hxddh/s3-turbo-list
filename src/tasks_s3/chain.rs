@@ -85,11 +85,16 @@ pub(super) async fn flat_list_run_to_complete(
                 // granted for ground the segment will not cover again, so a
                 // segment that cannot advance still exhausts the budget instead
                 // of retrying forever.
-                // Paging through the versions of one key also advances: the
-                // cursor's markers only move forward, and the retry resumes
-                // from them rather than from the start of the key.
-                let advanced = err.next_start() != start_after
-                    || position.is_some_and(|p| p != versions.position());
+                // Paging through the versions of one key also advances: only a
+                // strictly forward cursor move refunds the budget (a backward
+                // reset to `(next_start, None)` after a broken/cycled version
+                // marker must NOT count as forward progress).
+                let versions_advanced = position.is_some_and(|(prev_key, prev_ver)| {
+                    let (cur_key, cur_ver) = versions.position();
+                    cur_key > prev_key
+                        || (cur_key == prev_key && cur_ver.is_some() && cur_ver != prev_ver)
+                });
+                let advanced = err.next_start() != start_after || versions_advanced;
                 let next_retry_attempt = if advanced {
                     0
                 } else {

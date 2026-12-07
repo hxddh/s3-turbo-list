@@ -227,7 +227,14 @@ fn commit_error_may_have_committed(err: &S3Error, retried: bool) -> bool {
 
 /// Outcome of one retried S3 output call.
 enum OutputCallError {
-    S3 { err: S3Error, attempts: u32 },
+    S3 {
+        err: S3Error,
+        attempts: u32,
+        /// `true` if any attempt (not just the final one) had an ambiguous
+        /// outcome (`TimedOut`, `Timeout`, `Transport`, `XmlParse`, or `5xx`),
+        /// meaning S3 may have committed the object server-side.
+        ever_ambiguous: bool,
+    },
     TimedOut,
     Interrupted,
 }
@@ -352,6 +359,7 @@ impl S3Output {
         Fut: std::future::Future<Output = Result<T, S3Error>>,
     {
         let mut attempt: u32 = 0;
+        let mut ever_ambiguous = false;
         loop {
             if cancellable && self.is_quit() {
                 return Err(OutputCallError::Interrupted);
@@ -369,6 +377,11 @@ impl S3Output {
             let (retryable, throttled, err) = match call_res {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(e)) => {
+                    if commit_error_may_have_committed(&e, attempt > 1)
+                        || matches!(e, S3Error::Service { status, .. } if status >= 500)
+                    {
+                        ever_ambiguous = true;
+                    }
                     let (r, t) = output_error_retryable(&e);
                     (
                         r,
@@ -376,10 +389,14 @@ impl S3Output {
                         OutputCallError::S3 {
                             err: e,
                             attempts: attempt,
+                            ever_ambiguous,
                         },
                     )
                 }
-                Err(_) => (true, false, OutputCallError::TimedOut),
+                Err(_) => {
+                    ever_ambiguous = true;
+                    (true, false, OutputCallError::TimedOut)
+                }
             };
             if !retryable || attempt >= self.max_attempts {
                 return Err(err);
@@ -652,13 +669,15 @@ impl S3Output {
                                     bytes,
                                 },
                             ),
-                            Err(OutputCallError::S3 { err, attempts }) => CommitOutcome::Err {
+                            Err(OutputCallError::S3 {
+                                err,
+                                attempts,
+                                ever_ambiguous,
+                            }) => CommitOutcome::Err {
                                 message: format!("cannot commit {}: {}", self.url(&key), err),
                                 upload: Upload::Small { key, body },
-                                maybe_committed: commit_error_may_have_committed(
-                                    &err,
-                                    attempts > 1,
-                                ),
+                                maybe_committed: ever_ambiguous
+                                    || commit_error_may_have_committed(&err, attempts > 1),
                             },
                             Err(OutputCallError::Interrupted) => CommitOutcome::Err {
                                 message: format!("committing {} interrupted", self.url(&key)),
@@ -695,7 +714,11 @@ impl S3Output {
                                     bytes,
                                 },
                             ),
-                            Err(OutputCallError::S3 { err, attempts }) => CommitOutcome::Err {
+                            Err(OutputCallError::S3 {
+                                err,
+                                attempts,
+                                ever_ambiguous,
+                            }) => CommitOutcome::Err {
                                 message: format!("cannot commit {}: {}", self.url(&key), err),
                                 upload: Upload::Multipart {
                                     key,
@@ -703,10 +726,8 @@ impl S3Output {
                                     parts: mp_parts,
                                     bytes,
                                 },
-                                maybe_committed: commit_error_may_have_committed(
-                                    &err,
-                                    attempts > 1,
-                                ),
+                                maybe_committed: ever_ambiguous
+                                    || commit_error_may_have_committed(&err, attempts > 1),
                             },
                             Err(OutputCallError::Interrupted) => CommitOutcome::Err {
                                 message: format!("committing {} interrupted", self.url(&key)),

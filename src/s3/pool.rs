@@ -1035,7 +1035,7 @@ impl S3Transport {
             )
             .await
             {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => return check_http_proxy_response(resp),
                 Err((_err, retry_kind)) if retry_kind.allowed(can_retry_post_send) => {
                     headers = retry_headers;
                 }
@@ -1052,9 +1052,10 @@ impl S3Transport {
         } else {
             handshake_h1(stream).await?
         };
-        send_on_h1(h1, &method, &abs_uri, headers, body, Arc::clone(&pool))
+        let resp = send_on_h1(h1, &method, &abs_uri, headers, body, Arc::clone(&pool))
             .await
-            .map_err(|(e, _)| e)
+            .map_err(|(e, _)| e)?;
+        check_http_proxy_response(resp)
     }
 
     async fn connect_origin(
@@ -1433,6 +1434,15 @@ where
     }))
 }
 
+fn check_http_proxy_response(resp: RawResponse) -> Result<RawResponse, TransportError> {
+    if resp.status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        return Err(TransportError::ProxyConfig(
+            "HTTP proxy requires authentication (HTTP 407)".to_string(),
+        ));
+    }
+    Ok(resp)
+}
+
 fn build_http_request(
     method: &Method,
     uri: &Uri,
@@ -1443,7 +1453,13 @@ fn build_http_request(
     if strip_host_for_h2 {
         headers.remove(http::header::HOST);
     }
-    if !body.is_empty() && !headers.contains_key(http::header::CONTENT_LENGTH) {
+    // Always send `Content-Length: 0` on empty PUT/POST requests (e.g.
+    // `CreateMultipartUpload` and 0-byte `PutObject`): hyper's H1 client omits
+    // `Content-Length` when `Full::new(Bytes::new()).is_end_stream() == true`,
+    // which AWS S3, Ceph RGW, and nginx reject with HTTP 411 Length Required.
+    if (!body.is_empty() || matches!(*method, Method::PUT | Method::POST))
+        && !headers.contains_key(http::header::CONTENT_LENGTH)
+    {
         headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len()));
     }
     let mut req = Request::builder()
@@ -1631,5 +1647,29 @@ mod tests {
         assert_eq!(&bytes[..], b"ok");
         assert_eq!(h2.in_flight.load(Ordering::Acquire), 0);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn build_http_request_sets_content_length_zero_for_empty_post_and_put() {
+        let uri: Uri = "http://s3.example.com/bucket/key?uploads=".parse().unwrap();
+        for method in [Method::POST, Method::PUT] {
+            let req =
+                build_http_request(&method, &uri, HeaderMap::new(), Bytes::new(), false).unwrap();
+            assert_eq!(
+                req.headers()
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok()),
+                Some("0"),
+                "{method} with empty body must include Content-Length: 0"
+            );
+        }
+        for method in [Method::GET, Method::HEAD, Method::DELETE] {
+            let req =
+                build_http_request(&method, &uri, HeaderMap::new(), Bytes::new(), false).unwrap();
+            assert!(
+                req.headers().get(http::header::CONTENT_LENGTH).is_none(),
+                "{method} with empty body should not add Content-Length"
+            );
+        }
     }
 }

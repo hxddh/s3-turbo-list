@@ -6,8 +6,8 @@ use crate::s3::endpoint::BucketEndpoint;
 use crate::s3::pool::{OriginPool, PooledBody, RawResponse, S3Transport, TransportError};
 use crate::s3::sigv4::{EMPTY_PAYLOAD_SHA256, ExtraHeader, SigV4Signer, build_canonical_query};
 use crate::s3::xml::{
-    CompleteMultipartOutcome, ListV2Page, ListV2StreamParser, ListVersionsPage,
-    ListVersionsStreamParser, parse_complete_multipart_xml, parse_error_xml, parse_upload_id_xml,
+    CompleteMultipartOutcome, CompleteMultipartStreamParser, ListV2Page, ListV2StreamParser,
+    ListVersionsPage, ListVersionsStreamParser, parse_error_xml, parse_upload_id_xml,
 };
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue, USER_AGENT};
@@ -692,25 +692,52 @@ impl S3Client {
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
-        // S3 returns HTTP 200 immediately and streams keep-alive whitespace
-        // during assembly, then emits either `<CompleteMultipartUploadResult>`
-        // or an embedded `<Error ...>` (which may carry `xmlns` attributes or
-        // namespace prefixes). Skip arbitrary leading ASCII whitespace in O(1)
-        // memory so long multi-part assemblies (>= 64 KiB of keep-alive spaces)
-        // never truncate the trailing XML payload, while still rejecting
-        // truncated/empty 200 bodies.
-        let bytes = read_bounded_body_skipping_leading_ws(resp.body, MAX_SMALL_BODY_BYTES).await?;
-        match parse_complete_multipart_xml(&bytes) {
+        // S3 returns HTTP 200 immediately, emits `<?xml ...?>`, streams
+        // keep-alive whitespace (possibly >= 64 KiB on large multipart assemblies),
+        // and then emits either `<CompleteMultipartUploadResult>` or an embedded
+        // `<Error ...>`. Streaming directly into `CompleteMultipartStreamParser`
+        // handles arbitrary keep-alive whitespace before AND after `<?xml ...?>`
+        // in O(1) memory while still rejecting truncated/empty 200 bodies.
+        let mut parser = CompleteMultipartStreamParser::new();
+        let mut excerpt_buf = Vec::new();
+        stream_into_parser(resp.body, |chunk| {
+            if excerpt_buf.len() < ERROR_EXCERPT_BYTES {
+                for &b in chunk {
+                    if !excerpt_buf.is_empty() || !b.is_ascii_whitespace() {
+                        excerpt_buf.push(b);
+                        if excerpt_buf.len() >= ERROR_EXCERPT_BYTES {
+                            break;
+                        }
+                    }
+                }
+            }
+            parser.feed(chunk)
+        })
+        .await?;
+        match parser.finish() {
             Ok(CompleteMultipartOutcome::Ok) => Ok(()),
-            Ok(CompleteMultipartOutcome::Error(err)) => Err(S3Error::Service {
-                status: 500,
-                code: err.code.or_else(|| Some("InternalError".to_string())),
-                message: err.message,
-                request_id: err.request_id.or(request_id),
-                request_id_2: err.host_id.or(request_id_2),
-                bucket_region: None,
-                body_excerpt: excerpt_of(&bytes),
-            }),
+            Ok(CompleteMultipartOutcome::Error(err)) => {
+                let code = err.code.or_else(|| Some("InternalError".to_string()));
+                let errno = crate::error::s3_error_code_to_errno(code.as_deref());
+                // Only mark retryable/unknown-server codes as HTTP 500; permanent
+                // client/state errors (`NoSuchUpload`, `InvalidPart`, `EntityTooSmall`,
+                // `MalformedXML`, `AccessDenied`) get HTTP 400 so callers don't
+                // wastefully retry them 5 times.
+                let status = if crate::error::is_retryable(errno) {
+                    500
+                } else {
+                    400
+                };
+                Err(S3Error::Service {
+                    status,
+                    code,
+                    message: err.message,
+                    request_id: err.request_id.or(request_id),
+                    request_id_2: err.host_id.or(request_id_2),
+                    bucket_region: None,
+                    body_excerpt: excerpt_of(&excerpt_buf),
+                })
+            }
             Err(e) => Err(S3Error::XmlParse(format!(
                 "invalid CompleteMultipartUpload response: {e}"
             ))),
@@ -948,43 +975,6 @@ async fn read_bounded_body(mut body: PooledBody, limit: usize) -> Result<Vec<u8>
             drained = drained.saturating_add(data.len());
             if drained >= MAX_ERROR_DRAIN_BYTES {
                 // Drop oversized error/unexpected bodies instead of stalling until timeout.
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Like [`read_bounded_body`], but discards arbitrary leading ASCII whitespace
-/// (` `, `\t`, `\r`, `\n`) in O(1) memory before buffering up to `limit` bytes
-/// of payload. Used for `CompleteMultipartUpload`, where S3 streams periodic
-/// keep-alive spaces while assembling large multipart objects.
-async fn read_bounded_body_skipping_leading_ws(
-    mut body: PooledBody,
-    limit: usize,
-) -> Result<Vec<u8>, S3Error> {
-    let mut out = Vec::new();
-    let mut drained = 0usize;
-    let mut saw_non_ws = false;
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|e| S3Error::Transport(format!("body read error: {e}")))?;
-        if let Some(data) = frame.data_ref() {
-            let slice = if saw_non_ws {
-                data.as_ref()
-            } else {
-                let first_non_ws = data.iter().position(|b| !b.is_ascii_whitespace());
-                let Some(idx) = first_non_ws else {
-                    continue;
-                };
-                saw_non_ws = true;
-                &data[idx..]
-            };
-            let take = limit.saturating_sub(out.len()).min(slice.len());
-            if take > 0 {
-                out.extend_from_slice(&slice[..take]);
-            }
-            drained = drained.saturating_add(slice.len());
-            if drained >= MAX_ERROR_DRAIN_BYTES {
                 break;
             }
         }

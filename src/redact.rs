@@ -18,55 +18,47 @@ pub fn redact_url(url: &str) -> String {
         return format!("{}<redacted>@{}", &url[..scheme_end], clean);
     }
 
-    // Raw, unencoded passwords containing `/` (e.g. `http://alice:p/w@host:9000/x`):
-    // if the segment before the first `/` contains `:` (not IPv6) whose suffix is
-    // not a valid port number, it cannot be `host:port`, so any `@` before `?`/`#`
-    // terminates userinfo rather than being part of a path segment.
+    // Raw, unencoded passwords containing `/`, `?`, or `#`:
+    //   - `http://alice:p/w@host:9000/x` or `http://alice:123/secret@host:9000/x`
+    //   - `http://alice:pw?a=b/c@host:9000/x` or `http://alice:123?a=b@host:9000/x`
+    // while preserving legitimate URLs whose path/query contains `@`, such as
+    // `http://host:9000/users/alice@example.com`, `http://host:9000?email=a@b.com`,
+    // and `http://host:9000?cb=user@evil.com/path`.
     let qf_end = rest.find(['?', '#']).unwrap_or(rest.len());
-    if first_slash < qf_end {
-        let pre_slash = &rest[..first_slash];
-        if !pre_slash.starts_with('[')
-            && let Some(colon) = pre_slash.find(':')
-        {
-            let after_colon = &pre_slash[colon + 1..];
-            let valid_port = !after_colon.is_empty() && after_colon.parse::<u16>().is_ok();
-            if !valid_port && let Some(at) = rest[..qf_end].rfind('@') {
-                let after_at = &rest[at + 1..];
-                let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
-                return format!("{}<redacted>@{}", &url[..scheme_end], clean);
-            }
-        }
-    }
-
-    // Raw, unencoded passwords containing `?` or `#` (e.g. `http://u:p?w@host/x`
-    // or `http://alice:123?a=b@host:9000/x`) place `@` after `?`/`#` but before `/`.
-    // Only treat it as userinfo when the pre-`?`/`#` segment has `:` (not IPv6)
-    // and either:
-    //   - the suffix after `:` is not a valid port number,
-    //   - there is no `=` between `?`/`#` and `@`, OR
-    //   - the remainder after `@` looks like an authority (`host:port` or has `/path`),
-    //     distinguishing `http://alice:123?a=b@host:9000/x` from
-    //     `http://host:9000?email=a@b.com`.
     let pre = &rest[..auth_end];
-    if auth_end < first_slash
-        && !pre.starts_with('[')
+    if !pre.starts_with('[')
         && let Some(colon) = pre.find(':')
-        && let Some(at) = rest[..first_slash].rfind('@')
-        && at > auth_end
     {
         let after_colon = &pre[colon + 1..];
         let valid_port = !after_colon.is_empty() && after_colon.parse::<u16>().is_ok();
-        let has_query_eq = rest[auth_end..at].contains('=');
-        let after_at = &rest[at + 1..];
-        let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
-        let after_at_has_port = clean
-            .split('/')
-            .next()
-            .and_then(|h| h.rsplit_once(':'))
-            .is_some_and(|(_, p)| !p.is_empty() && p.parse::<u16>().is_ok());
-        let after_at_has_path = first_slash < rest.len();
-        if !valid_port || !has_query_eq || after_at_has_port || after_at_has_path {
-            return format!("{}<redacted>@{}", &url[..scheme_end], clean);
+        let has_port = |clean: &str| {
+            clean
+                .split('/')
+                .next()
+                .and_then(|h| h.rsplit_once(':'))
+                .is_some_and(|(_, p)| !p.is_empty() && p.parse::<u16>().is_ok())
+        };
+
+        if first_slash < qf_end {
+            if let Some(at) = rest[..qf_end].rfind('@')
+                && at > auth_end
+            {
+                let after_at = &rest[at + 1..];
+                let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
+                if !valid_port || has_port(clean) {
+                    return format!("{}<redacted>@{}", &url[..scheme_end], clean);
+                }
+            }
+        } else if auth_end < rest.len()
+            && let Some(at) = rest.rfind('@')
+            && at > auth_end
+        {
+            let has_query_eq = rest[auth_end..at].contains('=');
+            let after_at = &rest[at + 1..];
+            let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
+            if !valid_port || !has_query_eq || has_port(clean) {
+                return format!("{}<redacted>@{}", &url[..scheme_end], clean);
+            }
         }
     }
 
@@ -114,9 +106,21 @@ mod tests {
             r("http://alice:p/w@host:9000/x"),
             "http://<redacted>@host:9000/x"
         );
+        assert_eq!(
+            r("http://alice:123/secret@host:9000/x"),
+            "http://<redacted>@host:9000/x"
+        );
+        assert_eq!(
+            r("http://alice:pw?a=b/c@host:9000/x"),
+            "http://<redacted>@host:9000/x"
+        );
         assert_eq!(r("http://host:9000/a@b"), "http://host:9000/a@b");
         assert_eq!(r("http://host?email=a@b.com"), "http://host");
         assert_eq!(r("http://host:9000?email=a@b.com"), "http://host:9000");
+        assert_eq!(
+            r("http://host:9000?cb=user@evil.com/path"),
+            "http://host:9000"
+        );
         assert_eq!(r("http://[::1]:9000?a=b@c"), "http://[::1]:9000");
     }
 }

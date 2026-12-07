@@ -200,7 +200,7 @@ pub fn run(cli: &Cli) -> Outcome {
                         .tests
                         .iter()
                         .filter(|t| t.status == "error")
-                        .all(|t| t.diagnostic_code.as_deref() == Some("transport_failure"));
+                        .all(|t| t.diagnostic_code.as_deref() == Some("endpoint_unreachable"));
                     let failure = if let Some(t) = pagination_broken {
                         Failure::setup(
                             "compat.pagination_broken",

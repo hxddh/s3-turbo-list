@@ -785,7 +785,11 @@ async fn flat_reactor_task(
             set.abort_all();
             // Collect the aborted tasks so every segment's sent cursor is
             // final before the resume ranges are computed; one that finished
-            // in the meantime has nothing left to list.
+            // in the meantime has nothing left to list. Defer `wal.finish_list_segment`
+            // until AFTER `probes.shutdown()` and `split_rx` are drained so a
+            // concurrent WAL flush can never prune a finished parent before its
+            // split children are registered.
+            let mut finished_on_abort: Vec<(usize, Option<String>)> = Vec::new();
             while let Some(joined) = set.join_next().await {
                 if let Ok(outcome) = joined
                     && outcome.completed
@@ -793,9 +797,9 @@ async fn flat_reactor_task(
                     let control = controls.remove(&outcome.index);
                     starts.remove(&outcome.index);
                     completed_pieces += 1;
-                    if let Some(wal) = &wal {
+                    if wal.is_some() {
                         let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
-                        wal.finish_list_segment(outcome.index, sent);
+                        finished_on_abort.push((outcome.index, sent));
                     }
                 }
             }
@@ -805,12 +809,22 @@ async fn flat_reactor_task(
             // in no resume range.
             probes.shutdown().await;
             // Children split off before or during the abort are unlisted
-            // ranges: they belong in the resume ranges.
+            // ranges: they belong in list-mode resume ranges. In diff mode
+            // (`linked.is_some()`), the diff is aborting and `_seal_ranges`
+            // is about to call `seal_all()`, so we must NOT call
+            // `linked.insert_after` against an already-sealed failed parent.
             let mut abort_children = Vec::new();
             while let Ok(range) = split_rx.try_recv() {
                 abort_children.push(range);
             }
-            link_children_batch(abort_children, &mut pending_children);
+            if !linked.is_some() {
+                link_children_batch(abort_children, &mut pending_children);
+            }
+            if let Some(wal) = &wal {
+                for (index, sent) in finished_on_abort {
+                    wal.finish_list_segment(index, sent);
+                }
+            }
             if let Some(pair) = held.take() {
                 remaining_held.push(pair);
             }

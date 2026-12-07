@@ -8384,6 +8384,16 @@ fn local_mock_post_multipart_refreshes_expired_token_and_tolerates_large_keepali
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
         if request.method == "POST" && request.query.contains_key("uploads") {
+            let content_len = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .map(|(_, v)| v.as_str());
+            assert_eq!(
+                content_len,
+                Some("0"),
+                "HTTP/1.1 POST CreateMultipartUpload must send Content-Length: 0 (avoids AWS S3 HTTP 411)"
+            );
             let n = create_srv.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 1 {
                 assert_eq!(token, "tok-1");
@@ -8406,9 +8416,10 @@ fn local_mock_post_multipart_refreshes_expired_token_and_tolerates_large_keepali
                 );
             }
             assert_eq!(token, "tok-3");
-            // Stream 128 KiB (> 64 KiB MAX_SMALL_BODY_BYTES) of leading keep-alive
-            // spaces before the real XML result element.
-            let mut body = " ".repeat(128 * 1024);
+            // AWS S3 emits `<?xml ...?>\n` FIRST and then streams >= 64 KiB of
+            // periodic keep-alive spaces before `<CompleteMultipartUploadResult>`.
+            let mut body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n".to_string();
+            body.push_str(&" ".repeat(128 * 1024));
             body.push_str(
                 "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>\"ok-1\"</ETag></CompleteMultipartUploadResult>",
             );
@@ -8643,4 +8654,149 @@ fn local_mock_diff_s3_output_commits_cleanly_without_self_abort() {
         "expected _result.json to be committed to S3: keys={:?}",
         objects.keys().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn local_mock_check_rejects_empty_or_ignored_pagination_token_and_407_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Endpoint emits `<IsTruncated>true</IsTruncated><NextContinuationToken/>` (empty token).
+    let empty_tok_srv = MockS3Server::start(|request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        MockResponse::ok_xml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListBucketResult><Name>b</Name><IsTruncated>true</IsTruncated>\
+             <NextContinuationToken/><KeyCount>3</KeyCount>\
+             <Contents><Key>a</Key><Size>1</Size><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"1\"</ETag></Contents>\
+             <Contents><Key>b</Key><Size>1</Size><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"2\"</ETag></Contents>\
+             <Contents><Key>c</Key><Size>1</Size><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"3\"</ETag></Contents>\
+             </ListBucketResult>"
+                .to_string(),
+        )
+    });
+    let args = cli(&empty_tok_srv, "check", &["s3://mock-bucket"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    assert_eq!(code, 3, "stdout={stdout} stderr={stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "compat.pagination_broken");
+
+    // 2. Endpoint ignores `continuation-token` and repeats page 1 keys on page 2.
+    let ignored_tok_srv = MockS3Server::start(|request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        MockResponse::ok_xml(list_bucket_xml(
+            "",
+            3,
+            &["k1", "k2", "k3"],
+            &[],
+            true,
+            Some("tok-page-2"),
+        ))
+    });
+    let args = cli(&ignored_tok_srv, "check", &["s3://mock-bucket"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    assert_eq!(code, 3, "stdout={stdout} stderr={stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "compat.pagination_broken");
+
+    // 3. Plain HTTP via authenticating proxy returning HTTP 407 must exit 3 (`proxy_config`).
+    let proxy_srv = MockS3Server::start(|_, _| MockResponse {
+        status: 407,
+        reason: "Proxy Authentication Required",
+        body: String::new(),
+        drop_connection: false,
+        headers: vec![("Proxy-Authenticate".into(), "Basic realm=\"p\"".into())],
+    });
+    let args: Vec<String> = [
+        "check",
+        "s3://mock-bucket",
+        "--endpoint-url",
+        "http://s3.remote.example:9000",
+        "--path-style",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let (code, stdout, stderr) = run_cli_with_env(
+        &args,
+        dir.path(),
+        &[("HTTP_PROXY", &proxy_srv.endpoint()), ("NO_PROXY", "")],
+    );
+    assert_eq!(code, 3, "stdout={stdout} stderr={stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["exit_code"], 3);
+}
+
+#[test]
+fn local_mock_s3_output_commit_rolls_back_after_ambiguous_attempt_followed_by_503() {
+    let put_calls = Arc::new(AtomicUsize::new(0));
+    let deleted = Arc::new(AtomicBool::new(false));
+    let put_srv = Arc::clone(&put_calls);
+    let del_srv = Arc::clone(&deleted);
+    let server = MockS3Server::start(move |request, _| {
+        if request.method == "PUT" {
+            let n = put_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                // Attempt 1 committed server-side then lost the connection (ambiguous).
+                return MockResponse::drop_connection();
+            }
+            // Attempt 2 fails with 503 SlowDown (non-ambiguous final error).
+            return MockResponse::error(503, "SlowDown", "slow down");
+        }
+        if request.method == "DELETE" {
+            del_srv.store(true, Ordering::SeqCst);
+            return MockResponse::empty_ok();
+        }
+        MockResponse::empty_ok()
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let creds = Arc::new(s3tl::s3::credentials::CredentialsCache::new(Some(
+            aws_credential_types::provider::SharedCredentialsProvider::new(
+                aws_credential_types::Credentials::new("k", "s", None, None, "test"),
+            ),
+        )));
+        let shared = s3tl::s3::S3Shared {
+            transport: s3tl::s3::S3Transport::new(Duration::from_secs(5)),
+            credentials: creds,
+            default_region: Some("us-east-1".to_string()),
+        };
+        let client = s3tl::s3::S3Client::new(
+            &shared,
+            "bkt",
+            Some("us-east-1"),
+            Some(&server.endpoint()),
+            true,
+        )
+        .unwrap();
+        let out =
+            s3tl::s3_output::S3Output::new_with_retry(client, "bkt", "out/", 5, 1024 * 1024, 2, 0);
+        use parquet::arrow::async_writer::AsyncFileWriter;
+        let sink = s3tl::s3_output::PartSink::S3(Arc::clone(&out));
+        let mut writer = sink.open(0).await.unwrap();
+        writer
+            .write(bytes::Bytes::from_static(b"parquet-bytes"))
+            .await
+            .unwrap();
+        writer.complete().await.unwrap();
+
+        let err = out
+            .commit(&[s3tl::core::OutputPart { index: 0, rows: 1 }])
+            .await
+            .expect_err("commit should fail after attempt 1 drop + attempt 2 503");
+        assert!(err.contains("cannot commit"), "unexpected error: {err}");
+        assert_eq!(put_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            deleted.load(Ordering::SeqCst),
+            "rollback MUST delete object when an earlier retry attempt had an ambiguous outcome"
+        );
+    });
 }
