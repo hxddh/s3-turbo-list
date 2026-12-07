@@ -8848,11 +8848,26 @@ fn local_mock_exact_leaf_prefix_scoping_preserves_zero_byte_dir_markers_without_
     let keys_srv = expected.clone();
     let scoped_requests = Arc::new(AtomicUsize::new(0));
     let scoped_srv = Arc::clone(&scoped_requests);
+    let probe_seen = Arc::new(AtomicBool::new(false));
+    let probe_srv = Arc::clone(&probe_seen);
     let server = MockS3Server::start(move |request, _| {
         let p = query(&request, "prefix").unwrap_or("");
         let sa = query(&request, "start-after");
         let delim = query(&request, "delimiter");
-        if delim.is_none() && p.starts_with('p') && p.ends_with('/') && sa.is_none() {
+        if delim == Some("/") && p.is_empty() {
+            probe_srv.store(true, Ordering::Release);
+        } else if delim.is_none() && p.is_empty() {
+            // Let the root delimiter probe reach the reactor before segment 0
+            // finishes `p00/`, preventing a fast runner from completing the
+            // tiny mock bucket in one unsplit chain before discovery arrives.
+            for _ in 0..200 {
+                if probe_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        } else if delim.is_none() && p.starts_with('p') && p.ends_with('/') && sa.is_none() {
             scoped_srv.fetch_add(1, Ordering::Relaxed);
         }
         MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
@@ -8862,7 +8877,15 @@ fn local_mock_exact_leaf_prefix_scoping_preserves_zero_byte_dir_markers_without_
     let args = cli(
         &server,
         "list",
-        &["s3://leaf/", "-o", out.to_str().unwrap(), "-c", "10"],
+        &[
+            "s3://leaf/",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "10",
+            "--max-keys",
+            "20",
+        ],
     );
     let (code, stdout, stderr) = run_cli(&args, dir.path());
     let result = ok_result(code, &stdout, &stderr);
