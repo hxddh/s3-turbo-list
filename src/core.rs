@@ -834,6 +834,14 @@ impl ObjectPage {
         );
     }
 
+    /// Whether every row in this page has a direct MD5 ETag (no null/folder
+    /// rows and no sparse `etag_other` entries), allowing `merge_diff_streams`
+    /// to hoist per-row metadata checks out of the inner comparison loop.
+    #[inline]
+    pub fn has_fast_md5(&self) -> bool {
+        (self.page_hints & PAGE_HINT_NULL_ETAG) == 0 && self.etag_other.is_none()
+    }
+
     /// Compare two rows across two pages under `mode` with zero heap allocations.
     /// Returns `true` when equal.
     #[inline]
@@ -1131,6 +1139,16 @@ pub const DIFF_STATUS_LEFT_ONLY: u8 = 0;
 pub const DIFF_STATUS_RIGHT_ONLY: u8 = 1;
 pub const DIFF_STATUS_CHANGED: u8 = 2;
 
+/// Page-level nullability hints on `DiffColumnBatch` so Parquet encoding skips
+/// allocating & scanning 6 `BooleanBufferBuilder`s + 32 MB/1M-row MD5 scans
+/// whenever a side has no absent rows, zero timestamps, or null ETags.
+pub(crate) const DIFF_HINT_LEFT_ABSENT: u8 = 1 << 0;
+pub(crate) const DIFF_HINT_RIGHT_ABSENT: u8 = 1 << 1;
+pub(crate) const DIFF_HINT_LEFT_ZERO_LM: u8 = 1 << 2;
+pub(crate) const DIFF_HINT_RIGHT_ZERO_LM: u8 = 1 << 3;
+pub(crate) const DIFF_HINT_LEFT_NULL_ETAG: u8 = 1 << 4;
+pub(crate) const DIFF_HINT_RIGHT_NULL_ETAG: u8 = 1 << 5;
+
 /// Full-SoA columnar batch of differing rows in Arrow-native buffer layout.
 /// Replaces `Vec<DiffRow>` (144B AoS + 1–3 heap allocs per row) with contiguous
 /// column buffers (0 heap allocations per differing row).
@@ -1154,6 +1172,8 @@ pub struct DiffColumnBatch {
     pub(crate) right_etag_other: Option<SparseStringArena>,
     pub(crate) right_zero_md5_rows: Option<SparseRowSet>,
     pub(crate) right_checksum_mask: Vec<u8>,
+    pub(crate) hints: u8,
+    pub(crate) track_checksum: bool,
 }
 
 impl Default for DiffColumnBatch {
@@ -1164,6 +1184,10 @@ impl Default for DiffColumnBatch {
 
 impl DiffColumnBatch {
     pub fn new() -> Self {
+        Self::new_for(true)
+    }
+
+    pub fn new_for(track_checksum: bool) -> Self {
         Self {
             key_data: Vec::new(),
             key_offsets: vec![0],
@@ -1182,12 +1206,19 @@ impl DiffColumnBatch {
             right_etag_other: None,
             right_zero_md5_rows: None,
             right_checksum_mask: Vec::new(),
+            hints: 0,
+            track_checksum,
         }
     }
 
     pub fn with_capacity(rows: usize, key_bytes: usize) -> Self {
+        Self::with_capacity_for(rows, key_bytes, true)
+    }
+
+    pub fn with_capacity_for(rows: usize, key_bytes: usize, track_checksum: bool) -> Self {
         let mut key_offsets = Vec::with_capacity(rows.saturating_add(1));
         key_offsets.push(0);
+        let mask_cap = if track_checksum { rows } else { 0 };
         Self {
             key_data: Vec::with_capacity(key_bytes),
             key_offsets,
@@ -1198,14 +1229,37 @@ impl DiffColumnBatch {
             left_etag_parts: Vec::with_capacity(rows),
             left_etag_other: None,
             left_zero_md5_rows: None,
-            left_checksum_mask: Vec::with_capacity(rows),
+            left_checksum_mask: Vec::with_capacity(mask_cap),
             right_size: Vec::with_capacity(rows),
             right_last_modified: Vec::with_capacity(rows),
             right_etag_md5: Vec::with_capacity(rows.saturating_mul(16)),
             right_etag_parts: Vec::with_capacity(rows),
             right_etag_other: None,
             right_zero_md5_rows: None,
-            right_checksum_mask: Vec::with_capacity(rows),
+            right_checksum_mask: Vec::with_capacity(mask_cap),
+            hints: 0,
+            track_checksum,
+        }
+    }
+
+    /// Pre-size all dense column Vecs on the first differing row so ranges
+    /// with diffs avoid 9+ geometric reallocations while 0-diff ranges stay 0 B.
+    #[inline]
+    pub(crate) fn reserve_rows(&mut self, rows: usize, key_bytes: usize) {
+        self.key_data.reserve(key_bytes);
+        self.key_offsets.reserve(rows);
+        self.status.reserve(rows);
+        self.left_size.reserve(rows);
+        self.left_last_modified.reserve(rows);
+        self.left_etag_md5.reserve(rows.saturating_mul(16));
+        self.left_etag_parts.reserve(rows);
+        self.right_size.reserve(rows);
+        self.right_last_modified.reserve(rows);
+        self.right_etag_md5.reserve(rows.saturating_mul(16));
+        self.right_etag_parts.reserve(rows);
+        if self.track_checksum {
+            self.left_checksum_mask.reserve(rows);
+            self.right_checksum_mask.reserve(rows);
         }
     }
 
@@ -1259,6 +1313,9 @@ impl DiffColumnBatch {
         if self.status[idx] != DIFF_STATUS_CHANGED || self.left_size[idx] != self.right_size[idx] {
             return false;
         }
+        if !self.track_checksum || self.left_checksum_mask.is_empty() {
+            return true;
+        }
         let l = self.left_checksum_mask[idx];
         let r = self.right_checksum_mask[idx];
         l == 0 || r == 0 || (l & r) != 0
@@ -1271,8 +1328,9 @@ impl DiffColumnBatch {
         self.key_offsets
             .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
         self.status.push(DIFF_STATUS_LEFT_ONLY);
+        let lm = left.last_modified[li];
         self.left_size.push(left.sizes[li]);
-        self.left_last_modified.push(left.last_modified[li]);
+        self.left_last_modified.push(lm);
         self.left_etag_md5.extend_from_slice(left.etag_md5_at(li));
         self.left_etag_parts.push(left.etag_parts[li]);
         if let Some(other) = left.etag_other_at(li) {
@@ -1285,12 +1343,21 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        self.left_checksum_mask.push(left.checksum_alg_mask_at(li));
+        self.hints |= DIFF_HINT_RIGHT_ABSENT;
+        if left.page_hints & PAGE_HINT_ZERO_LM != 0 && lm == 0 {
+            self.hints |= DIFF_HINT_LEFT_ZERO_LM;
+        }
+        if left.page_hints & PAGE_HINT_NULL_ETAG != 0 {
+            self.hints |= DIFF_HINT_LEFT_NULL_ETAG;
+        }
+        if self.track_checksum {
+            self.left_checksum_mask.push(left.checksum_alg_mask_at(li));
+            self.right_checksum_mask.push(0);
+        }
         self.right_size.push(0);
         self.right_last_modified.push(0);
         self.right_etag_md5.extend_from_slice(&[0u8; 16]);
         self.right_etag_parts.push(0);
-        self.right_checksum_mask.push(0);
     }
 
     #[inline]
@@ -1304,9 +1371,9 @@ impl DiffColumnBatch {
         self.left_last_modified.push(0);
         self.left_etag_md5.extend_from_slice(&[0u8; 16]);
         self.left_etag_parts.push(0);
-        self.left_checksum_mask.push(0);
+        let lm = right.last_modified[ri];
         self.right_size.push(right.sizes[ri]);
-        self.right_last_modified.push(right.last_modified[ri]);
+        self.right_last_modified.push(lm);
         self.right_etag_md5.extend_from_slice(right.etag_md5_at(ri));
         self.right_etag_parts.push(right.etag_parts[ri]);
         if let Some(other) = right.etag_other_at(ri) {
@@ -1319,8 +1386,18 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        self.right_checksum_mask
-            .push(right.checksum_alg_mask_at(ri));
+        self.hints |= DIFF_HINT_LEFT_ABSENT;
+        if right.page_hints & PAGE_HINT_ZERO_LM != 0 && lm == 0 {
+            self.hints |= DIFF_HINT_RIGHT_ZERO_LM;
+        }
+        if right.page_hints & PAGE_HINT_NULL_ETAG != 0 {
+            self.hints |= DIFF_HINT_RIGHT_NULL_ETAG;
+        }
+        if self.track_checksum {
+            self.left_checksum_mask.push(0);
+            self.right_checksum_mask
+                .push(right.checksum_alg_mask_at(ri));
+        }
     }
 
     #[inline]
@@ -1337,8 +1414,9 @@ impl DiffColumnBatch {
         self.key_offsets
             .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
         self.status.push(DIFF_STATUS_CHANGED);
+        let llm = left.last_modified[li];
         self.left_size.push(left.sizes[li]);
-        self.left_last_modified.push(left.last_modified[li]);
+        self.left_last_modified.push(llm);
         self.left_etag_md5.extend_from_slice(left.etag_md5_at(li));
         self.left_etag_parts.push(left.etag_parts[li]);
         if let Some(other) = left.etag_other_at(li) {
@@ -1351,9 +1429,15 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        self.left_checksum_mask.push(left.checksum_alg_mask_at(li));
+        if left.page_hints & PAGE_HINT_ZERO_LM != 0 && llm == 0 {
+            self.hints |= DIFF_HINT_LEFT_ZERO_LM;
+        }
+        if left.page_hints & PAGE_HINT_NULL_ETAG != 0 {
+            self.hints |= DIFF_HINT_LEFT_NULL_ETAG;
+        }
+        let rlm = right.last_modified[ri];
         self.right_size.push(right.sizes[ri]);
-        self.right_last_modified.push(right.last_modified[ri]);
+        self.right_last_modified.push(rlm);
         self.right_etag_md5.extend_from_slice(right.etag_md5_at(ri));
         self.right_etag_parts.push(right.etag_parts[ri]);
         if let Some(other) = right.etag_other_at(ri) {
@@ -1366,8 +1450,17 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        self.right_checksum_mask
-            .push(right.checksum_alg_mask_at(ri));
+        if right.page_hints & PAGE_HINT_ZERO_LM != 0 && rlm == 0 {
+            self.hints |= DIFF_HINT_RIGHT_ZERO_LM;
+        }
+        if right.page_hints & PAGE_HINT_NULL_ETAG != 0 {
+            self.hints |= DIFF_HINT_RIGHT_NULL_ETAG;
+        }
+        if self.track_checksum {
+            self.left_checksum_mask.push(left.checksum_alg_mask_at(li));
+            self.right_checksum_mask
+                .push(right.checksum_alg_mask_at(ri));
+        }
     }
 
     pub fn append(&mut self, other: &DiffColumnBatch) {
@@ -1398,8 +1491,6 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseRowSet::default)
                 .append(src, row_offset);
         }
-        self.left_checksum_mask
-            .extend_from_slice(&other.left_checksum_mask);
         self.right_size.extend_from_slice(&other.right_size);
         self.right_last_modified
             .extend_from_slice(&other.right_last_modified);
@@ -1416,14 +1507,28 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseRowSet::default)
                 .append(src, row_offset);
         }
-        self.right_checksum_mask
-            .extend_from_slice(&other.right_checksum_mask);
+        if self.track_checksum {
+            if other.track_checksum {
+                self.left_checksum_mask
+                    .extend_from_slice(&other.left_checksum_mask);
+                self.right_checksum_mask
+                    .extend_from_slice(&other.right_checksum_mask);
+            } else {
+                self.left_checksum_mask
+                    .resize(self.left_checksum_mask.len() + other.status.len(), 0);
+                self.right_checksum_mask
+                    .resize(self.right_checksum_mask.len() + other.status.len(), 0);
+            }
+        }
+        self.hints |= other.hints;
     }
 
     /// Return a compacted batch retaining only rows where `keep[i]` is true.
     pub fn filter_mask(&self, keep: &[bool]) -> DiffColumnBatch {
         let kept = keep.iter().filter(|&&b| b).count();
-        let mut out = DiffColumnBatch::with_capacity(kept, self.key_data.len());
+        let mut out =
+            DiffColumnBatch::with_capacity_for(kept, self.key_data.len(), self.track_checksum);
+        out.hints = self.hints;
         for (i, &k) in keep.iter().enumerate() {
             if !k {
                 continue;
@@ -1454,7 +1559,6 @@ impl DiffColumnBatch {
                     .get_or_insert_with(SparseRowSet::default)
                     .push(dst_idx);
             }
-            out.left_checksum_mask.push(self.left_checksum_mask[i]);
             out.right_size.push(self.right_size[i]);
             out.right_last_modified.push(self.right_last_modified[i]);
             out.right_etag_md5
@@ -1474,14 +1578,17 @@ impl DiffColumnBatch {
                     .get_or_insert_with(SparseRowSet::default)
                     .push(dst_idx);
             }
-            out.right_checksum_mask.push(self.right_checksum_mask[i]);
+            if self.track_checksum {
+                out.left_checksum_mask.push(self.left_checksum_mask[i]);
+                out.right_checksum_mask.push(self.right_checksum_mask[i]);
+            }
         }
         out
     }
 
     pub fn split_off(&mut self, at: usize) -> DiffColumnBatch {
         if at >= self.status.len() {
-            return DiffColumnBatch::new();
+            return DiffColumnBatch::new_for(self.track_checksum);
         }
         let tail_status = self.status.split_off(at);
         let tail_ls = self.left_size.split_off(at);
@@ -1507,7 +1614,11 @@ impl DiffColumnBatch {
         {
             self.left_zero_md5_rows = None;
         }
-        let tail_lc = self.left_checksum_mask.split_off(at);
+        let tail_lc = if self.track_checksum {
+            self.left_checksum_mask.split_off(at)
+        } else {
+            Vec::new()
+        };
 
         let tail_rs = self.right_size.split_off(at);
         let tail_rlm = self.right_last_modified.split_off(at);
@@ -1532,7 +1643,11 @@ impl DiffColumnBatch {
         {
             self.right_zero_md5_rows = None;
         }
-        let tail_rc = self.right_checksum_mask.split_off(at);
+        let tail_rc = if self.track_checksum {
+            self.right_checksum_mask.split_off(at)
+        } else {
+            Vec::new()
+        };
 
         let byte_split = self.key_offsets[at] as usize;
         let tail_data = self.key_data.split_off(byte_split);
@@ -1562,6 +1677,8 @@ impl DiffColumnBatch {
             right_etag_other: tail_ro,
             right_zero_md5_rows: tail_rz,
             right_checksum_mask: tail_rc,
+            hints: self.hints,
+            track_checksum: self.track_checksum,
         }
     }
 }
@@ -1933,50 +2050,86 @@ pub(crate) const KNOWN_STORAGE_CLASSES: [&str; 11] = [
     "EXPRESS_ONEZONE",
 ];
 
+/// Pre-quoted JSON byte literals indexed by 1-byte `storage_class` code (`0` = `null`).
+pub(crate) const KNOWN_STORAGE_CLASS_JSON: [&[u8]; 12] = [
+    b"null",
+    b"\"STANDARD\"",
+    b"\"REDUCED_REDUNDANCY\"",
+    b"\"GLACIER\"",
+    b"\"STANDARD_IA\"",
+    b"\"ONEZONE_IA\"",
+    b"\"INTELLIGENT_TIERING\"",
+    b"\"DEEP_ARCHIVE\"",
+    b"\"OUTPOSTS\"",
+    b"\"GLACIER_IR\"",
+    b"\"SNOW\"",
+    b"\"EXPRESS_ONEZONE\"",
+];
+
 /// Code for every class beyond the interning limit.
 pub(crate) const OTHER_STORAGE_CLASS: u8 = u8::MAX;
 
-/// Vendor storage classes seen in this process (codes after the known
-/// ones), stored as ref-counted `Arc<str>` (zero `Box::leak`, bounded by
-/// the 1-byte code space).
-static EXTRA_STORAGE_CLASSES: std::sync::RwLock<Vec<Arc<str>>> = std::sync::RwLock::new(Vec::new());
+/// Vendor storage classes seen in this process (codes after the known ones),
+/// published via lock-free `ArcSwap` so hot-path reads take zero locks.
+static EXTRA_STORAGE_CLASSES: std::sync::OnceLock<arc_swap::ArcSwap<Vec<Arc<str>>>> =
+    std::sync::OnceLock::new();
+static EXTRA_STORAGE_CLASSES_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[inline]
+fn extra_storage_classes_slot() -> &'static arc_swap::ArcSwap<Vec<Arc<str>>> {
+    EXTRA_STORAGE_CLASSES.get_or_init(|| arc_swap::ArcSwap::from_pointee(Vec::new()))
+}
 
 /// Snapshot of extra vendor storage classes (codes starting at `KNOWN_STORAGE_CLASSES.len() + 1`).
-pub(crate) fn extra_storage_classes_snapshot() -> Vec<Arc<str>> {
-    EXTRA_STORAGE_CLASSES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+pub(crate) fn extra_storage_classes_snapshot() -> Arc<Vec<Arc<str>>> {
+    extra_storage_classes_slot().load_full()
 }
 
 /// The one-byte code of a StorageClass name (0: none).
+#[inline]
 pub fn storage_class_code(name: &str) -> u8 {
-    if name.is_empty() {
-        return 0;
+    match name {
+        "" => 0,
+        "STANDARD" => 1,
+        "REDUCED_REDUNDANCY" => 2,
+        "GLACIER" => 3,
+        "STANDARD_IA" => 4,
+        "ONEZONE_IA" => 5,
+        "INTELLIGENT_TIERING" => 6,
+        "DEEP_ARCHIVE" => 7,
+        "OUTPOSTS" => 8,
+        "GLACIER_IR" => 9,
+        "SNOW" => 10,
+        "EXPRESS_ONEZONE" => 11,
+        _ => storage_class_code_extra(name),
     }
-    if let Some(i) = KNOWN_STORAGE_CLASSES.iter().position(|k| *k == name) {
-        return i as u8 + 1;
-    }
+}
+
+#[cold]
+fn storage_class_code_extra(name: &str) -> u8 {
     let base = KNOWN_STORAGE_CLASSES.len() + 1;
-    if let Some(i) = EXTRA_STORAGE_CLASSES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .position(|k| k.as_ref() == name)
+    let slot = extra_storage_classes_slot();
     {
-        return (base + i) as u8;
+        let cur = slot.load();
+        if let Some(i) = cur.iter().position(|k| k.as_ref() == name) {
+            return (base + i) as u8;
+        }
     }
-    let mut extra = EXTRA_STORAGE_CLASSES
-        .write()
+    let _write_guard = EXTRA_STORAGE_CLASSES_WRITE
+        .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = extra.iter().position(|k| k.as_ref() == name) {
+    let cur = slot.load();
+    if let Some(i) = cur.iter().position(|k| k.as_ref() == name) {
         return (base + i) as u8;
     }
-    if base + extra.len() >= OTHER_STORAGE_CLASS as usize {
+    if base + cur.len() >= OTHER_STORAGE_CLASS as usize {
         return OTHER_STORAGE_CLASS;
     }
-    extra.push(Arc::<str>::from(name));
-    (base + extra.len() - 1) as u8
+    let mut next = (**cur).clone();
+    next.push(Arc::<str>::from(name));
+    let code = (base + next.len() - 1) as u8;
+    slot.store(Arc::new(next));
+    code
 }
 
 /// The StorageClass name of a code (`None` for 0). Zero-allocation `Cow::Borrowed`
@@ -1988,9 +2141,8 @@ pub fn storage_class_name(code: u8) -> Option<std::borrow::Cow<'static, str>> {
         c if (c as usize) <= KNOWN_STORAGE_CLASSES.len() => Some(std::borrow::Cow::Borrowed(
             KNOWN_STORAGE_CLASSES[c as usize - 1],
         )),
-        c => EXTRA_STORAGE_CLASSES
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        c => extra_storage_classes_slot()
+            .load()
             .get(c as usize - KNOWN_STORAGE_CLASSES.len() - 1)
             .map(|s| std::borrow::Cow::Owned(s.to_string())),
     }
@@ -2182,6 +2334,8 @@ struct RunState {
     data: Mutex<DataSummary>,
     /// A diff merge consumed both sides to the end and wrote its outputs.
     diff_merge_complete: AtomicBool,
+    /// A list run flushed and closed all output parts without discarding any.
+    list_output_complete: AtomicBool,
     /// An endpoint has answered a listing request (with any status).
     answered: AtomicBool,
 }
@@ -2295,6 +2449,7 @@ impl GlobalState {
                 output_error_count: AtomicUsize::new(0),
                 data: Mutex::new(DataSummary::default()),
                 diff_merge_complete: AtomicBool::new(false),
+                list_output_complete: AtomicBool::new(false),
                 answered: AtomicBool::new(false),
             }),
         }
@@ -2470,6 +2625,14 @@ impl GlobalState {
     }
     pub fn diff_merge_complete(&self) -> bool {
         self.inner.diff_merge_complete.load(Ordering::SeqCst)
+    }
+    pub fn set_list_output_complete(&self) {
+        self.inner
+            .list_output_complete
+            .store(true, Ordering::SeqCst);
+    }
+    pub fn list_output_complete(&self) -> bool {
+        self.inner.list_output_complete.load(Ordering::SeqCst)
     }
 
     pub fn list_task_start(&self, dir: u8) {

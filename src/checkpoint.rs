@@ -779,7 +779,11 @@ impl ListWalTracker {
     /// by a single split/handover batch so no WAL commit can observe a gap.
     pub fn link_children(&mut self, children: &[(usize, usize, String, Option<String>)]) {
         for (child_index, parent_index, start, end) in children {
-            if let Some(parent) = self.segments.get_mut(parent_index)
+            if let Some(parent) = self.segments.get_mut(parent_index) {
+                if parent.end.as_deref().is_none_or(|cur| start.as_str() < cur) {
+                    parent.end = Some(start.clone());
+                }
+            } else if let Some(parent) = self.pending_children.get_mut(parent_index)
                 && parent.end.as_deref().is_none_or(|cur| start.as_str() < cur)
             {
                 parent.end = Some(start.clone());

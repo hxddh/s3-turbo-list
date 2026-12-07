@@ -30,7 +30,7 @@ const SPLIT_CHILD_MIN_PAGES: u32 = 1;
 /// page or so is finished by its own next page as soon as by children.
 const SPLIT_CHILD_MIN_SPAN_PAGES: f64 = 2.0;
 /// Most cuts one split probe proposes (children one segment adds at once).
-const SPLIT_MAX_CUTS: usize = 15;
+const SPLIT_MAX_CUTS: usize = 64;
 /// Reactor split-probe fallback cadence (event-driven stealing also triggers
 /// immediately on segment completion and startup-discovery completion).
 pub(super) const SPLIT_CHECK_INTERVAL_MS: u64 = 80;
@@ -48,6 +48,11 @@ pub(super) struct SplitRange {
     pub(super) end: Option<String>,
     /// The segment this range was split off (its keys follow the parent's).
     pub(super) parent: usize,
+    /// `true` when emitted from startup discovery (`hand_over`) rather than a
+    /// runtime split of a proven long-tail segment. Discovery segments start
+    /// with `SPLIT_MIN_PAGES` so 1–3 page prefixes never trigger wasted split
+    /// probes, while runtime-split children keep `SPLIT_CHILD_MIN_PAGES = 1`.
+    pub(super) from_discovery: bool,
 }
 
 pub(super) type SplitSender = tokio::sync::mpsc::UnboundedSender<SplitRange>;
@@ -114,6 +119,7 @@ struct SegmentInner {
     end_before: Option<String>,
     /// Cuts proposed by the reactor's probe (ascending), awaiting the
     /// segment's decision.
+    #[cfg(test)]
     pending_split: Option<Vec<String>>,
     /// Last key whose page reached the output channel (`None`: nothing yet).
     /// Unlike `cursor` — recorded before the send, for split decisions — it
@@ -237,6 +243,7 @@ impl SegmentControl {
             inner: Mutex::new(SegmentInner {
                 cursor: String::new(),
                 end_before: end,
+                #[cfg(test)]
                 pending_split: None,
                 sent: None,
                 sample: None,
@@ -374,6 +381,18 @@ impl SegmentControl {
         (cursor, end)
     }
 
+    /// Lightweight cursor-only read for diff target ordering (avoids cloning `end_before`).
+    fn cursor_key(&self) -> String {
+        let mut cursor = self.inner.lock().unwrap().cursor.clone();
+        if let Some(t) = &self.twin {
+            let other = t.keys.to_left(&t.control.inner.lock().unwrap().cursor);
+            if other > cursor {
+                cursor = other;
+            }
+        }
+        cursor
+    }
+
     /// Snapshot for right-side splitting of a diff range whose left side has
     /// already finished: returns `(right_floor, right_end)` where `right_floor`
     /// is strictly past both the right cursor and the left side's final cursor.
@@ -440,6 +459,7 @@ impl SegmentControl {
         let count = children.len();
         for mut child in children {
             child.parent = parent;
+            child.from_discovery = true;
             let _ = split_tx.send(child);
         }
         count
@@ -482,22 +502,20 @@ impl SegmentControl {
         true
     }
 
-    /// Called at a page boundary by the segment task.  Accepts the pending
-    /// cuts that are still strictly ahead of the cursor and inside the
-    /// current range (the rest are discarded): the segment ends at the first,
-    /// and each cut starts a child up to the next cut (the last child takes
-    /// the old end).  The children come back last-first, so linking each
-    /// right after the parent leaves them in key order.
+    /// Called at a page boundary by the segment task.  In production, all cuts
+    /// are applied immediately via `apply_cuts_now_into`; `pending_split` is
+    /// only populated by unit tests via `propose_cuts`.
+    #[cfg(not(test))]
+    #[inline]
+    pub(super) fn try_accept_split(&self) -> Vec<SplitRange> {
+        Vec::new()
+    }
+
+    #[cfg(test)]
     pub(super) fn try_accept_split(&self) -> Vec<SplitRange> {
         let Some(proposed) = self.inner.lock().unwrap().pending_split.take() else {
             return Vec::new();
         };
-        // A diff range's right side is shaped under its own lock, taken
-        // after this side's (the right side never takes this one). Even if the
-        // right side has already finished its range (left-heavy diff), every
-        // key it sent is `<= twin_cursor`; `apply_cuts_locked` requires every
-        // cut to be strictly greater than `twin_cursor`, keeping all right keys
-        // in the parent range while letting the left tail fan out.
         let twin = self.twin.as_ref();
         let _twin_shaping = twin.map(|t| t.control.shaping());
         if self.finished.load(Ordering::Acquire) {
@@ -542,6 +560,7 @@ impl SegmentControl {
                 start: start.clone(),
                 end: cuts.get(i + 1).cloned().or_else(|| old_end.clone()),
                 parent: 0, // set by the segment that accepts the split
+                from_discovery: false,
             });
         }
         children.reverse();
@@ -607,6 +626,7 @@ impl SegmentControl {
                     .cloned()
                     .or_else(|| old_left_end.clone()),
                 parent: index,
+                from_discovery: false,
             });
         }
         children.reverse();
@@ -668,23 +688,51 @@ async fn probe_split_candidate(
     flat_high: &FlatHigh,
     k: usize,
 ) -> SplitProbe {
-    let dirs = ancestor_dirs(cursor, listing_prefix);
-    // When the ladder reaches the listing prefix, every key left in the range
-    // is either under a CommonPrefix some rung returns or a file directly in a
-    // rung (a `<Contents>` of its page): a key after the cursor under a prefix
-    // that sorts before the cursor is under one of the cursor's own ancestors,
-    // which a deeper rung lists.  So when no rung has a CommonPrefix inside
-    // the range and no rung page is truncated, the rung pages' in-range keys
-    // are all of them — no flat-cut probes needed.
-    let mut complete = dirs.len() <= SPLIT_PROBE_MAX_RUNGS;
+    let all_dirs = ancestor_dirs(cursor, listing_prefix);
+    // Prune ancestor rungs strictly above the first directory that encloses
+    // `end`: every key in `(cursor, end)` must start with that directory, so
+    // higher ancestors can never contain an in-range CommonPrefix or key.
+    let mut dirs: Vec<String> = Vec::with_capacity(all_dirs.len().min(SPLIT_PROBE_MAX_RUNGS));
+    let mut enclosed = false;
+    for dir in all_dirs {
+        let stops_here = end.is_some_and(|e| e.starts_with(dir.as_str()));
+        dirs.push(dir);
+        if stops_here {
+            enclosed = true;
+            break;
+        }
+        if dirs.len() >= SPLIT_PROBE_MAX_RUNGS {
+            break;
+        }
+    }
+    // When the ladder reaches the listing prefix or an `end`-enclosing
+    // ancestor, every key left in the range is either under a CommonPrefix
+    // some rung returns or a file directly in a rung (a `<Contents>` of its
+    // page). So when no rung has a CommonPrefix inside the range and no rung
+    // page is truncated, the rung pages' in-range keys are all of them — no
+    // flat-cut probes needed.
+    let mut complete = enclosed || dirs.last().map(String::as_str) == Some(listing_prefix);
     let mut known: Vec<String> = Vec::new();
     // Listing rows per key seen on the rung pages (1 but under `--versions`).
     let mut rows_per_key: f64 = 1.0;
     // The deepest rung's page, when it is a full page of keys inside the
     // range with more to follow: a sample of the flat run the range lists.
     let mut leaf: Option<FlatRun> = None;
-    for (rung, dir) in dirs.into_iter().take(SPLIT_PROBE_MAX_RUNGS).enumerate() {
-        let rung_page = match rung_page(ctx, dir.as_str(), cursor).await {
+
+    // Probe all valid rungs concurrently in 1 RTT instead of up to 4 sequential
+    // RTTs, then evaluate results in exact deepest-first order.
+    let rung_results = if dirs.len() <= 1 {
+        let mut out = Vec::with_capacity(dirs.len());
+        if let Some(dir) = dirs.first() {
+            out.push(rung_page(ctx, dir.as_str(), cursor).await);
+        }
+        out
+    } else {
+        futures::future::join_all(dirs.iter().map(|dir| rung_page(ctx, dir.as_str(), cursor))).await
+    };
+
+    for (rung, (dir, rung_res)) in dirs.into_iter().zip(rung_results).enumerate() {
+        let rung_page = match rung_res {
             Ok(page) => page,
             Err(e) => {
                 debug!("Split probe failed for prefix '{}': {}", dir, e);
@@ -868,7 +916,9 @@ async fn cut_flat_run(
         .and_then(|(scale, end)| scale.spans_to(end).map(|spans| (scale, spans)));
     let cuts: Vec<String> = match bounded {
         Some((scale, spans)) => {
-            let children = (spans / SPLIT_CHILD_MIN_SPAN_PAGES).floor() as usize;
+            let page = ctx.max_keys.unwrap_or(1000).max(1) as f64;
+            let pages = spans * run.keys as f64 / page;
+            let children = (pages / SPLIT_CHILD_MIN_SPAN_PAGES).floor() as usize;
             if children < 2 {
                 return SplitProbe::TooShort;
             }
@@ -912,6 +962,7 @@ async fn cut_flat_run(
 /// trip. `None` when the keys have no number to read or the range ends past
 /// the run (the probes decide then); empty when the range is too short to
 /// cut now.
+#[cfg(test)]
 fn local_cuts(
     sample: &(String, String, usize),
     listing_prefix: &str,
@@ -919,6 +970,26 @@ fn local_cuts(
     end: &str,
     k: usize,
     page: usize,
+) -> Option<Vec<String>> {
+    local_cuts_with_min_span(
+        sample,
+        listing_prefix,
+        cursor,
+        end,
+        k,
+        page,
+        SPLIT_CHILD_MIN_SPAN_PAGES,
+    )
+}
+
+fn local_cuts_with_min_span(
+    sample: &(String, String, usize),
+    listing_prefix: &str,
+    cursor: &str,
+    end: &str,
+    k: usize,
+    page: usize,
+    min_span_pages: f64,
 ) -> Option<Vec<String>> {
     let (first, last, keys) = sample;
     let scale = crate::flat_cut::RunScale::new(first, last, listing_prefix)?;
@@ -932,7 +1003,7 @@ fn local_cuts(
     // The sample's span held `keys` keys: the range holds about this many
     // pages.
     let pages = (to - from) * *keys as f64 / page.max(1) as f64;
-    let children = (pages / SPLIT_CHILD_MIN_SPAN_PAGES).floor() as usize;
+    let children = (pages / min_span_pages.max(1.0)).floor() as usize;
     if children < 2 {
         return Some(Vec::new());
     }
@@ -946,6 +1017,9 @@ fn local_cuts(
         .collect();
     cuts.sort();
     cuts.dedup();
+    if cuts.is_empty() {
+        return None;
+    }
     Some(cuts)
 }
 
@@ -1099,19 +1173,28 @@ const RANGE_PROBE_CUTS: usize = 4;
 /// a 5M-key diff at 200 ms: 4.14 s against 3.88. Sixteen cuts each, as a
 /// diff side read in key order took until 1.13, probed too few ranges at a
 /// time: a 1M-key diff at 200 ms took 2.5 s instead of 1.8.)
+#[cfg(test)]
 fn select_split_targets(
     controls: &HashMap<usize, Arc<SegmentControl>>,
     idle_capacity: usize,
     in_key_order: bool,
 ) -> Vec<usize> {
     let budget = unreserved_slots(controls, idle_capacity);
+    select_split_targets_with_budget(controls, budget, in_key_order)
+}
+
+fn select_split_targets_with_budget(
+    controls: &HashMap<usize, Arc<SegmentControl>>,
+    budget: usize,
+    in_key_order: bool,
+) -> Vec<usize> {
     if budget == 0 {
         return Vec::new();
     }
     let candidates = controls.iter().filter(|(_, c)| c.is_split_candidate());
     if in_key_order {
         let mut lowest: Vec<(usize, String)> = candidates
-            .map(|(index, c)| (*index, c.snapshot().0))
+            .map(|(index, c)| (*index, c.cursor_key()))
             .collect();
         lowest.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
         return lowest
@@ -1123,18 +1206,25 @@ fn select_split_targets(
     let mut busiest: Vec<(usize, u32)> = candidates
         .map(|(index, c)| (*index, c.pages.load(Ordering::Relaxed)))
         .collect();
-    // Busiest first; index breaks ties for deterministic selection.
+    // Busiest first; index breaks ties for deterministic selection. When many
+    // slots are idle (> 8), concentrate cuts on the busiest quarter of targets
+    // so long tails fan out deeply instead of probing small 4-page segments.
     busiest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let max_targets = if budget > 8 {
+        budget.div_ceil(RANGE_PROBE_CUTS).max(8)
+    } else {
+        budget
+    };
     busiest
         .into_iter()
-        .take(budget)
+        .take(max_targets)
         .map(|(index, _)| index)
         .collect()
 }
 
 /// Probe splittable in-flight segments in the background (see
-/// `select_split_targets`), up to the idle-slot budget.  Each probe only
-/// proposes a cut; the segment task decides at its next page boundary.
+/// `select_split_targets_with_budget`), up to the idle-slot budget. Each probe
+/// applies its cut under `shaping` and emits children directly onto `split_tx`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_start_split_probes(
     ctx: &S3TaskContext,
@@ -1142,16 +1232,25 @@ pub(super) fn maybe_start_split_probes(
     controls: &HashMap<usize, Arc<SegmentControl>>,
     idle_capacity: usize,
     in_key_order: bool,
+    deep_tail: bool,
     flat_high: &FlatHigh,
     split_tx: &SplitSender,
     probes: &mut tokio::task::JoinSet<()>,
 ) {
     let free = unreserved_slots(controls, idle_capacity);
-    let targets = select_split_targets(controls, idle_capacity, in_key_order);
-    // Idle slots are shared between the probed segments: one segment alone
-    // with 31 idle slots is cut into up to 16 pieces in one probe, instead
-    // of doubling once per probe and page.
+    let targets = select_split_targets_with_budget(controls, free, in_key_order);
+    if targets.is_empty() {
+        return;
+    }
+    // Idle slots are shared between the probed segments: one straggler alone
+    // with 64 idle slots is cut into up to 65 pieces in one probe, instead of
+    // doubling once per probe and page.
     let share = (free / targets.len().max(1)).clamp(1, SPLIT_MAX_CUTS);
+    let min_span_pages = if deep_tail {
+        1.0
+    } else {
+        SPLIT_CHILD_MIN_SPAN_PAGES
+    };
     for index in targets {
         let control = Arc::clone(&controls[&index]);
         control.reserved.store(share as u32, Ordering::Relaxed);
@@ -1172,13 +1271,14 @@ pub(super) fn maybe_start_split_probes(
                 .filter(|m| *m > 0)
                 .map_or(1000, |m| m as usize);
             let local = sample.and_then(|sample| {
-                local_cuts(
+                local_cuts_with_min_span(
                     &sample,
                     &listing_prefix,
                     &cursor,
                     end.as_deref()?,
                     share,
                     page,
+                    min_span_pages,
                 )
             });
             let found = match local {
@@ -1250,6 +1350,7 @@ pub(super) fn maybe_start_right_split_probes(
     right_prefix: &str,
     controls: &HashMap<usize, Arc<SegmentControl>>,
     idle_capacity: usize,
+    deep_tail: bool,
     right_flat_high: &FlatHigh,
     split_tx: &SplitSender,
     probes: &mut tokio::task::JoinSet<()>,
@@ -1273,6 +1374,11 @@ pub(super) fn maybe_start_right_split_probes(
         .map(|(index, _)| index)
         .collect();
     let share = (free / targets.len().max(1)).clamp(1, SPLIT_MAX_CUTS);
+    let min_span_pages = if deep_tail {
+        1.0
+    } else {
+        SPLIT_CHILD_MIN_SPAN_PAGES
+    };
     for index in targets {
         let control = Arc::clone(&controls[&index]);
         let Some(twin) = control.twin.as_ref() else {
@@ -1300,13 +1406,14 @@ pub(super) fn maybe_start_right_split_probes(
                 .filter(|m| *m > 0)
                 .map_or(1000, |m| m as usize);
             let local = sample.and_then(|sample| {
-                local_cuts(
+                local_cuts_with_min_span(
                     &sample,
                     &listing_prefix,
                     &cursor,
                     end.as_deref()?,
                     share,
                     page,
+                    min_span_pages,
                 )
             });
             let found = match local {

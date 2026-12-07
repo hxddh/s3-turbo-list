@@ -12,6 +12,10 @@ use std::fmt::Write as _;
 pub struct BucketEndpoint {
     /// `"http"` or `"https"`.
     pub scheme: &'static str,
+    /// Pre-parsed URI scheme for zero-alloc H2 `Uri::from_parts`.
+    pub uri_scheme: http::uri::Scheme,
+    /// Pre-parsed URI authority matching `host_header` for zero-alloc H2 `Uri::from_parts`.
+    pub authority: http::uri::Authority,
     /// Lowercased hostname (without brackets for IPv6) used for TCP/TLS connection.
     pub host: String,
     /// TCP port (80/443 when default).
@@ -98,6 +102,9 @@ impl BucketEndpoint {
         let host_header = host.clone();
         let host_header_value = HeaderValue::from_str(&host_header)
             .map_err(|e| format!("invalid S3 Host header '{host_header}': {e}"))?;
+        let authority: http::uri::Authority = host_header
+            .parse()
+            .map_err(|e| format!("invalid S3 authority '{host_header}': {e}"))?;
         let request_url = if base_path.is_empty() {
             format!("https://{host}/")
         } else {
@@ -105,6 +112,8 @@ impl BucketEndpoint {
         };
         Ok(Self {
             scheme: "https",
+            uri_scheme: http::uri::Scheme::HTTPS,
+            authority,
             host_header,
             host_header_value,
             host,
@@ -127,9 +136,9 @@ impl BucketEndpoint {
         let uri: http::Uri = raw_ep
             .parse()
             .map_err(|e| format!("invalid endpoint URL '{}': {}", safe_ep, e))?;
-        let scheme: &'static str = match uri.scheme_str() {
-            Some(s) if s.eq_ignore_ascii_case("http") => "http",
-            Some(s) if s.eq_ignore_ascii_case("https") => "https",
+        let (scheme, uri_scheme): (&'static str, http::uri::Scheme) = match uri.scheme_str() {
+            Some(s) if s.eq_ignore_ascii_case("http") => ("http", http::uri::Scheme::HTTP),
+            Some(s) if s.eq_ignore_ascii_case("https") => ("https", http::uri::Scheme::HTTPS),
             Some(other) => {
                 return Err(format!(
                     "unsupported endpoint scheme '{}' in '{}'",
@@ -182,6 +191,9 @@ impl BucketEndpoint {
         };
         let host_header_value = HeaderValue::from_str(&host_header)
             .map_err(|e| format!("invalid endpoint host in '{}': {}", safe_ep, e))?;
+        let uri_authority: http::uri::Authority = host_header
+            .parse()
+            .map_err(|e| format!("invalid endpoint authority in '{}': {}", safe_ep, e))?;
         let request_url = if base_path.is_empty() {
             format!("{scheme}://{host_header}/")
         } else {
@@ -190,6 +202,8 @@ impl BucketEndpoint {
 
         Ok(Self {
             scheme,
+            uri_scheme,
+            authority: uri_authority,
             host,
             port,
             host_header,

@@ -440,17 +440,21 @@ async fn head_checksums(
             HeadError::Refused(status) => {
                 state.refusal(status, retry, g_state).await?;
                 refused.fetch_add(1, Ordering::Relaxed);
-                let on_side = state.refused.fetch_add(1, Ordering::Relaxed) + 1;
-                if on_side >= BUCKET_REFUSALS && !state.allowed.load(Ordering::Relaxed) {
-                    return Err(HeadFailure {
-                        errno: crate::error::ERROR_ACCESS_DENIED,
-                        message: format!(
-                            "HTTP {} for {} objects and allowed for none, while the \
-                             credentials can list s3://{}/{}: they cannot read objects \
-                             there (s3:GetObject)",
-                            status, on_side, side.bucket, side.prefix
-                        ),
-                    });
+                // HTTP 400 on HeadObject is typically SSE-C (per-object
+                // customer-provided encryption), not missing s3:GetObject.
+                if matches!(status, 401 | 403) {
+                    let on_side = state.refused.fetch_add(1, Ordering::Relaxed) + 1;
+                    if on_side >= BUCKET_REFUSALS && !state.allowed.load(Ordering::Relaxed) {
+                        return Err(HeadFailure {
+                            errno: crate::error::ERROR_ACCESS_DENIED,
+                            message: format!(
+                                "HTTP {} for {} objects and allowed for none, while the \
+                                 credentials can list s3://{}/{}: they cannot read objects \
+                                 there (s3:GetObject)",
+                                status, on_side, side.bucket, side.prefix
+                            ),
+                        });
+                    }
                 }
                 return Ok(None);
             }

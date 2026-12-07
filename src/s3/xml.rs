@@ -575,9 +575,9 @@ impl XmlState {
                                     && data[expect_gt] == b'>'
                                     && &data[close_start..expect_gt] == raw_name
                                 {
-                                    let text =
-                                        validate_xml_text_no_cdata_str(&data[body_start..lt])?;
-                                    sink.on_end(next_depth, name, text, false)?;
+                                    let (text, has_amp) =
+                                        scan_leaf_text_no_cdata(&data[body_start..lt])?;
+                                    sink.on_end(next_depth, name, text, !has_amp)?;
                                     pos = expect_gt + 1;
                                     continue;
                                 }
@@ -793,6 +793,46 @@ fn validate_xml_text_no_cdata_str(bytes: &[u8]) -> Result<&str, String> {
         return Err("unexpected ']]>' in XML text".to_string());
     }
     Ok(s)
+}
+
+/// Fused single-pass SWAR leaf scanner: simultaneously verifies clean printable
+/// ASCII (`0x20..=0x7F`), detects any `]` (only then checking `]]>`), and
+/// detects any `&` so clean leaves skip both `contains_cdata_end` and
+/// `memchr(b'&')` entity scans.
+#[inline]
+fn scan_leaf_text_no_cdata(bytes: &[u8]) -> Result<(&str, bool), String> {
+    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut non_clean = 0u64;
+    let mut rbracket = 0u64;
+    let mut amp = 0u64;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &ch in chunks {
+        let w = u64::from_ne_bytes(ch);
+        non_clean |= (w | w.wrapping_sub(0x2020_2020_2020_2020)) & HIGH_BITS;
+        let xr = w ^ 0x5d5d_5d5d_5d5d_5d5d;
+        rbracket |= xr.wrapping_sub(LOW_ONES) & !xr & HIGH_BITS;
+        let xa = w ^ 0x2626_2626_2626_2626;
+        amp |= xa.wrapping_sub(LOW_ONES) & !xa & HIGH_BITS;
+    }
+    let mut rem_non_clean = false;
+    let mut rem_rbracket = false;
+    let mut rem_amp = false;
+    for &b in remainder {
+        rem_non_clean |= !(0x20..0x80).contains(&b);
+        rem_rbracket |= b == b']';
+        rem_amp |= b == b'&';
+    }
+    if non_clean == 0 && !rem_non_clean {
+        if (rbracket != 0 || rem_rbracket) && contains_cdata_end(bytes) {
+            return Err("unexpected ']]>' in XML text".to_string());
+        }
+        // SAFETY: every byte was verified in `0x20..=0x7F` (valid UTF-8).
+        let s = unsafe { std::str::from_utf8_unchecked(bytes) };
+        return Ok((s, amp != 0 || rem_amp));
+    }
+    let s = validate_xml_text_no_cdata_str(bytes)?;
+    Ok((s, memchr(b'&', bytes).is_some()))
 }
 
 #[cold]
@@ -1024,10 +1064,14 @@ struct DateCache {
     ymd: [u8; 10],
     day_ms: i64,
     valid: bool,
+    ymd_hms: [u8; 19],
+    sec_ms: i64,
+    sec_valid: bool,
 }
 
 /// Parse RFC 3339 / ISO-8601 S3 timestamp to signed epoch milliseconds
 /// (matching `aws-sdk-s3` / `chrono` semantics, including pre-1970 and leap seconds).
+#[inline]
 fn parse_timestamp_millis(s: &str, cache: &mut DateCache) -> Result<i64, String> {
     if let Some(ms) = parse_canonical_timestamp(s.as_bytes(), cache) {
         return Ok(ms);
@@ -1042,7 +1086,83 @@ fn parse_timestamp_millis(s: &str, cache: &mut DateCache) -> Result<i64, String>
     Err(format!("invalid LastModified timestamp '{s}'"))
 }
 
+#[inline]
+fn parse_2digits(hi: u8, lo: u8) -> Option<i64> {
+    let d0 = hi.wrapping_sub(b'0');
+    let d1 = lo.wrapping_sub(b'0');
+    if d0 > 9 || d1 > 9 {
+        return None;
+    }
+    Some(i64::from(d0) * 10 + i64::from(d1))
+}
+
+#[inline]
 fn parse_canonical_timestamp(b: &[u8], cache: &mut DateCache) -> Option<i64> {
+    // Fast path for the 24-byte S3 canonical form `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+    if b.len() == 24 && b[19] == b'.' && b[23] == b'Z' {
+        let f0 = b[20].wrapping_sub(b'0');
+        let f1 = b[21].wrapping_sub(b'0');
+        let f2 = b[22].wrapping_sub(b'0');
+        if f0 <= 9 && f1 <= 9 && f2 <= 9 {
+            let millis = i64::from(f0) * 100 + i64::from(f1) * 10 + i64::from(f2);
+            if cache.sec_valid && b[..19] == cache.ymd_hms {
+                return Some(cache.sec_ms + millis);
+            }
+            if b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' {
+                let hour = parse_2digits(b[11], b[12])?;
+                let minute = parse_2digits(b[14], b[15])?;
+                let second = parse_2digits(b[17], b[18])?;
+                if hour <= 23 && minute <= 59 && second <= 59 {
+                    let day_ms = parse_or_cached_day_ms(&b[..10], cache)?;
+                    let sec_ms = day_ms + (hour * 3_600 + minute * 60 + second) * 1_000;
+                    cache.ymd_hms.copy_from_slice(&b[..19]);
+                    cache.sec_ms = sec_ms;
+                    cache.sec_valid = true;
+                    return Some(sec_ms + millis);
+                }
+            }
+        }
+        return None;
+    }
+    parse_canonical_timestamp_general(b, cache)
+}
+
+#[inline]
+fn parse_or_cached_day_ms(ymd: &[u8], cache: &mut DateCache) -> Option<i64> {
+    if cache.valid && ymd == cache.ymd {
+        return Some(cache.day_ms);
+    }
+    let y_hi = parse_2digits(ymd[0], ymd[1])?;
+    let y_lo = parse_2digits(ymd[2], ymd[3])?;
+    let year = y_hi * 100 + y_lo;
+    let month = parse_2digits(ymd[5], ymd[6])?;
+    let day = parse_2digits(ymd[8], ymd[9])?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if year < 1970 || day < 1 || day > days_in_month {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let day_ms = days * 86_400_000;
+    cache.ymd.copy_from_slice(ymd);
+    cache.day_ms = day_ms;
+    cache.valid = true;
+    Some(day_ms)
+}
+
+fn parse_canonical_timestamp_general(b: &[u8], cache: &mut DateCache) -> Option<i64> {
     if b.len() < 20
         || b[4] != b'-'
         || b[7] != b'-'
@@ -1068,53 +1188,21 @@ fn parse_canonical_timestamp(b: &[u8], cache: &mut DateCache) -> Option<i64> {
             millis = millis * 10 + digits.get(i).map_or(0, |d| i64::from(d - b'0'));
         }
     }
-    let num = |range: std::ops::Range<usize>| -> Option<i64> {
-        let mut value = 0i64;
-        for &c in &b[range] {
-            if !c.is_ascii_digit() {
-                return None;
-            }
-            value = value * 10 + i64::from(c - b'0');
-        }
-        Some(value)
-    };
-    let hour = num(11..13)?;
-    let minute = num(14..16)?;
-    let second = num(17..19)?;
+    if cache.sec_valid && b[..19] == cache.ymd_hms {
+        return Some(cache.sec_ms + millis);
+    }
+    let hour = parse_2digits(b[11], b[12])?;
+    let minute = parse_2digits(b[14], b[15])?;
+    let second = parse_2digits(b[17], b[18])?;
     if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    let day_ms = if cache.valid && b[..10] == cache.ymd {
-        cache.day_ms
-    } else {
-        let year = num(0..4)?;
-        let month = num(5..7)?;
-        let day = num(8..10)?;
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-        let days_in_month = match month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 if leap => 29,
-            2 => 28,
-            _ => return None,
-        };
-        if year < 1970 || day < 1 || day > days_in_month {
-            return None;
-        }
-        let y = if month <= 2 { year - 1 } else { year };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let mp = (month + 9) % 12;
-        let doy = (153 * mp + 2) / 5 + day - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146_097 + doe - 719_468;
-        let day_ms = days * 86_400_000;
-        cache.ymd.copy_from_slice(&b[..10]);
-        cache.day_ms = day_ms;
-        cache.valid = true;
-        day_ms
-    };
-    Some(day_ms + (hour * 3_600 + minute * 60 + second) * 1_000 + millis)
+    let day_ms = parse_or_cached_day_ms(&b[..10], cache)?;
+    let sec_ms = day_ms + (hour * 3_600 + minute * 60 + second) * 1_000;
+    cache.ymd_hms.copy_from_slice(&b[..19]);
+    cache.sec_ms = sec_ms;
+    cache.sec_valid = true;
+    Some(sec_ms + millis)
 }
 
 #[inline]
@@ -1127,16 +1215,19 @@ fn parse_etag_fast(
         && let Some(inner) = raw
             .strip_prefix("&quot;")
             .and_then(|r| r.strip_suffix("&quot;"))
-            .filter(|inner| memchr(b'&', inner.as_bytes()).is_none())
     {
+        // Fast path: valid MD5 hex + optional `-parts` never contains `&`, so
+        // if `parse_etag_inner` succeeds we skip the `memchr(b'&')` scan completely.
         if let Some((md5, parts)) = parse_etag_inner(inner.as_bytes()) {
             if let Ok(parts_u16) = u16::try_from(parts) {
                 return Ok((md5, parts_u16, true, None));
             }
             return Ok(([0u8; 16], 0, false, Some(inner.to_string())));
         }
-        let other = (!inner.is_empty()).then(|| inner.to_string());
-        return Ok(([0u8; 16], 0, false, other));
+        if memchr(b'&', inner.as_bytes()).is_none() {
+            let other = (!inner.is_empty()).then(|| inner.to_string());
+            return Ok(([0u8; 16], 0, false, other));
+        }
     }
     let text = unescape_into_scratch(raw, already_unescaped, scratch)?;
     let parsed = parse_etag(text);
@@ -1181,6 +1272,7 @@ fn parse_i64_trimmed(s: &str) -> Result<i64, String> {
 #[derive(Default)]
 struct ActiveObject {
     has_key: bool,
+    key_start: usize,
     size: u64,
     last_modified: i64,
     etag_md5: [u8; 16],
@@ -1194,8 +1286,9 @@ struct ActiveObject {
 
 impl ActiveObject {
     #[inline]
-    fn reset(&mut self) {
+    fn reset(&mut self, key_start: usize) {
         self.has_key = false;
+        self.key_start = key_start;
         self.size = 0;
         self.last_modified = 0;
         self.etag_md5 = [0u8; 16];
@@ -1230,7 +1323,6 @@ struct ListV2Sink {
     active: ActiveObject,
     date_cache: DateCache,
     scratch: String,
-    key_scratch: String,
 }
 
 impl ListV2Sink {
@@ -1249,8 +1341,7 @@ impl ListV2Sink {
             container: ListV2Container::None,
             active: ActiveObject::default(),
             date_cache: DateCache::default(),
-            scratch: String::with_capacity(128),
-            key_scratch: String::with_capacity(128),
+            scratch: String::new(),
         }
     }
 
@@ -1295,7 +1386,8 @@ impl XmlSink for ListV2Sink {
             2 => match name {
                 b"Contents" => {
                     self.container = ListV2Container::Contents;
-                    self.active.reset();
+                    let key_start = self.objects.key_buf_mut().len();
+                    self.active.reset(key_start);
                     Ok(false)
                 }
                 b"CommonPrefixes" => {
@@ -1345,8 +1437,10 @@ impl XmlSink for ListV2Sink {
         } else if depth == 3 {
             match self.container {
                 ListV2Container::Contents if name == b"Key" => {
+                    if self.active.has_key {
+                        self.objects.key_buf_mut().truncate(self.active.key_start);
+                    }
                     self.active.has_key = true;
-                    self.key_scratch.clear();
                 }
                 ListV2Container::Contents if name == b"StorageClass" => {
                     self.active.storage_class = 0;
@@ -1380,11 +1474,6 @@ impl XmlSink for ListV2Sink {
             2 => match name {
                 b"Contents" => {
                     if self.active.has_key {
-                        push_key_decoded(
-                            self.objects.key_buf_mut(),
-                            &self.key_scratch,
-                            self.encoding_type_url,
-                        );
                         self.objects.commit_columns(
                             self.active.size,
                             self.active.last_modified,
@@ -1433,8 +1522,10 @@ impl XmlSink for ListV2Sink {
                 ListV2Container::Contents => match name {
                     b"Key" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        self.key_scratch.clear();
-                        self.key_scratch.push_str(s);
+                        if self.active.has_key {
+                            self.objects.key_buf_mut().truncate(self.active.key_start);
+                        }
+                        push_key_decoded(self.objects.key_buf_mut(), s, self.encoding_type_url);
                         self.active.has_key = true;
                     }
                     b"Size" => {
@@ -1704,6 +1795,11 @@ impl XmlSink for ListVersionsSink {
                     b"VersionId" => {
                         self.active.has_version_id = true;
                         self.version_id_scratch.clear();
+                    }
+                    b"ETag" => {
+                        self.active.etag_has_md5 = false;
+                        self.active.etag_parts = 0;
+                        self.active.etag_other = None;
                     }
                     b"StorageClass" => self.active.storage_class = 0,
                     _ => {}

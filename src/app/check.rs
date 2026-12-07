@@ -187,12 +187,20 @@ pub fn run(cli: &Cli) -> Outcome {
                         t.status == "error"
                             && t.diagnostic_code.as_deref() == Some("pagination_token_missing")
                     });
-                    let failed = pagination_broken.or_else(|| {
-                        probe
-                            .tests
-                            .iter()
-                            .find(|t| t.status == "error" && t.error_message.is_some())
-                    });
+                    let failed = pagination_broken
+                        .or_else(|| {
+                            probe.tests.iter().find(|t| {
+                                t.status == "error"
+                                    && t.s3_error_code.is_some()
+                                    && t.error_message.is_some()
+                            })
+                        })
+                        .or_else(|| {
+                            probe
+                                .tests
+                                .iter()
+                                .find(|t| t.status == "error" && t.error_message.is_some())
+                        });
                     let message = failed
                         .and_then(|t| t.error_message.clone())
                         .unwrap_or_else(|| "every probe request failed".to_string());
@@ -219,23 +227,29 @@ pub fn run(cli: &Cli) -> Outcome {
                             .iter()
                             .filter(|t| t.status == "error")
                             .find_map(|t| {
-                                if let Some(code) = t.s3_error_code.as_deref() {
-                                    return Some(s3tl::error::service_error_errno(
+                                t.s3_error_code.as_deref().map(|code| {
+                                    s3tl::error::service_error_errno(
                                         Some(code),
                                         t.http_status.unwrap_or(0),
-                                    ));
-                                }
-                                match t.diagnostic_code.as_deref() {
-                                    Some("credentials_missing") => {
-                                        Some(s3tl::error::ERROR_S3_MISSING_CREDENTIALS)
-                                    }
-                                    Some("proxy_config") => {
-                                        Some(s3tl::error::ERROR_ENDPOINT_UNREACHABLE)
-                                    }
-                                    _ => t.http_status.map(|status| {
-                                        s3tl::error::service_error_errno(None, status)
-                                    }),
-                                }
+                                    )
+                                })
+                            })
+                            .or_else(|| {
+                                probe
+                                    .tests
+                                    .iter()
+                                    .filter(|t| t.status == "error")
+                                    .find_map(|t| match t.diagnostic_code.as_deref() {
+                                        Some("credentials_missing") => {
+                                            Some(s3tl::error::ERROR_S3_MISSING_CREDENTIALS)
+                                        }
+                                        Some("proxy_config") => {
+                                            Some(s3tl::error::ERROR_ENDPOINT_UNREACHABLE)
+                                        }
+                                        _ => t.http_status.map(|status| {
+                                            s3tl::error::service_error_errno(None, status)
+                                        }),
+                                    })
                             })
                             .unwrap_or(s3tl::error::ERROR_ACCESS_DENIED);
                         let f = Failure::from_errno(errno, message.clone());

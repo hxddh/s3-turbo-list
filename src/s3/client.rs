@@ -4,13 +4,14 @@
 use crate::s3::credentials::{CredentialsCache, CredsError};
 use crate::s3::endpoint::BucketEndpoint;
 use crate::s3::pool::{OriginPool, PooledBody, RawResponse, S3Transport, TransportError};
-use crate::s3::sigv4::{EMPTY_PAYLOAD_SHA256, ExtraHeader, SigV4Signer, build_canonical_query};
+use crate::s3::sigv4::{EMPTY_PAYLOAD_SHA256, ExtraHeader, SigV4Signer, build_path_and_query};
 use crate::s3::xml::{
     CompleteMultipartOutcome, CompleteMultipartStreamParser, ListV2Page, ListV2StreamParser,
     ListVersionsPage, ListVersionsStreamParser, parse_error_xml, parse_upload_id_xml,
 };
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue, USER_AGENT};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT};
+use http::uri::PathAndQuery;
 use http::{HeaderMap, Method};
 use http_body_util::BodyExt;
 use hyper_util::client::proxy::matcher::Intercept;
@@ -29,7 +30,7 @@ static H_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 static H_AMZ_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
 static H_AMZ_SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token");
 static H_AMZ_CHECKSUM_MODE: HeaderName = HeaderName::from_static("x-amz-checksum-mode");
-static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/2.1");
+static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/2.2");
 static V_CHECKSUM_ENABLED: HeaderValue = HeaderValue::from_static("ENABLED");
 static V_EMPTY_SHA256: HeaderValue = HeaderValue::from_static(EMPTY_PAYLOAD_SHA256);
 
@@ -687,11 +688,10 @@ impl S3Client {
                 None,
             )
             .await?;
-        let request_id = header_str(&resp.headers, "x-amz-request-id");
-        let request_id_2 = header_str(&resp.headers, "x-amz-id-2");
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
+        let resp_headers = resp.headers;
         // S3 returns HTTP 200 immediately, emits `<?xml ...?>`, streams
         // keep-alive whitespace (possibly >= 64 KiB on large multipart assemblies),
         // and then emits either `<CompleteMultipartUploadResult>` or an embedded
@@ -717,6 +717,8 @@ impl S3Client {
         match parser.finish() {
             Ok(CompleteMultipartOutcome::Ok) => Ok(()),
             Ok(CompleteMultipartOutcome::Error(err)) => {
+                let request_id = header_str(&resp_headers, "x-amz-request-id");
+                let request_id_2 = header_str(&resp_headers, "x-amz-id-2");
                 let code = err.code.or_else(|| Some("InternalError".to_string()));
                 let errno = crate::error::s3_error_code_to_errno(code.as_deref());
                 // Only mark retryable/unknown-server codes as HTTP 500; permanent
@@ -786,14 +788,12 @@ impl S3Client {
         body: Bytes,
         precomputed_sha: Option<&str>,
     ) -> Result<RawResponse, S3Error> {
-        let canonical_query = build_canonical_query(query_params);
-        let mut path_and_query =
-            String::with_capacity(canonical_uri.len() + 1 + canonical_query.len());
-        path_and_query.push_str(canonical_uri);
-        if !canonical_query.is_empty() {
-            path_and_query.push('?');
-            path_and_query.push_str(&canonical_query);
-        }
+        let (path_and_query_str, query_start) = build_path_and_query(canonical_uri, query_params);
+        let path_and_query_bytes = Bytes::from(path_and_query_str);
+        let path_and_query = PathAndQuery::from_maybe_shared(path_and_query_bytes.clone())
+            .map_err(|e| S3Error::Transport(format!("invalid request path/query: {e}")))?;
+        let canonical_query = std::str::from_utf8(&path_and_query_bytes[query_start..])
+            .expect("canonical query is valid ASCII");
 
         let ep = &self.inner.endpoint;
         let computed_sha;
@@ -821,7 +821,7 @@ impl S3Client {
             let signed = self.inner.signer.sign(
                 method.as_str(),
                 canonical_uri,
-                &canonical_query,
+                canonical_query,
                 &ep.host_header,
                 &ep.region,
                 &creds,
@@ -830,14 +830,15 @@ impl S3Client {
                 SystemTime::now(),
             );
 
-            let mut headers = HeaderMap::with_capacity(8);
-            headers.insert(HOST, ep.host_header_value.clone());
-            headers.insert(USER_AGENT, V_USER_AGENT.clone());
-            headers.insert(
-                H_AMZ_DATE.clone(),
-                HeaderValue::from_str(signed.amz_date_str()).expect("ASCII amz date"),
-            );
-            headers.insert(
+            const EMPTY_HDR: (HeaderName, HeaderValue) =
+                (HeaderName::from_static("x"), HeaderValue::from_static(""));
+            let mut headers = [EMPTY_HDR; 10];
+            let mut hlen = 0usize;
+            headers[hlen] = (USER_AGENT, V_USER_AGENT.clone());
+            hlen += 1;
+            headers[hlen] = (H_AMZ_DATE.clone(), signed.amz_date_header);
+            hlen += 1;
+            headers[hlen] = (
                 H_AMZ_CONTENT_SHA256.clone(),
                 if body.is_empty() {
                     V_EMPTY_SHA256.clone()
@@ -845,35 +846,38 @@ impl S3Client {
                     HeaderValue::from_str(sha_ref).expect("ASCII sha256")
                 },
             );
-            headers.insert(
+            hlen += 1;
+            headers[hlen] = (
                 AUTHORIZATION,
-                HeaderValue::from_str(&signed.authorization).map_err(|e| {
+                HeaderValue::from_maybe_shared(Bytes::from(signed.authorization)).map_err(|e| {
                     S3Error::Transport(format!("invalid Authorization header: {e}"))
                 })?,
             );
+            hlen += 1;
             if let Some(tok_hdr) = &creds.session_token_header {
-                headers.insert(H_AMZ_SECURITY_TOKEN.clone(), tok_hdr.clone());
+                headers[hlen] = (H_AMZ_SECURITY_TOKEN.clone(), tok_hdr.clone());
+                hlen += 1;
             } else if let Some(tok) = &creds.session_token {
-                headers.insert(
+                headers[hlen] = (
                     H_AMZ_SECURITY_TOKEN.clone(),
                     HeaderValue::from_str(tok).map_err(|e| {
                         S3Error::Transport(format!("invalid session token header: {e}"))
                     })?,
                 );
+                hlen += 1;
             }
             for eh in extra_headers {
-                match eh.name {
+                debug_assert!(hlen < headers.len(), "too many request headers");
+                let pair = match eh.name {
                     "x-amz-checksum-mode" if eh.value == "ENABLED" => {
-                        headers.insert(H_AMZ_CHECKSUM_MODE.clone(), V_CHECKSUM_ENABLED.clone());
+                        (H_AMZ_CHECKSUM_MODE.clone(), V_CHECKSUM_ENABLED.clone())
                     }
-                    "content-type" => {
-                        headers.insert(
-                            CONTENT_TYPE,
-                            HeaderValue::from_str(eh.value).map_err(|e| {
-                                S3Error::Transport(format!("invalid Content-Type: {e}"))
-                            })?,
-                        );
-                    }
+                    "content-type" => (
+                        CONTENT_TYPE,
+                        HeaderValue::from_str(eh.value).map_err(|e| {
+                            S3Error::Transport(format!("invalid Content-Type: {e}"))
+                        })?,
+                    ),
                     other => {
                         let name = HeaderName::from_bytes(other.as_bytes()).map_err(|e| {
                             S3Error::Transport(format!("invalid header '{other}': {e}"))
@@ -881,9 +885,11 @@ impl S3Client {
                         let val = HeaderValue::from_str(eh.value).map_err(|e| {
                             S3Error::Transport(format!("invalid header value: {e}"))
                         })?;
-                        headers.insert(name, val);
+                        (name, val)
                     }
-                }
+                };
+                headers[hlen] = pair;
+                hlen += 1;
             }
 
             let resp = self
@@ -894,12 +900,14 @@ impl S3Client {
                     &self.inner.pool,
                     self.inner.proxy_intercept.as_ref(),
                     ep.scheme,
+                    &ep.uri_scheme,
+                    &ep.authority,
                     &ep.host,
                     ep.port,
-                    &ep.host_header,
+                    &ep.host_header_value,
                     method.clone(),
                     &path_and_query,
-                    headers,
+                    &headers[..hlen],
                     body.clone(),
                 )
                 .await
@@ -918,7 +926,9 @@ impl S3Client {
                         | Some("ExpiredTokenException")
                         | Some("InvalidToken")
                         | Some("TokenRefreshRequired")
-                );
+                ) || (method == Method::HEAD
+                    && err.code().is_none()
+                    && creds.session_token.is_some());
                 if expired
                     && self
                         .inner

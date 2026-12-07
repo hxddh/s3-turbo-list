@@ -76,8 +76,10 @@ const PAGES_PER_CORE_SECOND: f64 = 1000.0;
 /// its latency is the endpoint's, not a queue's (the listing starts as one
 /// segment while discovery runs, so its first pages are quiet).
 const QUIET_PAGES: usize = 4;
-/// Quiet pages the automatic cap is read off (their median latency).
-const AUTO_SAMPLES: usize = 3;
+/// Quiet pages the automatic cap is read off (minimum of the first two, so a
+/// cold TLS/TCP handshake on the first page does not skew the steady-state RTT
+/// and the cap opens one RTT earlier on high-latency WAN endpoints).
+const AUTO_SAMPLES: usize = 2;
 /// Pages after which the cap is set from whatever pages there were.
 const AUTO_FALLBACK_PAGES: usize = 32;
 /// Decay cadence for the O(1) latency histogram (effective rolling window ~128-256 samples).
@@ -363,7 +365,11 @@ impl State {
         self.pages_ms = Vec::new();
         let mut samples = samples;
         samples.sort_by(f64::total_cmp);
-        let latency_ms = samples[samples.len() / 2];
+        let latency_ms = if samples.len() == 2 {
+            samples[0]
+        } else {
+            samples[samples.len() / 2]
+        };
         let target = latency_cap(latency_ms).clamp(self.max, ceiling);
         if target > self.max {
             self.max = target;
@@ -464,6 +470,10 @@ pub struct Window {
     probe_freed: Notify,
     /// Number of full-slot (`List`/`Head`) waiters currently parked on `page_freed`.
     page_waiters: AtomicUsize,
+    /// Whether this side's endpoint has returned at least one HTTP response
+    /// (including probes), distinguishing transient connect errors from an
+    /// unreachable endpoint.
+    answered: AtomicBool,
     /// Per-run probe trace writer (replaces process-global `probe::TRACE`).
     trace: TraceSlot,
 }
@@ -573,8 +583,23 @@ impl Window {
             page_freed: Notify::new(),
             probe_freed: Notify::new(),
             page_waiters: AtomicUsize::new(0),
+            answered: AtomicBool::new(false),
             trace: TraceSlot::default(),
         }
+    }
+
+    /// Record that this side's endpoint returned an HTTP response (including a probe).
+    #[inline]
+    pub fn mark_answered(&self) {
+        if !self.answered.load(Ordering::Relaxed) {
+            self.answered.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this side's endpoint has returned at least one HTTP response.
+    #[inline]
+    pub fn has_answered(&self) -> bool {
+        self.answered.load(Ordering::Relaxed)
     }
 
     /// Attach a per-run trace writer for `Probe` events on this window.
@@ -876,12 +901,15 @@ impl Window {
                         (s.latency_ms.unwrap_or(100.0) * 2.0 / 1000.0).max(0.1),
                     );
                     if s.last_decrease.is_none_or(|t| t.elapsed() >= round) {
-                        // Preserve `w_max` across consecutive decreases during
-                        // the same drain episode (< 3 rounds) so a brief burst
-                        // does not permanently collapse the recovery target.
+                        // Preserve `w_max` across a brief 2-step drain burst,
+                        // but decay it progressively on sustained multi-step
+                        // drains so concave recovery does not spike back to a
+                        // stale pre-collapse ceiling.
                         let in_drain_burst =
                             s.last_decrease.is_some_and(|t| t.elapsed() < round * 3);
-                        if !in_drain_burst {
+                        if in_drain_burst {
+                            s.w_max = s.w_max.min(s.limit / DECREASE);
+                        } else {
                             s.w_max = s.limit;
                         }
                         s.limit = (s.limit * DECREASE).max(1.0);
@@ -1444,5 +1472,31 @@ mod tests {
             .await
             .finish(Outcome::Answered(Duration::from_millis(5)));
         assert!(w.limit() <= shrunk + 1, "it grows back additively only");
+    }
+
+    #[tokio::test]
+    async fn drain_burst_decays_w_max_for_concave_recovery() {
+        let w = Window::new(100);
+        w.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(50)));
+        // First decrease: limit 100 -> 70, w_max = 100.
+        w.acquire(Kind::List).await.finish(Outcome::Throttled);
+        let w_max_1 = w.state.lock().unwrap().w_max;
+        assert!((w_max_1 - 100.0).abs() < 1e-6);
+        // Second decrease within 3*round (drain burst, after 1*round=100ms cooldown):
+        // limit 70 -> 49, w_max stays <= 100.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        w.acquire(Kind::List).await.finish(Outcome::Throttled);
+        let limit_2 = w.state.lock().unwrap().limit;
+        assert!(limit_2 < 50.0);
+        // Third decrease inside burst: limit 49 -> 34.3, w_max decays to 49 / 0.7 = 70 (< 80).
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        w.acquire(Kind::List).await.finish(Outcome::Throttled);
+        let w_max_3 = w.state.lock().unwrap().w_max;
+        assert!(
+            w_max_3 < 80.0,
+            "multi-step drain must decay w_max (got {w_max_3})"
+        );
     }
 }

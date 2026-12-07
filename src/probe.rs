@@ -112,10 +112,14 @@ where
                 return Err("probe gave up waiting".to_string());
             }
             Some((Ok(value), companion)) => {
+                window.mark_answered();
                 window.trace_probe(latency, 200, None);
                 return Ok((value, companion));
             }
             Some((Err(err), _)) if is_throttle(&err) => {
+                if matches!(err, S3Error::Service { .. }) {
+                    window.mark_answered();
+                }
                 trace_error(window, latency, &err);
                 if attempt == 0 {
                     tokio::time::sleep(THROTTLE_RETRY_DELAY).await;
@@ -124,6 +128,9 @@ where
                 return Err(crate::error::concise_s3_error(&err));
             }
             Some((Err(err), _)) => {
+                if matches!(err, S3Error::Service { .. }) {
+                    window.mark_answered();
+                }
                 trace_error(window, latency, &err);
                 return Err(crate::error::concise_s3_error(&err));
             }

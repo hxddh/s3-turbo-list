@@ -26,6 +26,8 @@
 use arc_swap::ArcSwap;
 use bytes::Bytes;
 use foldhash::HashMap;
+use http::header::HeaderName;
+use http::uri::{Authority, Parts as UriParts, PathAndQuery, Scheme};
 use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use http_body::{Body, Frame};
 use http_body_util::Full;
@@ -460,7 +462,9 @@ pub struct RawResponse {
 pub struct OriginPool {
     /// LIFO at back (warmest socket), evicts expired/closed sockets from front.
     h1_idle: Mutex<VecDeque<H1Conn>>,
-    h2_conns: RwLock<Vec<Arc<H2Conn>>>,
+    /// Lock-free H2 pool snapshot for zero-contention P2C selection on the hot path.
+    h2_conns: ArcSwap<Vec<Arc<H2Conn>>>,
+    h2_write_lock: Mutex<()>,
     h2_connecting: AtomicBool,
     /// Single-flight lock for the very first HTTPS ALPN probe so 64 cold workers
     /// don't stampede 64 redundant TCP+TLS handshakes on an H2 origin.
@@ -481,7 +485,8 @@ impl OriginPool {
     fn new() -> Self {
         Self {
             h1_idle: Mutex::new(VecDeque::new()),
-            h2_conns: RwLock::new(Vec::new()),
+            h2_conns: ArcSwap::from_pointee(Vec::new()),
+            h2_write_lock: Mutex::new(()),
             h2_connecting: AtomicBool::new(false),
             cold_dial_lock: tokio::sync::Mutex::new(()),
             protocol: AtomicU8::new(PROTO_UNKNOWN),
@@ -530,7 +535,7 @@ impl OriginPool {
         deque.push_back(conn);
     }
 
-    /// Pick an active H2 connection using thread-local P2C least-loaded
+    /// Pick an active H2 connection using lock-free thread-local P2C least-loaded
     /// selection. Returns `(conn, should_spawn_more)`.
     fn pick_h2(&self) -> (Option<Arc<H2Conn>>, bool) {
         self.pick_h2_excluding(None)
@@ -539,17 +544,22 @@ impl OriginPool {
     fn pick_h2_excluding(&self, exclude: Option<&Arc<H2Conn>>) -> (Option<Arc<H2Conn>>, bool) {
         let is_excluded = |c: &Arc<H2Conn>| exclude.is_some_and(|ex| Arc::ptr_eq(c, ex));
         let (pick, need_prune, should_scale) = {
-            let guard = self.h2_conns.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.h2_conns.load();
             let n = guard.len();
             if n == 0 {
                 return (None, false);
             }
             let (pick, saw_closed) = if n == 1 {
                 let c = &guard[0];
+                let closed = c.sender.is_closed();
                 if is_excluded(c) {
+                    drop(guard);
+                    if closed {
+                        self.prune_closed_h2();
+                    }
                     return (None, false);
                 }
-                (Arc::clone(c), c.sender.is_closed())
+                (Arc::clone(c), closed)
             } else {
                 let seed = next_p2c_seed();
                 let a = (seed as usize) % n;
@@ -571,7 +581,13 @@ impl OriginPool {
                         .find(|c| !c.sender.is_closed() && !is_excluded(c))
                     {
                         Some(other) => (Arc::clone(other), closed_a || closed_b),
-                        None => return (None, false),
+                        None => {
+                            drop(guard);
+                            if closed_a || closed_b {
+                                self.prune_closed_h2();
+                            }
+                            return (None, false);
+                        }
                     }
                 } else if ca.in_flight.load(Ordering::Relaxed)
                     <= cb.in_flight.load(Ordering::Relaxed)
@@ -591,7 +607,7 @@ impl OriginPool {
             self.prune_closed_h2();
         }
         if pick.sender.is_closed() || is_excluded(&pick) {
-            let guard = self.h2_conns.read().unwrap_or_else(|e| e.into_inner());
+            let guard = self.h2_conns.load();
             if let Some(live) = guard
                 .iter()
                 .find(|c| !c.sender.is_closed() && !is_excluded(c))
@@ -609,16 +625,31 @@ impl OriginPool {
 
     fn add_h2(&self, conn: Arc<H2Conn>) {
         self.protocol.store(PROTO_H2, Ordering::Release);
-        let mut guard = self.h2_conns.write().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|c| !c.sender.is_closed());
-        if guard.len() < H2_MAX_CONNS_PER_ORIGIN {
-            guard.push(conn);
+        let _guard = self.h2_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.h2_conns.load();
+        let mut next: Vec<Arc<H2Conn>> = old
+            .iter()
+            .filter(|c| !c.sender.is_closed())
+            .cloned()
+            .collect();
+        if next.len() < H2_MAX_CONNS_PER_ORIGIN {
+            next.push(conn);
         }
+        self.h2_conns.store(Arc::new(next));
     }
 
     fn prune_closed_h2(&self) {
-        let mut guard = self.h2_conns.write().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|c| !c.sender.is_closed());
+        let _guard = self.h2_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.h2_conns.load();
+        if !old.iter().any(|c| c.sender.is_closed()) {
+            return;
+        }
+        let next: Vec<Arc<H2Conn>> = old
+            .iter()
+            .filter(|c| !c.sender.is_closed())
+            .cloned()
+            .collect();
+        self.h2_conns.store(Arc::new(next));
     }
 }
 
@@ -698,6 +729,9 @@ impl S3Transport {
     /// transport would route `url` through, for `s3tl check`.
     pub fn proxy_display_for_url(url: &str) -> Option<String> {
         let uri: Uri = url.parse().ok()?;
+        if env_no_proxy_bypass(&uri) {
+            return None;
+        }
         let intercept = ProxyMatcher::from_env().intercept(&uri)?;
         let proxy = intercept.uri();
         let host = proxy.host()?;
@@ -711,6 +745,9 @@ impl S3Transport {
     /// Pre-resolve the proxy decision for an origin once per `S3Client`.
     pub fn proxy_for_origin(&self, scheme: &'static str, host_header: &str) -> Option<Intercept> {
         let probe_uri: Uri = format!("{scheme}://{host_header}/").parse().ok()?;
+        if env_no_proxy_bypass(&probe_uri) {
+            return None;
+        }
         self.inner.proxy.intercept(&probe_uri)
     }
 
@@ -738,12 +775,14 @@ impl S3Transport {
         pool: &Arc<OriginPool>,
         proxy_intercept: Option<&Intercept>,
         scheme: &'static str,
+        uri_scheme: &Scheme,
+        authority: &Authority,
         host: &str,
         port: u16,
-        host_header: &str,
+        host_header_value: &HeaderValue,
         method: Method,
-        path_and_query: &str,
-        headers: HeaderMap,
+        path_and_query: &PathAndQuery,
+        headers: &[(HeaderName, HeaderValue)],
         body: Bytes,
     ) -> Result<RawResponse, TransportError> {
         // Plain HTTP through an HTTP/HTTPS proxy uses absolute-form request target
@@ -751,18 +790,12 @@ impl S3Transport {
         if scheme == "http"
             && let Some(intercept) = proxy_intercept
         {
-            let abs_uri_str = format!("{scheme}://{host_header}{path_and_query}");
-            let abs_uri: Uri = abs_uri_str
-                .parse()
-                .map_err(|e| TransportError::Http(format!("invalid URI '{abs_uri_str}': {e}")))?;
+            let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
             return self
-                .send_via_http_proxy(intercept, method, abs_uri, headers, body)
+                .send_via_http_proxy(intercept, method, abs_uri, host_header_value, headers, body)
                 .await;
         }
 
-        let target_uri: Uri = path_and_query
-            .parse()
-            .map_err(|e| TransportError::Http(format!("invalid target '{path_and_query}': {e}")))?;
         let can_retry_post_send = is_idempotent(&method);
         let proto = pool.protocol.load(Ordering::Acquire);
 
@@ -792,11 +825,7 @@ impl S3Transport {
                 });
             }
             if let Some(h2) = maybe_h2 {
-                let abs_uri_str = format!("{scheme}://{host_header}{path_and_query}");
-                let abs_uri: Uri = abs_uri_str.parse().map_err(|e| {
-                    TransportError::Http(format!("invalid URI '{abs_uri_str}': {e}"))
-                })?;
-                let retry_headers = headers.clone();
+                let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
                 match send_on_h2(&h2, &method, &abs_uri, headers, body.clone()).await {
                     Ok(resp) => return Ok(resp),
                     Err((e, retry_kind))
@@ -809,8 +838,7 @@ impl S3Transport {
                         log::debug!("H2 stream/conn reset ({e}); retrying");
                         // Try a *different* healthy pooled H2 connection before dialing a new socket.
                         if let (Some(h2_alt), _) = pool.pick_h2_excluding(Some(&h2)) {
-                            match send_on_h2(&h2_alt, &method, &abs_uri, retry_headers, body).await
-                            {
+                            match send_on_h2(&h2_alt, &method, &abs_uri, headers, body).await {
                                 Ok(resp) => return Ok(resp),
                                 Err((err, _)) => return Err(err),
                             }
@@ -819,13 +847,14 @@ impl S3Transport {
                             pool,
                             proxy_intercept,
                             scheme,
+                            uri_scheme,
+                            authority,
                             host,
                             port,
-                            host_header,
+                            host_header_value,
                             method,
-                            &target_uri,
                             path_and_query,
-                            retry_headers,
+                            headers,
                             body,
                         ))
                         .await;
@@ -838,11 +867,13 @@ impl S3Transport {
         // 2. Fast path: existing HTTP/1.1 idle connection (pre-send dead sockets
         // retry for all methods; post-send stale EOF retries only for idempotent).
         if let Some(h1) = pool.take_h1() {
-            let retry_headers = headers.clone();
+            let target_uri = build_origin_uri(path_and_query)?;
             match send_on_h1(
                 h1,
                 &method,
                 &target_uri,
+                host_header_value,
+                None,
                 headers,
                 body.clone(),
                 Arc::clone(pool),
@@ -855,13 +886,14 @@ impl S3Transport {
                         pool,
                         proxy_intercept,
                         scheme,
+                        uri_scheme,
+                        authority,
                         host,
                         port,
-                        host_header,
+                        host_header_value,
                         method,
-                        &target_uri,
                         path_and_query,
-                        retry_headers,
+                        headers,
                         body,
                     ))
                     .await;
@@ -880,10 +912,7 @@ impl S3Transport {
                 && let (Some(h2), _) = pool.pick_h2()
             {
                 drop(_cold_guard);
-                let abs_uri_str = format!("{scheme}://{host_header}{path_and_query}");
-                let abs_uri: Uri = abs_uri_str.parse().map_err(|e| {
-                    TransportError::Http(format!("invalid URI '{abs_uri_str}': {e}"))
-                })?;
+                let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
                 return send_on_h2(&h2, &method, &abs_uri, headers, body)
                     .await
                     .map_err(|(e, _)| e);
@@ -895,10 +924,7 @@ impl S3Transport {
                     EstablishedConn::H2(h2) => {
                         pool.add_h2(Arc::clone(&h2));
                         drop(_cold_guard);
-                        let abs_uri_str = format!("{scheme}://{host_header}{path_and_query}");
-                        let abs_uri: Uri = abs_uri_str.parse().map_err(|e| {
-                            TransportError::Http(format!("invalid URI '{abs_uri_str}': {e}"))
-                        })?;
+                        let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
                         return send_on_h2(&h2, &method, &abs_uri, headers, body)
                             .await
                             .map_err(|(e, _)| e);
@@ -906,10 +932,13 @@ impl S3Transport {
                     EstablishedConn::H1(h1) => {
                         pool.protocol.store(PROTO_H1_ONLY, Ordering::Release);
                         drop(_cold_guard);
+                        let target_uri = build_origin_uri(path_and_query)?;
                         return send_on_h1(
                             h1,
                             &method,
                             &target_uri,
+                            host_header_value,
+                            None,
                             headers,
                             body,
                             Arc::clone(pool),
@@ -926,11 +955,12 @@ impl S3Transport {
             pool,
             proxy_intercept,
             scheme,
+            uri_scheme,
+            authority,
             host,
             port,
-            host_header,
+            host_header_value,
             method,
-            &target_uri,
             path_and_query,
             headers,
             body,
@@ -944,13 +974,14 @@ impl S3Transport {
         pool: &Arc<OriginPool>,
         proxy_intercept: Option<&Intercept>,
         scheme: &'static str,
+        uri_scheme: &Scheme,
+        authority: &Authority,
         host: &str,
         port: u16,
-        host_header: &str,
+        host_header_value: &HeaderValue,
         method: Method,
-        target_uri: &Uri,
-        path_and_query: &str,
-        headers: HeaderMap,
+        path_and_query: &PathAndQuery,
+        headers: &[(HeaderName, HeaderValue)],
         body: Bytes,
     ) -> Result<RawResponse, TransportError> {
         match self
@@ -959,10 +990,7 @@ impl S3Transport {
         {
             EstablishedConn::H2(h2) => {
                 pool.add_h2(Arc::clone(&h2));
-                let abs_uri_str = format!("{scheme}://{host_header}{path_and_query}");
-                let abs_uri: Uri = abs_uri_str.parse().map_err(|e| {
-                    TransportError::Http(format!("invalid URI '{abs_uri_str}': {e}"))
-                })?;
+                let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
                 send_on_h2(&h2, &method, &abs_uri, headers, body)
                     .await
                     .map_err(|(e, _)| e)
@@ -971,9 +999,19 @@ impl S3Transport {
                 if scheme == "https" {
                     pool.protocol.store(PROTO_H1_ONLY, Ordering::Release);
                 }
-                send_on_h1(h1, &method, target_uri, headers, body, Arc::clone(pool))
-                    .await
-                    .map_err(|(e, _)| e)
+                let target_uri = build_origin_uri(path_and_query)?;
+                send_on_h1(
+                    h1,
+                    &method,
+                    &target_uri,
+                    host_header_value,
+                    None,
+                    headers,
+                    body,
+                    Arc::clone(pool),
+                )
+                .await
+                .map_err(|(e, _)| e)
             }
         }
     }
@@ -993,16 +1031,46 @@ impl S3Transport {
     ) -> Result<RawResponse, TransportError> {
         let pool = self.origin_pool(scheme, host, port);
         let proxy_intercept = self.proxy_for_origin(scheme, host_header);
+        let uri_scheme = if scheme == "https" {
+            Scheme::HTTPS
+        } else {
+            Scheme::HTTP
+        };
+        let authority: Authority = host_header
+            .parse()
+            .map_err(|e| TransportError::Http(format!("invalid authority '{host_header}': {e}")))?;
+        let host_header_value = HeaderValue::from_str(host_header).map_err(|e| {
+            TransportError::Http(format!("invalid host header '{host_header}': {e}"))
+        })?;
+        let pq: PathAndQuery = path_and_query
+            .parse()
+            .map_err(|e| TransportError::Http(format!("invalid target '{path_and_query}': {e}")))?;
+        let mut header_vec: Vec<(HeaderName, HeaderValue)> = Vec::with_capacity(headers.len());
+        let mut last_name: Option<HeaderName> = None;
+        for (name, value) in headers {
+            let name = match name {
+                Some(n) => {
+                    last_name = Some(n.clone());
+                    n
+                }
+                None => last_name.clone().expect("first header has name"),
+            };
+            if name != http::header::HOST {
+                header_vec.push((name, value));
+            }
+        }
         self.send_on_pool(
             &pool,
             proxy_intercept.as_ref(),
             scheme,
+            &uri_scheme,
+            &authority,
             host,
             port,
-            host_header,
+            &host_header_value,
             method,
-            path_and_query,
-            headers,
+            &pq,
+            &header_vec,
             body,
         )
         .await
@@ -1013,22 +1081,24 @@ impl S3Transport {
         intercept: &Intercept,
         method: Method,
         abs_uri: Uri,
-        mut headers: HeaderMap,
+        host_header_value: &HeaderValue,
+        headers: &[(HeaderName, HeaderValue)],
         body: Bytes,
     ) -> Result<RawResponse, TransportError> {
         let (proxy_scheme, proxy_host, proxy_port) = parse_proxy_target(intercept)?;
-        if let Some(auth) = intercept.basic_auth() {
-            headers.insert(http::header::PROXY_AUTHORIZATION, auth.clone());
-        }
+        let proxy_auth = intercept
+            .basic_auth()
+            .map(|a| (http::header::PROXY_AUTHORIZATION, a.clone()));
         let pool = self.origin_pool(proxy_scheme, proxy_host, proxy_port);
         let can_retry_post_send = is_idempotent(&method);
 
         if let Some(h1) = pool.take_h1() {
-            let retry_headers = headers.clone();
             match send_on_h1(
                 h1,
                 &method,
                 &abs_uri,
+                host_header_value,
+                proxy_auth.as_ref(),
                 headers,
                 body.clone(),
                 Arc::clone(&pool),
@@ -1036,9 +1106,7 @@ impl S3Transport {
             .await
             {
                 Ok(resp) => return check_http_proxy_response(resp),
-                Err((_err, retry_kind)) if retry_kind.allowed(can_retry_post_send) => {
-                    headers = retry_headers;
-                }
+                Err((_err, retry_kind)) if retry_kind.allowed(can_retry_post_send) => {}
                 Err((err, _)) => return Err(err),
             }
         }
@@ -1052,9 +1120,18 @@ impl S3Transport {
         } else {
             handshake_h1(stream).await?
         };
-        let resp = send_on_h1(h1, &method, &abs_uri, headers, body, Arc::clone(&pool))
-            .await
-            .map_err(|(e, _)| e)?;
+        let resp = send_on_h1(
+            h1,
+            &method,
+            &abs_uri,
+            host_header_value,
+            proxy_auth.as_ref(),
+            headers,
+            body,
+            Arc::clone(&pool),
+        )
+        .await
+        .map_err(|(e, _)| e)?;
         check_http_proxy_response(resp)
     }
 
@@ -1212,6 +1289,7 @@ impl S3Transport {
         push_next(&mut iter, &mut pending_ips, &mut in_flight);
         let mut next_stagger = tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER;
         let mut last_err: Option<TransportError> = None;
+        let mut timed_out = false;
 
         while !in_flight.is_empty() {
             let has_more = iter.len() > 0;
@@ -1239,6 +1317,7 @@ impl S3Transport {
                 Ok(None) => break,
                 Err(_) => {
                     if tokio::time::Instant::now() >= deadline {
+                        timed_out = true;
                         for hung_ip in pending_ips.drain(..) {
                             self.inner.dns.note_failure(host, hung_ip);
                         }
@@ -1249,6 +1328,11 @@ impl S3Transport {
                     }
                 }
             }
+        }
+        if timed_out {
+            return Err(TransportError::ConnectTimeout(format!(
+                "TCP connect to {host}:{port} timed out"
+            )));
         }
         Err(last_err.unwrap_or_else(|| {
             TransportError::ConnectTimeout(format!("TCP connect to {host}:{port} timed out"))
@@ -1272,6 +1356,70 @@ fn strip_ipv6_brackets(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
+}
+
+/// Extra `NO_PROXY` / `no_proxy` bypass checks for cases that `hyper-util`'s
+/// `NoProxy` misses for IP-literal endpoints: wildcard `*` and bracketed IPv6
+/// literals like `[::1]` or `[::1]:9000`.
+fn env_no_proxy_bypass(uri: &Uri) -> bool {
+    let raw = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    no_proxy_matches(&raw, uri)
+}
+
+fn no_proxy_matches(raw: &str, uri: &Uri) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let Some(uri_host) = uri.host() else {
+        return false;
+    };
+    let target_host = strip_ipv6_brackets(uri_host);
+    let target_port = uri.port_u16().unwrap_or_else(|| {
+        if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        }
+    });
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if entry == "*" {
+            return true;
+        }
+        // Split optional `:port`, handling bracketed IPv6 `[::1]:port` cleanly.
+        let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((h, after)) => {
+                    let p = after.strip_prefix(':').and_then(|s| s.parse::<u16>().ok());
+                    (h, p)
+                }
+                None => continue,
+            }
+        } else if entry.matches(':').count() == 1 {
+            match entry.split_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().ok()),
+                None => (entry, None),
+            }
+        } else {
+            (entry, None)
+        };
+        if let Some(p) = entry_port
+            && p != target_port
+        {
+            continue;
+        }
+        if entry_host.eq_ignore_ascii_case(target_host) {
+            return true;
+        }
+        // Also compare canonical IpAddr equality (e.g. `0:0:0:0:0:0:0:1` vs `::1`).
+        if let (Ok(a), Ok(b)) = (entry_host.parse::<IpAddr>(), target_host.parse::<IpAddr>())
+            && a == b
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn parse_proxy_target(intercept: &Intercept) -> Result<(&'static str, &str, u16), TransportError> {
@@ -1443,31 +1591,80 @@ fn check_http_proxy_response(resp: RawResponse) -> Result<RawResponse, Transport
     Ok(resp)
 }
 
+#[inline]
+fn build_origin_uri(path_and_query: &PathAndQuery) -> Result<Uri, TransportError> {
+    let mut parts = UriParts::default();
+    parts.path_and_query = Some(path_and_query.clone());
+    Uri::from_parts(parts)
+        .map_err(|e| TransportError::Http(format!("invalid origin URI '{path_and_query}': {e}")))
+}
+
+#[inline]
+fn build_abs_uri(
+    scheme: &Scheme,
+    authority: &Authority,
+    path_and_query: &PathAndQuery,
+) -> Result<Uri, TransportError> {
+    let mut parts = UriParts::default();
+    parts.scheme = Some(scheme.clone());
+    parts.authority = Some(authority.clone());
+    parts.path_and_query = Some(path_and_query.clone());
+    Uri::from_parts(parts).map_err(|e| {
+        TransportError::Http(format!(
+            "invalid URI '{scheme}://{authority}{path_and_query}': {e}"
+        ))
+    })
+}
+
 fn build_http_request(
     method: &Method,
     uri: &Uri,
-    mut headers: HeaderMap,
+    host_header_for_h1: Option<&HeaderValue>,
+    extra_header: Option<&(HeaderName, HeaderValue)>,
+    headers: &[(HeaderName, HeaderValue)],
     body: Bytes,
-    strip_host_for_h2: bool,
 ) -> Result<Request<Full<Bytes>>, TransportError> {
-    if strip_host_for_h2 {
-        headers.remove(http::header::HOST);
-    }
-    // Always send `Content-Length: 0` on empty PUT/POST requests (e.g.
-    // `CreateMultipartUpload` and 0-byte `PutObject`): hyper's H1 client omits
-    // `Content-Length` when `Full::new(Bytes::new()).is_end_stream() == true`,
-    // which AWS S3, Ceph RGW, and nginx reject with HTTP 411 Length Required.
-    if (!body.is_empty() || matches!(*method, Method::PUT | Method::POST))
-        && !headers.contains_key(http::header::CONTENT_LENGTH)
-    {
-        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len()));
-    }
+    let is_h2 = host_header_for_h1.is_none();
+    let needs_cl = !body.is_empty() || matches!(*method, Method::PUT | Method::POST);
+    let body_len = body.len();
     let mut req = Request::builder()
         .method(method.clone())
         .uri(uri.clone())
         .body(Full::new(body))
         .map_err(|e| TransportError::Http(format!("failed to build HTTP request: {e}")))?;
-    *req.headers_mut() = headers;
+    let map = req.headers_mut();
+    map.reserve(
+        headers.len()
+            + usize::from(!is_h2)
+            + usize::from(extra_header.is_some())
+            + usize::from(needs_cl),
+    );
+    if let Some(host) = host_header_for_h1 {
+        map.insert(http::header::HOST, host.clone());
+    }
+    let mut has_cl = false;
+    for (name, value) in headers {
+        if is_h2 && *name == http::header::HOST {
+            continue;
+        }
+        if *name == http::header::CONTENT_LENGTH {
+            has_cl = true;
+        }
+        map.insert(name.clone(), value.clone());
+    }
+    if let Some((name, value)) = extra_header {
+        if *name == http::header::CONTENT_LENGTH {
+            has_cl = true;
+        }
+        map.insert(name.clone(), value.clone());
+    }
+    // Always send `Content-Length: 0` on empty PUT/POST requests (e.g.
+    // `CreateMultipartUpload` and 0-byte `PutObject`): hyper's H1 client omits
+    // `Content-Length` when `Full::new(Bytes::new()).is_end_stream() == true`,
+    // which AWS S3, Ceph RGW, and nginx reject with HTTP 411 Length Required.
+    if needs_cl && !has_cl {
+        map.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body_len));
+    }
     Ok(req)
 }
 
@@ -1475,7 +1672,7 @@ async fn send_on_h2(
     h2: &Arc<H2Conn>,
     method: &Method,
     abs_uri: &Uri,
-    headers: HeaderMap,
+    headers: &[(HeaderName, HeaderValue)],
     body: Bytes,
 ) -> Result<RawResponse, (TransportError, StaleRetry)> {
     // Increment BEFORE sending; RAII guard decrements ONLY on response body EOF/drop.
@@ -1489,7 +1686,7 @@ async fn send_on_h2(
         return Err((TransportError::Http(e.to_string()), StaleRetry::PreSend));
     }
 
-    let req = build_http_request(method, abs_uri, headers, body, true)
+    let req = build_http_request(method, abs_uri, None, None, headers, body)
         .map_err(|e| (e, StaleRetry::None))?;
     let resp = sender.send_request(req).await.map_err(|e| {
         let msg = e.to_string();
@@ -1515,19 +1712,29 @@ async fn send_on_h2(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_on_h1(
     mut h1: H1Conn,
     method: &Method,
     uri: &Uri,
-    headers: HeaderMap,
+    host_header_value: &HeaderValue,
+    extra_header: Option<&(HeaderName, HeaderValue)>,
+    headers: &[(HeaderName, HeaderValue)],
     body: Bytes,
     pool: Arc<OriginPool>,
 ) -> Result<RawResponse, (TransportError, StaleRetry)> {
     if let Err(e) = h1.sender.ready().await {
         return Err((TransportError::Http(e.to_string()), StaleRetry::PreSend));
     }
-    let req =
-        build_http_request(method, uri, headers, body, false).map_err(|e| (e, StaleRetry::None))?;
+    let req = build_http_request(
+        method,
+        uri,
+        Some(host_header_value),
+        extra_header,
+        headers,
+        body,
+    )
+    .map_err(|e| (e, StaleRetry::None))?;
     match h1.sender.send_request(req).await {
         Ok(resp) => {
             let (parts, incoming) = resp.into_parts();
@@ -1639,7 +1846,7 @@ mod tests {
             .await
             .expect("HTTP/2 handshake with TokioTimer must succeed");
         let uri: Uri = "https://example.test/ping".parse().unwrap();
-        let resp = send_on_h2(&h2, &Method::GET, &uri, HeaderMap::new(), Bytes::new())
+        let resp = send_on_h2(&h2, &Method::GET, &uri, &[], Bytes::new())
             .await
             .expect("HTTP/2 GET must succeed");
         assert_eq!(resp.status, StatusCode::OK);
@@ -1652,9 +1859,10 @@ mod tests {
     #[test]
     fn build_http_request_sets_content_length_zero_for_empty_post_and_put() {
         let uri: Uri = "http://s3.example.com/bucket/key?uploads=".parse().unwrap();
+        let host = HeaderValue::from_static("s3.example.com");
         for method in [Method::POST, Method::PUT] {
             let req =
-                build_http_request(&method, &uri, HeaderMap::new(), Bytes::new(), false).unwrap();
+                build_http_request(&method, &uri, Some(&host), None, &[], Bytes::new()).unwrap();
             assert_eq!(
                 req.headers()
                     .get(http::header::CONTENT_LENGTH)
@@ -1665,11 +1873,23 @@ mod tests {
         }
         for method in [Method::GET, Method::HEAD, Method::DELETE] {
             let req =
-                build_http_request(&method, &uri, HeaderMap::new(), Bytes::new(), false).unwrap();
+                build_http_request(&method, &uri, Some(&host), None, &[], Bytes::new()).unwrap();
             assert!(
                 req.headers().get(http::header::CONTENT_LENGTH).is_none(),
                 "{method} with empty body should not add Content-Length"
             );
         }
+    }
+
+    #[test]
+    fn no_proxy_matches_wildcard_and_ipv6_literals() {
+        let v6_9000: Uri = "http://[::1]:9000/bucket".parse().unwrap();
+        let v6_80: Uri = "http://[::1]/bucket".parse().unwrap();
+        assert!(no_proxy_matches("*", &v6_9000));
+        assert!(no_proxy_matches("[::1]", &v6_9000));
+        assert!(no_proxy_matches("[::1]:9000", &v6_9000));
+        assert!(!no_proxy_matches("[::1]:9001", &v6_9000));
+        assert!(no_proxy_matches("0:0:0:0:0:0:0:1", &v6_80));
+        assert!(!no_proxy_matches("127.0.0.1", &v6_9000));
     }
 }

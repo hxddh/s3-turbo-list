@@ -308,7 +308,13 @@ pub async fn startup_boundaries_from(
                     }
                     (first, _) => {
                         discover_flat_boundaries_via_client(
-                            client, bucket, window, prefix, flat_target, first, timeout_secs,
+                            client,
+                            bucket,
+                            window,
+                            prefix,
+                            flat_target,
+                            first.or_else(|| start_after.map(str::to_string)),
+                            timeout_secs,
                             versions,
                         )
                         .await
