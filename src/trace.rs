@@ -1,9 +1,9 @@
 //! Structured S3-compatible observability trace module.
 //!
-//! Every listing page request (and each compat-probe request) produces one
-//! [`S3CompatEvent`] written via a [`S3TraceWriter`]; startup discovery,
-//! flat-namespace bisection and runtime split probes are not traced.  The
-//! trace target (`--trace`) is one of:
+//! Every listing page request, `s3tl check` compatibility probe (`HeadBucket` /
+//! `ListObjectsV2` / `ListObjectVersions`), adaptive window probe (`Probe`),
+//! and segment summary produces one [`S3CompatEvent`] written via a
+//! [`S3TraceWriter`]. The trace target (`--trace`) is one of:
 //!   - [`JsonlTraceWriter`]  — a JSONL file (`--trace <file>`)
 //!   - [`StderrTraceWriter`] — stderr       (`--trace -`)
 

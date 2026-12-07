@@ -961,29 +961,35 @@ where
                 let (probe, emit) = (&probe, &emit);
                 let scoped = scoped(run);
                 async move {
-                    // Breakthrough 1: Zero-RTT Synthetic Scale Cuts for proven
-                    // contiguous/linear numeric/hex/UUID runs. Immediately emits
-                    // synthetic cuts across `(first, last_hit_key]` (0 extra
-                    // probes, 0 overshoot) so ~67% of segments start listing at
-                    // RTT 2, then runs 1 tiny 52-probe tail round on
-                    // `(reached, next)` to pinpoint the true end to >= 99% and
-                    // fill the remaining `share` slots (up to AUTO_CEILING-1).
+                    // Breakthrough 1: Zero-RTT Integer-Page-Aligned Synthetic
+                    // Scale Cuts for proven contiguous numeric/hex/UUID runs.
+                    // Aligning segment widths to whole page multiples avoids
+                    // fractional-page overshoot (e.g. 5.07 pages/segment paying
+                    // 6 RTTs + 1 wasted overshoot request per segment).
                     if let Some(RunSpan::Dense(ref dense)) = span
                         && dense.contiguous
                         && let Some(ref last_hit) = dense.last_hit_key
                     {
                         let reached_f = dense.reached as f64;
                         let next_f = dense.next as f64;
-                        let main_target =
-                            ((share as f64) * reached_f / next_f).floor().max(1.0) as usize;
-                        let main_target = main_target.min(share.saturating_sub(1).max(1));
-                        if let Some(mut main_cuts) = crate::flat_cut::synthesize_scale_cuts_range(
+                        let total_segs = share.saturating_add(1).max(2);
+                        // Estimate upper-bound pages/segment and snap to an integer
+                        // page step so main segments never spill onto an extra RTT.
+                        let est_main_segs = ((share as f64) * reached_f / next_f).floor().max(1.0);
+                        let mut main_step = (reached_f / est_main_segs).floor().max(1.0);
+                        let max_main_cuts =
+                            ((share * 4) / 5).max(1).min(share.saturating_sub(1).max(1));
+                        while (reached_f / main_step).ceil() as usize > max_main_cuts + 1 {
+                            main_step += 1.0;
+                        }
+                        if let Some(mut main_cuts) = crate::flat_cut::synthesize_scale_cuts_step(
                             &run.first_key,
                             &run.last_key,
                             &run.prefix,
                             0.0,
                             reached_f,
-                            main_target.saturating_sub(1),
+                            main_step,
+                            max_main_cuts.saturating_sub(1),
                             Some(last_hit.as_str()),
                         ) {
                             if main_cuts
@@ -1011,18 +1017,22 @@ where
                                 && tail_key.as_str() > last_hit.as_str()
                                 && tail_added_budget > 0
                             {
-                                let tail_share = ((share as f64) * (tail_pos - reached_f)
-                                    / tail_pos.max(1.0))
-                                .round()
-                                .max(1.0) as usize;
-                                let tail_share = tail_share.min(tail_added_budget);
-                                if let Some(mut tc) = crate::flat_cut::synthesize_scale_cuts_range(
+                                let tail_span = (tail_pos - reached_f).max(0.0);
+                                // Tail segments launch 1 RTT after main segments:
+                                // prefer `main_step - 1` pages/segment when it fits
+                                // the remaining budget so main and tail finish together.
+                                let min_tail_step =
+                                    (tail_span / (tail_added_budget as f64)).ceil().max(1.0);
+                                let sync_step = (main_step - 1.0).max(1.0);
+                                let tail_step = min_tail_step.max(sync_step);
+                                if let Some(mut tc) = crate::flat_cut::synthesize_scale_cuts_step(
                                     &run.first_key,
                                     &run.last_key,
                                     &run.prefix,
                                     reached_f,
                                     tail_pos,
-                                    tail_share.saturating_sub(1),
+                                    tail_step,
+                                    tail_added_budget.saturating_sub(1),
                                     Some(tail_key.as_str()),
                                 ) {
                                     if tc.last().is_none_or(|c| c.as_str() < tail_key.as_str()) {
@@ -1033,12 +1043,18 @@ where
                                 }
                             }
                             // If the true end sat close to `reached`, fill any
-                            // remaining budget by bisecting evenly spaced
-                            // intervals of `all` in CPU memory (0 RTTs, 0 probes,
-                            // zero beat-frequency slivers).
+                            // remaining budget by bisecting evenly spaced main
+                            // intervals at an integer page boundary (0 RTTs,
+                            // 0 probes, zero fractional-page overshoot).
                             let extra_need = share.saturating_sub(all.len());
-                            if extra_need > 0 && !all.is_empty() {
+                            if extra_need > 0 && !all.is_empty() && main_step >= 2.0 {
                                 let main_end = all.len().saturating_sub(tail_used).max(1);
+                                let half_step = (main_step / 2.0).floor().max(1.0);
+                                let scale = crate::flat_cut::RunScale::new(
+                                    &run.first_key,
+                                    &run.last_key,
+                                    &run.prefix,
+                                );
                                 let mut extras = Vec::with_capacity(extra_need);
                                 for j in 0..extra_need {
                                     let idx = j * main_end / extra_need;
@@ -1048,9 +1064,18 @@ where
                                         all[idx - 1].as_str()
                                     };
                                     let hi = all[idx].as_str();
-                                    if let Some(mid) =
-                                        crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi)
-                                    {
+                                    let mid = scale
+                                        .as_ref()
+                                        .and_then(|s| {
+                                            let pos = (idx as f64) * main_step + half_step;
+                                            let scaled = (pos * 1000.0).round() as u128;
+                                            s.at_fraction(scaled, 1000)
+                                        })
+                                        .filter(|c| c.as_str() > lo && c.as_str() < hi)
+                                        .or_else(|| {
+                                            crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi)
+                                        });
+                                    if let Some(mid) = mid {
                                         extras.push(mid);
                                     }
                                 }
@@ -1061,8 +1086,11 @@ where
                             if all.len() > share {
                                 all.truncate(share);
                             }
-                            if all.len() * 2 >= share.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1)
-                            {
+                            let min_needed = (total_segs / 4)
+                                .max(1)
+                                .min(dense.reached as usize)
+                                .min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
+                            if all.len() >= min_needed {
                                 return all;
                             }
                         }

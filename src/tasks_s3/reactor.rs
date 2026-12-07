@@ -88,6 +88,7 @@ impl LateBoundaries {
     /// side inside intervals already partitioned by the first are suppressed
     /// so near-identical flat runs do not split into tiny sliver segments.
     /// The right side's boundaries outside its prefix are dropped.
+    #[cfg(test)]
     pub fn merged(mut left: LateBoundaries, mut right: LateBoundaries, keys: KeyMap) -> Self {
         Self::new(move |early| async move {
             let to_left = |bounds: Vec<String>| -> Vec<String> {
@@ -201,9 +202,9 @@ pub const DIFF_RANGE_SIDE_CAP: usize = 1;
 /// for the writer ahead of the range it writes: a range ahead of it takes a
 /// batch of this budget before it sends one, and the writer gives it back
 /// as it reads the batch. On a diff where most keys are equal it is never
-/// reached; where every key differs, `2,048 * 1,024` bounds the rows held
-/// ahead of the writer at ~2M while preserving fine-grained checkpoint progress.
-pub const DIFF_OUTPUT_BUDGET: usize = 2048;
+/// reached; where every key differs, `512 * 1,024` bounds the rows held
+/// ahead of the writer at ~524K (~65 MiB) while keeping the Parquet encoder fed.
+pub const DIFF_OUTPUT_BUDGET: usize = 512;
 
 /// How many ranges still listing, from the one the writer reads, a
 /// range-aligned diff runs: matches `window::AUTO_CEILING` (1,024) so equal
@@ -363,6 +364,7 @@ async fn flat_reactor_task(
                         range.start.clone(),
                         range.end.clone(),
                         range.scoped_prefix.clone(),
+                        range.end_exclusive,
                     ));
                 }
                 pending.push((index, range));
@@ -419,20 +421,34 @@ async fn flat_reactor_task(
     };
     let admit = |index: usize| linked.within_reach(index, DIFF_RANGES_AHEAD);
 
+    // Cap total spawned diff range tasks to avoid bypassing an explicit `-c N`
+    // while still giving waiting ranges modest headroom above active concurrency.
     let max_spawned = if in_key_order {
-        flat_concurrency.max(DIFF_RANGES_AHEAD)
-    } else {
         flat_concurrency
+            .saturating_mul(2)
+            .clamp(1, DIFF_RANGES_AHEAD)
+    } else {
+        flat_concurrency.max(1)
     };
 
     loop {
-        // Fill up to the concurrency limit: split children first, then hints.
-        // Nothing new starts once the run is asked to stop — an interrupt
-        // during startup discovery used to be followed by a full first fill.
-        while busy(set.len(), &controls) < flat_concurrency
-            && set.len() < max_spawned
-            && !ctx.is_quit()
-        {
+        // Fill up to the active concurrency cap (bounded by both the adaptive
+        // window limit and explicit `flat_concurrency`): split children first,
+        // then hints. Nothing new starts once the run is asked to stop.
+        let spawn_cap = match pairs.as_ref() {
+            Some(p) => {
+                let l_lim = window.limit();
+                let r_lim = p.right.window.limit();
+                let combined = if window.is_throttled() || p.right.window.is_throttled() {
+                    l_lim.min(r_lim)
+                } else {
+                    l_lim.max(r_lim)
+                };
+                combined.min(flat_concurrency).clamp(1, DIFF_RANGES_AHEAD)
+            }
+            None => window.limit().min(flat_concurrency).max(1),
+        };
+        while busy(set.len(), &controls) < spawn_cap && set.len() < max_spawned && !ctx.is_quit() {
             let (index, start, end, scoped_prefix, end_exclusive, from_hints, from_discovery) =
                 if let Some((index, child)) = next_child(&mut pending_children, in_key_order, admit)
                 {
@@ -441,7 +457,7 @@ async fn flat_reactor_task(
                         child.start,
                         child.end,
                         child.scoped_prefix,
-                        false,
+                        child.end_exclusive,
                         false,
                         child.from_discovery,
                     )
@@ -771,7 +787,10 @@ async fn flat_reactor_task(
                     Discovered::Done(batch) => {
                         late = None;
                         finished_discovery = true;
-                        (batch.boundaries, batch.exact_leaf_prefixes && !in_key_order)
+                        (
+                            batch.boundaries,
+                            batch.exact_leaf_prefixes && !in_key_order && split_count == 0,
+                        )
                     }
                 };
                 // First drain any already-queued runtime splits into
@@ -783,6 +802,7 @@ async fn flat_reactor_task(
                     pre_drained.push(range);
                 }
                 link_children_batch(pre_drained, &mut pending_children);
+                let exact_leaf_prefixes = exact_leaf_prefixes && split_count == 0;
                 // Send discovery cuts into the single FIFO `split_tx` channel
                 // under each segment's `shaping` lock, then drain `split_rx`
                 // so discovery cuts NEVER leapfrog earlier runtime splits in
@@ -891,6 +911,7 @@ async fn flat_reactor_task(
         start: pair.start,
         end: pair.end,
         scoped_prefix: pair.prefix,
+        end_exclusive: pair.end_exclusive,
         parent: pair.index,
         from_discovery: false,
     }));
@@ -1139,6 +1160,9 @@ fn hand_over(
             cuts.sort();
             cuts.dedup();
             let old_end = child.end.replace(cuts[0].clone());
+            let old_end_exclusive = child.end_exclusive;
+            child.end_exclusive = false;
+            let last_idx = cuts.len() - 1;
             // Emit sub-children in descending start order so each
             // `linked.insert_after(child_id, new_id, &start)` leaves the
             // chain in exact key order, matching `apply_cuts_locked`.
@@ -1152,6 +1176,7 @@ fn hand_over(
                     start: cuts[i].clone(),
                     end,
                     scoped_prefix: None,
+                    end_exclusive: i == last_idx && old_end_exclusive,
                     parent: *child_id,
                     from_discovery: true,
                 });
@@ -1209,7 +1234,7 @@ fn resume_progress(
             start_after: child.start,
             end: child.end,
             prefix: child.scoped_prefix,
-            end_exclusive: false,
+            end_exclusive: child.end_exclusive,
         });
     }
     while let Some(pair) = hints.next() {
@@ -1365,6 +1390,7 @@ mod tests {
                     start: format!("k{index}"),
                     end: None,
                     scoped_prefix: None,
+                    end_exclusive: false,
                     from_discovery: false,
                 },
             )
@@ -1474,6 +1500,7 @@ mod tests {
                 start: "a/".to_string(),
                 end: Some("z/".to_string()),
                 scoped_prefix: None,
+                end_exclusive: false,
                 parent: 0,
                 from_discovery: true,
             },

@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
@@ -30,6 +30,11 @@ const UPLOADS_IN_FLIGHT: usize = 8;
 const MAX_TOTAL_UPLOADS_IN_FLIGHT: usize = 16;
 /// Concurrent control-plane requests during `commit`, `abort_all` and `unpublish`.
 const CONTROL_CONCURRENCY: usize = 16;
+/// Upper bound on aborting incomplete multipart uploads during rollback/shutdown.
+const ABORT_ALL_DEADLINE: Duration = Duration::from_secs(10);
+/// Cap total RAM held across deferred 1-RTT `PutObject` small parts; parts
+/// completed after this budget is full stream via multipart upload instead.
+const MAX_SMALL_UPLOAD_BUFFER_BYTES: usize = 128 * 1024 * 1024;
 /// Direct local file writer: `ParallelRowGroups` already flushes whole
 /// multi-MiB contiguous row groups as `Bytes`, so writing directly to
 /// `std::fs::File` on a blocking thread eliminates an extra 8 MiB `BufWriter`
@@ -186,6 +191,8 @@ pub struct S3Output {
     committing: AtomicBool,
     /// Uploads by part index: opened, then filled in when the part is done.
     uploads: Mutex<BTreeMap<usize, Upload>>,
+    /// Total bytes currently buffered in `Upload::Small` entries awaiting commit.
+    small_buffered_bytes: AtomicUsize,
 }
 
 /// Retryability of a failed S3 output call: `(retryable, throttled)`.
@@ -270,7 +277,51 @@ impl S3Output {
             quit: OnceLock::new(),
             committing: AtomicBool::new(false),
             uploads: Mutex::new(BTreeMap::new()),
+            small_buffered_bytes: AtomicUsize::new(0),
         })
+    }
+
+    fn try_reserve_small_buffer(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut cur = self.small_buffered_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next > MAX_SMALL_UPLOAD_BUFFER_BYTES {
+                return false;
+            }
+            match self.small_buffered_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_small_buffer(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.small_buffered_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.small_buffered_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Attach the run's global quit flag + notifier so active uploads and retry
@@ -290,7 +341,7 @@ impl S3Output {
             && self
                 .quit
                 .get()
-                .is_some_and(|(f, _)| f.load(Ordering::Relaxed))
+                .is_some_and(|(f, _)| f.load(Ordering::Acquire))
     }
 
     async fn wait_quit(&self) {
@@ -302,10 +353,14 @@ impl S3Output {
         };
         loop {
             let notified = notify.notified();
+            tokio::pin!(notified);
+            // Register in the waiter queue BEFORE reading `committing`/`flag` so
+            // a concurrent `notify_waiters()` can never slip between check & await.
+            notified.as_mut().enable();
             if self.committing.load(Ordering::Acquire) {
                 return std::future::pending().await;
             }
-            if flag.load(Ordering::Relaxed) {
+            if flag.load(Ordering::Acquire) {
                 return;
             }
             notified.await;
@@ -512,6 +567,9 @@ impl S3Output {
     async fn abort(&self, index: usize) {
         let upload = self.uploads.lock().unwrap().remove(&index);
         if let Some(upload) = upload {
+            if let Upload::Small { ref body, .. } = upload {
+                self.release_small_buffer(body.len());
+            }
             self.abort_upload(&upload).await;
         }
     }
@@ -534,13 +592,7 @@ impl S3Output {
         }
     }
 
-    /// Abort every upload of a run that does not commit, concurrently, within
-    /// a bounded deadline so Ctrl-C against a stalled endpoint exits promptly.
-    pub async fn abort_all(&self) {
-        const ABORT_ALL_DEADLINE: Duration = Duration::from_secs(10);
-        let uploads: Vec<Upload> = std::mem::take(&mut *self.uploads.lock().unwrap())
-            .into_values()
-            .collect();
+    async fn abort_uploads(&self, uploads: Vec<Upload>) {
         if uploads.is_empty() {
             return;
         }
@@ -560,6 +612,16 @@ impl S3Output {
                 ABORT_ALL_DEADLINE.as_secs()
             );
         }
+    }
+
+    /// Abort every upload of a run that does not commit, concurrently, within
+    /// a bounded deadline so Ctrl-C against a stalled endpoint exits promptly.
+    pub async fn abort_all(&self) {
+        let uploads: Vec<Upload> = std::mem::take(&mut *self.uploads.lock().unwrap())
+            .into_values()
+            .collect();
+        self.small_buffered_bytes.store(0, Ordering::Release);
+        self.abort_uploads(uploads).await;
     }
 
     async fn delete(&self, key: &str) {
@@ -608,6 +670,7 @@ impl S3Output {
     pub async fn commit(&self, parts: &[OutputPart]) -> Result<Vec<CommittedObject>, String> {
         let total: usize = parts.iter().map(|p| p.rows).sum();
         let mut uploads = std::mem::take(&mut *self.uploads.lock().unwrap());
+        self.small_buffered_bytes.store(0, Ordering::Release);
         let mut to_complete: Vec<(usize, OutputPart, Upload)> = Vec::new();
         let mut to_abort: Vec<Upload> = Vec::new();
         let mut missing: Option<String> = None;
@@ -627,11 +690,7 @@ impl S3Output {
 
         if let Some(e) = missing {
             to_abort.extend(to_complete.into_iter().map(|(_, _, u)| u));
-            futures_util::stream::iter(to_abort)
-                .for_each_concurrent(CONTROL_CONCURRENCY, |u| async move {
-                    self.abort_upload(&u).await;
-                })
-                .await;
+            self.abort_uploads(to_abort).await;
             return Err(e);
         }
 
@@ -779,11 +838,7 @@ impl S3Output {
             }
         }
 
-        futures_util::stream::iter(to_abort)
-            .for_each_concurrent(CONTROL_CONCURRENCY, |u| async move {
-                self.abort_upload(&u).await;
-            })
-            .await;
+        self.abort_uploads(to_abort).await;
 
         if let Some(e) = failed {
             let mut rollback: Vec<CommittedObject> =
@@ -980,17 +1035,24 @@ impl AsyncByteSink for S3PartWriter {
     fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             if self.upload_id.is_none() {
-                // Entire part fit below `part_bytes`: defer to 1-RTT PutObject in commit().
                 let body = std::mem::take(&mut self.buf).freeze();
-                self.bytes = body.len() as u64;
-                self.out.uploads.lock().unwrap().insert(
-                    self.index,
-                    Upload::Small {
-                        key: self.key.clone(),
-                        body,
-                    },
-                );
-                return Ok(());
+                if self.out.try_reserve_small_buffer(body.len()) {
+                    // Entire part fit below `part_bytes` and within the small-upload
+                    // RAM cap: defer to 1-RTT PutObject in commit().
+                    self.bytes = body.len() as u64;
+                    self.out.uploads.lock().unwrap().insert(
+                        self.index,
+                        Upload::Small {
+                            key: self.key.clone(),
+                            body,
+                        },
+                    );
+                    return Ok(());
+                }
+                // Small-upload RAM budget reached: stream this part through a
+                // single-part multipart upload so RAM stays bounded while keeping
+                // uncommitted visibility semantics identical.
+                self.upload(body).await?;
             }
             if !self.buf.is_empty() {
                 let body = std::mem::take(&mut self.buf).freeze();

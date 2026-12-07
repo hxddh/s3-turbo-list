@@ -35,7 +35,8 @@ s3tl --version
 
 ```bash
 export AWS_PROFILE=my-profile
-s3tl check                      # inspect resolved config without network calls
+s3tl check --dry-run            # inspect local config & proxy strictly offline
+s3tl check                      # resolve credentials & config (no S3 probes)
 s3tl check s3://my-bucket/      # verify endpoint compatibility
 ```
 

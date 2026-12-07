@@ -178,7 +178,7 @@ impl SigV4Signer {
         }
         for eh in extra_headers {
             debug_assert!(hlen < headers.len(), "too many signed headers");
-            headers[hlen] = (eh.name, eh.value);
+            headers[hlen] = (eh.name, eh.value.trim());
             hlen += 1;
         }
         let headers = &mut headers[..hlen];

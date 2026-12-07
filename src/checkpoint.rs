@@ -490,7 +490,8 @@ impl Checkpoint {
         };
         let mut valid_len = scan_valid_wal_len(&prior_bytes);
         if valid_len > 0 {
-            // Check whether frame 0's header identity matches `self.identity`.
+            // Check whether frame 0's header identity matches `self.identity`
+            // using normalized endpoint comparison (`differences().is_empty()`).
             let len = u32::from_le_bytes(
                 prior_bytes[WAL_MAGIC.len()..WAL_MAGIC.len() + 4]
                     .try_into()
@@ -500,7 +501,7 @@ impl Checkpoint {
                 [WAL_MAGIC.len() + FRAME_HEADER_LEN..WAL_MAGIC.len() + FRAME_HEADER_LEN + len];
             let identity_matches = matches!(
                 serde_json::from_slice::<WalRecord>(header_payload),
-                Ok(WalRecord::Header { identity, .. }) if identity == self.identity
+                Ok(WalRecord::Header { identity, .. }) if identity.differences(&self.identity).is_empty()
             );
             if !identity_matches {
                 valid_len = 0;
@@ -575,15 +576,29 @@ impl Checkpoint {
         })
     }
 
-    /// Remove `DIR/_checkpoint.wal` (called when a run finishes).
-    pub fn remove(dir: &Path) -> Result<(), String> {
+    /// Remove `DIR/_checkpoint.wal` (called when a run finishes). Distinguishes
+    /// `remove_file` failure from a subsequent `sync_dir` failure so callers
+    /// never unpublish a finalized dataset after the WAL is already gone.
+    pub fn remove(dir: &Path) -> Result<WalRemoveOutcome, String> {
         let path = Self::path(dir);
         match std::fs::remove_file(&path) {
-            Ok(()) => crate::utils::sync_dir(dir).map_err(|e| e.to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => match crate::utils::sync_dir(dir) {
+                Ok(()) => Ok(WalRemoveOutcome::Removed),
+                Err(e) => Ok(WalRemoveOutcome::RemovedSyncFailed(e.to_string())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(WalRemoveOutcome::Removed),
             Err(e) => Err(e.to_string()),
         }
     }
+}
+
+/// Outcome of [`Checkpoint::remove`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalRemoveOutcome {
+    /// WAL file removed (or absent) and parent directory synced.
+    Removed,
+    /// WAL file removed, but syncing the parent directory returned an error.
+    RemovedSyncFailed(String),
 }
 
 /// The committed part files of `dir` (`part-NNNNN.parquet`), sorted by index.
@@ -697,11 +712,19 @@ impl ListWalTracker {
     /// by a single split/handover batch so no WAL commit can observe a gap.
     pub fn link_children(
         &mut self,
-        children: &[(usize, usize, String, Option<String>, Option<String>)],
+        children: &[(usize, usize, String, Option<String>, Option<String>, bool)],
     ) {
-        for (child_index, parent_index, start, end, prefix) in children {
+        for (child_index, parent_index, start, end, prefix, end_exclusive) in children {
             let is_leaf_child = prefix.is_some() && start.is_empty();
-            let cut_bound = prefix.as_deref().unwrap_or(start.as_str());
+            // For an exact leaf-prefix child (`start == ""`), the parent's new
+            // exclusive upper bound is `prefix`. For a runtime split of an
+            // already-scoped leaf segment (`prefix == Some("a/")`, `start == "a/5000"`),
+            // the cut point is `start`, NOT `prefix`!
+            let cut_bound = if is_leaf_child {
+                prefix.as_deref().unwrap_or("")
+            } else {
+                start.as_str()
+            };
             if let Some(parent) = self.segments.get_mut(parent_index) {
                 if parent.end.as_deref().is_none_or(|cur| cut_bound < cur) {
                     parent.end = Some(cut_bound.to_string());
@@ -719,7 +742,7 @@ impl ListWalTracker {
                     start_after: start.clone(),
                     end: end.clone(),
                     prefix: prefix.clone(),
-                    end_exclusive: false,
+                    end_exclusive: *end_exclusive,
                 },
             );
         }
@@ -818,7 +841,8 @@ pub struct WalCommitter {
     identity: CheckpointIdentity,
     rotate_rows: usize,
     next_part_index: std::sync::atomic::AtomicUsize,
-    /// Valid byte length of `_checkpoint.wal` before this run started (`None` if absent).
+    /// Valid byte length of `_checkpoint.wal` before this run started (`None` if absent
+    /// or corrupt/foreign).
     initial_wal_len: Option<u64>,
     state: std::sync::Mutex<WalState>,
 }
@@ -833,9 +857,26 @@ impl WalCommitter {
         rotate_rows: usize,
     ) -> Self {
         let wal_path = Checkpoint::path(&dir);
-        let initial_wal_len = std::fs::read(&wal_path)
-            .ok()
-            .map(|bytes| scan_valid_wal_len(&bytes));
+        let initial_wal_len = std::fs::read(&wal_path).ok().and_then(|bytes| {
+            let valid_len = scan_valid_wal_len(&bytes);
+            if valid_len == 0 {
+                return None;
+            }
+            let len = u32::from_le_bytes(
+                bytes[WAL_MAGIC.len()..WAL_MAGIC.len() + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let header_payload = &bytes
+                [WAL_MAGIC.len() + FRAME_HEADER_LEN..WAL_MAGIC.len() + FRAME_HEADER_LEN + len];
+            match serde_json::from_slice::<WalRecord>(header_payload) {
+                Ok(WalRecord::Header {
+                    identity: existing_id,
+                    ..
+                }) if existing_id.differences(&identity).is_empty() => Some(valid_len),
+                _ => None,
+            }
+        });
         let start_len = initial_wal_len.unwrap_or(0);
         Self {
             dir,
@@ -854,6 +895,11 @@ impl WalCommitter {
         }
     }
 
+    #[inline]
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, WalState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn rotate_rows(&self) -> usize {
         self.rotate_rows
     }
@@ -864,16 +910,21 @@ impl WalCommitter {
     }
 
     pub fn next_seq(&self) -> u64 {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         state.seq = state.seq.saturating_add(1);
         state.seq
+    }
+
+    /// Close any open WAL file handle before removing `_checkpoint.wal`.
+    pub fn close_wal_handle(&self) {
+        self.lock_state().wal_file.take();
     }
 
     pub fn init_list_hints(
         &self,
         pairs: impl IntoIterator<Item = (usize, String, Option<String>, Option<String>, bool)>,
     ) {
-        self.state.lock().unwrap().list_tracker.init_hints(pairs);
+        self.lock_state().list_tracker.init_hints(pairs);
     }
 
     pub fn start_list_segment(
@@ -885,7 +936,7 @@ impl WalCommitter {
         prefix: Option<String>,
         end_exclusive: bool,
     ) {
-        self.state.lock().unwrap().list_tracker.start_segment(
+        self.lock_state().list_tracker.start_segment(
             index,
             from_hints,
             start,
@@ -897,21 +948,15 @@ impl WalCommitter {
 
     pub fn link_list_children(
         &self,
-        children: &[(usize, usize, String, Option<String>, Option<String>)],
+        children: &[(usize, usize, String, Option<String>, Option<String>, bool)],
     ) {
         if !children.is_empty() {
-            self.state
-                .lock()
-                .unwrap()
-                .list_tracker
-                .link_children(children);
+            self.lock_state().list_tracker.link_children(children);
         }
     }
 
     pub fn finish_list_segment(&self, index: usize, sent_cursor: Option<String>) {
-        self.state
-            .lock()
-            .unwrap()
+        self.lock_state()
             .list_tracker
             .finish_segment(index, sent_cursor);
     }
@@ -926,7 +971,7 @@ impl WalCommitter {
         std::fs::File::open(&tmp)
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         let mut next_tracker = state.list_tracker.clone();
         let remaining = next_tracker.advance_durable_and_remaining(seg_max_keys);
         self.publish_renamed_and_append_locked(part_index, &mut state, remaining)?;
@@ -944,7 +989,7 @@ impl WalCommitter {
         std::fs::File::open(&tmp)
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         let remaining = vec![ResumeRange {
             start_after: resume_after.to_string(),
             end: None,
@@ -1051,7 +1096,7 @@ impl WalCommitter {
 
     /// Undo all parts and WAL records published mid-run by this run.
     pub fn rollback(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock_state();
         // Drop open file handle before truncating/removing.
         state.wal_file.take();
         for path in state.published_this_run.drain(..) {
@@ -1060,10 +1105,11 @@ impl WalCommitter {
         let wal_path = Checkpoint::path(&self.dir);
         let mut touched_wal = false;
         match self.initial_wal_len {
-            None => {
+            None | Some(0) => {
                 if std::fs::remove_file(&wal_path).is_ok() {
                     touched_wal = true;
                 }
+                state.wal_len = 0;
             }
             Some(len) => {
                 if let Ok(meta) = std::fs::metadata(&wal_path)
@@ -1273,5 +1319,62 @@ mod tests {
         wal.rollback();
         assert!(!dir.path().join("part-00000.parquet").exists());
         assert!(!Checkpoint::path(dir.path()).exists());
+    }
+
+    #[test]
+    fn wal_list_link_children_preserves_scoped_leaf_cuts_and_end_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalCommitter::new(dir.path().to_path_buf(), identity(), 0, 0, Vec::new(), 100);
+        // Parent segment 0 is a scoped leaf (`prefix = "a/"`, `start = ""`, `end_exclusive = true`).
+        wal.init_list_hints(vec![(
+            0,
+            String::new(),
+            Some("a/z".into()),
+            Some("a/".into()),
+            true,
+        )]);
+        wal.start_list_segment(
+            0,
+            true,
+            String::new(),
+            Some("a/z".into()),
+            Some("a/".into()),
+            true,
+        );
+        // Runtime split at `a/m`: parent 0 shrinks to `(start="", end=Some("a/m"), end_exclusive=false)`
+        // and child 1 covers `(start="a/m", end=Some("a/z"), prefix=Some("a/"), end_exclusive=true)`.
+        wal.link_list_children(&[(
+            1,
+            0,
+            "a/m".into(),
+            Some("a/z".into()),
+            Some("a/".into()),
+            true,
+        )]);
+        let part_idx = wal.alloc_part_index();
+        std::fs::write(crate::data_map::tmp_part_path(dir.path(), part_idx), b"p0").unwrap();
+        let mut max_keys = std::collections::HashMap::new();
+        max_keys.insert(0u32, "a/d".to_string());
+        wal.publish_list_part_and_commit(part_idx, &max_keys)
+            .unwrap();
+
+        let recovered = Checkpoint::load(dir.path(), &identity()).unwrap();
+        assert_eq!(
+            recovered.remaining,
+            vec![
+                ResumeRange {
+                    start_after: "a/d".into(),
+                    end: Some("a/m".into()),
+                    prefix: Some("a/".into()),
+                    end_exclusive: false,
+                },
+                ResumeRange {
+                    start_after: "a/m".into(),
+                    end: Some("a/z".into()),
+                    prefix: Some("a/".into()),
+                    end_exclusive: true,
+                },
+            ]
+        );
     }
 }

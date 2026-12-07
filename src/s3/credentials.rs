@@ -71,7 +71,10 @@ impl CachedCredentials {
     pub fn from_aws(creds: Credentials) -> Self {
         let secret = creds.secret_access_key().to_string();
         let secret_fingerprint = fingerprint_secret(&secret);
-        let session_token = creds.session_token().map(str::to_string);
+        let session_token = creds
+            .session_token()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         let session_token_header = session_token
             .as_deref()
             .and_then(|t| HeaderValue::from_str(t).ok());
@@ -123,6 +126,10 @@ pub struct CredentialsCache {
     /// Separate cooldown for explicit `refresh_after_expiry` calls so a failed
     /// soft background refresh never blocks a real `ExpiredToken` recovery.
     expiry_cooldown_until_ms: AtomicU64,
+    /// Dedicated cooldown for speculative `HEAD` 400/403 refreshes (which carry
+    /// no XML body to distinguish `ExpiredToken` from `AccessDenied`), armed
+    /// unconditionally so ACL-denied `HeadObject` batches never trigger an STS storm.
+    head_expiry_cooldown_until_ms: AtomicU64,
 }
 
 struct BgRefreshGuard(Arc<CredentialsCache>);
@@ -151,6 +158,7 @@ impl CredentialsCache {
             epoch: Instant::now(),
             cooldown_until_ms: AtomicU64::new(0),
             expiry_cooldown_until_ms: AtomicU64::new(0),
+            head_expiry_cooldown_until_ms: AtomicU64::new(0),
         }
     }
 
@@ -176,6 +184,7 @@ impl CredentialsCache {
             epoch: Instant::now(),
             cooldown_until_ms: AtomicU64::new(0),
             expiry_cooldown_until_ms: AtomicU64::new(0),
+            head_expiry_cooldown_until_ms: AtomicU64::new(0),
         }
     }
 
@@ -208,6 +217,20 @@ impl CredentialsCache {
             .now_ms()
             .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
         self.expiry_cooldown_until_ms
+            .store(until, Ordering::Release);
+    }
+
+    #[inline]
+    fn in_head_expiry_cooldown(&self) -> bool {
+        self.now_ms() < self.head_expiry_cooldown_until_ms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn arm_head_expiry_cooldown(&self) {
+        let until = self
+            .now_ms()
+            .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
+        self.head_expiry_cooldown_until_ms
             .store(until, Ordering::Release);
     }
 
@@ -297,6 +320,24 @@ impl CredentialsCache {
         &self,
         rejected: &CachedCredentials,
     ) -> Result<bool, CredsError> {
+        self.refresh_after_rejection(rejected, false).await
+    }
+
+    /// Speculative single-flight refresh after a `HEAD` 400/403 (which has no
+    /// error XML body). Armed with an unconditional cooldown so ACL-denied
+    /// `HeadObject` streams cannot repeatedly invoke STS `AssumeRole`.
+    pub async fn refresh_after_head_rejection(
+        &self,
+        rejected: &CachedCredentials,
+    ) -> Result<bool, CredsError> {
+        self.refresh_after_rejection(rejected, true).await
+    }
+
+    async fn refresh_after_rejection(
+        &self,
+        rejected: &CachedCredentials,
+        speculative_head: bool,
+    ) -> Result<bool, CredsError> {
         let _guard = self.refresh_lock.lock().await;
         let same_creds = |a: &CachedCredentials, b: &CachedCredentials| {
             a.access_key_id == b.access_key_id
@@ -308,7 +349,15 @@ impl CredentialsCache {
         {
             return Ok(true);
         }
-        if self.in_expiry_cooldown() {
+        if speculative_head {
+            if self.in_head_expiry_cooldown() {
+                return Ok(false);
+            }
+            // Arm unconditionally before calling the provider so even a
+            // rotating STS provider is queried at most once per cooldown window
+            // when `HeadObject` fails due to object ACLs (HTTP 403).
+            self.arm_head_expiry_cooldown();
+        } else if self.in_expiry_cooldown() {
             return Ok(false);
         }
         let Some(provider) = &self.provider else {
@@ -318,7 +367,9 @@ impl CredentialsCache {
             Ok(creds) => {
                 let fresh = Arc::new(CachedCredentials::from_aws(creds));
                 if same_creds(&fresh, rejected) {
-                    self.arm_expiry_cooldown();
+                    if !speculative_head {
+                        self.arm_expiry_cooldown();
+                    }
                     return Ok(false);
                 }
                 let after = SystemTime::now();
@@ -332,7 +383,9 @@ impl CredentialsCache {
                 Ok(true)
             }
             Err(_) => {
-                self.arm_expiry_cooldown();
+                if !speculative_head {
+                    self.arm_expiry_cooldown();
+                }
                 Ok(false)
             }
         }
@@ -474,5 +527,47 @@ mod tests {
         let c2 = cache.get().await.unwrap();
         assert_eq!(c2.session_token.as_deref(), Some("token-2"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_after_head_rejection_rate_limits_rotating_provider() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            CountingRotatingProvider {
+                calls: Arc::clone(&calls),
+                rotate: true,
+            },
+        ))));
+        let c1 = cache.get().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // First speculative HEAD 403 refreshes once AND arms the head cooldown unconditionally.
+        assert!(cache.refresh_after_head_rejection(&c1).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let c2 = cache.get().await.unwrap();
+        assert_eq!(c2.session_token.as_deref(), Some("token-2"));
+
+        // Repeated HEAD 403s on ACL-denied objects must NOT storm STS while in head cooldown.
+        assert!(!cache.refresh_after_head_rejection(&c2).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn session_token_whitespace_is_trimmed() {
+        let cache = Arc::new(CredentialsCache::static_creds(
+            "TESTKEY0000000000001",
+            "secret",
+            Some("  tok-trimmed\r\n".into()),
+        ));
+        let creds = cache.get().await.unwrap();
+        assert_eq!(creds.session_token.as_deref(), Some("tok-trimmed"));
+
+        let blank_cache = Arc::new(CredentialsCache::static_creds(
+            "TESTKEY0000000000001",
+            "secret",
+            Some("   \t\n ".into()),
+        ));
+        let blank_creds = blank_cache.get().await.unwrap();
+        assert_eq!(blank_creds.session_token, None);
     }
 }

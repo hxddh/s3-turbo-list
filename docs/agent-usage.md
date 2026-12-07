@@ -52,7 +52,8 @@ All top-level keys are always present (`null` when not applicable):
 
 `check.probe` (when a URL is passed) contains `{endpoint_url, region, bucket,
 addressing_style, overall_status: compatible|partial|incompatible, tests,
-capabilities: {start_after, versions}}`.
+capabilities: {start_after, versions}}`. `check --dry-run` is strictly offline
+(`status: planned`): it skips AWS credential-chain network calls and S3 probes.
 
 ## Error Codes
 
@@ -60,7 +61,8 @@ capabilities: {start_after, versions}}`.
 |---|---:|---|
 | `usage.invalid_argument` | 2 | Unparsable CLI arguments. |
 | `usage.invalid_url` | 2 | Invalid `s3://bucket[/prefix]` URL. |
-| `usage.invalid_endpoint` | 2 | Invalid `http(s)://` endpoint URL or region. |
+| `usage.invalid_endpoint` | 2 | Invalid `http(s)://` endpoint URL. |
+| `usage.invalid_region` | 2 | Invalid or malformed region name. |
 | `usage.invalid_output` | 2 | Disallowed `-o` value (e.g. `diff -o -`). |
 | `usage.output_not_a_directory` | 2 | `-o` path exists and is a file. |
 | `usage.output_not_empty` | 2 | `-o DIR` is non-empty or `-o s3://` prefix has objects. |
@@ -140,12 +142,14 @@ s3tl diff s3://a/p/ s3://b/p/ \
 
 ## Trace Events (`--trace`)
 
-JSONL, one event per request (`ListObjectsV2`, `ListObjectVersions`, `Probe`,
-plus `ListObjectsV2SegmentSummary` / `ListObjectVersionsSegmentSummary` per
-segment) with fields: `timestamp`, `operation`, `endpoint_url` (redacted),
-`region`, `addressing_style`, `bucket`, `prefix`, `delimiter`, `start_after`,
-`max_keys`, `continuation_token`, `http_status`, `s3_error_code`,
-`s3_error_message`, `request_id`, `request_id_2`, `retry_attempt`,
-`latency_ms`, `retryable`, `fatal`, `is_truncated`, `next_continuation_token`,
-`key_count`, `contents_count`, `common_prefixes_count`, `first_key`,
-`last_key`, `hedged`, and segment summary counters.
+JSONL, one event per request (`ListObjectsV2`, `ListObjectVersions`,
+`HeadBucket`, `Probe`, plus `ListObjectsV2SegmentSummary` /
+`ListObjectVersionsSegmentSummary` per segment) with fields: `timestamp`,
+`operation`, `endpoint_url` (redacted), `region`, `addressing_style`, `bucket`,
+`prefix`, `delimiter`, `start_after`, `max_keys`, `continuation_token`,
+`http_status`, `s3_error_code`, `s3_error_message`, `request_id`,
+`request_id_2`, `retry_attempt`, `latency_ms`, `retryable`, `fatal`,
+`is_truncated`, `next_continuation_token`, `key_count`, `contents_count`,
+`common_prefixes_count`, `first_key`, `last_key`, `hedged`, and segment summary
+fields (`segment_index`, `pages`, `objects`, `common_prefixes`, `ended_by`,
+`end_before`).

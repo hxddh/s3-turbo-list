@@ -117,27 +117,61 @@ async fn diff_boundaries_pair_inner(
     let left_sa = left.start_after.as_deref().filter(|s| !s.is_empty());
     let right_sa = right.start_after.as_deref().filter(|s| !s.is_empty());
 
+    // Shared deduplication + cross-side sliver suppression for `early` rounds
+    // so structured/mixed diff discovery never emits redundant shifted flat cuts.
+    let early_state: std::sync::Mutex<(Vec<String>, Vec<String>, Vec<String>)> =
+        std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new()));
+    let emit_filtered = |from_left: bool, mut sorted: Vec<String>| {
+        sorted.sort();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return;
+        }
+        let added = {
+            let mut st = early_state.lock().unwrap_or_else(|e| e.into_inner());
+            let filtered = {
+                let other_side = if from_left { &st.1 } else { &st.0 };
+                crate::tasks_s3::filter_non_redundant_boundaries(other_side, &sorted)
+            };
+            let added: Vec<String> = filtered
+                .into_iter()
+                .filter(|k| st.2.binary_search(k).is_err())
+                .collect();
+            if !added.is_empty() {
+                if from_left {
+                    st.0.extend(added.iter().cloned());
+                    st.0.sort();
+                    st.0.dedup();
+                } else {
+                    st.1.extend(added.iter().cloned());
+                    st.1.sort();
+                    st.1.dedup();
+                }
+                st.2.extend(added.iter().cloned());
+                st.2.sort();
+                st.2.dedup();
+            }
+            added
+        };
+        if !added.is_empty() {
+            let _ = early.send(added);
+        }
+    };
     let emit_left = |bounds: &[String]| {
         let filtered: Vec<String> = match left_sa {
             Some(sa) => bounds.iter().filter(|b| b.as_str() > sa).cloned().collect(),
             None => bounds.to_vec(),
         };
-        if !filtered.is_empty() {
-            let _ = early.send(filtered);
-        }
+        emit_filtered(true, filtered);
     };
     let emit_right = |bounds: &[String]| {
-        let mut mapped: Vec<String> = bounds
+        let mapped: Vec<String> = bounds
             .iter()
             .filter(|k| keys.holds_right(k))
             .map(|k| keys.to_left(k))
             .filter(|k| left_sa.is_none_or(|sa| k.as_str() > sa))
             .collect();
-        mapped.sort();
-        mapped.dedup();
-        if !mapped.is_empty() {
-            let _ = early.send(mapped);
-        }
+        emit_filtered(false, mapped);
     };
 
     let (left_disc, right_disc) = tokio::join!(
@@ -181,73 +215,95 @@ async fn diff_boundaries_pair_inner(
     let max_struct = l_struct.max(r_struct);
     let max_flat = l_flat.max(r_flat);
 
-    // Single-Primary Flat Diff Discovery: when both sides are flat, partition
-    // ONCE on the faster non-empty primary side sized to max(left, right).
+    // Single-Primary Flat Diff Discovery: when both sides are flat and have
+    // overlapping key spans (or only one side is multi-page), partition ONCE
+    // on the faster multi-page primary side sized to max(left, right). If both
+    // sides are multi-page with disjoint root spans (e.g. `a-*` vs `z-*`),
+    // fall through to concurrent two-side discovery so both halves partition.
     if left_disc.boundaries.is_empty() && right_disc.boundaries.is_empty() {
         if left_disc.is_single_page_listing(max_keys) && right_disc.is_single_page_listing(max_keys)
         {
             info!("Diff startup discovery: single-page on both sides");
             return Vec::new();
         }
-        let left_has_run = left_disc.root_first_key.is_some()
-            && left_disc.root_last_key.is_some()
-            && left_disc.root_page_keys >= 2;
-        let right_has_run = right_disc.root_first_key.is_some()
-            && right_disc.root_last_key.is_some()
-            && right_disc.root_page_keys >= 2;
-        let use_right = match (left_has_run, right_has_run) {
-            (false, true) => true,
-            (true, false) => false,
-            (true, true) => match (left.window.latency_ms(), right.window.latency_ms()) {
-                // On asymmetric pairs (e.g. WAN left vs LAN right), probe the
-                // significantly faster side to cut discovery RTTs.
-                (Some(l_ms), Some(r_ms)) if r_ms * 2.0 < l_ms => true,
-                _ => false,
-            },
-            (false, false) => {
-                left_disc.root_first_key.is_none() && right_disc.root_first_key.is_some()
-            }
+        let side_has_run = |d: &auto_hints::StartupDiscovery| {
+            d.root_first_key.is_some()
+                && d.root_last_key.is_some()
+                && d.root_page_keys >= 2
+                && (d.root_page_truncated
+                    || max_keys.is_some_and(|m| m > 0 && d.root_page_keys > m as usize))
         };
-        let mut bounds = if use_right {
-            let right_bounds = finish_flat_discovery(
-                &right_client,
-                &right.bucket,
-                &right.window,
-                &right.prefix,
-                right_sa,
-                right_disc,
-                max_flat,
-                timeout_secs,
-                false,
-                &emit_right,
-            )
-            .await;
-            right_bounds
-                .iter()
-                .filter(|k| keys.holds_right(k))
-                .map(|k| keys.to_left(k))
-                .collect::<Vec<_>>()
+        let left_has_run = side_has_run(&left_disc);
+        let right_has_run = side_has_run(&right_disc);
+        let disjoint_spans = if left_has_run
+            && right_has_run
+            && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (
+                left_disc.root_first_key.as_deref(),
+                left_disc.root_last_key.as_deref(),
+                right_disc.root_first_key.as_deref(),
+                right_disc.root_last_key.as_deref(),
+            ) {
+            let rf_l = keys.to_left(rf);
+            let rl_l = keys.to_left(rl);
+            ll < rf_l.as_str() || rl_l.as_str() < lf
         } else {
-            finish_flat_discovery(
-                &left_client,
-                &left.bucket,
-                &left.window,
-                &left.prefix,
-                left_sa,
-                left_disc,
-                max_flat,
-                timeout_secs,
-                false,
-                &emit_left,
-            )
-            .await
+            false
         };
-        if let Some(sa) = left_sa {
-            bounds.retain(|b| b.as_str() > sa);
+        if !disjoint_spans {
+            let use_right = match (left_has_run, right_has_run) {
+                (false, true) => true,
+                (true, false) => false,
+                (true, true) => match (left.window.latency_ms(), right.window.latency_ms()) {
+                    // On asymmetric pairs (e.g. WAN left vs LAN right), probe the
+                    // significantly faster side to cut discovery RTTs.
+                    (Some(l_ms), Some(r_ms)) if r_ms * 2.0 < l_ms => true,
+                    _ => false,
+                },
+                (false, false) => {
+                    left_disc.root_first_key.is_none() && right_disc.root_first_key.is_some()
+                }
+            };
+            let mut bounds = if use_right {
+                let right_bounds = finish_flat_discovery(
+                    &right_client,
+                    &right.bucket,
+                    &right.window,
+                    &right.prefix,
+                    right_sa,
+                    right_disc,
+                    max_flat,
+                    timeout_secs,
+                    false,
+                    &emit_right,
+                )
+                .await;
+                right_bounds
+                    .iter()
+                    .filter(|k| keys.holds_right(k))
+                    .map(|k| keys.to_left(k))
+                    .collect::<Vec<_>>()
+            } else {
+                finish_flat_discovery(
+                    &left_client,
+                    &left.bucket,
+                    &left.window,
+                    &left.prefix,
+                    left_sa,
+                    left_disc,
+                    max_flat,
+                    timeout_secs,
+                    false,
+                    &emit_left,
+                )
+                .await
+            };
+            if let Some(sa) = left_sa {
+                bounds.retain(|b| b.as_str() > sa);
+            }
+            bounds.sort();
+            bounds.dedup();
+            return bounds;
         }
-        bounds.sort();
-        bounds.dedup();
-        return bounds;
     }
 
     // At least one side has prefix structure: refine both sides concurrently

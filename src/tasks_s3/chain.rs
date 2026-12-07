@@ -297,7 +297,11 @@ async fn flat_list(
             || {
                 let req = ListObjectsV2Request {
                     prefix: req_prefix,
-                    start_after: start_after_opt,
+                    start_after: if token_ref.is_none() {
+                        start_after_opt
+                    } else {
+                        None
+                    },
                     continuation_token: token_ref,
                     delimiter: delimiter_opt,
                     max_keys: ctx.max_keys,
@@ -1096,6 +1100,10 @@ fn shape_page(
         if cut < batch.len() {
             debug!("Segment boundary reached at key: {}", batch.key(cut));
             batch.truncate(cut);
+            ended = true;
+        } else if !end_exclusive && !emit_common_prefixes && batch.last_key() == Some(end) {
+            // Inclusive upper bound reached cleanly on the page's final key:
+            // no subsequent key can fall within `(start_after, end]`.
             ended = true;
         }
     }
