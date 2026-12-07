@@ -296,7 +296,7 @@ fn aws_dns_suffix(region: &str) -> &'static str {
 
 fn is_virtual_host_compatible(bucket: &str) -> bool {
     let bytes = bucket.as_bytes();
-    if bytes.len() < 3 || bytes.len() > 63 {
+    if bytes.is_empty() || bytes.len() > 63 {
         return false;
     }
     if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
@@ -308,16 +308,7 @@ fn is_virtual_host_compatible(bucket: &str) -> bool {
 }
 
 fn is_virtual_host_compatible_custom(bucket: &str) -> bool {
-    let bytes = bucket.as_bytes();
-    if bytes.is_empty() || bytes.len() > 63 {
-        return false;
-    }
-    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    is_virtual_host_compatible(bucket)
 }
 
 /// AWS SigV4 URI-encoding for a single segment (encodes `/`).

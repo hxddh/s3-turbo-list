@@ -126,22 +126,16 @@ fn usage_error(err: clap::Error) -> i32 {
             .trim_start_matches("error: ")
             .to_string()
     };
-    // The command, when the command line named one.
-    let command = std::env::args()
-        .skip(1)
-        .find_map(|arg| match arg.as_str() {
-            "list" => Some("list"),
-            "diff" => Some("diff"),
-            "check" => Some("check"),
-            _ => None,
-        })
-        .unwrap_or("unknown");
+    // The command, when the command line named one (skipping option values and
+    // stopping at `--` so e.g. `--region list` is not misread as `s3tl list`).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = detect_command(&args);
     let mut result = RunResult::new(command);
     result.fail(
         Failure::usage("usage.invalid_argument", message).hint("run `s3tl --help` for usage"),
     );
     eprint!("{}", rendered);
-    if command == "list" && output_is_stdout(std::env::args().skip(1)) {
+    if command == "list" && output_is_stdout(&args) {
         // `list -o -`: stdout carries rows only, the result is the last
         // line of stderr — also when the rest of the command line is wrong.
         eprintln!(
@@ -154,15 +148,73 @@ fn usage_error(err: clap::Error) -> i32 {
     ExitCode::Usage.code()
 }
 
+fn option_takes_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-o" | "--output"
+            | "-c"
+            | "--concurrency"
+            | "--endpoint-url"
+            | "--target-endpoint-url"
+            | "--region"
+            | "--delimiter"
+            | "--max-keys"
+            | "--compare"
+            | "--trace"
+    )
+}
+
+fn detect_command(args: &[String]) -> &'static str {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if option_takes_value(a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match a {
+            "list" => "list",
+            "diff" => "diff",
+            "check" => "check",
+            _ => "unknown",
+        };
+    }
+    "unknown"
+}
+
 /// The command line asks for `-o -` (NDJSON on stdout), read without clap
-/// (which rejected it).
-fn output_is_stdout(args: impl Iterator<Item = String>) -> bool {
-    let args: Vec<String> = args.collect();
-    args.iter().enumerate().any(|(i, a)| {
-        matches!(a.as_str(), "-o-" | "--output=-")
-            || (matches!(a.as_str(), "-o" | "--output")
-                && args.get(i + 1).is_some_and(|v| v == "-"))
-    })
+/// (which rejected it). Skips other options' values and stops at `--`.
+fn output_is_stdout(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "-o-" | "--output=-") {
+            return true;
+        }
+        if matches!(a, "-o" | "--output") {
+            if args.get(i + 1).is_some_and(|v| v == "-") {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if option_takes_value(a) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Print the result, keep a copy in the dataset directory, and return the
@@ -284,31 +336,49 @@ fn init_logging(verbose: u8) {
 
 #[cfg(test)]
 mod usage_tests {
-    use super::output_is_stdout;
+    use super::{detect_command, output_is_stdout};
 
-    fn args(a: &[&str]) -> impl Iterator<Item = String> {
-        a.iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>()
-            .into_iter()
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
     fn a_rejected_command_line_with_dash_o_dash_still_streams_to_stdout() {
-        assert!(output_is_stdout(args(&[
+        assert!(output_is_stdout(&args(&[
             "list", "s3://b/", "-o", "-", "--bogus"
         ])));
-        assert!(output_is_stdout(args(&[
+        assert!(output_is_stdout(&args(&[
             "list",
             "s3://b/",
             "--output=-",
             "-c",
             "0"
         ])));
-        assert!(output_is_stdout(args(&["list", "-o-", "s3://b/"])));
-        assert!(!output_is_stdout(args(&[
+        assert!(output_is_stdout(&args(&["list", "-o-", "s3://b/"])));
+        assert!(!output_is_stdout(&args(&[
             "list", "s3://b/", "-o", "out", "--bogus"
         ])));
-        assert!(!output_is_stdout(args(&["list", "s3://b/", "-"])));
+        assert!(!output_is_stdout(&args(&["list", "s3://b/", "-"])));
+        // Option values like `--trace -o` or tokens after `--` must not spoof `-o -`.
+        assert!(!output_is_stdout(&args(&[
+            "list", "--trace", "-o", "-", "s3://b/"
+        ])));
+        assert!(!output_is_stdout(&args(&[
+            "list", "s3://b/", "--", "-o", "-"
+        ])));
+    }
+
+    #[test]
+    fn detect_command_skips_option_values_and_stops_at_double_dash() {
+        assert_eq!(
+            detect_command(&args(&["--region", "list", "diff", "s3://a/", "s3://b/"])),
+            "diff"
+        );
+        assert_eq!(
+            detect_command(&args(&["--endpoint-url", "check", "list", "s3://a/"])),
+            "list"
+        );
+        assert_eq!(detect_command(&args(&["--", "list", "s3://a/"])), "unknown");
+        assert_eq!(detect_command(&args(&["check", "--dry-run"])), "check");
     }
 }

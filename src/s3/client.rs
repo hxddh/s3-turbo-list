@@ -9,6 +9,14 @@ use crate::s3::xml::{
     CompleteMultipartOutcome, CompleteMultipartStreamParser, ListV2Page, ListV2StreamParser,
     ListVersionsPage, ListVersionsStreamParser, parse_error_xml, parse_upload_id_xml,
 };
+use aws_smithy_runtime_api::client::http::{
+    HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpClient,
+    SharedHttpConnector,
+};
+use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+use aws_smithy_runtime_api::client::result::ConnectorError;
+use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT};
 use http::uri::PathAndQuery;
@@ -25,14 +33,138 @@ const MAX_SMALL_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_DRAIN_BYTES: usize = 256 * 1024;
 const ERROR_EXCERPT_BYTES: usize = 512;
 const OFFLOAD_SHA256_MIN_BYTES: usize = 256 * 1024;
+/// Upper bound on credential-provider HTTP response bodies (IMDS/ECS/STS/SSO).
+const MAX_AUTH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 static H_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 static H_AMZ_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
 static H_AMZ_SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token");
 static H_AMZ_CHECKSUM_MODE: HeaderName = HeaderName::from_static("x-amz-checksum-mode");
-static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/3.0");
+static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/3.1");
 static V_CHECKSUM_ENABLED: HeaderValue = HeaderValue::from_static("ENABLED");
 static V_EMPTY_SHA256: HeaderValue = HeaderValue::from_static(EMPTY_PAYLOAD_SHA256);
+
+/// Minimal `aws-smithy-runtime-api` `HttpClient` backed by our own [`S3Transport`].
+/// Allows `aws-config` (IMDSv2, ECS, STS, WebIdentity, SSO) to reuse our single
+/// rustls/hyper/DNS stack without pulling in `aws-smithy-http-client`/`hyper-rustls`/`tower`.
+#[derive(Debug, Clone)]
+struct S3TransportHttpClient {
+    transport: S3Transport,
+}
+
+impl S3TransportHttpClient {
+    fn shared(transport: S3Transport) -> SharedHttpClient {
+        SharedHttpClient::new(Self { transport })
+    }
+}
+
+impl HttpClient for S3TransportHttpClient {
+    fn http_connector(
+        &self,
+        settings: &HttpConnectorSettings,
+        _components: &RuntimeComponents,
+    ) -> SharedHttpConnector {
+        let transport = match settings.connect_timeout() {
+            Some(ct) => self.transport.with_connect_timeout(ct),
+            None => self.transport.clone(),
+        };
+        SharedHttpConnector::new(S3TransportHttpConnector {
+            transport,
+            read_timeout: settings.read_timeout(),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct S3TransportHttpConnector {
+    transport: S3Transport,
+    read_timeout: Option<Duration>,
+}
+
+impl HttpConnector for S3TransportHttpConnector {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let transport = self.transport.clone();
+        let read_timeout = self.read_timeout;
+        HttpConnectorFuture::new(async move {
+            let http_req = request
+                .try_into_http1x()
+                .map_err(|e| ConnectorError::user(e.into()))?;
+            let (parts, sdk_body) = http_req.into_parts();
+            let body_bytes = if let Some(b) = sdk_body.bytes() {
+                Bytes::copy_from_slice(b)
+            } else {
+                sdk_body
+                    .collect()
+                    .await
+                    .map_err(|e| ConnectorError::other(e, None))?
+                    .to_bytes()
+            };
+            let mut headers = Vec::with_capacity(parts.headers.len());
+            for (name, value) in &parts.headers {
+                headers.push((name.clone(), value.clone()));
+            }
+            let raw_fut = transport.send_uri(parts.method, parts.uri, &headers, body_bytes);
+            let raw = match read_timeout {
+                Some(rt) => tokio::time::timeout(rt, raw_fut)
+                    .await
+                    .map_err(|_| ConnectorError::timeout("HTTP request timed out".into()))?,
+                None => raw_fut.await,
+            }
+            .map_err(transport_to_connector_error)?;
+
+            let body_read = read_bounded_auth_body(raw.body, MAX_AUTH_RESPONSE_BYTES);
+            let resp_bytes = match read_timeout {
+                Some(rt) => tokio::time::timeout(rt, body_read)
+                    .await
+                    .map_err(|_| ConnectorError::timeout("HTTP response body timed out".into()))?,
+                None => body_read.await,
+            }?;
+
+            let mut builder = http::Response::builder().status(raw.status);
+            for (name, value) in &raw.headers {
+                builder = builder.header(name, value);
+            }
+            let http_resp = builder
+                .body(SdkBody::from(resp_bytes))
+                .map_err(|e| ConnectorError::other(e.into(), None))?;
+            HttpResponse::try_from(http_resp).map_err(|e| ConnectorError::other(e.into(), None))
+        })
+    }
+}
+
+fn transport_to_connector_error(err: TransportError) -> ConnectorError {
+    match err {
+        TransportError::ConnectTimeout(m) => ConnectorError::timeout(m.into()),
+        TransportError::Connect(e) => ConnectorError::io(e.into()),
+        TransportError::ProxyConfig(m) => ConnectorError::user(m.into()),
+        TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
+            ConnectorError::io(m.into())
+        }
+    }
+}
+
+async fn read_bounded_auth_body(
+    mut body: PooledBody,
+    limit: usize,
+) -> Result<Bytes, ConnectorError> {
+    use http_body::Body as _;
+    let mut out = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| ConnectorError::io(e.into()))?;
+        if let Some(data) = frame.data_ref() {
+            if out.len().saturating_add(data.len()) > limit {
+                return Err(ConnectorError::io(
+                    format!("credential endpoint response exceeded {limit} bytes").into(),
+                ));
+            }
+            out.extend_from_slice(data);
+        }
+        if body.is_end_stream() {
+            break;
+        }
+    }
+    Ok(Bytes::from(out))
+}
 
 /// Shared runtime state across all `S3Client` instances of a run: one TLS
 /// config, one DNS cache, one connection pool, and one credential cache.
@@ -46,18 +178,20 @@ pub struct S3Shared {
 impl S3Shared {
     /// Load AWS credentials and default region from the standard `aws-config`
     /// provider chain (`env`, `~/.aws/credentials`, SSO, WebIdentity, ECS, IMDS)
-    /// concurrently with native root-certificate loading for [`S3Transport`].
+    /// using our shared [`S3Transport`].
     pub async fn from_env(connect_timeout: Duration) -> Self {
-        let transport_task = tokio::task::spawn_blocking(move || S3Transport::new(connect_timeout));
-        let sdk = aws_config::from_env().load().await;
+        let transport = tokio::task::spawn_blocking(move || S3Transport::new(connect_timeout))
+            .await
+            .unwrap_or_else(|_| S3Transport::new(connect_timeout));
+        let sdk = aws_config::from_env()
+            .http_client(S3TransportHttpClient::shared(transport.clone()))
+            .load()
+            .await;
         let credentials = Arc::new(CredentialsCache::new(sdk.credentials_provider()));
         let default_region = sdk
             .region()
             .map(|r| r.as_ref().trim().to_string())
             .filter(|r| super::endpoint::validate_region(r).is_ok());
-        let transport = transport_task
-            .await
-            .unwrap_or_else(|_| S3Transport::new(connect_timeout));
         Self {
             transport,
             credentials,
@@ -648,14 +782,45 @@ impl S3Client {
         // in O(1) memory while still rejecting truncated/empty 200 bodies.
         let mut parser = CompleteMultipartStreamParser::new();
         let mut excerpt_buf = Vec::new();
+        let mut in_prolog = false;
+        let mut prev_byte = 0u8;
         stream_into_parser(resp.body, |chunk| {
             if excerpt_buf.len() < ERROR_EXCERPT_BYTES {
                 for &b in chunk {
-                    if !excerpt_buf.is_empty() || !b.is_ascii_whitespace() {
+                    if !excerpt_buf.is_empty() {
                         excerpt_buf.push(b);
                         if excerpt_buf.len() >= ERROR_EXCERPT_BYTES {
                             break;
                         }
+                        continue;
+                    }
+                    if in_prolog {
+                        if prev_byte == b'?' && b == b'>' {
+                            in_prolog = false;
+                        }
+                        prev_byte = b;
+                        continue;
+                    }
+                    if b.is_ascii_whitespace() {
+                        prev_byte = b;
+                        continue;
+                    }
+                    if prev_byte == b'<' && b == b'?' {
+                        in_prolog = true;
+                        prev_byte = b;
+                        continue;
+                    }
+                    if b == b'<' {
+                        prev_byte = b;
+                        continue;
+                    }
+                    if prev_byte == b'<' {
+                        excerpt_buf.push(b'<');
+                    }
+                    excerpt_buf.push(b);
+                    prev_byte = b;
+                    if excerpt_buf.len() >= ERROR_EXCERPT_BYTES {
+                        break;
                     }
                 }
             }
@@ -669,9 +834,26 @@ impl S3Client {
                 let request_id_2 = header_str(&resp_headers, "x-amz-id-2");
                 let code = err.code.or_else(|| Some("InternalError".to_string()));
                 let kind = crate::error::ErrorKind::from_s3_code(code.as_deref());
-                // Only mark retryable server codes as HTTP 500; permanent
-                // client/state errors get HTTP 400 so callers don't retry them.
-                let status = if kind.is_retryable() { 500 } else { 400 };
+                let is_permanent_client_error = kind.is_setup_error()
+                    || matches!(
+                        code.as_deref(),
+                        Some(
+                            "InvalidPart"
+                                | "InvalidPartOrder"
+                                | "EntityTooSmall"
+                                | "EntityTooLarge"
+                                | "NoSuchUpload"
+                                | "MalformedXML"
+                                | "AccessDenied"
+                                | "InvalidArgument"
+                                | "InvalidDigest"
+                                | "BadDigest"
+                        )
+                    );
+                // S3's CompleteMultipartUpload HTTP-200 embedded errors are
+                // predominantly server-side assembly failures; treat
+                // unrecognized codes as retryable HTTP 500 rather than 400.
+                let status = if is_permanent_client_error { 400 } else { 500 };
                 Err(S3Error::Service {
                     status,
                     code,
@@ -863,24 +1045,35 @@ impl S3Client {
             // and CompleteMultipartUpload).
             if attempt == 0 && matches!(resp.status.as_u16(), 400 | 403) {
                 let err = read_service_error(resp).await;
-                let expired = matches!(
+                let explicit_expired = matches!(
                     err.code(),
                     Some("ExpiredToken")
                         | Some("ExpiredTokenException")
                         | Some("InvalidToken")
                         | Some("TokenRefreshRequired")
-                ) || (method == Method::HEAD
+                );
+                let speculative_head = !explicit_expired
+                    && method == Method::HEAD
                     && err.code().is_none()
-                    && creds.session_token.is_some());
-                if expired
-                    && self
-                        .inner
+                    && creds.session_token.is_some();
+                let refreshed = if explicit_expired {
+                    self.inner
                         .shared
                         .credentials
                         .refresh_after_expiry(&creds)
                         .await
                         .unwrap_or(false)
-                {
+                } else if speculative_head {
+                    self.inner
+                        .shared
+                        .credentials
+                        .refresh_after_head_rejection(&creds)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if refreshed {
                     continue;
                 }
                 return Err(err);

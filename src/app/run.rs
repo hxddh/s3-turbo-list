@@ -68,9 +68,16 @@ pub(super) async fn wait_for_interrupt() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt()).ok();
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await;
+                } else {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            } => {}
             _ = async {
                 if let Some(ref mut s) = sigterm {
                     s.recv().await;
@@ -86,22 +93,84 @@ pub(super) async fn wait_for_interrupt() {
     }
 }
 
-/// Ctrl-C / SIGTERM: stop the listing gracefully on the first signal; a second
-/// signal forces immediate exit if graceful cleanup is stuck.
+/// Signal state shared between the signal task and the main run lifecycle.
+struct InterruptState {
+    interrupted: Arc<AtomicBool>,
+    /// Cleared during short local atomic commit/WAL/result-write windows so a
+    /// second Ctrl-C never leaves a half-committed dataset on disk.
+    can_force_exit: Arc<AtomicBool>,
+}
+
+/// Register SIGINT/SIGTERM handlers synchronously inside `rt` BEFORE any work
+/// starts, reusing the same OS signal streams across 1st and 2nd signals.
 fn install_interrupt_handler(
     rt: &tokio::runtime::Runtime,
     g_state: &core::GlobalState,
-) -> Arc<AtomicBool> {
+) -> InterruptState {
     let interrupted = Arc::new(AtomicBool::new(false));
-    let (g, i) = (g_state.clone(), interrupted.clone());
-    rt.spawn(async move {
-        wait_for_interrupt().await;
-        i.store(true, Ordering::SeqCst);
-        g.quit();
-        wait_for_interrupt().await;
-        std::process::exit(ExitCode::Interrupted.code());
+    let can_force_exit = Arc::new(AtomicBool::new(true));
+    let (g, i, cfe) = (
+        g_state.clone(),
+        Arc::clone(&interrupted),
+        Arc::clone(&can_force_exit),
+    );
+    rt.block_on(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            tokio::spawn(async move {
+                let recv_once =
+                    async |sigint: &mut Option<tokio::signal::unix::Signal>,
+                           sigterm: &mut Option<tokio::signal::unix::Signal>| {
+                        tokio::select! {
+                            _ = async {
+                                if let Some(s) = sigint.as_mut() {
+                                    s.recv().await;
+                                } else {
+                                    let _ = tokio::signal::ctrl_c().await;
+                                }
+                            } => {}
+                            _ = async {
+                                if let Some(s) = sigterm.as_mut() {
+                                    s.recv().await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            } => {}
+                        }
+                    };
+                recv_once(&mut sigint, &mut sigterm).await;
+                i.store(true, Ordering::SeqCst);
+                g.quit();
+                loop {
+                    recv_once(&mut sigint, &mut sigterm).await;
+                    if cfe.load(Ordering::Acquire) {
+                        std::process::exit(ExitCode::Interrupted.code());
+                    }
+                }
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                i.store(true, Ordering::SeqCst);
+                g.quit();
+                loop {
+                    let _ = tokio::signal::ctrl_c().await;
+                    if cfe.load(Ordering::Acquire) {
+                        std::process::exit(ExitCode::Interrupted.code());
+                    }
+                }
+            });
+        }
     });
-    interrupted
+    InterruptState {
+        interrupted,
+        can_force_exit,
+    }
 }
 
 /// What the listing reports back for the commit step.
@@ -133,7 +202,38 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
         .target
         .as_ref()
         .map(|_| format!("{:?}", job.compare).to_lowercase());
-    let fail = |mut result: RunResult, failure: Failure| {
+    let fail = |mut result: RunResult, mut failure: Failure| {
+        if result.output.is_none() {
+            let mut out = job.output_info();
+            out.rows = 0;
+            result.output = Some(out);
+        }
+        if let (Some(dir), Some(cp)) = (job.output.dir(), job.resume_from.as_ref()) {
+            let cp_path = Checkpoint::path(dir);
+            if cp_path.exists() {
+                result.resume = Some(ResumeInfo {
+                    resumed: true,
+                    checkpoint: Some(cp_path.display().to_string()),
+                    remaining_ranges: cp.remaining.len(),
+                });
+                if !failure
+                    .error
+                    .hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("--resume"))
+                {
+                    let then = format!(
+                        "rerun with --resume ({} key range(s) left)",
+                        cp.remaining.len()
+                    );
+                    let hint = match failure.error.hint.take() {
+                        Some(fix) => format!("{fix}; {then}"),
+                        None => then,
+                    };
+                    failure = failure.hint(hint);
+                }
+            }
+        }
         result.fail(failure);
         Outcome {
             result,
@@ -170,7 +270,7 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
         Ok(rt) => rt,
         Err(e) => return fail(result, Failure::internal(format!("tokio runtime: {}", e))),
     };
-    let interrupted = install_interrupt_handler(&rt, &g_state);
+    let signal_state = install_interrupt_handler(&rt, &g_state);
     let listing = match rt.block_on(run_listing(&job, &cfg, &g_state)) {
         Ok(listing) => listing,
         Err(f) => {
@@ -187,7 +287,7 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
         job,
         result,
         &g_state,
-        &interrupted,
+        &signal_state,
         listing,
         started,
         stdout_is_data,
@@ -802,11 +902,16 @@ async fn join_all(set: &mut tokio::task::JoinSet<()>, g_state: &core::GlobalStat
 }
 
 /// Make the temp parts of this run visible: fsync each, rename it to its
-/// final name, fsync the directory. Empty parts are dropped, unless the
-/// dataset would otherwise have no file at all (readers need one to see the
-/// schema). Parts already published mid-run by `WalCommitter` are included
-/// as-is without re-renaming.
-fn commit_parts(dir: &Path, parts: &[core::OutputPart]) -> Result<Vec<PathBuf>, String> {
+/// final name, fsync the directory. Empty parts are dropped, unless
+/// `allow_empty_part` is true (a completed 0-object listing) and the dataset
+/// would otherwise have no file at all (readers need one to see the schema).
+/// Parts already published mid-run by `WalCommitter` are included as-is
+/// without re-renaming.
+fn commit_parts(
+    dir: &Path,
+    parts: &[core::OutputPart],
+    allow_empty_part: bool,
+) -> Result<Vec<PathBuf>, String> {
     let has_committed = !super::job::committed_parts(dir).is_empty();
     let total: usize = parts.iter().map(|p| p.rows).sum();
     let mut published: Vec<PathBuf> = Vec::new();
@@ -817,7 +922,7 @@ fn commit_parts(dir: &Path, parts: &[core::OutputPart]) -> Result<Vec<PathBuf>, 
             published.push(target);
             continue;
         }
-        let keep = part.rows > 0 || (total == 0 && !has_committed && i == 0);
+        let keep = part.rows > 0 || (allow_empty_part && total == 0 && !has_committed && i == 0);
         if !keep {
             let _ = std::fs::remove_file(&tmp);
             continue;
@@ -893,7 +998,7 @@ fn listing_finished(job: &Job, g_state: &core::GlobalState, listing: &Listing) -
     g_state.list_output_complete()
         && listing.resume_slot.as_ref().is_some_and(|slot| {
             slot.lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .is_some_and(|p| p.remaining.is_empty())
         })
@@ -903,7 +1008,7 @@ fn finish(
     job: Job,
     mut result: RunResult,
     g_state: &core::GlobalState,
-    interrupted: &AtomicBool,
+    signal_state: &InterruptState,
     listing: Listing,
     started: Instant,
     stdout_is_data: bool,
@@ -911,10 +1016,17 @@ fn finish(
     let rt = listing.rt.clone();
     let metrics = g_state.metrics_snapshot();
     let data = &metrics.data;
-    let interrupted =
-        interrupted.load(Ordering::SeqCst) && !listing_finished(&job, g_state, &listing);
+    let interrupted = signal_state.interrupted.load(Ordering::SeqCst)
+        && !listing_finished(&job, g_state, &listing);
     let mut failure = run_failure(g_state, &metrics, interrupted);
     let mut result_dir = None;
+
+    // Disarm 2nd-signal immediate `process::exit` while performing brief local
+    // atomic rename / WAL / `_result.json` filesystem commits so a rapid
+    // double Ctrl-C cannot tear on-disk dataset state.
+    if job.output.dir().is_some() {
+        signal_state.can_force_exit.store(false, Ordering::Release);
+    }
 
     // Commit (or discard) the dataset and the checkpoint.
     let mut checkpoint_saved: Option<(String, usize)> = None;
@@ -933,16 +1045,15 @@ fn finish(
                     }
                     RunMode::BiDir => {
                         stoppable
-                            && listing
-                                .resume_slot
-                                .as_ref()
-                                .is_some_and(|slot| slot.lock().unwrap().is_some())
+                            && listing.resume_slot.as_ref().is_some_and(|slot| {
+                                slot.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                            })
                     }
                 }
             }
         };
         if keep {
-            match commit_parts(dir, &data.parts) {
+            match commit_parts(dir, &data.parts, failure.is_none()) {
                 Err(e) => {
                     failure = Some(Failure::output(e));
                     if let Some(wal) = &listing.wal {
@@ -962,7 +1073,7 @@ fn finish(
                         let progress = listing
                             .resume_slot
                             .as_ref()
-                            .and_then(|slot| slot.lock().unwrap().take());
+                            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
                         let saved = match progress {
                             Some(progress) => {
                                 let remaining = progress.remaining.len();
@@ -1166,6 +1277,13 @@ fn finish(
                         .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
                     output.rows = 0;
                 }
+                if let Some(cp) = resumed {
+                    result.resume = Some(ResumeInfo {
+                        resumed: true,
+                        checkpoint: Some(Checkpoint::path(dir).display().to_string()),
+                        remaining_ranges: cp.remaining.len(),
+                    });
+                }
                 result_dir = None;
                 result.fail(
                     Failure::output(format!(
@@ -1183,34 +1301,64 @@ fn finish(
             }
             Ok(()) => {
                 result_dir = None;
-                if let Err(e) = Checkpoint::remove(dir) {
-                    unpublish(dir, &published);
-                    if let Some(wal) = &listing.wal {
-                        wal.rollback();
+                // Close any open WAL file handle before removing `_checkpoint.wal`.
+                if let Some(wal) = &listing.wal {
+                    wal.close_wal_handle();
+                }
+                match Checkpoint::remove(dir) {
+                    Ok(s3tl::checkpoint::WalRemoveOutcome::Removed) => {}
+                    Ok(s3tl::checkpoint::WalRemoveOutcome::RemovedSyncFailed(e)) => {
+                        result.warnings.push(format!(
+                            "checkpoint removed but syncing output directory failed ({e})"
+                        ));
                     }
-                    if let Some(output) = result.output.as_mut() {
-                        output
-                            .files
-                            .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
-                        output.rows = 0;
+                    Err(e) => {
+                        if let Some(cp) = resumed {
+                            unpublish(dir, &published);
+                            if let Some(wal) = &listing.wal {
+                                wal.rollback();
+                            }
+                            if let Some(output) = result.output.as_mut() {
+                                output
+                                    .files
+                                    .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
+                                output.rows = 0;
+                            }
+                            result.resume = Some(ResumeInfo {
+                                resumed: true,
+                                checkpoint: Some(Checkpoint::path(dir).display().to_string()),
+                                remaining_ranges: cp.remaining.len(),
+                            });
+                        } else if let Ok(surviving) = Checkpoint::load(dir, &job.identity()) {
+                            // Fresh run whose mid-run WAL could not be removed:
+                            // preserve WAL-committed parts so `--resume` stays valid.
+                            result.resume = Some(ResumeInfo {
+                                resumed: false,
+                                checkpoint: Some(Checkpoint::path(dir).display().to_string()),
+                                remaining_ranges: surviving.remaining.len(),
+                            });
+                        } else {
+                            unpublish(dir, &published);
+                            if let Some(wal) = &listing.wal {
+                                wal.rollback();
+                            }
+                            if let Some(output) = result.output.as_mut() {
+                                output
+                                    .files
+                                    .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
+                                output.rows = 0;
+                            }
+                        }
+                        result.fail(
+                            Failure::output(format!(
+                                "the listing finished but its checkpoint could not be removed \
+                                 ({}); the dataset was left in a resumable state",
+                                e
+                            ))
+                            .hint("--resume continues from the checkpoint"),
+                        );
+                        result_dir = Some(dir.to_path_buf());
                     }
-                    if let Some(cp) = resumed {
-                        result.resume = Some(ResumeInfo {
-                            resumed: true,
-                            checkpoint: Some(Checkpoint::path(dir).display().to_string()),
-                            remaining_ranges: cp.remaining.len(),
-                        });
-                    }
-                    result.fail(
-                        Failure::output(format!(
-                            "the listing finished but its checkpoint could not be removed \
-                             ({}); this run's parts were removed so the dataset stays \
-                             consistent",
-                            e
-                        ))
-                        .hint("--resume continues from the checkpoint"),
-                    );
-                    result_dir = Some(dir.to_path_buf());
                 }
             }
         }
@@ -1263,7 +1411,8 @@ mod tests {
         }
         // Part 2's temp file is missing: its commit fails after 0 and 1
         // were renamed, and both must be taken back.
-        let err = commit_parts(dir.path(), &[part(0, 1), part(1, 1), part(2, 1)]).unwrap_err();
+        let err =
+            commit_parts(dir.path(), &[part(0, 1), part(1, 1), part(2, 1)], true).unwrap_err();
         assert!(err.contains("cannot commit"), "{}", err);
         for i in [0, 1, 2] {
             assert!(!dir.path().join(data_map::part_file_name(i)).exists());
@@ -1272,7 +1421,7 @@ mod tests {
         for i in [0, 1] {
             std::fs::write(data_map::tmp_part_path(dir.path(), i), b"x").unwrap();
         }
-        let published = commit_parts(dir.path(), &[part(0, 1), part(1, 1)]).unwrap();
+        let published = commit_parts(dir.path(), &[part(0, 1), part(1, 1)], true).unwrap();
         assert_eq!(published.len(), 2);
         assert!(published.iter().all(|p| p.exists()));
         unpublish(dir.path(), &published);
@@ -1280,16 +1429,24 @@ mod tests {
     }
 
     #[test]
-    fn empty_parts_are_dropped_unless_the_dataset_would_be_empty() {
+    fn empty_parts_are_dropped_unless_completed_dataset_would_be_empty() {
         let dir = tempfile::tempdir().unwrap();
         for i in [0, 1] {
             std::fs::write(data_map::tmp_part_path(dir.path(), i), b"x").unwrap();
         }
-        let published = commit_parts(dir.path(), &[part(0, 0), part(1, 0)]).unwrap();
+        let published = commit_parts(dir.path(), &[part(0, 0), part(1, 0)], true).unwrap();
         assert_eq!(
             published,
             vec![dir.path().join(data_map::part_file_name(0))]
         );
         assert!(!data_map::tmp_part_path(dir.path(), 1).exists());
+
+        // Interrupted fresh run with 0 rows must NOT commit an empty part-00000.parquet.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(data_map::tmp_part_path(dir2.path(), 0), b"x").unwrap();
+        let published2 = commit_parts(dir2.path(), &[part(0, 0)], false).unwrap();
+        assert!(published2.is_empty());
+        assert!(!dir2.path().join(data_map::part_file_name(0)).exists());
+        assert!(!data_map::tmp_part_path(dir2.path(), 0).exists());
     }
 }

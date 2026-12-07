@@ -89,16 +89,24 @@ impl PrefixStats {
             return;
         }
         // Classic Space-Saving (Metwally et al.): evict the minimum-estimate
-        // slot and replace it with `min_est + objects` without any unsafe aliasing.
+        // slot and reuse its String allocation for the incoming prefix.
         let min_entry: Option<(String, usize)> = self
             .entries
             .iter()
             .min_by_key(|(_, a)| (a.est_objects, a.objects, a.bytes))
             .map(|(k, a)| (k.clone(), a.est_objects));
         if let Some((evict_key, min_est)) = min_entry {
-            self.entries.remove(&evict_key);
+            let mut key_buf = match self.entries.remove_entry(&evict_key) {
+                Some((mut k, _)) => {
+                    k.clear();
+                    k.push_str(prefix);
+                    k
+                }
+                None => prefix.to_owned(),
+            };
+            key_buf.shrink_to(key_buf.len().max(64));
             self.entries.insert(
-                prefix.to_owned(),
+                key_buf,
                 PrefixAggregate {
                     est_objects: min_est.saturating_add(objects),
                     objects,
@@ -699,17 +707,19 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         .clamp(1, 8);
 
     // Channel of formatted 512 KiB buffers ready for sequential I/O write,
-    // paired with a buffer recycling channel to avoid 512 KiB alloc/free churn.
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<FormattedNdjsonChunk>(workers * 4 + 4);
-    let (pool_tx, pool_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(workers * 4 + 8);
-    for _ in 0..(workers * 3 + 2) {
-        let _ = pool_tx.try_send(Vec::with_capacity(STDOUT_COALESCE_BYTES + 128 * 1024));
-    }
+    // paired with a lazy buffer recycling pool (buffers are allocated on
+    // demand rather than pre-allocating 16+ MiB up front on small buckets).
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<FormattedNdjsonChunk>(workers * 2 + 2);
+    let (pool_tx, pool_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(workers * 2 + 4);
     let pool_rx = Arc::new(tokio::sync::Mutex::new(pool_rx));
+    // Bound total in-flight batches across workers + reorder map to prevent
+    // unbounded reorder buffering if one worker stalls on a slow batch.
+    let inflight_budget = Arc::new(tokio::sync::Semaphore::new(workers * 2));
 
     let mut worker_txs: Vec<tokio::sync::mpsc::Sender<(u64, Vec<ObjectPage>)>> =
         Vec::with_capacity(workers);
-    let mut worker_handles: Vec<tokio::task::JoinHandle<PrefixStats>> = Vec::with_capacity(workers);
+    let mut worker_handles: Vec<tokio::task::JoinHandle<Result<PrefixStats, String>>> =
+        Vec::with_capacity(workers);
 
     for _ in 0..workers {
         let (w_tx, mut w_rx) = tokio::sync::mpsc::channel::<(u64, Vec<ObjectPage>)>(2);
@@ -734,7 +744,6 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
                     streamed_rows: 0,
                     bytes_total: 0,
                 };
-                let mut ok = true;
                 for page in pages {
                     if !format_list_stdout_batch(
                         &mut prefix_stats,
@@ -744,8 +753,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
                         &mut date_cache,
                         page,
                     ) {
-                        ok = false;
-                        break;
+                        return Err("NDJSON formatting failed on batch".to_string());
                     }
                 }
                 if out_tx_w
@@ -755,13 +763,12 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
                         stats: chunk_stats,
                     })
                     .is_err()
-                    || !ok
                 {
                     break;
                 }
             }
             prefix_folder.flush(&mut prefix_stats);
-            prefix_stats
+            Ok(prefix_stats)
         });
         worker_txs.push(w_tx);
         worker_handles.push(handle);
@@ -774,42 +781,58 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
     let g_state = ctx.g_state.clone();
     let mut rx_in = ctx.data_map_channel;
     let disp_g = g_state.clone();
+    let disp_budget = Arc::clone(&inflight_budget);
     let dispatcher = tokio::spawn(async move {
         async fn dispatch(
             worker_txs: &[tokio::sync::mpsc::Sender<(u64, Vec<ObjectPage>)>],
+            budget: &tokio::sync::Semaphore,
             rr: &mut usize,
             seq: &mut u64,
             pages: Vec<ObjectPage>,
         ) -> bool {
+            let Ok(permit) = budget.acquire().await else {
+                return false;
+            };
             let n = worker_txs.len();
             let s = *seq;
             *seq += 1;
-            if n == 1 {
-                return worker_txs[0].send((s, pages)).await.is_ok();
-            }
-            let mut pending = Some((s, pages));
-            for off in 0..n {
-                let idx = (*rr + off) % n;
-                let item = pending.take().expect("pending batch");
-                match worker_txs[idx].try_send(item) {
-                    Ok(()) => {
-                        *rr = (idx + 1) % n;
-                        return true;
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(back)) => {
-                        pending = Some(back);
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        return false;
+            let sent = if n == 1 {
+                worker_txs[0].send((s, pages)).await.is_ok()
+            } else {
+                let mut pending = Some((s, pages));
+                let mut dispatched = false;
+                for off in 0..n {
+                    let idx = (*rr + off) % n;
+                    let item = pending.take().expect("pending batch");
+                    match worker_txs[idx].try_send(item) {
+                        Ok(()) => {
+                            *rr = (idx + 1) % n;
+                            dispatched = true;
+                            break;
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(back)) => {
+                            pending = Some(back);
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            return false;
+                        }
                     }
                 }
+                if dispatched {
+                    true
+                } else if let Some(item) = pending {
+                    let idx = *rr % n;
+                    *rr = (idx + 1) % n;
+                    worker_txs[idx].send(item).await.is_ok()
+                } else {
+                    true
+                }
+            };
+            if sent {
+                // Released by the consumer once `seq` is written in order.
+                permit.forget();
             }
-            if let Some(item) = pending {
-                let idx = *rr % n;
-                *rr = (idx + 1) % n;
-                return worker_txs[idx].send(item).await.is_ok();
-            }
-            true
+            sent
         }
 
         let mut rr = 0usize;
@@ -829,7 +852,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
                             Err(_) => break,
                         }
                     }
-                    if !dispatch(&worker_txs, &mut rr, &mut seq, pages).await {
+                    if !dispatch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages).await {
                         break;
                     }
                 }
@@ -849,7 +872,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
                             Err(_) => break,
                         }
                     }
-                    if !dispatch(&worker_txs, &mut rr, &mut seq, pages).await {
+                    if !dispatch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages).await {
                         break;
                     }
                 }
@@ -857,6 +880,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
             }
         }
         drop(worker_txs);
+        seq
     });
 
     let mut total_stats = ListStreamingStats {
@@ -875,6 +899,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         reorder.insert(chunk.seq, chunk);
         while let Some(ready) = reorder.remove(&next_seq) {
             next_seq += 1;
+            inflight_budget.add_permits(1);
             match sink.write_buf(ready.buf).await {
                 Ok(recycled) => {
                     total_stats.received_batches += ready.stats.received_batches;
@@ -909,16 +934,28 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         }
     }
 
-    // Close output channel so workers exit immediately on broken pipe.
+    // Close output channel & budget semaphore so dispatcher/workers unblock immediately.
     drop(out_rx);
+    inflight_budget.close();
     if write_failed {
         g_state.quit();
     }
-    let _ = dispatcher.await;
+    let dispatched_seqs = dispatcher.await.ok();
     let mut merged_prefix_stats = PrefixStats::default();
+    let mut worker_error: Option<String> = None;
     for h in worker_handles {
-        if let Ok(ps) = h.await {
-            merged_prefix_stats.merge(ps);
+        match h.await {
+            Ok(Ok(ps)) => merged_prefix_stats.merge(ps),
+            Ok(Err(e)) => {
+                if worker_error.is_none() {
+                    worker_error = Some(e);
+                }
+            }
+            Err(e) => {
+                if worker_error.is_none() {
+                    worker_error = Some(format!("NDJSON worker task failed: {e}"));
+                }
+            }
         }
     }
     if write_failed {
@@ -928,6 +965,26 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
              full disk); the rows streamed before it are complete"
                 .to_string(),
         );
+        g_state.inc_output_error();
+        g_state.data_map_task_complete();
+        return;
+    }
+    if let Some(err) = worker_error {
+        g_state.quit();
+        record_list_stdout_metrics(&g_state, &merged_prefix_stats, &total_stats);
+        g_state.note_output_error(err);
+        g_state.inc_output_error();
+        g_state.data_map_task_complete();
+        return;
+    }
+    if !reorder.is_empty() || dispatched_seqs.is_some_and(|sent| next_seq != sent) {
+        g_state.quit();
+        record_list_stdout_metrics(&g_state, &merged_prefix_stats, &total_stats);
+        g_state.note_output_error(format!(
+            "NDJSON pipeline exited with missing or buffered chunks (written {next_seq}, dispatched {:?}, buffered {})",
+            dispatched_seqs,
+            reorder.len()
+        ));
         g_state.inc_output_error();
         g_state.data_map_task_complete();
         return;
@@ -1027,7 +1084,7 @@ fn format_list_stdout_batch(
     const SLOW_HINTS: u8 = core::PAGE_HINT_NULL_ETAG
         | core::PAGE_HINT_ZERO_LM
         | core::PAGE_HINT_ZERO_SC
-        | core::PAGE_HINT_NON_STANDARD_SC;
+        | core::PAGE_HINT_EXTRA_SC;
     if !batch.versioned && (batch.page_hints & SLOW_HINTS) == 0 && batch.etag_other.is_none() {
         let mut ints = itoa::Buffer::new();
         let sizes = &batch.sizes;
@@ -1866,13 +1923,11 @@ impl DiffRowSink {
     #[inline]
     async fn maybe_flush(&mut self, writer_tx: &mut impl RowOut) -> Result<(), String> {
         if self.buf.len() >= self.flush_rows {
-            let next_cap = self.flush_rows;
-            let key_cap = self.buf.key_data.len();
             let track_checksum = self.buf.track_checksum;
-            let batch = std::mem::replace(
-                &mut self.buf,
-                DiffColumnBatch::with_capacity_for(next_cap, key_cap, track_checksum),
-            );
+            // Swap in a 0-byte empty batch before awaiting `writer_tx.send`:
+            // parked diff ranges waiting on `DIFF_OUTPUT_BUDGET` hold zero
+            // pre-allocated buffer memory until they actually resume pushing.
+            let batch = std::mem::replace(&mut self.buf, DiffColumnBatch::new_for(track_checksum));
             writer_tx.send(batch).await?;
         }
         Ok(())
@@ -2426,7 +2481,7 @@ fn open_diff_parquet(
     .with_max_in_flight(
         std::thread::available_parallelism()
             .map_or(2, |n| n.get())
-            .clamp(2, 16),
+            .clamp(2, 6),
     )
 }
 

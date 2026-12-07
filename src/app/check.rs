@@ -48,14 +48,103 @@ pub fn run(cli: &Cli) -> Outcome {
     // Reuse the job rules for endpoint and path style.
     let side = match super::job::side_for_check(url.clone(), cli) {
         Ok(side) => side,
-        Err(f) => return fail(result, f),
+        Err(f) => {
+            if let Some(u) = url.as_ref() {
+                result.source = Some(super::result::Side {
+                    url: u.url(),
+                    bucket: u.bucket.clone(),
+                    prefix: u.prefix.clone(),
+                    region: cli.global.region.clone(),
+                    endpoint_url: cli
+                        .global
+                        .endpoint_url
+                        .as_deref()
+                        .map(s3tl::redact::redact_url),
+                    path_style: cli.global.path_style,
+                    delimiter: None,
+                });
+            }
+            result.check = Some(json!({
+                "credentials": {"found": false},
+                "region": cli.global.region,
+                "endpoint_url": cli.global.endpoint_url.as_deref().map(s3tl::redact::redact_url),
+                "path_style": cli.global.path_style,
+                "request_url": null,
+                "proxy": null,
+                "probe": null,
+            }));
+            return fail(result, f);
+        }
+    };
+    let env_region = || -> String {
+        side.region.clone().unwrap_or_else(|| {
+            std::env::var("AWS_REGION")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("AWS_DEFAULT_REGION")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .map(|v| v.trim().to_string())
+                .filter(|v| s3tl::s3::endpoint::validate_region(v).is_ok())
+                .unwrap_or_else(|| "us-east-1".to_string())
+        })
+    };
+    let build_report_skeleton = |credentials: serde_json::Value, region: &str| {
+        let bucket = url.as_ref().map(|u| u.bucket.as_str());
+        let target_url = request_url(bucket, region, side.endpoint.as_deref(), side.path_style);
+        let proxy = target_url.as_deref().and_then(proxy_for);
+        (
+            target_url.clone(),
+            json!({
+                "credentials": credentials,
+                "region": region,
+                "endpoint_url": side.endpoint.as_deref().map(s3tl::redact::redact_url),
+                "path_style": side.path_style,
+                "request_url": target_url.as_deref().map(s3tl::redact::redact_url),
+                "proxy": proxy,
+                "probe": null,
+            }),
+        )
     };
     // Validate `--trace` before network I/O and even on `--dry-run`, matching
     // `list` and `diff`.
     if let Some(path) = cli.global.trace.as_deref()
         && let Err(failure) = super::job::check_trace_path(path)
     {
+        let region = env_region();
+        if url.is_some() {
+            result.source = Some(side.describe(Some(&region)));
+        }
+        let (_, report) = build_report_skeleton(json!({"found": false}), &region);
+        result.check = Some(report);
         return fail(result, failure);
+    }
+
+    let dry_run = cli.global.dry_run;
+    if dry_run {
+        let region = env_region();
+        // Strictly offline: inspect static env credentials without invoking the
+        // AWS SDK provider chain (no IMDS / ECS / SSO / STS network I/O).
+        let has_env_creds = std::env::var("AWS_ACCESS_KEY_ID")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            && std::env::var("AWS_SECRET_ACCESS_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+        let dry_creds = if has_env_creds {
+            json!({"found": true, "source": "environment"})
+        } else {
+            json!({"found": null, "skipped": "dry_run"})
+        };
+        let (_, report) = build_report_skeleton(dry_creds, &region);
+        if url.is_some() {
+            result.source = Some(side.describe(Some(&region)));
+        }
+        result.check = Some(report);
+        result.status = super::result::Status::Planned;
+        return Outcome::plain(result);
     }
 
     let cfg = EngineConfig::from_env();
@@ -64,9 +153,18 @@ pub fn run(cli: &Cli) -> Outcome {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => return fail(result, Failure::internal(format!("tokio runtime: {}", e))),
+        Err(e) => {
+            let region = env_region();
+            if url.is_some() {
+                result.source = Some(side.describe(Some(&region)));
+            }
+            let (_, report) = build_report_skeleton(json!({"found": false}), &region);
+            result.check = Some(report);
+            return fail(result, Failure::internal(format!("tokio runtime: {}", e)));
+        }
     };
-    let dry_run = cli.global.dry_run;
+    let last_creds = std::sync::Mutex::new(json!({"found": false}));
+    let last_region = std::sync::Mutex::new(env_region());
     let report = rt.block_on(async {
         let check_fut = async {
             let shared = core::S3TaskContext::load_s3_shared(&cfg.s3).await;
@@ -105,39 +203,34 @@ pub fn run(cli: &Cli) -> Outcome {
                     )),
                 ),
             };
+            *last_creds.lock().unwrap_or_else(|e| e.into_inner()) = credentials.clone();
+            let fallback_region = side.region.clone().unwrap_or_else(|| {
+                shared
+                    .default_region
+                    .clone()
+                    .unwrap_or_else(|| "us-east-1".to_string())
+            });
+            *last_region.lock().unwrap_or_else(|e| e.into_inner()) = fallback_region.clone();
             let found = credentials["found"].as_bool().unwrap_or(false);
-            let region = match (&url, dry_run) {
-                (Some(_), false) if found => {
+            let region = match &url {
+                Some(_) if found => {
                     super::run::resolve_region(&shared, &side, cfg.s3.operation_timeout_secs, None)
                         .await
                 }
-                _ => Ok(side.region.clone().unwrap_or_else(|| {
-                    shared
-                        .default_region
-                        .clone()
-                        .unwrap_or_else(|| "us-east-1".to_string())
-                })),
+                _ => Ok(fallback_region.clone()),
             };
             let region = match region {
-                Ok(r) => r,
-                Err(f) => return Err((f, credentials)),
+                Ok(r) => {
+                    *last_region.lock().unwrap_or_else(|e| e.into_inner()) = r.clone();
+                    r
+                }
+                Err(f) => return Err(f),
             };
-            let bucket = url.as_ref().map(|u| u.bucket.as_str());
-            let target_url = request_url(bucket, &region, side.endpoint.as_deref(), side.path_style);
-            let proxy = target_url.as_deref().and_then(proxy_for);
-            let mut report = json!({
-                "credentials": credentials,
-                "region": region,
-                "endpoint_url": side.endpoint.as_deref().map(s3tl::redact::redact_url),
-                "path_style": side.path_style,
-                "request_url": target_url.as_deref().map(s3tl::redact::redact_url),
-                "proxy": proxy,
-                "probe": null,
-            });
+            let (target_url, mut report) = build_report_skeleton(credentials, &region);
             let mut probe_failure = None;
             // Nothing lists without credentials: `check` fails then, with or
             // without a URL (it used to pass, and `check && list` then failed).
-            if !found && !dry_run {
+            if !found {
                 probe_failure = creds_failure.or_else(|| {
                     Some(Failure::from_error_kind(
                         s3tl::error::ErrorKind::MissingCredentials,
@@ -145,7 +238,7 @@ pub fn run(cli: &Cli) -> Outcome {
                     ))
                 });
             }
-            if let (Some(u), false, true) = (&url, dry_run, found) {
+            if let (Some(u), true) = (&url, found) {
                 let client = core::build_s3_client(
                     &shared,
                     &u.bucket,
@@ -157,7 +250,7 @@ pub fn run(cli: &Cli) -> Outcome {
                     match s3tl::trace::trace_writer_for_target(cli.global.trace.as_deref()) {
                         Ok(Some(w)) => w,
                         Ok(None) => Box::new(NoTrace),
-                        Err(e) => return Err((Failure::output(e), report["credentials"].clone())),
+                        Err(e) => return Err(Failure::output(e)),
                     };
                 let endpoint = side
                     .endpoint
@@ -282,10 +375,7 @@ pub fn run(cli: &Cli) -> Outcome {
         tokio::select! {
             res = check_fut => res,
             _ = super::run::wait_for_interrupt() => {
-                Err((
-                    Failure::new(ExitCode::Interrupted, "interrupted", "interrupted"),
-                    json!({"found": false}),
-                ))
+                Err(Failure::new(ExitCode::Interrupted, "interrupted", "interrupted"))
             }
         }
     });
@@ -295,15 +385,21 @@ pub fn run(cli: &Cli) -> Outcome {
                 result.source = Some(side.describe(report["region"].as_str()));
             }
             result.check = Some(report);
-            if dry_run {
-                result.status = super::result::Status::Planned;
-            }
             if let Some(f) = failure {
                 result.fail(f);
             }
         }
-        Err((failure, credentials)) => {
-            result.check = Some(json!({"credentials": credentials}));
+        Err(failure) => {
+            let creds = last_creds.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let region = last_region
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if url.is_some() {
+                result.source = Some(side.describe(Some(&region)));
+            }
+            let (_, report) = build_report_skeleton(creds, &region);
+            result.check = Some(report);
             result.fail(failure);
         }
     }

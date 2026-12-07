@@ -67,22 +67,6 @@ else
   HAVE_GCC10=0
 fi
 
-# ── OpenSSL / pkg-config ───────────────────────────────────
-echo ""
-echo "--- Libraries ---"
-
-if command -v pkg-config &>/dev/null; then
-  echo "pkg-config: $(pkg-config --version 2>/dev/null || echo 'present')"
-else
-  echo "pkg-config: NOT FOUND"
-fi
-
-if pkg-config --exists openssl 2>/dev/null; then
-  echo "openssl:  $(pkg-config --modversion openssl 2>/dev/null || echo 'present')"
-else
-  echo "openssl:  NOT FOUND (via pkg-config)"
-fi
-
 # ── Git state ──────────────────────────────────────────────
 echo ""
 echo "--- Git ---"

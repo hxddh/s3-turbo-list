@@ -18,7 +18,7 @@ set -- list "$S3_URL" -o "$OUTDIR"
 if [ -n "${ENDPOINT_URL:-}" ]; then set -- "$@" --endpoint-url "$ENDPOINT_URL"; fi
 
 status=0
-timeout "${INTERRUPT_AFTER:-10}" $S3TL "$@" > pass1.json || status=$?
+timeout --preserve-status "${INTERRUPT_AFTER:-10}" $S3TL "$@" > pass1.json || status=$?
 echo "pass 1: exit $status ($(jq -r '.status' pass1.json))"
 if [ "$status" -eq 130 ]; then
   $S3TL "$@" --resume | jq '{status, rows: .output.rows, files: [.output.files[].rows]}'

@@ -846,14 +846,13 @@ const SIZE_POINTS: [u64; 14] = [
 /// Further 2x points, probed in a second round only for a run that reaches the
 /// last of `SIZE_POINTS`: up to about a million pages (a billion keys).
 const SIZE_FAR_POINTS: [u64; 6] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576];
-/// Single-round ~1.5x dense points covering 2..=1,048,576 pages (up to ~1B
-/// keys) in one RTT for single flat runs: guarantees `upto <= 1.5 * actual`,
-/// so Round 1 lands 67%–100% of cuts inside the run and avoids a second scale
-/// round and beat-frequency slivers.
-const SIZE_DENSE_POINTS: [u64; 33] = [
-    2, 3, 5, 8, 12, 18, 27, 40, 60, 90, 135, 200, 300, 450, 680, 1024, 1536, 2304, 3456, 5184,
-    7776, 11_664, 17_496, 26_244, 39_366, 59_049, 88_574, 132_860, 199_290, 298_935, 448_403,
-    672_604, 1_048_576,
+/// Single-round ~1.3x dense points covering 2..=1,048,576 pages (up to ~1B
+/// keys) in one RTT for single flat runs: guarantees `upto <= 1.3 * actual`,
+/// so >= 77% of a contiguous run launches at RTT 2 with zero overshoot.
+const SIZE_DENSE_POINTS: [u64; 43] = [
+    2, 3, 5, 7, 10, 14, 20, 28, 38, 52, 70, 95, 130, 175, 235, 315, 420, 560, 740, 980, 1280, 1680,
+    2200, 2880, 3760, 4900, 6400, 8320, 10_800, 14_000, 18_200, 23_700, 30_800, 40_000, 52_000,
+    67_600, 88_000, 114_400, 148_700, 193_300, 251_300, 524_288, 1_048_576,
 ];
 /// Positions a radix run is read over, past the first differing one.
 const SIZE_EXTRA_POSITIONS: usize = 4;
@@ -1251,28 +1250,32 @@ where
     }))
 }
 
-/// Synthesize up to `count` evenly spaced cut strings strictly inside
-/// `(from_spans, to_spans]` along `scale` in pure CPU memory (0 RTTs, 0 probes).
-/// Every returned key is guaranteed strictly greater than `first` and strictly
-/// less than `upper_bound` (when given).
-pub(crate) fn synthesize_scale_cuts_range(
+/// Synthesize integer-page-aligned cut strings stepping by `step_pages` across
+/// `(from_spans, to_spans)` in pure CPU memory (0 RTTs, 0 probes). Aligning
+/// segment widths to whole pages prevents fractional-page overshoot (e.g.
+/// 5.07 pages/segment forcing 6 RTTs and 1 wasted overshoot request per segment).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthesize_scale_cuts_step(
     first: &str,
     last: &str,
     floor: &str,
     from_spans: f64,
     to_spans: f64,
-    count: usize,
+    step_pages: f64,
+    max_cuts: usize,
     upper_bound: Option<&str>,
 ) -> Option<Vec<String>> {
     let scale = RunScale::new(first, last, floor)?;
-    if count == 0 || to_spans <= from_spans {
+    if max_cuts == 0 || to_spans <= from_spans || step_pages <= 0.0 {
         return Some(Vec::new());
     }
-    let mut cuts = Vec::with_capacity(count);
-    let span = to_spans - from_spans;
-    let den = (count + 1) as f64;
-    for j in 1..=count {
-        let pos = from_spans + span * (j as f64) / den;
+    let mut cuts = Vec::with_capacity(max_cuts.min(1024));
+    let mut k = 1usize;
+    while cuts.len() < max_cuts {
+        let pos = from_spans + (k as f64) * step_pages;
+        if pos >= to_spans {
+            break;
+        }
         let scaled = (pos * 1000.0).round() as u128;
         if let Some(c) = scale.at_fraction(scaled, 1000)
             && c.as_str() > first
@@ -1281,6 +1284,7 @@ pub(crate) fn synthesize_scale_cuts_range(
         {
             cuts.push(c);
         }
+        k += 1;
     }
     Some(cuts)
 }

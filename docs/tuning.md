@@ -22,12 +22,13 @@ concurrently and hands cuts to running and queued segments as they arrive.
      at **zero boundary overshoot** while preserving 0-byte directory markers.
    - Truncated tails are bisected concurrently with flat leaf directories.
 2. **Flat key-space partitioning (`src/flat_cut.rs`, `src/auto_hints.rs`)**:
-   - **Zero-RTT Synthetic Scale Cuts**: a single sizing RTT probes growing
-     multiples of page-1's key span (up to ~1B keys). When the run is proven
-     contiguous and linear, synthetic interior cuts over `(0, reached]` are
-     emitted immediately at RTT 2 with zero extra validation probes, followed
-     by a single 52-probe tail-refinement RTT over `(reached, next)` and CPU
-     midpoint fill up to the latency-sized target (up to 1,023 segments).
+   - **Zero-RTT Integer-Page Synthetic Scale Cuts**: a single sizing RTT probes
+     ~1.3× geometric multiples of page-1's key span (up to ~1B keys). When the
+     run is proven contiguous and linear, integer-page-aligned synthetic cuts
+     over `(0, reached]` are emitted immediately at RTT 2 with zero extra
+     probes (eliminating fractional-page overshoot), followed by a single
+     52-probe tail-refinement RTT over `(reached, next)` and integer-aligned
+     CPU midpoint fill up to the latency-sized target (up to 1,023 segments).
    - Non-linear or gapped runs fall back cleanly to wave bisection (with
      prefix-aware UUID/hex alphabet detection).
 3. **Runtime work-stealing & splitting (`src/tasks_s3/split.rs`, `reactor.rs`)**:
@@ -43,16 +44,17 @@ concurrently and hands cuts to running and queued segments as they arrive.
 ## 2. Range-Aligned Diff (`src/tasks_s3/`, `src/data_map.rs`)
 
 - **Single-Primary Flat Diff Discovery**: both sides run root probes
-  concurrently; when both are flat, flat partitioning runs **once** on the
-  faster non-empty side sized to `max(left_target, right_target)`, halving
-  probes, eliminating cross-side slivers, and finishing in 2 LAN RTTs on
-  asymmetric LAN-vs-WAN diffs.
+  concurrently; when both are flat with overlapping key spans, flat
+  partitioning runs **once** on the faster non-empty side sized to
+  `max(left_target, right_target)`, halving probes, eliminating cross-side
+  slivers, and finishing in 2 LAN RTTs on asymmetric LAN-vs-WAN diffs.
 - Each key range is listed on both sides simultaneously and merged on its own
   (`merge_range`) using vectorized contiguous `memcmp` fast paths.
 - Both left-heavy and right-heavy ranges split dynamically at runtime (and
   right-heavy discovery cuts delegate after the left twin finishes).
 - Only differing rows enter `SegmentOrder` (`DIFF_RANGE_SIDE_CAP = 1`,
-  `DIFF_OUTPUT_BUDGET = 2,048` batches of 1,024 rows ≈ 2M rows max).
+  `DIFF_OUTPUT_BUDGET = 512` slots, 8,192-row batches) with bounded parallel
+  Parquet writers (`clamp(2, 6)`).
 - `--compare checksum` issues `HeadObject` checksum checks only on same-size
   ETag mismatches, up to 1,024 concurrent pairs with independent hedging and
   refusal verification.
@@ -60,28 +62,33 @@ concurrently and hands cuts to running and queued segments as they arrive.
 ## 3. Direct S3 Transport, Congestion Window & Hedging
 
 - **Direct HTTP/2 + HTTP/1.1 engine (`src/s3/`)**: built directly on `hyper`,
-  `rustls`, and `socket2` with RFC 8305 Happy Eyeballs (and bad-VIP quarantine),
-  TCP keep-alive, lock-free `ArcSwap` H2 pool with parallel dial + backoff,
-  stack-allocated SigV4 signing, single-flight STS credential refresh on
-  `ExpiredToken` (including multipart `POST` and `HEAD`), and full `HTTP_PROXY`
-  / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` support (IPv6-safe).
+  `rustls`, and `socket2` (and also bridged into `aws-config` via
+  `S3TransportHttpClient`, eliminating `aws-smithy-http-client`/`hyper-rustls`
+  at runtime) with RFC 8305 Happy Eyeballs (and bad-VIP quarantine), per-host
+  single-flight DNS cache, 64 KiB H1 socket buffers, TCP keep-alive, lock-free
+  `ArcSwap` H2 pool with inline per-connection `in_flight` tracking and
+  parallel dial + backoff, stack-allocated SigV4 signing, single-flight STS
+  credential refresh on `ExpiredToken` (including multipart `POST` and
+  cooldown-protected `HEAD`), and full `HTTP_PROXY` / `HTTPS_PROXY` /
+  `ALL_PROXY` / `NO_PROXY` support (IPv6-safe).
 - **Streaming SWAR XML parser (`src/s3/xml.rs`)**: single-pass 8-byte SWAR leaf
   scanner with per-second RFC 3339 timestamp cache, zero-alloc metadata skipping
   in summary-only mode, strict root-element validation, and streaming keep-alive
   parsing for `CompleteMultipartUpload`.
 - **Adaptive request window (`src/window.rs`)**: one per side. Without `-c`,
-  starts at 100 and auto-sizes from the first quiet responses (`1,200`
+  starts at 100 and auto-sizes from the first quiet responses (`3,000`
   pages/core/s × RTT, up to `1,024`). Shrinks to 70% on 429/503/`SlowDown` or
   timeout (at most once per RTT) and recovers concavely via CUBIC/AIMD.
 - **Tail-latency hedging (`src/hedge.rs`)**: re-sends outlier requests past
   `max(4×p50, 2×p90, 100ms)` (up to 2 hedges, suppressed during throttling)
   with independent budgets for pages, probes, and `HeadObject` checks.
 
-## 4. Native Parquet v2 & Turbo NDJSON (`src/parquet_v2.rs`, `src/data_map.rs`)
+## 4. Native Parquet v2 & Turbo NDJSON (`src/parquet_v2.rs`, `src/parquet_thrift.rs`, `src/data_map.rs`)
 
-- **Zero Arrow runtime dependencies**: `s3tl` encodes Parquet v2 directly from
-  SoA `ObjectPage` / `DiffColumnBatch` buffers using `parquet::format` +
-  `zstd` (level 1, thread-local reusable `ZSTD_CCtx` per worker):
+- **Zero Arrow and zero Parquet crate runtime dependencies**: `s3tl` encodes
+  Parquet v2 pages and Thrift Compact Protocol headers/footers directly from
+  SoA `ObjectPage` / `DiffColumnBatch` buffers using `zstd` (level 1,
+  thread-local reusable `ZSTD_CCtx` per worker):
   - `DELTA_BYTE_ARRAY` with word-wise common-prefix scan for `key`
   - `DELTA_BINARY_PACKED` for `size` / `last_modified` (O(n/128) fast path for
     all-zero/constant runs)
@@ -92,7 +99,9 @@ concurrently and hands cuts to running and queued segments as they arrive.
   - O(1) all-null chunk short-circuit for sparse optional columns (`etag_parts`,
     `etag_other`, `version_id`)
 - **Multi-core scaling**: Parquet starts with 1 writer and doubles up to CPU
-  core count (max 32) when CPU-bound; NDJSON (`-o -`) parallelizes formatting
-  across cores and writes through a dedicated blocking stdout writer.
+  core count (max 32) when CPU-bound, streaming row groups with
+  `MAX_ROW_GROUPS_IN_FLIGHT = 6` to cap peak RSS; NDJSON (`-o -`) parallelizes
+  formatting across cores with bounded in-flight memory and a dedicated
+  blocking stdout writer.
 - **Memory**: uses `mimalloc` globally and incremental WAL part rotation every
   2M rows (`S3TL_WAL_PART_ROWS`).

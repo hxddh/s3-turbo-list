@@ -8899,3 +8899,145 @@ fn local_mock_exact_leaf_prefix_scoping_preserves_zero_byte_dir_markers_without_
         scoped_requests.load(Ordering::Relaxed)
     );
 }
+
+#[test]
+fn local_mock_check_dry_run_is_strictly_offline_and_dotted_bucket_reports_path_style() {
+    let server = MockS3Server::start(|_, _| MockResponse::error(500, "Unexpected", "no network"));
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `check --dry-run` with a bucket URL must not make any network call.
+    let args = cli(&server, "check", &["s3://offline-bucket/p/", "--dry-run"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    assert_eq!(code, 0, "stderr={stderr}");
+    let result: Value = serde_json::from_str(&stdout).expect("valid JSON");
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["status"], "planned");
+    assert_eq!(result["command"], "check");
+    assert_eq!(result["source"]["bucket"], "offline-bucket");
+    assert!(result["check"].is_object());
+    assert!(result["check"]["probe"].is_null());
+    assert_eq!(
+        server.requests().len(),
+        0,
+        "check --dry-run must not contact the S3 endpoint"
+    );
+
+    // 2. Dotted bucket over HTTPS must report `path_style: true` in `source` and `check`.
+    let https_args = vec![
+        "check".to_string(),
+        "s3://my.dotted.bucket/data/".to_string(),
+        "--endpoint-url".to_string(),
+        "https://s3.example.com".to_string(),
+        "--region".to_string(),
+        "us-east-1".to_string(),
+        "--dry-run".to_string(),
+    ];
+    let (code2, stdout2, stderr2) = run_cli(&https_args, dir.path());
+    assert_eq!(code2, 0, "stderr={stderr2}");
+    let result2: Value = serde_json::from_str(&stdout2).expect("valid JSON");
+    assert_eq!(result2["ok"], true);
+    assert_eq!(result2["status"], "planned");
+    assert_eq!(result2["source"]["path_style"], true);
+    assert_eq!(result2["check"]["path_style"], true);
+
+    // 3. `check` early failure preserves `source` and full `check` report skeleton.
+    let bad_args = vec![
+        "check".to_string(),
+        "s3://bad-ep-bucket/".to_string(),
+        "--endpoint-url".to_string(),
+        "ftp://invalid.example".to_string(),
+    ];
+    let (code3, stdout3, _stderr3) = run_cli(&bad_args, dir.path());
+    assert_eq!(code3, 2);
+    let result3: Value = serde_json::from_str(&stdout3).expect("valid error JSON");
+    assert_eq!(result3["command"], "check");
+    assert_eq!(result3["error"]["code"], "usage.invalid_endpoint");
+    assert_eq!(result3["source"]["bucket"], "bad-ep-bucket");
+    assert!(
+        result3["check"].is_object(),
+        "check early error must preserve check report skeleton: {result3}"
+    );
+}
+
+#[test]
+fn local_mock_diff_resume_rejects_finished_list_dataset() {
+    let keys = sorted((0..30).map(|i| format!("k-{i:04}")).collect());
+    let keys_srv = keys.clone();
+    let server = MockS3Server::start(move |request, _| {
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("ds");
+
+    // Finish a `list` dataset first.
+    let list_args = cli(&server, "list", &["s3://bkt/", "-o", out.to_str().unwrap()]);
+    let (code, stdout, stderr) = run_cli(&list_args, dir.path());
+    let _ = ok_result(code, &stdout, &stderr);
+
+    // Running `diff --resume` against the finished `list` dataset must fail with
+    // `usage.no_checkpoint` (exit 2), never falsely replay the `list` result.
+    let diff_args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://bkt/",
+            "s3://bkt/",
+            "-o",
+            out.to_str().unwrap(),
+            "--resume",
+        ],
+    );
+    let (code2, stdout2, _stderr2) = run_cli(&diff_args, dir.path());
+    assert_eq!(code2, 2, "stdout={stdout2}");
+    let result2: Value = serde_json::from_str(&stdout2).expect("valid error JSON");
+    assert_eq!(result2["error"]["code"], "usage.no_checkpoint");
+}
+
+#[test]
+fn local_mock_diff_disjoint_flat_key_spans_cover_both_sides() {
+    let left_keys = sorted((0..400).map(|i| format!("a-{i:06}")).collect());
+    let right_keys = sorted((0..400).map(|i| format!("z-{i:06}")).collect());
+    let left_srv = left_keys.clone();
+    let right_srv = right_keys.clone();
+    let server = MockS3Server::start(move |request, _| {
+        let bucket = request
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let keys = if bucket == "left" {
+            &left_srv
+        } else {
+            &right_srv
+        };
+        MockResponse::ok_xml(emulated_list(keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("diff-out");
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "-o",
+            out.to_str().unwrap(),
+            "--max-keys",
+            "25",
+            "-c",
+            "8",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["left_only"], 400);
+    assert_eq!(result["diff"]["right_only"], 400);
+    assert_eq!(result["diff"]["changed"], 0);
+    assert_eq!(result["diff"]["equal"], 0);
+    assert_eq!(result["output"]["rows"], 800);
+    let got = dataset_keys(&out);
+    let mut expected = left_keys;
+    expected.extend(right_keys);
+    assert_eq!(got, expected);
+}

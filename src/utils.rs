@@ -1,17 +1,13 @@
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use log::{info, warn};
-use parquet::basic::Compression;
-use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::types::SchemaDescPtr;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::core::{DiffColumnBatch, ObjectPage};
+use crate::parquet_thrift::{PARQUET_MAGIC, WrittenColumnChunk, WrittenRowGroup, serialize_footer};
 use crate::parquet_v2::{
-    CompressionConfig, EncodedRowGroup, create_file_writer, encode_diff_row_group,
-    encode_list_row_group,
+    CompressionConfig, EncodedRowGroup, encode_diff_row_group, encode_list_row_group,
 };
 
 // ── Async byte sink for Parquet output ─────────────────────
@@ -123,42 +119,41 @@ pub struct AsyncParquetOutput<W: AsyncByteSink> {
 }
 
 /// A Parquet file whose row groups are encoded natively on blocking threads in
-/// parallel and spliced into the file in order.
+/// parallel and streamed directly to `out` in order with zero intermediate copy.
 struct ParallelRowGroups<W: AsyncByteSink> {
-    file: SerializedFileWriter<Vec<u8>>,
-    schema_descr: SchemaDescPtr,
+    layout: Layout,
     compression: CompressionConfig,
     out: W,
-    next_index: usize,
+    file_offset: i64,
+    total_rows: i64,
+    row_groups: Vec<WrittenRowGroup>,
     in_flight: std::collections::VecDeque<tokio::task::JoinHandle<Result<EncodedRowGroup, String>>>,
     max_in_flight: Arc<AtomicUsize>,
-    /// Remembered encoded row-group byte size to avoid repeated 0-cap Vec reallocations.
-    last_flush_cap: usize,
 }
 
-/// Row groups encoding at once (at most one per core, capped at 16).
-const MAX_ROW_GROUPS_IN_FLIGHT: usize = 16;
+/// Row groups encoding at once (bounded at 6 to saturate CPU/I/O while keeping
+/// pinned row-group buffers and thread-local `ZSTD_CCtx` count compact).
+const MAX_ROW_GROUPS_IN_FLIGHT: usize = 6;
 
 impl<W: AsyncByteSink> ParallelRowGroups<W> {
     fn try_new(
         out: W,
         layout: Layout,
-        compression: Compression,
-        row_group_size: usize,
+        compression: CompressionConfig,
+        _row_group_size: usize,
     ) -> Result<Self, String> {
-        let (file, schema_descr) = create_file_writer(layout, compression, row_group_size)?;
         let default_in_flight = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .clamp(2, MAX_ROW_GROUPS_IN_FLIGHT);
         Ok(Self {
-            file,
-            schema_descr,
-            compression: CompressionConfig::from_parquet(compression),
+            layout,
+            compression,
             out,
-            next_index: 0,
+            file_offset: 0,
+            total_rows: 0,
+            row_groups: Vec::new(),
             in_flight: std::collections::VecDeque::new(),
             max_in_flight: Arc::new(AtomicUsize::new(default_in_flight)),
-            last_flush_cap: 0,
         })
     }
 
@@ -169,40 +164,48 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
             .clamp(1, MAX_ROW_GROUPS_IN_FLIGHT)
     }
 
+    async fn ensure_header(&mut self) -> Result<(), String> {
+        if self.file_offset == 0 {
+            self.out
+                .write(Bytes::from_static(PARQUET_MAGIC))
+                .await
+                .map_err(|e| format!("Parquet write error: {}", e))?;
+            self.file_offset = PARQUET_MAGIC.len() as i64;
+        }
+        Ok(())
+    }
+
+    async fn drain_ready_or_full(&mut self) -> Result<(), String> {
+        while self.in_flight.front().is_some_and(|h| h.is_finished())
+            || self.in_flight.len() >= self.current_max_in_flight()
+        {
+            self.append_oldest().await?;
+        }
+        Ok(())
+    }
+
     async fn encode_list_pages(
         &mut self,
         pages: Vec<ObjectPage>,
         layout: Layout,
     ) -> Result<(), String> {
-        if self.next_index == 0 {
-            self.send(true).await?;
-        }
-        while self.in_flight.len() >= self.current_max_in_flight() {
-            self.append_oldest().await?;
-        }
-        self.next_index += 1;
-        let schema_descr = Arc::clone(&self.schema_descr);
+        self.ensure_header().await?;
+        self.drain_ready_or_full().await?;
         let compression = self.compression;
         self.in_flight
             .push_back(tokio::task::spawn_blocking(move || {
-                encode_list_row_group(pages, layout, &schema_descr, compression)
+                encode_list_row_group(pages, layout, compression)
             }));
         Ok(())
     }
 
     async fn encode_diff_batches(&mut self, batches: Vec<DiffColumnBatch>) -> Result<(), String> {
-        if self.next_index == 0 {
-            self.send(true).await?;
-        }
-        while self.in_flight.len() >= self.current_max_in_flight() {
-            self.append_oldest().await?;
-        }
-        self.next_index += 1;
-        let schema_descr = Arc::clone(&self.schema_descr);
+        self.ensure_header().await?;
+        self.drain_ready_or_full().await?;
         let compression = self.compression;
         self.in_flight
             .push_back(tokio::task::spawn_blocking(move || {
-                encode_diff_row_group(batches, &schema_descr, compression)
+                encode_diff_row_group(batches, compression)
             }));
         Ok(())
     }
@@ -211,51 +214,62 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
         let Some(task) = self.in_flight.pop_front() else {
             return Ok(());
         };
-        let chunks = task
+        let rg = task
             .await
             .map_err(|e| format!("Parquet write error: encoder failed: {}", e))??;
-        let err = |e: parquet::errors::ParquetError| format!("Parquet write error: {}", e);
-        let mut group = self.file.next_row_group().map_err(err)?;
-        for chunk in chunks {
-            group.append_column(&chunk.data, chunk.close).map_err(err)?;
-        }
-        group.close().map_err(err)?;
-        self.send(true).await
-    }
+        self.ensure_header().await?;
 
-    /// Hand the bytes encoded so far to the output, reserving a tight linear
-    /// margin (`len + len/8`) instead of `next_power_of_two` to avoid 2x waste.
-    async fn send(&mut self, reserve_next: bool) -> Result<(), String> {
-        self.file
-            .flush()
-            .map_err(|e| format!("Parquet write error: {}", e))?;
-        let next_cap = if reserve_next { self.last_flush_cap } else { 0 };
-        let bytes = std::mem::replace(self.file.inner_mut(), Vec::with_capacity(next_cap));
-        if bytes.is_empty() {
-            return Ok(());
+        let rg_file_offset = self.file_offset;
+        let mut total_byte_size = 0i64;
+        let mut total_compressed_size = 0i64;
+        let mut written_cols = Vec::with_capacity(rg.chunks.len());
+
+        for chunk in rg.chunks {
+            let col_base = self.file_offset;
+            let len = chunk.data.len() as i64;
+            let data_page_offset = col_base + chunk.meta.rel_data_page_offset;
+            let dict_page_offset = chunk.meta.rel_dict_page_offset.map(|rel| col_base + rel);
+            let file_offset = dict_page_offset.unwrap_or(data_page_offset);
+            total_byte_size += chunk.meta.total_uncompressed_size;
+            total_compressed_size += chunk.meta.total_compressed_size;
+            self.out
+                .write(chunk.data)
+                .await
+                .map_err(|e| format!("Parquet write error: {}", e))?;
+            self.file_offset += len;
+            written_cols.push(WrittenColumnChunk {
+                file_offset,
+                data_page_offset,
+                dict_page_offset,
+                meta: chunk.meta,
+            });
         }
-        if reserve_next && bytes.len() > 64 {
-            self.last_flush_cap = bytes
-                .len()
-                .saturating_add(bytes.len() / 8)
-                .min(16 * 1024 * 1024);
-        }
-        self.out
-            .write(Bytes::from(bytes))
-            .await
-            .map_err(|e| format!("Parquet write error: {}", e))
+
+        let ordinal = self.row_groups.len();
+        self.total_rows += rg.num_rows as i64;
+        self.row_groups.push(WrittenRowGroup {
+            columns: written_cols,
+            total_byte_size,
+            total_compressed_size,
+            num_rows: rg.num_rows as i64,
+            file_offset: rg_file_offset,
+            ordinal,
+        });
+        Ok(())
     }
 
     async fn close(mut self) -> Result<(), String> {
         while !self.in_flight.is_empty() {
             self.append_oldest().await?;
         }
-        self.file
-            .finish()
-            .map_err(|e| format!("Parquet close error: {}", e))?;
-        self.send(false)
+        self.ensure_header()
             .await
             .map_err(|e| e.replace("write error", "close error"))?;
+        let footer = serialize_footer(self.layout, self.total_rows, &self.row_groups);
+        self.out
+            .write(Bytes::from(footer))
+            .await
+            .map_err(|e| format!("Parquet close error: {}", e))?;
         self.out
             .complete()
             .await
@@ -405,6 +419,9 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
 /// Codec names compiled into the Parquet writer (`zstd` and `uncompressed`).
 pub const SUPPORTED_COMPRESSION: &[&str] = &["uncompressed", "zstd"];
 
+const MIN_ZSTD_LEVEL: u32 = 1;
+const MAX_ZSTD_LEVEL: u32 = 22;
+
 pub fn is_supported_compression(name: &str) -> bool {
     let normalized = name.trim().to_lowercase();
     SUPPORTED_COMPRESSION.contains(&normalized.as_str())
@@ -414,9 +431,16 @@ pub fn compression_setting_error(name: &str, level: u32) -> Option<String> {
     let normalized = name.trim().to_lowercase();
     match normalized.as_str() {
         "uncompressed" => None,
-        "zstd" => Compression::from_str(&format!("zstd({})", level))
-            .err()
-            .map(|e| e.to_string()),
+        "zstd" => {
+            if (MIN_ZSTD_LEVEL..=MAX_ZSTD_LEVEL).contains(&level) {
+                None
+            } else {
+                Some(format!(
+                    "invalid zstd compression level {}; valid range is {}..={}",
+                    level, MIN_ZSTD_LEVEL, MAX_ZSTD_LEVEL
+                ))
+            }
+        }
         _ => Some(format!(
             "unsupported Parquet compression '{}'; supported codecs: {}",
             name.trim(),
@@ -425,27 +449,35 @@ pub fn compression_setting_error(name: &str, level: u32) -> Option<String> {
     }
 }
 
-fn parse_compression(name: &str, level: u32) -> Compression {
+fn parse_compression(name: &str, level: u32) -> CompressionConfig {
     let normalized = name.trim().to_lowercase();
-    let spec = match normalized.as_str() {
-        "zstd" => format!("zstd({})", level),
-        "uncompressed" => normalized,
+    match normalized.as_str() {
+        "uncompressed" => CompressionConfig::UNCOMPRESSED,
+        "zstd" => {
+            if (MIN_ZSTD_LEVEL..=MAX_ZSTD_LEVEL).contains(&level) {
+                CompressionConfig::zstd(level as i32)
+            } else {
+                warn!(
+                    "Invalid Parquet compression setting 'zstd({})': valid range is {}..={}; falling back to zstd(1)",
+                    level, MIN_ZSTD_LEVEL, MAX_ZSTD_LEVEL
+                );
+                CompressionConfig::zstd(1)
+            }
+        }
         other => {
             warn!(
                 "Unsupported Parquet compression '{}'; falling back to zstd(1)",
                 other
             );
-            "zstd(1)".to_string()
+            CompressionConfig::zstd(1)
         }
-    };
+    }
+}
 
-    Compression::from_str(&spec).unwrap_or_else(|e| {
-        warn!(
-            "Invalid Parquet compression setting '{}': {}; falling back to zstd(1)",
-            spec, e,
-        );
-        Compression::ZSTD(parquet::basic::ZstdLevel::try_new(1).expect("valid zstd level 1"))
-    })
+/// Read the total row count from a Parquet file's Thrift footer. Returns 0 if
+/// the file cannot be read or is not a valid Parquet file.
+pub fn read_parquet_num_rows(path: &std::path::Path) -> usize {
+    crate::parquet_thrift::read_parquet_num_rows(path)
 }
 
 /// fsync a directory so a rename or removal inside it is durable. A no-op
@@ -465,10 +497,9 @@ pub fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SUPPORTED_COMPRESSION, compression_setting_error, is_supported_compression,
-        parse_compression,
+        CompressionConfig, SUPPORTED_COMPRESSION, compression_setting_error,
+        is_supported_compression, parse_compression,
     };
-    use parquet::basic::Compression;
 
     #[test]
     fn test_supported_compression_matches_compiled_codecs() {
@@ -484,25 +515,31 @@ mod tests {
                 compression_setting_error(disabled, 1).is_some(),
                 "{disabled} must return a validation error"
             );
-            assert!(
-                matches!(parse_compression(disabled, 6), Compression::ZSTD(_)),
-                "{disabled} must fall back to compiled zstd instead of panicking in parquet"
+            assert_eq!(
+                parse_compression(disabled, 6),
+                CompressionConfig::zstd(1),
+                "{disabled} must fall back to compiled zstd(1)"
             );
         }
     }
 
     #[test]
     fn test_parse_compression_uncompressed_and_zstd() {
-        assert!(matches!(
+        assert_eq!(
             parse_compression("uncompressed", 6),
-            Compression::UNCOMPRESSED
-        ));
-        assert!(matches!(parse_compression("zstd", 3), Compression::ZSTD(_)));
+            CompressionConfig::UNCOMPRESSED
+        );
+        assert_eq!(parse_compression("zstd", 3), CompressionConfig::zstd(3));
+        assert_eq!(parse_compression("zstd", 0), CompressionConfig::zstd(1));
+        assert_eq!(parse_compression("zstd", 99), CompressionConfig::zstd(1));
     }
 
     #[test]
     fn test_compression_setting_error_rejects_out_of_range_zstd_levels() {
+        assert!(compression_setting_error("zstd", 0).is_some());
+        assert!(compression_setting_error("zstd", 1).is_none());
         assert!(compression_setting_error("zstd", 3).is_none());
+        assert!(compression_setting_error("zstd", 22).is_none());
         assert!(compression_setting_error("zstd", 99).is_some());
         assert!(compression_setting_error("uncompressed", 99).is_none());
     }
@@ -707,5 +744,116 @@ mod tests {
         for idx in 0..512 {
             assert_eq!(md5s2.value(idx), &const_md5);
         }
+    }
+
+    #[tokio::test]
+    async fn test_parquet_v2_mixed_rle_literals_builtin_storage_classes_and_key_stats() {
+        use crate::core::ObjectPage;
+        use arrow::array::AsArray;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::file::statistics::Statistics;
+
+        // Mix non-multiple-of-8 literal runs with >=8 repeated runs across all
+        // built-in AWS storage classes + custom storage class + non-monotonic keys.
+        let mut page = ObjectPage::with_capacity(64, 64 * 32);
+        let sequence: &[(&str, &str)] = &[
+            ("z-first", "GLACIER"),
+            ("a-01", "STANDARD_IA"),
+            ("a-02", "ONEZONE_IA"),
+            ("a-03", "INTELLIGENT_TIERING"),
+            ("a-04", "DEEP_ARCHIVE"),
+            // 10 identical rows -> triggers RLE repeat run immediately after 5 literals!
+            ("b-01", "GLACIER_IR"),
+            ("b-02", "GLACIER_IR"),
+            ("b-03", "GLACIER_IR"),
+            ("b-04", "GLACIER_IR"),
+            ("b-05", "GLACIER_IR"),
+            ("b-06", "GLACIER_IR"),
+            ("b-07", "GLACIER_IR"),
+            ("b-08", "GLACIER_IR"),
+            ("b-09", "GLACIER_IR"),
+            ("b-10", "GLACIER_IR"),
+            // 3 more distinct literals including custom tier + STANDARD + REDUCED_REDUNDANCY.
+            ("c-01", "CUSTOM_ARCHIVE_TIER"),
+            ("c-02", "STANDARD"),
+            ("c-03", "REDUCED_REDUNDANCY"),
+            // 9 identical rows -> triggers another RLE run after 3 literals!
+            ("d-01", "EXPRESS_ONEZONE"),
+            ("d-02", "EXPRESS_ONEZONE"),
+            ("d-03", "EXPRESS_ONEZONE"),
+            ("d-04", "EXPRESS_ONEZONE"),
+            ("d-05", "EXPRESS_ONEZONE"),
+            ("d-06", "EXPRESS_ONEZONE"),
+            ("d-07", "EXPRESS_ONEZONE"),
+            ("d-08", "EXPRESS_ONEZONE"),
+            ("d-09", "EXPRESS_ONEZONE"),
+            ("m-last", "OUTPOSTS"),
+        ];
+        for (idx, (k, sc)) in sequence.iter().enumerate() {
+            let sc_id = crate::core::storage_class_code(sc);
+            page.push_columns_with_md5(
+                k,
+                (idx as u64 + 1) * 100,
+                1_700_000_000_000 + idx as i64,
+                [0u8; 16],
+                0,
+                false,
+                sc_id,
+                0,
+                None,
+                None,
+            );
+        }
+
+        let mut buf = Vec::new();
+        let mut out = super::AsyncParquetOutput::new(&mut buf, super::Layout::List);
+        out.write_list_page(page).await.unwrap();
+        out.close().await.unwrap();
+
+        let bytes = bytes::Bytes::from(buf);
+        // Verify Parquet footer statistics for `key`: min must be "a-01" and max must be "z-first".
+        let file_reader = SerializedFileReader::new(bytes.clone()).unwrap();
+        let meta = file_reader.metadata();
+        assert_eq!(meta.file_metadata().num_rows(), sequence.len() as i64);
+        let key_stats = meta.row_group(0).column(0).statistics().unwrap();
+        match key_stats {
+            Statistics::ByteArray(s) => {
+                assert_eq!(s.min_bytes_opt(), Some(b"a-01".as_slice()));
+                assert_eq!(s.max_bytes_opt(), Some(b"z-first".as_slice()));
+            }
+            other => panic!("expected ByteArray stats, got {other:?}"),
+        }
+
+        // Verify exact row-by-row roundtrip through Arrow's official Parquet reader.
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+            .unwrap()
+            .build()
+            .unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), sequence.len());
+        let keys = batch.column_by_name("key").unwrap().as_string::<i32>();
+        let scs = batch
+            .column_by_name("storage_class")
+            .unwrap()
+            .as_string::<i32>();
+        for (idx, (k, sc)) in sequence.iter().enumerate() {
+            assert_eq!(keys.value(idx), *k, "key mismatch at row {idx}");
+            assert_eq!(
+                scs.value(idx),
+                *sc,
+                "storage_class mismatch at row {idx} (RLE literal/run framing)"
+            );
+        }
+
+        // Verify zero-dependency `read_parquet_num_rows` matches footer num_rows.
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("part-00000.parquet");
+        std::fs::write(&file_path, &bytes).unwrap();
+        assert_eq!(super::read_parquet_num_rows(&file_path), sequence.len());
+        // Truncated/corrupt files must return 0 safely, never panic.
+        let bad_path = dir.path().join("bad.parquet");
+        std::fs::write(&bad_path, b"PAR1notvalid").unwrap();
+        assert_eq!(super::read_parquet_num_rows(&bad_path), 0);
     }
 }

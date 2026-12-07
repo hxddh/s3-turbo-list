@@ -1422,7 +1422,8 @@ thread_local! {
 #[inline]
 fn adaptive_key_bytes(cap: usize) -> usize {
     let avg = LOCAL_KEY_BYTES_PER_ROW.with(|c| c.get());
-    cap.saturating_mul(avg)
+    // Add 12.5% headroom at allocation time without feeding it back into the EWMA.
+    cap.saturating_mul(avg + (avg / 8))
 }
 
 #[inline]
@@ -1431,9 +1432,8 @@ fn record_page_key_bytes(rows: usize, bytes: usize) {
         let observed = (bytes / rows).clamp(32, 512);
         LOCAL_KEY_BYTES_PER_ROW.with(|c| {
             let prev = c.get();
-            // Add 12.5% headroom on top of smoothed average to avoid late realloc.
             let next = ((prev * 3 + observed + 2) / 4).clamp(32, 512);
-            c.set(next + (next / 8));
+            c.set(next);
         });
     }
 }

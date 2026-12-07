@@ -290,9 +290,9 @@ fn validate_side_endpoint(
     eff_region: &str,
     endpoint: Option<&str>,
     path_style: bool,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     s3tl::s3::BucketEndpoint::resolve(bucket, eff_region, endpoint, path_style)
-        .map(|_| ())
+        .map(|resolved| resolved.path_style)
         .map_err(|err| {
             Failure::usage(
                 "usage.invalid_endpoint",
@@ -308,8 +308,13 @@ fn side(url: &str, endpoint: Option<&str>, cli: &Cli) -> Result<SideSpec, Failur
     })?;
     let endpoint = resolve_endpoint(endpoint)?;
     let (region, eff_region) = resolve_and_validate_region(cli.global.region.as_deref())?;
-    let path_style = cli.global.path_style || needs_path_style(endpoint.as_deref());
-    validate_side_endpoint(&url.bucket, &eff_region, endpoint.as_deref(), path_style)?;
+    let requested_path_style = cli.global.path_style || needs_path_style(endpoint.as_deref());
+    let path_style = validate_side_endpoint(
+        &url.bucket,
+        &eff_region,
+        endpoint.as_deref(),
+        requested_path_style,
+    )?;
     Ok(SideSpec {
         path_style,
         url,
@@ -322,13 +327,13 @@ fn side(url: &str, endpoint: Option<&str>, cli: &Cli) -> Result<SideSpec, Failur
 pub fn side_for_check(url: Option<S3Url>, cli: &Cli) -> Result<SideSpec, Failure> {
     let endpoint = resolve_endpoint(cli.global.endpoint_url.as_deref())?;
     let (region, eff_region) = resolve_and_validate_region(cli.global.region.as_deref())?;
-    let path_style = cli.global.path_style || needs_path_style(endpoint.as_deref());
+    let requested_path_style = cli.global.path_style || needs_path_style(endpoint.as_deref());
     let bucket_for_check = url.as_ref().map_or("validate", |u| u.bucket.as_str());
-    validate_side_endpoint(
+    let path_style = validate_side_endpoint(
         bucket_for_check,
         &eff_region,
         endpoint.as_deref(),
-        path_style,
+        requested_path_style,
     )?;
     Ok(SideSpec {
         url: url.unwrap_or(S3Url {
@@ -370,13 +375,7 @@ pub fn committed_parts(dir: &Path) -> Vec<FileInfo> {
 
 /// Row count from a Parquet footer (0 when unreadable).
 fn parquet_rows(path: &Path) -> usize {
-    use parquet::file::reader::{FileReader, SerializedFileReader};
-    std::fs::File::open(path)
-        .ok()
-        .and_then(|f| SerializedFileReader::new(f).ok())
-        .map_or(0, |r| {
-            r.metadata().file_metadata().num_rows().max(0) as usize
-        })
+    s3tl::utils::read_parquet_num_rows(path)
 }
 
 fn next_part_index(dir: &Path) -> usize {
@@ -505,8 +504,14 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
     } else {
         "list"
     };
-    if value["ok"] != true || value["command"] != command {
+    if value["ok"] != true {
         return Finished::No;
+    }
+    if value["command"] != command {
+        return Finished::Other(vec![format!(
+            "command: dataset {}, this run {:?}",
+            value["command"], command
+        )]);
     }
     let mut differ = Vec::new();
     let mut check = |field: &str, same: bool, was: String, now: String| {

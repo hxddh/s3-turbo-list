@@ -50,6 +50,9 @@ pub(super) struct SplitRange {
     /// `prefix = p` (and `start_after = None` when `start` is empty) so S3
     /// finishes with `IsTruncated = false` at zero boundary overshoot.
     pub(super) scoped_prefix: Option<String>,
+    /// Whether `end` is exclusive (`k < end`), inherited by the highest child
+    /// when a parent preceding an exact leaf-prefix segment is split.
+    pub(super) end_exclusive: bool,
     /// The segment this range was split off (its keys follow the parent's).
     pub(super) parent: usize,
     /// `true` when emitted from startup discovery (`hand_over`) rather than a
@@ -563,7 +566,8 @@ impl SegmentControl {
             ti.end_before = Some(t.keys.to_right(&first));
         }
         let old_end = inner.end_before.replace(first);
-        if exact_leaf_prefixes {
+        let old_end_exclusive = inner.end_exclusive;
+        if exact_leaf_prefixes && old_end.is_none() {
             // Exact leaf prefixes: parent stops strictly BEFORE `cuts[0]` so
             // even a 0-byte directory marker equal to `cuts[i]` is owned by
             // child `i` (`prefix = cuts[i], start_after = None`), and each
@@ -575,6 +579,7 @@ impl SegmentControl {
                     start: String::new(),
                     end: None,
                     scoped_prefix: Some(prefix),
+                    end_exclusive: false,
                     parent: 0,
                     from_discovery: true,
                 });
@@ -583,12 +588,14 @@ impl SegmentControl {
             return children;
         }
         inner.end_exclusive = false;
+        let last_idx = cuts.len() - 1;
         let mut children = Vec::with_capacity(cuts.len());
         for (i, start) in cuts.iter().enumerate() {
             children.push(SplitRange {
                 start: start.clone(),
                 end: cuts.get(i + 1).cloned().or_else(|| old_end.clone()),
                 scoped_prefix: self.scoped_prefix.clone(),
+                end_exclusive: i == last_idx && old_end_exclusive,
                 parent: 0, // set by caller
                 from_discovery: false,
             });
@@ -663,6 +670,7 @@ impl SegmentControl {
                     .cloned()
                     .or_else(|| old_left_end.clone()),
                 scoped_prefix: None,
+                end_exclusive: false,
                 parent: index,
                 from_discovery,
             });
@@ -1320,13 +1328,15 @@ pub(super) fn maybe_start_split_probes(
         if cursor.is_empty() {
             continue;
         }
+        let scoped = control.scoped_prefix();
+        let seg_prefix = scoped.unwrap_or(start_prefix);
         // Breakthrough 5: evaluate zero-RTT `local_cuts` synchronously inline
         // before paying a tokio task spawn or waiting a reactor loop tick.
         if let Some(sample) = control.latest_sample()
             && let Some(end_ref) = end.as_deref()
             && let Some(cuts) = local_cuts_with_min_span(
                 &sample,
-                start_prefix,
+                seg_prefix,
                 &cursor,
                 end_ref,
                 share,
@@ -1345,8 +1355,14 @@ pub(super) fn maybe_start_split_probes(
         control.reserved.store(share as u32, Ordering::Relaxed);
         control.splitting.store(true, Ordering::Release);
         let probe_ctx = ctx.clone();
-        let listing_prefix = start_prefix.to_string();
-        let flat_high = Arc::clone(flat_high);
+        let listing_prefix = seg_prefix.to_string();
+        // A leaf-scoped segment must NOT share the bucket-wide `flat_high`,
+        // which points outside `seg_prefix` and would poison flat-cut probes.
+        let flat_high = if scoped.is_some() {
+            Arc::new(Mutex::new(None))
+        } else {
+            Arc::clone(flat_high)
+        };
         let split_tx = split_tx.clone();
         probes.spawn(async move {
             let found = probe_split_candidate(

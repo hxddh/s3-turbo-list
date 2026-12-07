@@ -299,12 +299,16 @@ pub(crate) const ROW_FLAG_CHECKSUM_MASK: u8 = 0b1111_1000;
 pub(crate) const PAGE_HINT_ZERO_LM: u8 = 0b0001;
 pub(crate) const PAGE_HINT_NULL_ETAG: u8 = 0b0010;
 pub(crate) const PAGE_HINT_ZERO_SC: u8 = 0b0100;
+/// Set whenever any row has a storage class other than null (`0`) or `STANDARD` (`1`),
+/// including built-in AWS classes `2..=11` (`GLACIER`, `STANDARD_IA`, `DEEP_ARCHIVE`, etc.).
 pub(crate) const PAGE_HINT_NON_STANDARD_SC: u8 = 0b1000;
 /// Page only carries `(key, size, row_flags)` (summary-only / probe mode);
 /// `last_modified`, `etag_md5`, `etag_parts`, and `storage_class` are left unallocated.
 pub(crate) const PAGE_HINT_SUMMARY: u8 = 0b0001_0000;
 /// Keys within this page have already been verified strictly ascending (`key(i) > key(i-1)`).
 pub(crate) const PAGE_HINT_SORTED: u8 = 0b0010_0000;
+/// Set when any row has an extra/custom storage class (`> KNOWN_STORAGE_CLASSES.len()`).
+pub(crate) const PAGE_HINT_EXTRA_SC: u8 = 0b0100_0000;
 
 #[inline]
 fn row_page_hints(last_modified: i64, has_md5: bool, storage_class: u8, row_flags: u8) -> u8 {
@@ -317,8 +321,11 @@ fn row_page_hints(last_modified: i64, has_md5: bool, storage_class: u8, row_flag
     }
     if storage_class == 0 {
         h |= PAGE_HINT_ZERO_SC;
-    } else if storage_class > KNOWN_STORAGE_CLASSES.len() as u8 {
+    } else if storage_class != 1 {
         h |= PAGE_HINT_NON_STANDARD_SC;
+        if storage_class > KNOWN_STORAGE_CLASSES.len() as u8 {
+            h |= PAGE_HINT_EXTRA_SC;
+        }
     }
     h
 }
@@ -966,11 +973,26 @@ impl ObjectPage {
         if other.is_empty() {
             return;
         }
+        let was_empty = self.is_empty();
+        let sorted_preserved = if was_empty {
+            (other.page_hints & PAGE_HINT_SORTED) != 0
+        } else {
+            (self.page_hints & PAGE_HINT_SORTED) != 0
+                && (other.page_hints & PAGE_HINT_SORTED) != 0
+                && self
+                    .last_key()
+                    .zip(other.first_key())
+                    .is_some_and(|(a, b)| a < b)
+        };
         self.versioned |= other.versioned;
-        self.page_hints |= other.page_hints;
+        self.page_hints = (self.page_hints | other.page_hints) & !PAGE_HINT_SORTED;
+        if sorted_preserved {
+            self.page_hints |= PAGE_HINT_SORTED;
+        }
         let row_offset = self.sizes.len();
         let base = i32::try_from(self.key_data.len()).expect("page key arena fits i32");
         self.key_data.extend_from_slice(&other.key_data);
+        let _ = i32::try_from(self.key_data.len()).expect("page key arena fits i32");
         self.key_offsets.reserve(other.sizes.len());
         for &off in &other.key_offsets[1..] {
             self.key_offsets.push(base + off);
@@ -1087,7 +1109,12 @@ impl ObjectPage {
     /// Keep only rows where `keep(i)` is true.
     pub fn retain_indices(&mut self, mut keep: impl FnMut(usize) -> bool) {
         let n = self.len();
-        let mut out = ObjectPage::with_capacity(n, self.key_data.len());
+        let is_summary = (self.page_hints & PAGE_HINT_SUMMARY) != 0;
+        let mut out = if is_summary {
+            ObjectPage::with_summary_capacity(n, self.key_data.len())
+        } else {
+            ObjectPage::with_capacity(n, self.key_data.len())
+        };
         out.versioned = self.versioned;
         out.segment_id = self.segment_id;
         for i in 0..n {
@@ -1095,12 +1122,20 @@ impl ObjectPage {
                 out.copy_row_from(self, i);
             }
         }
+        if (self.page_hints & PAGE_HINT_SORTED) != 0 {
+            out.page_hints |= PAGE_HINT_SORTED;
+        }
         *self = out;
     }
 
     /// Reorder rows by an index permutation `order` (used by `--versions` sorting).
     pub fn reorder_by(&self, order: &[usize]) -> ObjectPage {
-        let mut out = ObjectPage::with_capacity(order.len(), self.key_data.len());
+        let is_summary = (self.page_hints & PAGE_HINT_SUMMARY) != 0;
+        let mut out = if is_summary {
+            ObjectPage::with_summary_capacity(order.len(), self.key_data.len())
+        } else {
+            ObjectPage::with_capacity(order.len(), self.key_data.len())
+        };
         out.versioned = self.versioned;
         out.segment_id = self.segment_id;
         for &i in order {
@@ -1130,6 +1165,8 @@ impl ObjectPage {
         }
         self.key_data = new_data;
         self.key_offsets = new_offsets;
+        // URL decoding can change lexicographical order (e.g. "a!b" < "a%20b" vs "a!b" > "a b").
+        self.page_hints &= !PAGE_HINT_SORTED;
     }
 
     #[inline]
@@ -1544,6 +1581,7 @@ impl DiffColumnBatch {
         let row_offset = self.status.len();
         let base = i32::try_from(self.key_data.len()).expect("diff key arena fits i32");
         self.key_data.extend_from_slice(&other.key_data);
+        let _ = i32::try_from(self.key_data.len()).expect("diff key arena fits i32");
         self.key_offsets.reserve(other.status.len());
         for &off in &other.key_offsets[1..] {
             self.key_offsets.push(base + off);

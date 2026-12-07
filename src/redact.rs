@@ -18,19 +18,19 @@ pub fn redact_url(url: &str) -> String {
         return format!("{}<redacted>@{}", &url[..scheme_end], clean);
     }
 
-    // Raw, unencoded passwords containing `/`, `?`, or `#`:
-    //   - `http://alice:p/w@host:9000/x` or `http://alice:123/secret@host:9000/x`
+    // Raw, unencoded passwords or token-only userinfo containing `/`, `?`, or `#`:
+    //   - `http://alice:p/w@host:9000/x` or `https://alice:1234/secret@s3.amazonaws.com/b`
+    //   - `https://tok/secret@s3.example.com/b`
     //   - `http://alice:pw?a=b/c@host:9000/x` or `http://alice:123?a=b@host:9000/x`
     // while preserving legitimate URLs whose path/query contains `@`, such as
+    // `s3://bucket/users/alice@example.com`, `https://h.example/a@b`,
     // `http://host:9000/users/alice@example.com`, `http://host:9000?email=a@b.com`,
     // and `http://host:9000?cb=user@evil.com/path`.
+    let scheme = &url[..scheme_end - 3];
+    let http_like = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
     let qf_end = rest.find(['?', '#']).unwrap_or(rest.len());
     let pre = &rest[..auth_end];
-    if !pre.starts_with('[')
-        && let Some(colon) = pre.find(':')
-    {
-        let after_colon = &pre[colon + 1..];
-        let valid_port = !after_colon.is_empty() && after_colon.parse::<u16>().is_ok();
+    if http_like && !pre.starts_with('[') {
         let has_port = |clean: &str| {
             clean
                 .split('/')
@@ -38,6 +38,24 @@ pub fn redact_url(url: &str) -> String {
                 .and_then(|h| h.rsplit_once(':'))
                 .is_some_and(|(_, p)| !p.is_empty() && p.parse::<u16>().is_ok())
         };
+        let looks_like_host_after_at = |clean: &str, before_at: &str| {
+            let host = clean.split('/').next().unwrap_or("");
+            if host.is_empty() {
+                return false;
+            }
+            if has_port(clean) || host.starts_with('[') {
+                return true;
+            }
+            host.contains('.')
+                && !pre.contains('.')
+                && !pre.eq_ignore_ascii_case("localhost")
+                && (clean.contains('/') || before_at.matches('/').count() <= 1)
+        };
+
+        let colon_info = pre.find(':').map(|colon| {
+            let after_colon = &pre[colon + 1..];
+            !after_colon.is_empty() && after_colon.parse::<u16>().is_ok()
+        });
 
         // Candidate `@` positions past `auth_end`: evaluate from right to left,
         // preferring an `@` that introduces a clean host/authority (not inside a
@@ -64,15 +82,24 @@ pub fn redact_url(url: &str) -> String {
                 }
             }
             let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
-            if first_slash < qf_end && at < qf_end {
-                if !valid_port || has_port(clean) {
-                    return format!("{}<redacted>@{}", &url[..scheme_end], clean);
+            let before_at = &rest[auth_end..at];
+            if let Some(valid_port) = colon_info {
+                if first_slash < qf_end && at < qf_end {
+                    if !valid_port || looks_like_host_after_at(clean, before_at) {
+                        return format!("{}<redacted>@{}", &url[..scheme_end], clean);
+                    }
+                } else {
+                    let has_query_eq = before_at.contains('=');
+                    if !valid_port || !has_query_eq || has_port(clean) {
+                        return format!("{}<redacted>@{}", &url[..scheme_end], clean);
+                    }
                 }
-            } else {
-                let has_query_eq = rest[auth_end..at].contains('=');
-                if !valid_port || !has_query_eq || has_port(clean) {
-                    return format!("{}<redacted>@{}", &url[..scheme_end], clean);
-                }
+            } else if first_slash < qf_end
+                && at < qf_end
+                && looks_like_host_after_at(clean, before_at)
+            {
+                // Token-only userinfo containing `/` (e.g. `https://tok/secret@s3.example.com/b`).
+                return format!("{}<redacted>@{}", &url[..scheme_end], clean);
             }
             search_end = at;
         }
@@ -152,5 +179,19 @@ mod tests {
             "http://host:9000"
         );
         assert_eq!(r("http://[::1]:9000?a=b@c"), "http://[::1]:9000");
+        // Default-port HTTPS password containing `/` and token-only userinfo with `/`.
+        assert_eq!(
+            r("https://alice:1234/secret@s3.amazonaws.com/bucket"),
+            "https://<redacted>@s3.amazonaws.com/bucket"
+        );
+        assert_eq!(
+            r("https://tok/secret@s3.example.com/bucket"),
+            "https://<redacted>@s3.example.com/bucket"
+        );
+        // S3 URLs containing email addresses in object keys must NOT be redacted.
+        assert_eq!(
+            r("s3://bucket/users/alice@example.com/report.parquet"),
+            "s3://bucket/users/alice@example.com/report.parquet"
+        );
     }
 }
