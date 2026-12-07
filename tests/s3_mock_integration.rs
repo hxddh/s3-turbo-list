@@ -979,10 +979,10 @@ fn temp_parts(dir: &Path) -> Vec<String> {
 // ── Checkpoints ─────────────────────────────────────────────
 
 fn checkpoint_path(dir: &Path) -> PathBuf {
-    dir.join("_checkpoint.json")
+    dir.join("_checkpoint.wal")
 }
 
-/// Write `DIR/_checkpoint.json` as an interrupted `list` run of
+/// Write `DIR/_checkpoint.wal` as an interrupted `list` run of
 /// `s3://<bucket>/<prefix>` against `endpoint` would have left it.
 fn write_checkpoint(
     dir: &Path,
@@ -993,40 +993,69 @@ fn write_checkpoint(
     ranges: &[(&str, Option<&str>)],
 ) {
     std::fs::create_dir_all(dir).unwrap();
-    let remaining: Vec<Value> = ranges
+    let remaining: Vec<s3tl::checkpoint::ResumeRange> = ranges
         .iter()
-        .map(|(start_after, end)| json!({"start_after": start_after, "end": end}))
+        .map(|(start_after, end)| s3tl::checkpoint::ResumeRange {
+            start_after: (*start_after).to_string(),
+            end: end.map(str::to_string),
+            prefix: None,
+            end_exclusive: false,
+        })
         .collect();
-    let checkpoint = json!({
-        "schema": "s3tl.checkpoint/2",
-        "identity": {
-            "bucket": bucket,
-            "prefix": prefix,
-            "endpoint_url": endpoint,
-            "delimiter": delimiter,
-            "max_keys": null,
+    let cp = s3tl::checkpoint::Checkpoint::new(
+        s3tl::checkpoint::CheckpointIdentity {
+            bucket: bucket.to_string(),
+            prefix: prefix.to_string(),
+            endpoint_url: Some(endpoint.to_string()),
+            delimiter: delimiter.to_string(),
+            max_keys: None,
+            versions: false,
+            target: None,
+            compare: None,
         },
-        "remaining": remaining,
-        "updated_at": "2026-05-17T00:00:00Z",
-    });
-    std::fs::write(
-        checkpoint_path(dir),
-        serde_json::to_string_pretty(&checkpoint).unwrap(),
-    )
-    .unwrap();
+        remaining,
+    );
+    cp.save(dir).unwrap();
 }
 
 /// The `start_after` of each range a checkpoint left to list.
 fn checkpoint_remaining_starts(dir: &Path) -> Option<Vec<String>> {
-    let content = std::fs::read_to_string(checkpoint_path(dir)).ok()?;
-    let value: Value = serde_json::from_str(&content).ok()?;
-    assert_eq!(value["schema"], "s3tl.checkpoint/2");
-    value["remaining"].as_array().map(|items| {
-        items
-            .iter()
-            .filter_map(|item| item["start_after"].as_str().map(str::to_string))
-            .collect()
-    })
+    let bytes = std::fs::read(checkpoint_path(dir)).ok()?;
+    if bytes.len() < 8 || &bytes[..8] != b"S3TLWAL3" {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut latest: Option<Vec<String>> = None;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let end = pos + 8 + len;
+        if len == 0 || end > bytes.len() {
+            break;
+        }
+        let val: Value = serde_json::from_slice(&bytes[pos + 8..end]).ok()?;
+        match val["type"].as_str() {
+            Some("header") => assert_eq!(val["schema"], "s3tl.wal/3"),
+            Some("commit") => {
+                latest = val["remaining"].as_array().map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item["start_after"].as_str().map(str::to_string))
+                        .collect()
+                });
+            }
+            _ => break,
+        }
+        pos = end;
+    }
+    latest
+}
+
+/// Read the JSON header frame from `DIR/_checkpoint.wal`.
+fn checkpoint_header(dir: &Path) -> Value {
+    let bytes = std::fs::read(checkpoint_path(dir)).unwrap();
+    assert!(bytes.len() >= 16 && &bytes[..8] == b"S3TLWAL3");
+    let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    serde_json::from_slice(&bytes[16..16 + len]).unwrap()
 }
 
 // ── Pagination and protocol fields ──────────────────────────
@@ -3765,7 +3794,7 @@ fn local_mock_resume_that_cannot_write_its_result_takes_its_parts_back() {
     let dir = tempfile::tempdir().unwrap();
     let out = interrupted_dataset(dir.path(), &server);
     std::fs::create_dir(out.join("._result.json.tmp")).unwrap();
-    let before = std::fs::read_to_string(checkpoint_path(&out)).unwrap();
+    let before = std::fs::read(checkpoint_path(&out)).unwrap();
     let args = cli(
         &server,
         "list",
@@ -3781,10 +3810,7 @@ fn local_mock_resume_that_cannot_write_its_result_takes_its_parts_back() {
         "{}",
         result
     );
-    assert_eq!(
-        std::fs::read_to_string(checkpoint_path(&out)).unwrap(),
-        before
-    );
+    assert_eq!(std::fs::read(checkpoint_path(&out)).unwrap(), before);
     assert_eq!(dataset_keys(&out), vec!["a.txt"]);
 
     // Fixed, the same resume completes the dataset.
@@ -3803,10 +3829,19 @@ fn local_mock_resume_removes_a_part_its_checkpoint_does_not_account_for() {
     let server = last_range_server();
     let dir = tempfile::tempdir().unwrap();
     let out = interrupted_dataset(dir.path(), &server);
-    let mut checkpoint: Value =
-        serde_json::from_str(&std::fs::read_to_string(checkpoint_path(&out)).unwrap()).unwrap();
-    checkpoint["parts"] = json!(["part-00000.parquet"]);
-    std::fs::write(checkpoint_path(&out), checkpoint.to_string()).unwrap();
+    let identity = s3tl::checkpoint::CheckpointIdentity {
+        bucket: "mock-bucket".to_string(),
+        prefix: String::new(),
+        endpoint_url: Some(server.endpoint()),
+        delimiter: String::new(),
+        max_keys: None,
+        versions: false,
+        target: None,
+        compare: None,
+    };
+    let mut checkpoint = s3tl::checkpoint::Checkpoint::load(&out, &identity).unwrap();
+    checkpoint.parts = Some(vec!["part-00000.parquet".to_string()]);
+    checkpoint.save(&out).unwrap();
     // The orphan (a copy of part 0 stands in for the crashed run's part).
     std::fs::copy(
         out.join("part-00000.parquet"),
@@ -3858,8 +3893,11 @@ fn local_mock_checkpoint_does_not_keep_endpoint_credentials() {
     let (code, stdout, stderr) = run_cli_with_env(&args, dir.path(), &[("S3TL_MAX_ATTEMPTS", "1")]);
     let result = failed_result(code, &stdout, &stderr, 4, "net.unavailable");
     assert!(result["resume"]["checkpoint"].is_string(), "{}", result);
-    let checkpoint = std::fs::read_to_string(checkpoint_path(&out)).unwrap();
-    assert!(!checkpoint.contains("s3cret"), "{}", checkpoint);
+    let checkpoint = std::fs::read(checkpoint_path(&out)).unwrap();
+    assert!(
+        !checkpoint.windows(b"s3cret".len()).any(|w| w == b"s3cret"),
+        "credential leaked into checkpoint WAL"
+    );
 }
 
 #[test]
@@ -3885,7 +3923,7 @@ fn local_mock_failed_resume_keeps_the_checkpoint_and_earlier_parts() {
         "",
         &[("m/", None)],
     );
-    let before = std::fs::read_to_string(checkpoint_path(&out)).unwrap();
+    let before = std::fs::read(checkpoint_path(&out)).unwrap();
     let args = cli(
         &server,
         "list",
@@ -3897,10 +3935,7 @@ fn local_mock_failed_resume_keeps_the_checkpoint_and_earlier_parts() {
 
     // The range is not recorded as done: the checkpoint is untouched, and
     // no part of the failed attempt was committed or left behind.
-    assert_eq!(
-        std::fs::read_to_string(checkpoint_path(&out)).unwrap(),
-        before
-    );
+    assert_eq!(std::fs::read(checkpoint_path(&out)).unwrap(), before);
     assert_eq!(
         checkpoint_remaining_starts(&out),
         Some(vec!["m/".to_string()])
@@ -3933,7 +3968,7 @@ fn local_mock_resume_that_cannot_write_keeps_the_checkpoint() {
         "",
         &[("m/", None)],
     );
-    let before = std::fs::read_to_string(checkpoint_path(&out)).unwrap();
+    let before = std::fs::read(checkpoint_path(&out)).unwrap();
     let args = cli(
         &server,
         "list",
@@ -3949,7 +3984,7 @@ fn local_mock_resume_that_cannot_write_keeps_the_checkpoint() {
     let (code, stdout, stderr) = run_cli(&args, dir.path());
     failed_result(code, &stdout, &stderr, 5, "output.write_failed");
     assert_eq!(
-        std::fs::read_to_string(checkpoint_path(&out)).unwrap(),
+        std::fs::read(checkpoint_path(&out)).unwrap(),
         before,
         "a failed run must neither remove nor rewrite the checkpoint"
     );
@@ -4759,8 +4794,7 @@ fn local_mock_interrupted_then_resumed_diff_writes_every_differing_key_once() {
         "interrupted mid-diff: {}",
         result
     );
-    let checkpoint: Value =
-        serde_json::from_str(&std::fs::read_to_string(checkpoint_path(&out)).unwrap()).unwrap();
+    let checkpoint = checkpoint_header(&out);
     assert_eq!(checkpoint["identity"]["target"]["bucket"], "right");
     assert_eq!(checkpoint["identity"]["target"]["prefix"], "b/");
     assert_eq!(checkpoint["identity"]["compare"], "etag");
@@ -6317,19 +6351,23 @@ fn local_mock_resume_replays_only_a_finished_dataset_of_the_same_listing() {
     assert_eq!(planned["plan"]["already_complete"], true);
     assert_eq!(server.requests().len(), requests, "nothing listed");
 
-    // A 1.6.0 result does not record the delimiter: a dataset with folder
-    // rows is never taken for a recursive listing...
+    // A `_result.json` missing `source.delimiter` is never replayed in v3.0.0
+    // (strict identity match, no pre-1.6 legacy inference).
     strip_recorded_delimiter(&shallow);
     let (code, stdout, stderr) = run(&shallow, &["--resume"]);
     failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
-    // ...while a recursive one that proves it (not resumed, no folders)
-    // still replays, and only for a recursive resume.
     let deep = dir.path().join("deep");
     let (code, stdout, stderr) = run(&deep, &[]);
     ok_result(code, &stdout, &stderr);
-    strip_recorded_delimiter(&deep);
+    // Matching recursive resume replays; mismatched `--versions` or stripped
+    // `delimiter` is rejected.
     let (code, stdout, stderr) = run(&deep, &["--resume"]);
     assert_eq!(ok_result(code, &stdout, &stderr)["stats"]["objects"], 4);
+    let (code, stdout, stderr) = run(&deep, &["--versions", "--resume"]);
+    failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+    strip_recorded_delimiter(&deep);
+    let (code, stdout, stderr) = run(&deep, &["--resume"]);
+    failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
     let (code, stdout, stderr) = run(&deep, &["--delimiter", "/", "--resume"]);
     failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
 }
@@ -7812,15 +7850,11 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
         .spawn()
         .expect("spawn s3tl list");
 
-    let wal_path = out.join("_manifest.jsonl");
+    let wal_path = out.join("_checkpoint.wal");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut saw_midrun_wal = false;
     while std::time::Instant::now() < deadline {
-        if wal_path.exists()
-            && std::fs::read_to_string(&wal_path)
-                .map(|s| s.lines().count() >= 2)
-                .unwrap_or(false)
-        {
+        if checkpoint_remaining_starts(&out).is_some() {
             saw_midrun_wal = true;
             break;
         }
@@ -7829,22 +7863,18 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Simulate hard crash (SIGKILL) mid-flight — no graceful finish(), no `_checkpoint.json`.
+    // Simulate hard crash (SIGKILL) mid-flight — no graceful finish().
     let _ = child.kill();
     let _ = child.wait();
     release_tail.store(true, Ordering::Relaxed);
     assert!(
         saw_midrun_wal,
-        "expected mid-run `_manifest.jsonl` commit before listing completed"
+        "expected mid-run `_checkpoint.wal` commit before listing completed"
     );
 
     assert!(
         wal_path.exists(),
-        "_manifest.jsonl must exist after SIGKILL"
-    );
-    assert!(
-        !out.join("_checkpoint.json").exists(),
-        "_checkpoint.json must not exist after SIGKILL"
+        "_checkpoint.wal must exist after SIGKILL"
     );
     assert!(
         !out.join("_result.json").exists(),
@@ -7863,7 +7893,7 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
             .append(true)
             .open(&wal_path)
             .unwrap();
-        f.write_all(b"{\"type\":\"commit\",\"seq\":999,\"parts\":[\"torn")
+        f.write_all(b"\xff\x00\x00\x00\xde\xad\xbe\xef{\"type\":\"commit\",\"torn")
             .unwrap();
     }
     std::fs::write(out.join(".part-99999.parquet.tmp"), b"torn-tmp").unwrap();
@@ -7877,7 +7907,7 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
     assert_eq!(result["resume"]["resumed"], true);
     assert!(
         !wal_path.exists(),
-        "_manifest.jsonl must be removed on success"
+        "_checkpoint.wal must be removed on success"
     );
     assert!(
         temp_parts(&out).is_empty(),
@@ -8029,15 +8059,11 @@ fn local_mock_diff_midrun_wal_sigkill_resume_is_exact() {
         .spawn()
         .expect("spawn s3tl diff");
 
-    let wal_path = out.join("_manifest.jsonl");
+    let wal_path = out.join("_checkpoint.wal");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut saw_midrun_wal = false;
     while std::time::Instant::now() < deadline {
-        if wal_path.exists()
-            && std::fs::read_to_string(&wal_path)
-                .map(|s| s.lines().count() >= 2)
-                .unwrap_or(false)
-        {
+        if checkpoint_remaining_starts(&out).is_some() {
             saw_midrun_wal = true;
             break;
         }
@@ -8051,11 +8077,10 @@ fn local_mock_diff_midrun_wal_sigkill_resume_is_exact() {
     release_tail.store(true, Ordering::Relaxed);
     assert!(
         saw_midrun_wal,
-        "expected mid-run `_manifest.jsonl` commit during diff before completion"
+        "expected mid-run `_checkpoint.wal` commit during diff before completion"
     );
 
     assert!(wal_path.exists());
-    assert!(!out.join("_checkpoint.json").exists());
     assert!(!part_files(&out).is_empty());
 
     // Append torn WAL tail to simulate power loss mid-append.
@@ -8065,7 +8090,7 @@ fn local_mock_diff_midrun_wal_sigkill_resume_is_exact() {
             .append(true)
             .open(&wal_path)
             .unwrap();
-        f.write_all(b"{\"type\":\"commit\",\"seq\":999,\"truncated")
+        f.write_all(b"\xff\x00\x00\x00\xde\xad\xbe\xef{\"type\":\"commit\",\"torn")
             .unwrap();
     }
 
@@ -8230,15 +8255,18 @@ fn local_mock_s3_output_quit_flag_cancels_stalled_upload_promptly() {
         .unwrap();
         let out = s3tl::s3_output::S3Output::new_with_retry(client, "out", "p/", 10, 1024, 3, 1);
         let quit = Arc::new(AtomicBool::new(false));
-        out.set_quit_flag(Arc::clone(&quit));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        out.set_quit_signal(Arc::clone(&quit), Arc::clone(&notify));
 
-        use parquet::arrow::async_writer::AsyncFileWriter;
+        use s3tl::utils::AsyncByteSink;
         let sink = s3tl::s3_output::PartSink::S3(Arc::clone(&out));
         let mut writer = sink.open(0).await.unwrap();
         let quit_trigger = Arc::clone(&quit);
+        let notify_trigger = Arc::clone(&notify);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(120)).await;
             quit_trigger.store(true, Ordering::Relaxed);
+            notify_trigger.notify_waiters();
         });
         let started = std::time::Instant::now();
         // Write > part_bytes to trigger multipart upload + stalled UploadPart.
@@ -8779,7 +8807,7 @@ fn local_mock_s3_output_commit_rolls_back_after_ambiguous_attempt_followed_by_50
         .unwrap();
         let out =
             s3tl::s3_output::S3Output::new_with_retry(client, "bkt", "out/", 5, 1024 * 1024, 2, 0);
-        use parquet::arrow::async_writer::AsyncFileWriter;
+        use s3tl::utils::AsyncByteSink;
         let sink = s3tl::s3_output::PartSink::S3(Arc::clone(&out));
         let mut writer = sink.open(0).await.unwrap();
         writer
@@ -8799,4 +8827,75 @@ fn local_mock_s3_output_commit_rolls_back_after_ambiguous_attempt_followed_by_50
             "rollback MUST delete object when an earlier retry attempt had an ambiguous outcome"
         );
     });
+}
+
+#[test]
+fn local_mock_exact_leaf_prefix_scoping_preserves_zero_byte_dir_markers_without_duplicates() {
+    // 20 exact top-level leaf prefixes `p00/`..`p19/`, each containing a 0-byte
+    // directory marker `pNN/` plus 50 objects `pNN/obj-XX`. Under `-c 10`
+    // (structural target 20 <= 20), depth-0 completes immediately and exact
+    // leaf-prefix scoping activates: parent stops exclusively before `p01/` and
+    // children query `prefix=pNN/` with `start_after=None`, preserving every
+    // 0-byte marker with zero duplicates and zero boundary overshoot.
+    let mut keys = Vec::new();
+    for p in 0..20usize {
+        keys.push(format!("p{p:02}/"));
+        for k in 0..50usize {
+            keys.push(format!("p{p:02}/obj-{k:03}"));
+        }
+    }
+    let expected = sorted(keys.clone());
+    let keys_srv = expected.clone();
+    let scoped_requests = Arc::new(AtomicUsize::new(0));
+    let scoped_srv = Arc::clone(&scoped_requests);
+    let probe_seen = Arc::new(AtomicBool::new(false));
+    let probe_srv = Arc::clone(&probe_seen);
+    let server = MockS3Server::start(move |request, _| {
+        let p = query(&request, "prefix").unwrap_or("");
+        let sa = query(&request, "start-after");
+        let delim = query(&request, "delimiter");
+        if delim == Some("/") && p.is_empty() {
+            probe_srv.store(true, Ordering::Release);
+        } else if delim.is_none() && p.is_empty() {
+            // Let the root delimiter probe reach the reactor before segment 0
+            // finishes `p00/`, preventing a fast runner from completing the
+            // tiny mock bucket in one unsplit chain before discovery arrives.
+            for _ in 0..200 {
+                if probe_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        } else if delim.is_none() && p.starts_with('p') && p.ends_with('/') && sa.is_none() {
+            scoped_srv.fetch_add(1, Ordering::Relaxed);
+        }
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://leaf/",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "10",
+            "--max-keys",
+            "20",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["stats"]["objects"], expected.len() as u64);
+
+    let got = dataset_keys(&out);
+    assert_eq!(got, expected);
+    assert!(
+        scoped_requests.load(Ordering::Relaxed) >= 18,
+        "expected exact leaf-prefix scoped child requests, got {}",
+        scoped_requests.load(Ordering::Relaxed)
+    );
 }

@@ -29,6 +29,25 @@ struct SegmentOutcome {
 
 // ── Public entry point ─────────────────────────────────────
 
+/// Final result of startup discovery handed to the reactor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoveryBatch {
+    pub boundaries: Vec<String>,
+    /// `true` when `boundaries` are complete, non-nested depth-0 leaf prefixes
+    /// with zero root keys so list-mode children can scope `prefix = boundary`
+    /// with zero boundary overshoot.
+    pub exact_leaf_prefixes: bool,
+}
+
+impl DiscoveryBatch {
+    pub fn boundaries(boundaries: Vec<String>) -> Self {
+        Self {
+            boundaries,
+            exact_leaf_prefixes: false,
+        }
+    }
+}
+
 /// Startup boundaries still being discovered while the listing runs. Each
 /// round of discovery hands what it found so far to `early` (the root
 /// probe's CommonPrefixes arrive a round trip in, long before the flat runs
@@ -36,7 +55,7 @@ struct SegmentOutcome {
 /// cuts of the running segments as it arrives.
 pub struct LateBoundaries {
     early: tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
-    done: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send>>,
+    done: std::pin::Pin<Box<dyn std::future::Future<Output = DiscoveryBatch> + Send>>,
 }
 
 /// Where a discovery hands its batches (see `LateBoundaries`).
@@ -47,7 +66,7 @@ enum Discovered {
     /// A round's boundaries so far.
     Round(Vec<String>),
     /// Every boundary: the discovery is over.
-    Done(Vec<String>),
+    Done(DiscoveryBatch),
 }
 
 impl LateBoundaries {
@@ -57,7 +76,7 @@ impl LateBoundaries {
             tokio::select! {
                 biased;
                 Some(bounds) = self.early.recv() => return Discovered::Round(bounds),
-                bounds = &mut self.done => return Discovered::Done(bounds),
+                batch = &mut self.done => return Discovered::Done(batch),
             }
         }
         Discovered::Done((&mut self.done).await)
@@ -119,21 +138,21 @@ impl LateBoundaries {
                 tokio::select! {
                     event = left.next(), if !left_done => match event {
                         Discovered::Round(bounds) => absorb(true, bounds, true),
-                        Discovered::Done(bounds) => {
-                            absorb(true, bounds, !right_done);
+                        Discovered::Done(batch) => {
+                            absorb(true, batch.boundaries, !right_done);
                             left_done = true;
                         }
                     },
                     event = right.next(), if !right_done => match event {
                         Discovered::Round(bounds) => absorb(false, to_left(bounds), true),
-                        Discovered::Done(bounds) => {
-                            absorb(false, to_left(bounds), !left_done);
+                        Discovered::Done(batch) => {
+                            absorb(false, to_left(batch.boundaries), !left_done);
                             right_done = true;
                         }
                     },
                 }
             }
-            emitted
+            DiscoveryBatch::boundaries(emitted)
         })
     }
 
@@ -142,7 +161,7 @@ impl LateBoundaries {
     pub fn new<F, Fut>(discovery: F) -> Self
     where
         F: FnOnce(EarlyBoundaries) -> Fut,
-        Fut: std::future::Future<Output = Vec<String>> + Send + 'static,
+        Fut: std::future::Future<Output = DiscoveryBatch> + Send + 'static,
     {
         let (tx, early) = tokio::sync::mpsc::unbounded_channel();
         Self {
@@ -153,26 +172,6 @@ impl LateBoundaries {
 }
 
 pub async fn flat_list_main_task(
-    ctx: &S3TaskContext,
-    start_prefix: &str,
-    flat_concurrency: usize,
-    hints: KeySpaceHints,
-    late: Option<LateBoundaries>,
-) {
-    flat_reactor_task(
-        ctx,
-        start_prefix,
-        flat_concurrency,
-        hints,
-        None,
-        late,
-        None,
-        None,
-    )
-    .await
-}
-
-pub async fn flat_list_main_task_with_wal(
     ctx: &S3TaskContext,
     start_prefix: &str,
     flat_concurrency: usize,
@@ -194,22 +193,16 @@ pub async fn flat_list_main_task_with_wal(
 }
 
 /// Channel capacity (pages) of each half of a diff range: the side ahead
-/// waits for the other once this many of its pages are unmerged. A range
-/// waiting for the writer holds this much of each side: with 16, a 5M-key
-/// diff where every key differs peaked at 1.8 GB (1.1 GB in 1.12); with 2,
-/// 1.05 GB, and diffs of equal keys were as fast (`docs/validation-results/
-/// range-aligned-diff-20261205.md`).
-pub const DIFF_RANGE_SIDE_CAP: usize = 2;
+/// waits for the other once this many of its pages are unmerged, keeping
+/// per-range page buffers minimal across high-concurrency diffs.
+pub const DIFF_RANGE_SIDE_CAP: usize = 1;
 
 /// Batches of differing rows (1,024 rows each) a range-aligned diff holds
 /// for the writer ahead of the range it writes: a range ahead of it takes a
 /// batch of this budget before it sends one, and the writer gives it back
 /// as it reads the batch. On a diff where most keys are equal it is never
-/// reached; where every key differs, it bounds the rows held ahead of the
-/// writer at about 2M. A range's channel holds as many: with a few batches,
-/// ranges far ahead filled their channels while holding batches of the
-/// budget, and the ranges next to the writer waited for one (a 5M-key diff
-/// where every key differs took 49 s at 30 ms instead of 3.9 s).
+/// reached; where every key differs, `2,048 * 1,024` bounds the rows held
+/// ahead of the writer at ~2M while preserving fine-grained checkpoint progress.
 pub const DIFF_OUTPUT_BUDGET: usize = 2048;
 
 /// How many ranges still listing, from the one the writer reads, a
@@ -241,10 +234,10 @@ struct Pairs {
 /// List a diff range by range: each range of the key space is listed on
 /// both sides at once into its own merge (`data_map::merge_range`), and cut
 /// on both sides at the same key, at startup (either side's structure) and
-/// at runtime (split probes of the left side). The ranges' differing rows
-/// go to `right.ranges.order`, linked in key order. Any range failure fails
-/// the run. The diff starts after the left key `start` (`""`: the first key;
-/// a resume's checkpoint).
+/// at runtime (split probes of the left or right side). The ranges' differing
+/// rows go to `right.ranges.order`, linked in key order. Any range failure
+/// fails the run. The diff starts after the left key `start` (`""`: the first
+/// key; a resume's checkpoint).
 pub async fn diff_ranges_task(
     ctx: &S3TaskContext,
     left_prefix: &str,
@@ -272,6 +265,8 @@ pub async fn diff_ranges_task(
         core::KeySpaceHints::from_ranges(&[crate::checkpoint::ResumeRange {
             start_after: start.to_string(),
             end: None,
+            prefix: None,
+            end_exclusive: false,
         }]),
         merge_head,
         late,
@@ -311,11 +306,15 @@ async fn flat_reactor_task(
     ctx.start();
 
     if let Some(wal) = &wal {
-        wal.init_list_hints(
-            hints
-                .iter_remaining()
-                .map(|p| (p.index, p.start.clone(), p.end.clone())),
-        );
+        wal.init_list_hints(hints.iter_remaining().map(|p| {
+            (
+                p.index,
+                p.start.clone(),
+                p.end.clone(),
+                p.prefix.clone(),
+                p.end_exclusive,
+            )
+        }));
     }
 
     info!("Flat List S3 Task — {} — started", ctx.s3_bucket_name);
@@ -358,7 +357,13 @@ async fn flat_reactor_task(
                 next_child_index += 1;
                 linked.insert_after(range.parent, index, &range.start);
                 if wal.is_some() {
-                    wal_batch.push((index, range.parent, range.start.clone(), range.end.clone()));
+                    wal_batch.push((
+                        index,
+                        range.parent,
+                        range.start.clone(),
+                        range.end.clone(),
+                        range.scoped_prefix.clone(),
+                    ));
                 }
                 pending.push((index, range));
             }
@@ -379,11 +384,10 @@ async fn flat_reactor_task(
     // blind) at most this long; past it, runtime splitting starts anyway.
     let discovery_gate = tokio::time::Instant::now() + DISCOVERY_SPLIT_GATE;
     // Probe requests the window had seen when runtime splitting began: the
-    // runtime probe budget counts from there.
+    // runtime probe budget counts from there (tracked per side for diffs).
     let mut probes_at_start: Option<u64> = None;
+    let mut right_probes_at_start: Option<u64> = None;
     let mut last_ts = core::epoch_secs();
-    // A persistent interval — unlike a fresh sleep per loop iteration, it
-    // still fires when join/split events keep the select! busy.
     // In-flight split probes. Each holds a context clone — and with it a
     // data-map sender — so a detached probe kept the output open, delaying
     // the end of the run (and Ctrl-C) by up to its request timeouts. They
@@ -400,14 +404,6 @@ async fn flat_reactor_task(
     let mut split_check = tokio::time::interval(Duration::from_millis(check_every));
     split_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // Segments that send requests. A diff segment waiting for room in its
-    // output channel (ahead of the merge, its buffer full) sends none: it
-    // does not count, so the segments the merge waits on are started and
-    // cut while those ahead wait. (Counted, they held every slot while the
-    // merge's own segment listed one page per round trip: a 5M-key diff
-    // took 56 s at 30 ms.) A segment waiting for a page of its side's
-    // budget does not count either. A diff side starts only segments within
-    // `DIFF_SIDE_AHEAD_SEGMENTS` of where the merge reads.
     let in_key_order = linked.is_some();
     let busy = |set_len: usize, controls: &HashMap<usize, Arc<SegmentControl>>| {
         if in_key_order {
@@ -437,30 +433,50 @@ async fn flat_reactor_task(
             && set.len() < max_spawned
             && !ctx.is_quit()
         {
-            let (index, start, end, from_hints, from_discovery) = if let Some((index, child)) =
-                next_child(&mut pending_children, in_key_order, admit)
-            {
-                (index, child.start, child.end, false, child.from_discovery)
-            } else if let Some(pair) = held.take().or_else(|| hints.next()) {
-                if !admit(pair.index) {
-                    held = Some(pair);
+            let (index, start, end, scoped_prefix, end_exclusive, from_hints, from_discovery) =
+                if let Some((index, child)) = next_child(&mut pending_children, in_key_order, admit)
+                {
+                    (
+                        index,
+                        child.start,
+                        child.end,
+                        child.scoped_prefix,
+                        false,
+                        false,
+                        child.from_discovery,
+                    )
+                } else if let Some(pair) = held.take().or_else(|| hints.next()) {
+                    if !admit(pair.index) {
+                        held = Some(pair);
+                        break;
+                    }
+                    (
+                        pair.index,
+                        pair.start,
+                        pair.end,
+                        pair.prefix,
+                        pair.end_exclusive,
+                        true,
+                        false,
+                    )
+                } else {
                     break;
-                }
-                (pair.index, pair.start, pair.end, true, false)
-            } else {
-                break;
-            };
+                };
 
             let task_ctx = ctx.clone();
+            let latency_ms = ctx.window.latency_ms();
             let fresh = |end: Option<String>| {
                 if from_hints || from_discovery {
-                    SegmentControl::new(end)
+                    SegmentControl::new_with_latency(end, latency_ms)
                 } else {
                     SegmentControl::new_child(end)
                 }
             };
             let mut range = None;
-            let mut control = fresh(end.clone()).starting_at(&start);
+            let mut control = fresh(end.clone())
+                .with_scoped_prefix(scoped_prefix.clone())
+                .with_end_exclusive(end_exclusive)
+                .starting_at(&start);
             if let (Some(pairs), Some(ranges)) = (&pairs, &ranges) {
                 if let Some(progress) = &pairs.progress {
                     progress.record_start(index, &start);
@@ -472,8 +488,15 @@ async fn flat_reactor_task(
                     break;
                 };
                 let right_start = pairs.keys.to_right(&start);
+                let right_latency_ms = pairs.right.window.latency_ms();
+                let twin_end = end.as_deref().map(|e| pairs.keys.to_right(e));
                 let twin = Arc::new(
-                    fresh(end.as_deref().map(|e| pairs.keys.to_right(e))).starting_at(&right_start),
+                    if from_hints || from_discovery {
+                        SegmentControl::new_with_latency(twin_end, right_latency_ms)
+                    } else {
+                        SegmentControl::new_child(twin_end)
+                    }
+                    .starting_at(&right_start),
                 );
                 control = control.with_twin(Arc::clone(&twin), pairs.keys.clone());
                 range = Some((out, twin, right_start));
@@ -482,11 +505,17 @@ async fn flat_reactor_task(
             controls.insert(index, Arc::clone(&control));
             starts.insert(index, start.clone());
             if let Some(wal) = &wal {
-                wal.start_list_segment(index, from_hints, start.clone(), end.clone());
+                wal.start_list_segment(
+                    index,
+                    from_hints,
+                    start.clone(),
+                    end.clone(),
+                    scoped_prefix,
+                    end_exclusive,
+                );
             }
             ctx.g_state.inc_segments_started();
             let start_prefix = start_prefix.to_string();
-            let task_split_tx = allow_split.then(|| split_tx.clone());
 
             if let (Some((out, twin, right_start)), Some(pairs), Some(ranges)) =
                 (range, &pairs, &ranges)
@@ -504,22 +533,15 @@ async fn flat_reactor_task(
                         control,
                         twin,
                         out,
-                        split_tx: task_split_tx,
                     },
                 ));
                 continue;
             }
 
             set.spawn(async move {
-                let completed = flat_list_run_to_complete(
-                    &task_ctx,
-                    index,
-                    &start_prefix,
-                    &start,
-                    &control,
-                    task_split_tx.as_ref(),
-                )
-                .await;
+                let completed =
+                    flat_list_run_to_complete(&task_ctx, index, &start_prefix, &start, &control)
+                        .await;
                 SegmentOutcome {
                     index,
                     completed,
@@ -548,13 +570,6 @@ async fn flat_reactor_task(
         }
 
         if set.is_empty() && pending_children.is_empty() && held.is_none() {
-            // Every segment task has joined, so every cloned sender is dropped
-            // and every `send` has completed — the batches are in the channel.
-            // Returning drops the last sender, and the data map receives all of
-            // them before `recv` reports the close, so there is nothing to wait
-            // for here. (This used to sleep a second before returning, which
-            // only delayed that close: the listing was over, the data map was
-            // parked, and the run paid the second at the very end.)
             ctx.complete();
             if let Some(pairs) = &pairs {
                 pairs.right.complete();
@@ -563,12 +578,7 @@ async fn flat_reactor_task(
             break;
         }
 
-        // Nothing running, yet something waits to start (a diff side whose
-        // next segments are past the merge's reach): `join_next` on the
-        // empty set would answer `None` at once, every turn, and the loop
-        // would spin until the merge moved. It waits instead for what can
-        // let them start: the merge moving (`merge_head`), a split or
-        // discovery boundary, the tick, or the quit signal.
+        // Event-driven and timer-driven work stealing.
         let try_steal_work = |late_active: bool,
                               controls: &HashMap<usize, Arc<SegmentControl>>,
                               set_len: usize,
@@ -576,21 +586,40 @@ async fn flat_reactor_task(
                               held_present: bool,
                               hints_empty: bool,
                               probes_at_start: &mut Option<u64>,
+                              right_probes_at_start: &mut Option<u64>,
                               probes: &mut tokio::task::JoinSet<()>| {
-            let right_limit = pairs
-                .as_ref()
-                .map_or(usize::MAX, |p| p.right.window.limit());
-            let mut cap = window.limit().min(right_limit).min(flat_concurrency);
-            if pairs.is_some() {
-                cap = cap.min(DIFF_RANGES_AHEAD);
-            }
+            // In a diff, an asymmetric pair (e.g. LAN vs WAN) needs the slower
+            // side's latency-sized concurrency when neither side is throttled;
+            // if either side throttles, both respect the throttled floor.
+            let cap = match pairs.as_ref() {
+                Some(p) => {
+                    let l_lim = window.limit();
+                    let r_lim = p.right.window.limit();
+                    let combined = if window.is_throttled() || p.right.window.is_throttled() {
+                        l_lim.min(r_lim)
+                    } else {
+                        l_lim.max(r_lim)
+                    };
+                    combined.min(flat_concurrency).min(DIFF_RANGES_AHEAD)
+                }
+                None => window.limit().min(flat_concurrency),
+            };
             let discovering = late_active && tokio::time::Instant::now() < discovery_gate;
             if !discovering && probes_at_start.is_none() {
                 *probes_at_start = Some(window.stats().probes);
+                if let Some(p) = pairs.as_ref() {
+                    *right_probes_at_start = Some(p.right.window.stats().probes);
+                }
             }
-            let within_budget = probes_at_start.is_none_or(|start| {
+            let within_left_budget = probes_at_start.is_none_or(|start| {
                 let stats = window.stats();
                 stats.probes.saturating_sub(start) <= 2 * cap as u64 + stats.list_requests / 8
+            });
+            let within_right_budget = pairs.as_ref().is_some_and(|p| {
+                right_probes_at_start.is_none_or(|start| {
+                    let stats = p.right.window.stats();
+                    stats.probes.saturating_sub(start) <= 2 * cap as u64 + stats.list_requests / 8
+                })
             });
             let active = busy(set_len, controls);
             let has_ready_child = if in_key_order {
@@ -602,7 +631,6 @@ async fn flat_reactor_task(
             };
             if allow_split
                 && !discovering
-                && within_budget
                 && active < cap
                 && set_len < max_spawned
                 && !has_ready_child
@@ -610,18 +638,20 @@ async fn flat_reactor_task(
             {
                 let idle = (cap - active).min(max_spawned - set_len);
                 let deep_tail = !in_key_order && active <= 8 && active.saturating_mul(8) < cap;
-                maybe_start_split_probes(
-                    ctx,
-                    start_prefix,
-                    controls,
-                    idle,
-                    in_key_order,
-                    deep_tail,
-                    &flat_high,
-                    &split_tx,
-                    probes,
-                );
-                if let Some(pairs) = pairs.as_ref() {
+                if within_left_budget {
+                    maybe_start_split_probes(
+                        ctx,
+                        start_prefix,
+                        controls,
+                        idle,
+                        in_key_order,
+                        deep_tail,
+                        &flat_high,
+                        &split_tx,
+                        probes,
+                    );
+                }
+                if within_right_budget && let Some(pairs) = pairs.as_ref() {
                     maybe_start_right_split_probes(
                         &pairs.right,
                         &pairs.right_prefix,
@@ -680,6 +710,7 @@ async fn flat_reactor_task(
                             held.is_some(),
                             hints.is_empty(),
                             &mut probes_at_start,
+                            &mut right_probes_at_start,
                             &mut probes,
                         );
                     }
@@ -711,7 +742,7 @@ async fn flat_reactor_task(
                         split_count += 1;
                         info!(
                             "Segment split: new child segment from '{}' to '{}'",
-                            r.start,
+                            r.scoped_prefix.as_deref().unwrap_or(&r.start),
                             r.end.as_deref().unwrap_or("<end>"),
                         );
                     }
@@ -735,12 +766,12 @@ async fn flat_reactor_task(
                 }
             }, if late.is_some() => {
                 let mut finished_discovery = false;
-                let bounds = match event {
-                    Discovered::Round(bounds) => bounds,
-                    Discovered::Done(bounds) => {
+                let (bounds, exact_leaf_prefixes) = match event {
+                    Discovered::Round(bounds) => (bounds, false),
+                    Discovered::Done(batch) => {
                         late = None;
                         finished_discovery = true;
-                        bounds
+                        (batch.boundaries, batch.exact_leaf_prefixes && !in_key_order)
                     }
                 };
                 // First drain any already-queued runtime splits into
@@ -758,6 +789,7 @@ async fn flat_reactor_task(
                 // `SegmentOrder::insert_after` or `WalCommitter`.
                 hand_over(
                     &bounds,
+                    exact_leaf_prefixes,
                     &controls,
                     &mut pending_children,
                     allow_split,
@@ -779,6 +811,7 @@ async fn flat_reactor_task(
                         held.is_some(),
                         hints.is_empty(),
                         &mut probes_at_start,
+                        &mut right_probes_at_start,
                         &mut probes,
                     );
                 }
@@ -806,6 +839,7 @@ async fn flat_reactor_task(
                         held.is_some(),
                         hints.is_empty(),
                         &mut probes_at_start,
+                        &mut right_probes_at_start,
                         &mut probes,
                     );
                 }
@@ -815,12 +849,6 @@ async fn flat_reactor_task(
         // Handle global quit.
         if ctx.is_quit() {
             set.abort_all();
-            // Collect the aborted tasks so every segment's sent cursor is
-            // final before the resume ranges are computed; one that finished
-            // in the meantime has nothing left to list. Defer `wal.finish_list_segment`
-            // until AFTER `probes.shutdown()` and `split_rx` are drained so a
-            // concurrent WAL flush can never prune a finished parent before its
-            // split children are registered.
             let mut finished_on_abort: Vec<(usize, Option<String>)> = Vec::new();
             while let Some(joined) = set.join_next().await {
                 if let Ok(outcome) = joined
@@ -835,16 +863,7 @@ async fn flat_reactor_task(
                     }
                 }
             }
-            // A split probe answered on another thread may still be
-            // accepting its cut: wait for every probe to stop before the
-            // last read of the children, or a child sent after it would be
-            // in no resume range.
             probes.shutdown().await;
-            // Children split off before or during the abort are unlisted
-            // ranges: they belong in list-mode resume ranges. In diff mode
-            // (`linked.is_some()`), the diff is aborting and `_seal_ranges`
-            // is about to call `seal_all()`, so we must NOT call
-            // `linked.insert_after` against an already-sealed failed parent.
             let mut abort_children = Vec::new();
             while let Ok(range) = split_rx.try_recv() {
                 abort_children.push(range);
@@ -871,6 +890,7 @@ async fn flat_reactor_task(
     unstarted.extend(remaining_held.into_iter().map(|pair| SplitRange {
         start: pair.start,
         end: pair.end,
+        scoped_prefix: pair.prefix,
         parent: pair.index,
         from_discovery: false,
     }));
@@ -936,8 +956,7 @@ struct RangeTask {
     control: Arc<SegmentControl>,
     twin: Arc<SegmentControl>,
     /// The range's channel in the writer's key order.
-    out: tokio::sync::mpsc::Sender<crate::core::DiffColumnBatch>,
-    split_tx: Option<super::split::SplitSender>,
+    out: tokio::sync::mpsc::UnboundedSender<crate::core::DiffColumnBatch>,
 }
 
 /// List one diff range on both sides and merge it. Each side's chain owns
@@ -960,7 +979,6 @@ async fn run_range(
         control,
         twin,
         out,
-        split_tx,
     } = task;
     let (left_tx, left_rx) = tokio::sync::mpsc::channel(DIFF_RANGE_SIDE_CAP);
     let (right_tx, right_rx) = tokio::sync::mpsc::channel(DIFF_RANGE_SIDE_CAP);
@@ -975,19 +993,11 @@ async fn run_range(
     let mut out = crate::data_map::RangeOut::new(ranges, index, out, waiting);
     let left = async {
         let ctx = left_ctx;
-        flat_list_run_to_complete(
-            &ctx,
-            index,
-            &left_prefix,
-            &start,
-            &control,
-            split_tx.as_ref(),
-        )
-        .await
+        flat_list_run_to_complete(&ctx, index, &left_prefix, &start, &control).await
     };
     let right = async {
         let ctx = right_ctx;
-        flat_list_run_to_complete(&ctx, index, &pairs.right_prefix, &right_start, &twin, None).await
+        flat_list_run_to_complete(&ctx, index, &pairs.right_prefix, &right_start, &twin).await
     };
     let aborted = {
         let g_state = g_state.clone();
@@ -1096,6 +1106,7 @@ fn next_child(
 /// already cut, or outside every running or pending segment, changes nothing.
 fn hand_over(
     bounds: &[String],
+    exact_leaf_prefixes: bool,
     controls: &HashMap<usize, Arc<SegmentControl>>,
     pending_children: &mut [(usize, SplitRange)],
     allow_split: bool,
@@ -1104,12 +1115,16 @@ fn hand_over(
     let mut cut_running = 0usize;
     let mut cut_pending = 0usize;
     if allow_split && !bounds.is_empty() {
+        let leaf_scope = exact_leaf_prefixes && controls.len() == 1 && pending_children.is_empty();
         for (index, control) in controls {
-            if control.apply_cuts_now_into(*index, bounds, split_tx) > 0 {
+            if control.apply_cuts_now_into(*index, bounds, leaf_scope, split_tx) > 0 {
                 cut_running += 1;
             }
         }
         for (child_id, child) in pending_children.iter_mut() {
+            if child.scoped_prefix.is_some() {
+                continue;
+            }
             let mut cuts: Vec<String> = bounds
                 .iter()
                 .filter(|b| {
@@ -1136,6 +1151,7 @@ fn hand_over(
                 let _ = split_tx.send(SplitRange {
                     start: cuts[i].clone(),
                     end,
+                    scoped_prefix: None,
                     parent: *child_id,
                     from_discovery: true,
                 });
@@ -1173,7 +1189,7 @@ fn resume_progress(
             ranges_with_progress += 1;
         }
         let start_after = sent.unwrap_or_else(|| starts.get(&index).cloned().unwrap_or_default());
-        let end = control.current_end();
+        let (end, end_exclusive) = control.current_end_spec();
         // A segment whose last sent key reached its end has nothing left.
         if end
             .as_deref()
@@ -1181,21 +1197,42 @@ fn resume_progress(
         {
             continue;
         }
-        remaining.push(ResumeRange { start_after, end });
+        remaining.push(ResumeRange {
+            start_after,
+            end,
+            prefix: control.scoped_prefix().map(str::to_string),
+            end_exclusive,
+        });
     }
     for child in pending_children {
         remaining.push(ResumeRange {
             start_after: child.start,
             end: child.end,
+            prefix: child.scoped_prefix,
+            end_exclusive: false,
         });
     }
     while let Some(pair) = hints.next() {
         remaining.push(ResumeRange {
             start_after: pair.start,
             end: pair.end,
+            prefix: pair.prefix,
+            end_exclusive: pair.end_exclusive,
         });
     }
-    remaining.sort_by(|a, b| a.start_after.cmp(&b.start_after));
+    remaining.sort_by(|a, b| {
+        let ak = if a.start_after.is_empty() {
+            a.prefix.as_deref().unwrap_or("")
+        } else {
+            a.start_after.as_str()
+        };
+        let bk = if b.start_after.is_empty() {
+            b.prefix.as_deref().unwrap_or("")
+        } else {
+            b.start_after.as_str()
+        };
+        ak.cmp(bk)
+    });
     crate::checkpoint::ResumeProgress {
         remaining,
         ranges_with_progress,
@@ -1224,7 +1261,7 @@ fn parent_dir(key: &str) -> &str {
 ///   directory that `base` already partitioned (`>= 2` flat cuts) is dropped,
 ///   preventing near-identical left/right flat cuts from creating 2x segments
 ///   with tiny sliver ranges.
-fn filter_non_redundant_boundaries(base: &[String], incoming: &[String]) -> Vec<String> {
+pub(crate) fn filter_non_redundant_boundaries(base: &[String], incoming: &[String]) -> Vec<String> {
     if base.is_empty() {
         return incoming.to_vec();
     }
@@ -1270,7 +1307,9 @@ fn filter_non_redundant_boundaries(base: &[String], incoming: &[String]) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::{SplitRange, WakeOn, children_to_start, filter_non_redundant_boundaries};
+    use super::{
+        DiscoveryBatch, SplitRange, WakeOn, children_to_start, filter_non_redundant_boundaries,
+    };
 
     #[test]
     fn filter_non_redundant_boundaries_drops_shifted_slivers_but_keeps_unique_density() {
@@ -1325,6 +1364,7 @@ mod tests {
                     parent: 0,
                     start: format!("k{index}"),
                     end: None,
+                    scoped_prefix: None,
                     from_discovery: false,
                 },
             )
@@ -1342,10 +1382,6 @@ mod tests {
 
     #[test]
     fn an_idle_reactor_waits_for_the_merge_instead_of_spinning() {
-        // A diff side with nothing running and children past the merge's
-        // reach (or a held static segment): no `join_next` on the empty set,
-        // which would be ready at once every turn; the merge moving and the
-        // quit signal wake it.
         for (held, pending) in [(false, 3), (true, 0), (true, 2)] {
             assert_eq!(
                 WakeOn::new(0, held, pending),
@@ -1356,8 +1392,6 @@ mod tests {
                 }
             );
         }
-        // Running segments report themselves, and the reactor still listens
-        // on `quit_signalled()` so Ctrl-C aborts hung segments promptly.
         assert_eq!(
             WakeOn::new(4, false, 0),
             WakeOn {
@@ -1390,7 +1424,7 @@ mod tests {
             let _ = early.send(r2.clone());
             all.extend(r2);
             all.sort();
-            all
+            DiscoveryBatch::boundaries(all)
         });
         let r_wait = Arc::clone(&allow_right);
         let r_notify = Arc::clone(&allow_left_r2);
@@ -1400,7 +1434,7 @@ mod tests {
                 .map(|i| format!("r/obj-{:06}", i * 1000 + 7))
                 .collect();
             r_notify.notify_one();
-            res
+            DiscoveryBatch::boundaries(res)
         });
         let mut stream = LateBoundaries::merged(left, right, KeyMap::new("l/", "r/"));
         let final_bounds = loop {
@@ -1411,7 +1445,7 @@ mod tests {
                         allow_right.notify_one();
                     }
                 }
-                super::Discovered::Done(b) => break b,
+                super::Discovered::Done(batch) => break batch.boundaries,
             }
         };
         // All 7 left cuts (Round 1 + Round 2 refinements) must be preserved,
@@ -1439,6 +1473,7 @@ mod tests {
             SplitRange {
                 start: "a/".to_string(),
                 end: Some("z/".to_string()),
+                scoped_prefix: None,
                 parent: 0,
                 from_discovery: true,
             },
@@ -1449,7 +1484,7 @@ mod tests {
             "m/".to_string(),
             "z/".to_string(),
         ];
-        super::hand_over(&bounds, &controls, &mut pending, true, &tx);
+        super::hand_over(&bounds, false, &controls, &mut pending, true, &tx);
         // Existing pending child's end shrinks to the first interior cut.
         assert_eq!(pending[0].1.end.as_deref(), Some("c/"));
         let mut emitted = Vec::new();

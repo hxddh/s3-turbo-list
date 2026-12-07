@@ -2,13 +2,13 @@
 //! retry.
 
 use super::sdk_error::{TracedRequest, handle_sdk_error, write_trace};
-use super::split::{SegmentControl, SplitSender};
+use super::split::SegmentControl;
 use crate::core;
 use crate::core::{ObjectPage, S3TaskContext};
 use crate::error::*;
 use crate::s3::{ListObjectsV2Request, ListVersionsRequest, S3Error};
 use crate::trace::S3CompatEvent;
-use log::{debug, error, info, warn};
+use log::{debug, error, warn};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -26,7 +26,6 @@ pub(super) async fn flat_list_run_to_complete(
     prefix: &str,
     start: &str,
     control: &SegmentControl,
-    split_tx: Option<&SplitSender>,
 ) -> bool {
     let mut start_after = start.to_string();
     let mut retry_attempt: u32 = 0;
@@ -43,7 +42,6 @@ pub(super) async fn flat_list_run_to_complete(
                 &start_after,
                 &mut versions,
                 control,
-                split_tx,
                 retry_attempt,
             )
             .await
@@ -54,7 +52,6 @@ pub(super) async fn flat_list_run_to_complete(
                 prefix,
                 &start_after,
                 control,
-                split_tx,
                 retry_attempt,
             )
             .await
@@ -260,9 +257,9 @@ async fn flat_list(
     prefix: &str,
     start_after: &str,
     control: &SegmentControl,
-    split_tx: Option<&SplitSender>,
     retry_attempt: u32,
 ) -> Result<(), FlatRuntimeError> {
+    let req_prefix = control.scoped_prefix().unwrap_or(prefix);
     let start_after_opt = (!start_after.is_empty()).then_some(start_after);
     let delimiter_opt = ctx
         .delimiter
@@ -271,7 +268,7 @@ async fn flat_list(
 
     debug!(
         "S3 request: bucket={}, prefix={}, start_after={}",
-        ctx.s3_bucket_name, prefix, start_after
+        ctx.s3_bucket_name, req_prefix, start_after
     );
 
     let mut page_token: Option<String> = None;
@@ -299,14 +296,15 @@ async fn flat_list(
             timeout_dur,
             || {
                 let req = ListObjectsV2Request {
-                    prefix,
+                    prefix: req_prefix,
                     start_after: start_after_opt,
                     continuation_token: token_ref,
                     delimiter: delimiter_opt,
                     max_keys: ctx.max_keys,
                     summary_only: ctx.summary_only,
+                    want_trace_headers: ctx.trace_writer.is_some(),
                 };
-                async move { (ctx.s3_client.list_objects_v2(&req).await, ()) }
+                async move { ctx.s3_client.list_objects_v2(&req).await }
             },
             page_outcome,
             Result::is_ok,
@@ -314,7 +312,7 @@ async fn flat_list(
         )
         .await;
         let traced = TracedRequest {
-            prefix,
+            prefix: req_prefix,
             start_after,
             continuation_token: page_token.as_deref(),
             retry_attempt,
@@ -322,7 +320,7 @@ async fn flat_list(
             hedged: sent.hedged,
         };
         record_discarded(ctx, sent.discarded, &next_start, traced);
-        let res = sent.answer.map(|(r, ())| r);
+        let res = sent.answer;
 
         match res {
             None => {
@@ -341,7 +339,7 @@ async fn flat_list(
                 );
 
                 return Err(FlatRuntimeError::new(
-                    ERROR_S3_NEXT_STREAM_TIMEOUT,
+                    ErrorKind::StreamTimeout,
                     "ListObjectsV2 stream timeout".into(),
                     next_start,
                 ));
@@ -377,7 +375,7 @@ async fn flat_list(
                 );
 
                 let shaping = control.shaping();
-                let until = control.current_end();
+                let (until, end_exclusive) = control.current_end_spec();
                 let batch = page.objects;
                 let prefixes = page.common_prefixes;
                 let shaped = shape_page(
@@ -386,12 +384,12 @@ async fn flat_list(
                     &mut next_start,
                     start_after,
                     until.as_deref(),
-                    ctx.dir,
+                    end_exclusive,
                     emit_common_prefixes,
                 )
                 .map_err(|violation| {
                     FlatRuntimeError::new(
-                        ERROR_INCONSISTENT_LISTING,
+                        ErrorKind::InconsistentListing,
                         format!(
                             "ListObjectsV2 returned keys out of order ({}); the endpoint \
                              breaks the S3 listing contract",
@@ -405,22 +403,6 @@ async fn flat_list(
                 object_count = object_count.saturating_add(shaped.objects);
                 control.record_page(&next_start);
                 control.record_sample(&batch);
-
-                // A split proposal is decided here, at a page boundary,
-                // against the authoritative cursor. A segment that already
-                // crossed its boundary must not accept one: S3 order means
-                // no keys remain in its range, so the child would be an
-                // empty segment (a wasted request).
-                if let (Some(tx), false) = (split_tx, is_ended || ctx.is_quit()) {
-                    for mut child in control.try_accept_split() {
-                        child.parent = segment_index;
-                        info!(
-                            "Segment {} accepted runtime split at '{}'",
-                            segment_index, child.start
-                        );
-                        let _ = tx.send(child);
-                    }
-                }
                 drop(shaping);
 
                 // Send batch to data_map via bounded channel.
@@ -432,7 +414,7 @@ async fn flat_list(
                             error!("Failed to send data to data_map channel: {}", e);
                         }
                         return Err(FlatRuntimeError::new(
-                            ERROR_S3_CLIENT_GENERIC,
+                            ErrorKind::ClientGeneric,
                             format!("Data map channel closed: {}", e),
                             next_start,
                         ));
@@ -492,7 +474,7 @@ async fn flat_list(
                         segment_index, reason, next_start
                     );
                     return Err(FlatRuntimeError::new(
-                        ERROR_S3_CLIENT_GENERIC,
+                        ErrorKind::ClientGeneric,
                         format!("truncated ListObjectsV2 page: endpoint {}", reason),
                         next_start,
                     ));
@@ -525,7 +507,7 @@ async fn flat_list(
     emit_segment_summary(
         ctx,
         segment_index,
-        prefix,
+        req_prefix,
         start_after,
         final_end.as_deref(),
         retry_attempt,
@@ -655,7 +637,7 @@ fn page_rank<T>(res: &Result<T, S3Error>) -> u8 {
             }
             let status = err.http_status().unwrap_or(0);
             if matches!(err, S3Error::Service { .. })
-                && is_setup_error(service_error_errno(err.code(), status))
+                && ErrorKind::from_service_response(err.code(), status).is_setup_error()
             {
                 2
             } else {
@@ -697,7 +679,9 @@ fn page_outcome<T>(res: Option<&Result<T, S3Error>>, latency: Duration) -> crate
             } else if err.is_timeout() {
                 Outcome::TimedOut
             } else {
-                Outcome::Answered(latency)
+                // Non-throttle errors (connect/transport/XML/5xx) must NOT
+                // pollute latency EMA, open_auto, or AIMD growth.
+                Outcome::Abandoned
             }
         }
         Some(Ok(_)) => Outcome::Answered(latency),
@@ -796,9 +780,9 @@ async fn versions_list(
     start_after: &str,
     cursor: &mut VersionsCursor,
     control: &SegmentControl,
-    split_tx: Option<&SplitSender>,
     retry_attempt: u32,
 ) -> Result<(), FlatRuntimeError> {
+    let req_prefix = control.scoped_prefix().unwrap_or(prefix);
     let VersionsCursor {
         next_start,
         key_marker,
@@ -819,13 +803,14 @@ async fn versions_list(
             timeout_dur,
             || {
                 let req = ListVersionsRequest {
-                    prefix,
+                    prefix: req_prefix,
                     key_marker: key_marker_opt,
                     version_id_marker: version_marker_opt,
                     delimiter: None,
                     max_keys: ctx.max_keys,
+                    want_trace_headers: ctx.trace_writer.is_some(),
                 };
-                async move { (ctx.s3_client.list_object_versions(&req).await, ()) }
+                async move { ctx.s3_client.list_object_versions(&req).await }
             },
             page_outcome,
             Result::is_ok,
@@ -833,7 +818,7 @@ async fn versions_list(
         )
         .await;
         let traced = TracedRequest {
-            prefix,
+            prefix: req_prefix,
             start_after,
             continuation_token: version_marker.as_deref(),
             retry_attempt,
@@ -841,7 +826,7 @@ async fn versions_list(
             hedged: sent.hedged,
         };
         record_discarded(ctx, sent.discarded, next_start, traced);
-        let response = match sent.answer.map(|(r, ())| r) {
+        let response = match sent.answer {
             None => {
                 ctx.g_state.inc_task_next_stream_timeout();
                 write_trace(
@@ -855,7 +840,7 @@ async fn versions_list(
                     ),
                 );
                 return Err(FlatRuntimeError::new(
-                    ERROR_S3_NEXT_STREAM_TIMEOUT,
+                    ErrorKind::StreamTimeout,
                     "ListObjectVersions stream timeout".into(),
                     next_start.clone(),
                 ));
@@ -901,7 +886,7 @@ async fn versions_list(
             && (first < floor || (fresh && first == floor && !floor.is_empty()))
         {
             return Err(FlatRuntimeError::new(
-                ERROR_INCONSISTENT_LISTING,
+                ErrorKind::InconsistentListing,
                 format!(
                     "ListObjectVersions returned keys out of order ('{}' after '{}')",
                     first, floor
@@ -914,10 +899,10 @@ async fn versions_list(
         batch.append(&mut rows);
         // See `flat_list`: end, trim and cursor under `shaping`.
         let shaping = control.shaping();
-        let until = control.current_end();
+        let (until, end_exclusive) = control.current_end_spec();
         let mut ended = false;
         if let Some(end) = until.as_deref() {
-            let cut = page_cut_after(&batch, end);
+            let cut = page_cut_at(&batch, end, end_exclusive);
             if cut < batch.len() {
                 batch.truncate(cut);
                 ended = true;
@@ -943,16 +928,6 @@ async fn versions_list(
         }
         control.record_page(&seen);
         control.record_sample(&batch);
-        if let (Some(tx), false) = (split_tx, ended || ctx.is_quit()) {
-            for mut child in control.try_accept_split() {
-                child.parent = segment_index;
-                info!(
-                    "Segment {} accepted runtime split at '{}'",
-                    segment_index, child.start
-                );
-                let _ = tx.send(child);
-            }
-        }
         drop(shaping);
         row_count = row_count.saturating_add(batch.len());
         if !batch.is_empty() {
@@ -960,7 +935,7 @@ async fn versions_list(
             batch.segment_id = segment_index as u32;
             if let Err(e) = send_batch(ctx, control, batch).await {
                 return Err(FlatRuntimeError::new(
-                    ERROR_S3_CLIENT_GENERIC,
+                    ErrorKind::ClientGeneric,
                     format!("Data map channel closed: {}", e),
                     next_start.clone(),
                 ));
@@ -975,7 +950,7 @@ async fn versions_list(
             emit_segment_summary(
                 ctx,
                 segment_index,
-                prefix,
+                req_prefix,
                 start_after,
                 final_end.as_deref(),
                 retry_attempt,
@@ -1019,7 +994,7 @@ async fn versions_list(
             let restart = next_start.clone();
             *cursor = VersionsCursor::at(&restart);
             return Err(FlatRuntimeError::new(
-                ERROR_S3_CLIENT_GENERIC,
+                ErrorKind::ClientGeneric,
                 format!("truncated ListObjectVersions page: endpoint {}", reason),
                 restart,
             ));
@@ -1068,13 +1043,21 @@ struct ShapedPage {
     objects: usize,
 }
 
-/// First row index whose key is strictly greater than `end` (O(log N), zero alloc).
+/// First row index outside the segment's upper boundary (O(log N), zero alloc):
+/// strictly greater than `end` when `end_exclusive == false` (standard
+/// `(start, end]` range), or `>= end` when `end_exclusive == true` (preceding
+/// an exact leaf-prefix child that starts inclusively at `end`).
 #[inline]
-fn page_cut_after(batch: &ObjectPage, end: &str) -> usize {
+fn page_cut_at(batch: &ObjectPage, end: &str, end_exclusive: bool) -> usize {
     let (mut lo, mut hi) = (0usize, batch.len());
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if batch.key(mid) <= end {
+        let keep = if end_exclusive {
+            batch.key(mid) < end
+        } else {
+            batch.key(mid) <= end
+        };
+        if keep {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -1087,8 +1070,8 @@ fn page_cut_after(batch: &ObjectPage, end: &str) -> usize {
 /// directly:
 ///
 /// - keys must ascend, after `cursor` (the page's request position);
-/// - segment ranges are `(start_after, until]`: the first key past `until`
-///   ends the segment (a key equal to it belongs here, not to the next);
+/// - segment ranges are `(start_after, until]` (or `(start_after, until)` when
+///   `end_exclusive` is true): the first key past the boundary ends the segment;
 /// - a `--delimiter` list emits each CommonPrefix as a folder row merged
 ///   into key order — except the one equal to `start_after`, which a chain
 ///   restarted at a CommonPrefix gets back and already emitted;
@@ -1100,15 +1083,16 @@ fn shape_page(
     cursor: &mut String,
     start_after: &str,
     until: Option<&str>,
-    _dir: u8,
+    end_exclusive: bool,
     emit_common_prefixes: bool,
 ) -> Result<ShapedPage, String> {
     if let Some(violation) = order_violation(&batch, cursor) {
         return Err(violation);
     }
+    batch.page_hints |= crate::core::PAGE_HINT_SORTED;
     let mut ended = false;
     if let Some(end) = until {
-        let cut = page_cut_after(&batch, end);
+        let cut = page_cut_at(&batch, end, end_exclusive);
         if cut < batch.len() {
             debug!("Segment boundary reached at key: {}", batch.key(cut));
             batch.truncate(cut);
@@ -1120,7 +1104,14 @@ fn shape_page(
     if emit_common_prefixes {
         let mut folders = ObjectPage::new();
         for cp in prefixes {
-            if cp.as_str() != start_after && !ended && until.is_none_or(|end| cp.as_str() <= end) {
+            let within = until.is_none_or(|end| {
+                if end_exclusive {
+                    cp.as_str() < end
+                } else {
+                    cp.as_str() <= end
+                }
+            });
+            if cp.as_str() != start_after && !ended && within {
                 folders.push_common_prefix(&cp);
             }
         }
@@ -1151,7 +1142,8 @@ fn shape_page(
 /// page was requested from, or not after its predecessor.
 fn order_violation(batch: &ObjectPage, cursor: &str) -> Option<String> {
     let mut prev = cursor;
-    for (key, _) in batch.iter() {
+    for i in 0..batch.len() {
+        let key = batch.key(i);
         if key <= prev {
             return Some(format!("'{}' after '{}'", key, prev));
         }
@@ -1238,7 +1230,7 @@ mod tests {
             &mut cursor,
             "",
             Some("b"),
-            0,
+            false,
             false,
         )
         .unwrap();
@@ -1252,9 +1244,42 @@ mod tests {
     }
 
     #[test]
+    fn shape_page_cuts_exclusively_before_exact_leaf_prefix() {
+        let mut cursor = String::new();
+        let page = shape_page(
+            rows(&["p000/", "p000/a", "p001/", "p001/a"]),
+            vec![],
+            &mut cursor,
+            "",
+            Some("p001/"),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            keys(&page),
+            ["p000/", "p000/a"],
+            "0-byte marker equal to exclusive end belongs to the next scoped leaf child"
+        );
+        assert!(page.ended);
+        assert_eq!(cursor, "p000/a");
+    }
+
+    #[test]
     fn shape_page_rejects_keys_not_after_the_cursor() {
         let mut cursor = "b".to_string();
-        assert!(shape_page(rows(&["b", "c"]), vec![], &mut cursor, "", None, 0, false).is_err());
+        assert!(
+            shape_page(
+                rows(&["b", "c"]),
+                vec![],
+                &mut cursor,
+                "",
+                None,
+                false,
+                false
+            )
+            .is_err()
+        );
         assert_eq!(cursor, "b", "a rejected page does not move the cursor");
     }
 
@@ -1267,7 +1292,7 @@ mod tests {
             &mut cursor,
             "a/",
             None,
-            0,
+            false,
             true,
         )
         .unwrap();
@@ -1285,7 +1310,7 @@ mod tests {
             &mut cursor,
             "",
             None,
-            0,
+            false,
             false,
         )
         .unwrap();

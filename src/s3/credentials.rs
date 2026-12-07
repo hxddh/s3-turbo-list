@@ -179,14 +179,6 @@ impl CredentialsCache {
         }
     }
 
-    /// Drop cached credentials (e.g. after `ExpiredToken`) so the next call
-    /// forces a synchronous provider refresh.
-    pub fn invalidate(&self) {
-        self.cached.store(None);
-        self.cooldown_until_ms.store(0, Ordering::Release);
-        self.expiry_cooldown_until_ms.store(0, Ordering::Release);
-    }
-
     #[inline]
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
@@ -219,17 +211,21 @@ impl CredentialsCache {
             .store(until, Ordering::Release);
     }
 
-    /// Return fresh credentials. Fast path is a single atomic `ArcSwapOption::load_full`
-    /// (zero heap allocations, zero string clones).
+    /// Return fresh credentials at the current wall-clock time.
     pub async fn get(self: &Arc<Self>) -> Result<Arc<CachedCredentials>, CredsError> {
-        let now = SystemTime::now();
+        self.get_at(SystemTime::now()).await
+    }
+
+    /// Return fresh credentials using a caller-supplied `now` timestamp (avoids
+    /// a redundant `SystemTime::now()` syscall when the caller also signs).
+    pub async fn get_at(
+        self: &Arc<Self>,
+        now: SystemTime,
+    ) -> Result<Arc<CachedCredentials>, CredsError> {
         if let Some(c) = self.cached.load_full() {
             if c.is_fresh(now) {
                 return Ok(c);
             }
-            // Stale-while-revalidate: credentials are inside the 120s refresh
-            // margin but still valid. Serve immediately and trigger at most one
-            // background refresh (respecting failure/short-TTL cooldown).
             if c.is_valid(now) {
                 if !self.in_cooldown() && !self.bg_refreshing.swap(true, Ordering::AcqRel) {
                     let guard = BgRefreshGuard(Arc::clone(self));
@@ -247,11 +243,10 @@ impl CredentialsCache {
     async fn refresh(&self) -> Result<Arc<CachedCredentials>, CredsError> {
         let _guard = self.refresh_lock.lock().await;
         let now = SystemTime::now();
-        // Double-check after acquiring the single-flight lock.
-        if let Some(c) = self.cached.load_full() {
-            if c.is_fresh(now) || (c.is_valid(now) && self.in_cooldown()) {
-                return Ok(c);
-            }
+        if let Some(c) = self.cached.load_full()
+            && (c.is_fresh(now) || (c.is_valid(now) && self.in_cooldown()))
+        {
+            return Ok(c);
         }
         let Some(provider) = &self.provider else {
             return Err(CredsError::Missing(
@@ -263,9 +258,6 @@ impl CredentialsCache {
                 let cached = Arc::new(CachedCredentials::from_aws(creds));
                 let after = SystemTime::now();
                 if !cached.is_fresh(after) {
-                    // Provider returned credentials already inside the 120s window
-                    // (e.g. IMDS pre-rotation or short-lived process creds): arm cooldown
-                    // so we don't spin-loop refreshing on every request.
                     self.arm_cooldown();
                 } else {
                     self.cooldown_until_ms.store(0, Ordering::Release);
@@ -276,8 +268,6 @@ impl CredentialsCache {
             }
             Err(err) => {
                 self.arm_cooldown();
-                // Check validity against a fresh post-await clock so expired
-                // credentials are never served after a slow failed refresh.
                 let after = SystemTime::now();
                 if let Some(existing) = self.cached.load_full()
                     && existing.is_valid(after)
@@ -303,11 +293,6 @@ impl CredentialsCache {
 
     /// Force a single-flight credential refresh after the endpoint rejects a
     /// request with `ExpiredToken` / `InvalidToken` / `TokenRefreshRequired`.
-    ///
-    /// Returns `Ok(true)` when newer credentials are now cached (either refreshed
-    /// by this call or concurrently by another task), or `Ok(false)` when the
-    /// provider returned the exact same rejected credentials or is in cooldown
-    /// (preventing retry storms on permanently expired static keys).
     pub async fn refresh_after_expiry(
         &self,
         rejected: &CachedCredentials,
@@ -333,12 +318,15 @@ impl CredentialsCache {
             Ok(creds) => {
                 let fresh = Arc::new(CachedCredentials::from_aws(creds));
                 if same_creds(&fresh, rejected) {
-                    // Static or non-rotating credentials: arm expiry cooldown so we
-                    // don't spin-retry against the same rejected token.
                     self.arm_expiry_cooldown();
                     return Ok(false);
                 }
-                self.cooldown_until_ms.store(0, Ordering::Release);
+                let after = SystemTime::now();
+                if !fresh.is_fresh(after) {
+                    self.arm_cooldown();
+                } else {
+                    self.cooldown_until_ms.store(0, Ordering::Release);
+                }
                 self.expiry_cooldown_until_ms.store(0, Ordering::Release);
                 self.cached.store(Some(fresh));
                 Ok(true)

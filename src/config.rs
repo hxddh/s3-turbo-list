@@ -109,13 +109,13 @@ impl EngineConfig {
         let mut cfg = Self::default();
         let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
         if let Some(v) = var("S3TL_MAX_ATTEMPTS") {
-            cfg.s3.max_attempts = (v as u32).max(1);
+            cfg.s3.max_attempts = u32::try_from(v).unwrap_or(u32::MAX).max(1);
         }
         if let Some(v) = var("S3TL_BACKOFF_SECS") {
             cfg.s3.initial_backoff_secs = v;
         }
         if let Some(v) = var("S3TL_UPLOAD_PART_BYTES") {
-            cfg.output.upload_part_bytes = (v as usize).max(1);
+            cfg.output.upload_part_bytes = usize::try_from(v).unwrap_or(usize::MAX).max(1);
         }
         if let Some(v) = var("S3TL_TIMEOUT_SECS") {
             cfg.s3.operation_timeout_secs = v.max(1);

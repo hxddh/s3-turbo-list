@@ -14,9 +14,10 @@ mod sdk_error;
 mod split;
 
 pub(crate) use chain::{retry_backoff, throttle_backoff};
+pub(crate) use reactor::filter_non_redundant_boundaries;
 pub use reactor::{
-    DIFF_OUTPUT_BUDGET, DiffRight, EarlyBoundaries, LateBoundaries, diff_ranges_task,
-    flat_list_main_task, flat_list_main_task_with_wal,
+    DIFF_OUTPUT_BUDGET, DiffRight, DiscoveryBatch, EarlyBoundaries, LateBoundaries,
+    diff_ranges_task, flat_list_main_task,
 };
 pub use split::KeyMap;
 

@@ -39,26 +39,42 @@ pub fn redact_url(url: &str) -> String {
                 .is_some_and(|(_, p)| !p.is_empty() && p.parse::<u16>().is_ok())
         };
 
-        if first_slash < qf_end {
-            if let Some(at) = rest[..qf_end].rfind('@')
-                && at > auth_end
-            {
-                let after_at = &rest[at + 1..];
-                let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
+        // Candidate `@` positions past `auth_end`: evaluate from right to left,
+        // preferring an `@` that introduces a clean host/authority (not inside a
+        // later query/fragment).
+        let mut search_end = rest.len();
+        while let Some(at) = rest[..search_end].rfind('@') {
+            if at <= auth_end {
+                break;
+            }
+            let after_at = &rest[at + 1..];
+            // If there is already a `?` or `#` after a `/` before this `@` that
+            // looks like a query parameter (e.g. `http://alice:p?w@host:9000/x?email=bob@example.com`),
+            // skip `@`s that belong to a query/fragment after an earlier `@host/`.
+            let earlier_at_in_rest = rest[auth_end..at].rfind('@').map(|rel| auth_end + rel);
+            if let Some(prev_at) = earlier_at_in_rest {
+                let between = &rest[prev_at + 1..at];
+                // If `between` contains a host/path followed by `?` or `#`, the
+                // current `at` is inside the query/fragment of the real URL!
+                if let Some(qf) = between.find(['?', '#'])
+                    && !between[..qf].is_empty()
+                {
+                    search_end = at;
+                    continue;
+                }
+            }
+            let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
+            if first_slash < qf_end && at < qf_end {
                 if !valid_port || has_port(clean) {
                     return format!("{}<redacted>@{}", &url[..scheme_end], clean);
                 }
+            } else {
+                let has_query_eq = rest[auth_end..at].contains('=');
+                if !valid_port || !has_query_eq || has_port(clean) {
+                    return format!("{}<redacted>@{}", &url[..scheme_end], clean);
+                }
             }
-        } else if auth_end < rest.len()
-            && let Some(at) = rest.rfind('@')
-            && at > auth_end
-        {
-            let has_query_eq = rest[auth_end..at].contains('=');
-            let after_at = &rest[at + 1..];
-            let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
-            if !valid_port || !has_query_eq || has_port(clean) {
-                return format!("{}<redacted>@{}", &url[..scheme_end], clean);
-            }
+            search_end = at;
         }
     }
 
@@ -112,6 +128,20 @@ mod tests {
         );
         assert_eq!(
             r("http://alice:pw?a=b/c@host:9000/x"),
+            "http://<redacted>@host:9000/x"
+        );
+        // Raw password containing `/` BEFORE `?` or `#`: must never leak `alice:p/w`.
+        assert_eq!(
+            r("http://alice:p/w?secret@host:9000/x"),
+            "http://<redacted>@host:9000/x"
+        );
+        assert_eq!(
+            r("http://alice:p/w#secret@host:9000/x"),
+            "http://<redacted>@host:9000/x"
+        );
+        // Raw password with `?` plus a query string containing `@`: must preserve real host.
+        assert_eq!(
+            r("http://alice:p?w@host:9000/x?email=bob@example.com"),
             "http://<redacted>@host:9000/x"
         );
         assert_eq!(r("http://host:9000/a@b"), "http://host:9000/a@b");

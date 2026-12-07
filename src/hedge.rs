@@ -34,10 +34,9 @@ enum Next {
 }
 
 /// A page request's answer.
-pub(crate) struct Sent<A, X> {
-    /// The response and its companion (e.g. the fast parser's slot); `None`
-    /// when no request answered before the deadline.
-    pub(crate) answer: Option<(A, X)>,
+pub(crate) struct Sent<A> {
+    /// The response, or `None` when no request answered before the deadline.
+    pub(crate) answer: Option<A>,
     /// From the first request's send to the answer used.
     pub(crate) latency: Duration,
     /// More than one request was sent.
@@ -56,13 +55,8 @@ struct Attempt<'w, Fut> {
 }
 
 /// Send one page (`make` builds and sends a request), within `timeout` of
-/// the first send, hedging it when it is slow. `outcome` reads what an
-/// answer (`None`: no answer in time) tells the window; `is_ok` whether an
-/// answer is the page (an error answer waits for the other requests);
-/// `rank` how decisive an error is, when every request fails: the highest
-/// is the answer (e.g. a setup error over a transient one), the earliest
-/// on a tie.
-pub(crate) async fn send_page<A, X, F, Fut>(
+/// the first send, hedging it when it is slow.
+pub(crate) async fn send_page<A, F, Fut>(
     window: &Window,
     kind: Kind,
     timeout: Duration,
@@ -70,16 +64,14 @@ pub(crate) async fn send_page<A, X, F, Fut>(
     outcome: impl Fn(Option<&A>, Duration) -> Outcome,
     is_ok: impl Fn(&A) -> bool,
     rank: impl Fn(&A) -> u8,
-) -> Sent<A, X>
+) -> Sent<A>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = (A, X)>,
+    Fut: Future<Output = A>,
 {
     let permit = window.acquire(kind).await;
     let started = Instant::now();
     let deadline = started + timeout;
-    // When a hedge is due, read off the latest request's age: a page sent
-    // before the delay was known is hedged as soon as it is.
     let schedule = |since: Instant| match window.hedge_delay(kind) {
         Some(delay) => Next::Hedge(since + delay, delay),
         None => Next::Check(Instant::now() + RECHECK),
@@ -89,13 +81,11 @@ where
     tokio::pin!(first_fut);
     let mut first_permit = Some(permit);
 
-    // Zero-allocation fast path: 99% of requests succeed before the first
-    // hedge/check timer fires, avoiding Box::pin, Vec, and select_all.
     let first_until = match next {
         Next::Check(at) | Next::Hedge(at, _) => at.min(deadline),
         Next::Done => deadline,
     };
-    let mut fallback: Option<(A, X)> = None;
+    let mut fallback: Option<A> = None;
     let mut discarded: Vec<A> = Vec::new();
     let mut hedges: [Option<Attempt<'_, Fut>>; MAX_HEDGES] = std::array::from_fn(|_| None);
     let mut sent_count: usize = 1;
@@ -104,7 +94,7 @@ where
     match timeout_at(first_until, first_fut.as_mut()).await {
         Ok(out) => {
             if let Some(p) = first_permit.take() {
-                p.finish(outcome(Some(&out.0), started.elapsed()));
+                p.finish(outcome(Some(&out), started.elapsed()));
             }
             return Sent {
                 answer: Some(out),
@@ -134,7 +124,6 @@ where
             let delay = match next {
                 Next::Hedge(_, delay) => Some(delay),
                 _ => match schedule(latest_sent) {
-                    // Known now: due already, or later.
                     Next::Hedge(at, delay) if at <= Instant::now() => Some(delay),
                     later => {
                         next = later;
@@ -162,14 +151,9 @@ where
                         }
                     }
                     Some(None) => {
-                        // No free slot right now: give the claim back and
-                        // recheck shortly rather than waiting a full hedge delay.
                         window.unclaim_hedge(kind);
                         Next::Hedge(Instant::now() + RECHECK.min(delay), delay)
                     }
-                    // The budget is spent for now, or the endpoint pushed
-                    // back: ask again shortly (the budget grows with the
-                    // side's requests).
                     None => Next::Check(Instant::now() + RECHECK),
                 };
             }
@@ -188,7 +172,6 @@ where
             Next::Done => deadline,
         };
 
-        // Poll whichever of the 1..=3 live attempts is ready without allocating.
         let poll_any = std::future::poll_fn(|cx| {
             if first_permit.is_some()
                 && let std::task::Poll::Ready(out) = first_fut.as_mut().poll(cx)
@@ -210,24 +193,20 @@ where
             Ok((which, out)) => {
                 if which == 0 {
                     let permit = first_permit.take().expect("a live request holds its slot");
-                    permit.finish(outcome(Some(&out.0), started.elapsed()));
+                    permit.finish(outcome(Some(&out), started.elapsed()));
                 } else {
                     let attempt = hedges[which - 1].as_mut().expect("a live hedge exists");
                     let permit = attempt
                         .permit
                         .take()
                         .expect("a live request holds its slot");
-                    permit.finish(outcome(Some(&out.0), attempt.sent.elapsed()));
+                    permit.finish(outcome(Some(&out), attempt.sent.elapsed()));
                 }
-                if is_ok(&out.0) {
-                    // Requests still out are dropped with their slots. Feed the
-                    // stalled original request's elapsed time as a censored
-                    // lower bound so sustained slowdowns raise P90 instead of
-                    // causing survivor-bias hedge storms.
+                if is_ok(&out) {
                     if which > 0 && first_permit.is_some() {
                         window.record_censored(kind, started.elapsed());
                     }
-                    discarded.extend(fallback.map(|(a, _)| a));
+                    discarded.extend(fallback);
                     return Sent {
                         answer: Some(out),
                         latency: started.elapsed(),
@@ -236,12 +215,12 @@ where
                     };
                 }
                 fallback = match fallback {
-                    Some(kept) if rank(&out.0) > rank(&kept.0) => {
-                        discarded.push(kept.0);
+                    Some(kept) if rank(&out) > rank(&kept) => {
+                        discarded.push(kept);
                         Some(out)
                     }
                     Some(kept) => {
-                        discarded.push(out.0);
+                        discarded.push(out);
                         Some(kept)
                     }
                     None => Some(out),
@@ -299,12 +278,12 @@ mod tests {
     fn requests(
         delays: &'static [u64],
         calls: Arc<AtomicUsize>,
-    ) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = (Result<u32, ()>, ())> + Send>> {
+    ) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = Result<u32, ()>> + Send>> {
         move || {
             let n = calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(delays[n])).await;
-                (Ok(n as u32), ())
+                Ok(n as u32)
             })
         }
     }
@@ -325,7 +304,7 @@ mod tests {
         )
         .await;
         assert!(sent.hedged);
-        assert_eq!(sent.answer.unwrap().0, Ok(1), "the hedge answered first");
+        assert_eq!(sent.answer.unwrap(), Ok(1), "the hedge answered first");
         assert!(started.elapsed() < Duration::from_millis(200));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(w.stats().hedged, 1);
@@ -346,7 +325,7 @@ mod tests {
             |_| 0,
         )
         .await;
-        assert_eq!(sent.answer.unwrap().0, Ok(2), "the second hedge answered");
+        assert_eq!(sent.answer.unwrap(), Ok(2), "the second hedge answered");
         assert!(started.elapsed() < Duration::from_millis(400));
         assert_eq!(calls.load(Ordering::SeqCst), 3, "at most two hedges");
         assert_eq!(w.stats().hedged, 2);
@@ -430,7 +409,7 @@ mod tests {
         let started = Instant::now();
         let (sent, ()) = tokio::join!(page, warm);
         assert!(sent.hedged);
-        assert_eq!(sent.answer.unwrap().0, Ok(1));
+        assert_eq!(sent.answer.unwrap(), Ok(1));
         assert!(started.elapsed() < Duration::from_millis(400));
 
         let w = warmed(10).await;
@@ -477,12 +456,12 @@ mod tests {
             Box::pin(async move {
                 if n == 0 {
                     tokio::time::sleep(Duration::from_millis(150)).await;
-                    (Err(()), ())
+                    Err(())
                 } else {
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    (Ok(7u32), ())
+                    Ok(7u32)
                 }
-            }) as std::pin::Pin<Box<dyn Future<Output = (Result<u32, ()>, ())> + Send>>
+            }) as std::pin::Pin<Box<dyn Future<Output = Result<u32, ()>> + Send>>
         };
         let sent = send_page(
             &w,
@@ -495,19 +474,19 @@ mod tests {
         )
         .await;
         assert!(sent.hedged);
-        assert_eq!(sent.answer.unwrap().0, Ok(7));
+        assert_eq!(sent.answer.unwrap(), Ok(7));
     }
 
     /// Requests answering `script[n].1` after `script[n].0` ms.
     fn scripted<E: Copy + Send + Sync + 'static>(
         script: &'static [(u64, Result<u32, E>)],
         calls: Arc<AtomicUsize>,
-    ) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = (Result<u32, E>, ())> + Send>> {
+    ) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = Result<u32, E>> + Send>> {
         move || {
             let (delay, answer) = script[calls.fetch_add(1, Ordering::SeqCst)];
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
-                (answer, ())
+                answer
             })
         }
     }
@@ -521,10 +500,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_answer_the_page_does_not_use_is_handed_back() {
-        // 0 ms: the page; 120 ms: a hedge; 200 ms: the page is refused
-        // (a throttle, say); 240 ms: a second hedge; 270 ms: the first hedge
-        // succeeds. The refusal is an answer the endpoint gave: it comes
-        // back for the caller to count and trace.
         let w = warmed(10).await;
         let calls = Arc::new(AtomicUsize::new(0));
         let sent = send_page(
@@ -540,16 +515,12 @@ mod tests {
             |_| 1,
         )
         .await;
-        assert_eq!(sent.answer.unwrap().0, Ok(9));
+        assert_eq!(sent.answer.unwrap(), Ok(9));
         assert_eq!(sent.discarded, vec![Err(())]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn when_every_request_fails_the_most_decisive_error_is_the_answer() {
-        // 150 ms: the page fails transiently (rank 1); 220 ms: the hedge
-        // fails on the setup (rank 2); the second hedge outlives the
-        // deadline. The setup error is the answer, though it came second
-        // (1.7.0 kept the first).
         let w = warmed(10).await;
         let calls = Arc::new(AtomicUsize::new(0));
         let sent = send_page(
@@ -568,7 +539,7 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(sent.answer.unwrap().0, Err(2));
+        assert_eq!(sent.answer.unwrap(), Err(2));
         assert_eq!(sent.discarded, vec![Err(1)]);
     }
 

@@ -1,7 +1,7 @@
 # Releases are driven by this version field: see docs/releasing.md.
 [package]
 name = "s3tl"
-version = "2.2.0"
+version = "3.0.0"
 edition = "2024"
 authors = ["S3 Turbo List Contributors"]
 repository = "https://github.com/hxddh/s3-turbo-list"
@@ -34,11 +34,10 @@ rustls-pki-types = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 bytes = "1"
 memchr = "2"
-arrow-array = "60"
-arrow-buffer = "60"
-arrow-schema = "60"
-parquet = { version = "60", default-features = false, features = ["arrow", "async", "zstd"] }
-futures = "0.3"
+crc32fast = "1"
+parquet = { version = "60", default-features = false, features = ["zstd"] }
+zstd = { version = "0.14", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 chrono = "0.4"
 socket2 = "0.6"
 sha2 = "0.11"
@@ -48,8 +47,9 @@ itoa = "1"
 foldhash = "0.2"
 
 [dev-dependencies]
-# Integration tests read Parquet outputs back through `arrow::array`.
+# Integration tests read Parquet outputs back through `arrow::array` + `parquet::arrow`.
 arrow = "60"
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 # Differential tests verify our streaming XML parser against aws-sdk-s3
 # and our cached SigV4 signer byte-for-byte against aws-sigv4.
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio"] }

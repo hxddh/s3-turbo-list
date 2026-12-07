@@ -16,10 +16,23 @@ use crate::window::{Kind, Outcome, Window};
 use std::future::Future;
 use std::time::Duration;
 
-/// Pause before retrying a throttled probe: as short as a throttled page's
-/// first retry, so a round of discovery does not stall on its throttled
-/// probes (the window has already shrunk for them).
-const THROTTLE_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Base pause before retrying a throttled probe (jittered across [50%, 150%]
+/// so concurrent throttled probes do not thundering-herd in lockstep).
+const THROTTLE_RETRY_BASE_MS: u64 = 100;
+
+fn jittered_throttle_delay() -> Duration {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut x = COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    // Uniform in [50ms, 150ms]
+    let ms = (THROTTLE_RETRY_BASE_MS / 2) + (x % (THROTTLE_RETRY_BASE_MS + 1));
+    Duration::from_millis(ms)
+}
 
 /// The HTTP status of a failed probe (0: no response, e.g. a transport error).
 fn http_status(err: &S3Error) -> u16 {
@@ -38,8 +51,8 @@ fn rank<T>(answer: &Result<T, S3Error>) -> u8 {
     match answer {
         Ok(_) => 0,
         Err(err) => {
-            let errno = crate::error::service_error_errno(err.code(), http_status(err));
-            if err.is_missing_credentials() || crate::error::is_setup_error(errno) {
+            let kind = crate::error::ErrorKind::from_service_response(err.code(), http_status(err));
+            if err.is_missing_credentials() || kind.is_setup_error() {
                 2
             } else {
                 1
@@ -54,30 +67,11 @@ fn trace_error(window: &Window, latency: Duration, err: &S3Error) {
 }
 
 /// Send one probe request (`make` builds and sends it) under the shared
-/// limit, with a `timeout_secs` watchdog and one retry when throttled.
+/// limit, with a `timeout_secs` watchdog and one jittered retry when throttled.
 pub async fn send<T, F, Fut>(window: &Window, timeout_secs: u64, mut make: F) -> Result<T, String>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, S3Error>>,
-{
-    let (value, ()) = send_with(window, timeout_secs, || {
-        let request = make();
-        async move { (request.await, ()) }
-    })
-    .await?;
-    Ok(value)
-}
-
-/// Like [`send`], but each attempt (initial, hedge, or retry) carries its own
-/// companion value `X` so concurrent hedged attempts stay isolated.
-pub async fn send_with<T, X, F, Fut>(
-    window: &Window,
-    timeout_secs: u64,
-    mut make: F,
-) -> Result<(T, X), String>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = (Result<T, S3Error>, X)>,
 {
     let floor = Duration::from_secs(timeout_secs.max(1));
     for attempt in 0..2 {
@@ -94,9 +88,12 @@ where
             &mut make,
             |answer, latency| match answer {
                 None => past_deadline,
+                Some(Ok(_)) => Outcome::Answered(latency),
                 Some(Err(err)) if is_throttle(err) => Outcome::Throttled,
                 Some(Err(err)) if err.is_timeout() => Outcome::TimedOut,
-                Some(_) => Outcome::Answered(latency),
+                // Non-throttle errors (connect/transport/XML/5xx) must NOT
+                // pollute latency EMA, open_auto, or AIMD growth.
+                Some(Err(_)) => Outcome::Abandoned,
             },
             Result::is_ok,
             rank,
@@ -111,28 +108,28 @@ where
                 window.trace_probe(latency, 0, Some("ProbeDeadline".into()));
                 return Err("probe gave up waiting".to_string());
             }
-            Some((Ok(value), companion)) => {
+            Some(Ok(value)) => {
                 window.mark_answered();
                 window.trace_probe(latency, 200, None);
-                return Ok((value, companion));
+                return Ok(value);
             }
-            Some((Err(err), _)) if is_throttle(&err) => {
+            Some(Err(err)) if is_throttle(&err) => {
                 if matches!(err, S3Error::Service { .. }) {
                     window.mark_answered();
                 }
                 trace_error(window, latency, &err);
                 if attempt == 0 {
-                    tokio::time::sleep(THROTTLE_RETRY_DELAY).await;
+                    tokio::time::sleep(jittered_throttle_delay()).await;
                     continue;
                 }
-                return Err(crate::error::concise_s3_error(&err));
+                return Err(err.to_string());
             }
-            Some((Err(err), _)) => {
+            Some(Err(err)) => {
                 if matches!(err, S3Error::Service { .. }) {
                     window.mark_answered();
                 }
                 trace_error(window, latency, &err);
-                return Err(crate::error::concise_s3_error(&err));
+                return Err(err.to_string());
             }
         }
     }
@@ -178,6 +175,7 @@ pub async fn first_key(
             delimiter: None,
             max_keys: Some(1),
             summary_only: true,
+            want_trace_headers: false,
         };
         async move { client.list_objects_v2(&req).await }
     })
@@ -226,6 +224,7 @@ pub async fn versions_page(
             version_id_marker: query.version_marker,
             delimiter: query.delimiter,
             max_keys: query.max_keys,
+            want_trace_headers: false,
         };
         async move { client.list_object_versions(&req).await }
     })
@@ -258,7 +257,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test(start_paused = true)]
-    async fn send_with_keeps_companion_state_isolated_per_hedged_attempt() {
+    async fn send_hedges_slow_probe_and_returns_fastest_answer() {
         let window = crate::window::Window::new(8);
         for _ in 0..32 {
             let slot = window.acquire(Kind::List).await;
@@ -266,15 +265,15 @@ mod tests {
         }
 
         let attempt = Arc::new(AtomicUsize::new(0));
-        let (value, companion) = send_with::<usize, String, _, _>(&window, 5, || {
+        let value = send::<usize, _, _>(&window, 5, || {
             let n = attempt.fetch_add(1, Ordering::SeqCst) + 1;
             async move {
                 if n == 1 {
                     tokio::time::sleep(Duration::from_secs(2)).await;
-                    (Ok(1usize), "attempt-1-slot".to_string())
+                    Ok(1usize)
                 } else {
                     tokio::time::sleep(Duration::from_millis(5)).await;
-                    (Ok(n), format!("attempt-{n}-slot"))
+                    Ok(n)
                 }
             }
         })
@@ -286,6 +285,5 @@ mod tests {
             "expected hedge to fire"
         );
         assert_eq!(value, 2);
-        assert_eq!(companion, "attempt-2-slot");
     }
 }

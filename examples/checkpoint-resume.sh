@@ -2,7 +2,7 @@
 # s3tl — interrupt a listing, then resume it into the same dataset.
 #
 # Pass 1 runs under `timeout` (SIGTERM is handled like Ctrl-C): it commits
-# the parts written so far, saves OUTDIR/_checkpoint.json and exits 130.
+# the parts written so far, saves OUTDIR/_checkpoint.wal and exits 130.
 # Pass 2 (--resume) lists only the remaining key ranges and adds its parts
 # to OUTDIR, which then holds every key exactly once.
 #

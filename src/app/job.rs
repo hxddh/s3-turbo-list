@@ -434,8 +434,7 @@ fn check_fresh_dir(dir: &Path) -> Result<bool, Failure> {
         ))),
         Ok(mut entries) => {
             if entries.next().is_some() {
-                let has_checkpoint = Checkpoint::path(dir).exists()
-                    || s3tl::checkpoint::ManifestWal::path(dir).exists();
+                let has_checkpoint = Checkpoint::path(dir).exists();
                 let failure = Failure::usage(
                     "usage.output_not_empty",
                     format!("output directory '{}' is not empty", dir.display()),
@@ -452,7 +451,6 @@ fn check_fresh_dir(dir: &Path) -> Result<bool, Failure> {
     }
 }
 
-/// Build the job for a list or diff command.
 /// A `--trace` path that cannot work, refused before anything runs (and in
 /// `--dry-run`): stdout carries the result document, and a file needs an
 /// existing directory.
@@ -484,29 +482,17 @@ pub(super) fn check_trace_path(path: &str) -> Result<(), Failure> {
 
 /// What `--resume` finds in a directory without a checkpoint.
 enum Finished {
-    /// No finished dataset (`_result.json` missing, unreadable, or not
-    /// `ok: true` for a list).
+    /// No finished dataset (`_result.json` missing, unreadable, or not `ok: true`).
     No,
-    /// A finished listing of this run's source with this run's options:
+    /// A finished listing/diff of this run's source with matching options:
     /// its `_result.json`, reported again.
     Same(String),
-    /// A finished listing of something else: what differs.
+    /// A finished dataset of something else: what differs.
     Other(Vec<String>),
 }
 
-/// Whether `dir` holds a finished (`ok: true`) listing of exactly what this
-/// run lists: the same bucket, prefix and endpoint (normalized, as a
-/// checkpoint compares them), delimiter and `--versions` — the fields of
-/// `CheckpointIdentity` that decide which rows a listing holds (`max_keys`
-/// only sizes its pages). A finished dataset of another listing is not
-/// this run's, and is not reported as if it were.
-///
-/// The delimiter is `source.delimiter` (since 1.6.1). An older result does
-/// not record it, and one listing's rows cannot always tell: such a dataset
-/// is taken as recursive only when it proves it — not resumed (so `stats`
-/// describe the whole dataset) and without folder rows (a `--delimiter`
-/// listing without folders holds the recursive rows anyway). Anything else
-/// it may hold is refused rather than reported as complete.
+/// Whether `dir` holds a finished (`ok: true`) dataset matching this run's
+/// bucket, prefix, endpoint, delimiter, `--versions`, and `--compare`.
 fn finished_dataset(dir: &Path, job: &Job) -> Finished {
     let Some(text) = std::fs::read_to_string(dir.join("_result.json")).ok() else {
         return Finished::No;
@@ -561,9 +547,20 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
         );
     }
     if job.mode == RunMode::BiDir {
-        // A diff's rows also depend on its compare mode, which only its
-        // checkpoint records: a finished diff is taken as this run's when
-        // both sides match.
+        let current_compare = match job.compare {
+            s3tl::core::CompareMode::Etag => "etag",
+            s3tl::core::CompareMode::Size => "size",
+            s3tl::core::CompareMode::Checksum => "checksum",
+        };
+        let stored_compare = value["compare"].as_str();
+        check(
+            "compare",
+            stored_compare == Some(current_compare),
+            stored_compare
+                .map(|s| format!("{:?}", s))
+                .unwrap_or_else(|| "not recorded".to_string()),
+            format!("{:?}", current_compare),
+        );
         return if differ.is_empty() {
             Finished::Same(text.trim_end().to_string())
         } else {
@@ -571,29 +568,22 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
         };
     }
     let source = &value["source"];
-    match source["delimiter"].as_str() {
-        Some(stored) => check(
-            "delimiter",
-            stored == job.delimiter,
-            format!("{:?}", stored),
-            format!("{:?}", job.delimiter),
-        ),
-        None => {
-            let proven_recursive =
-                value["resume"]["resumed"] == false && value["stats"]["folders"] == 0;
-            check(
-                "delimiter",
-                job.delimiter.is_empty() && proven_recursive,
-                "not recorded (a result written before 1.6.1)".to_string(),
-                format!("{:?}", job.delimiter),
-            );
-        }
-    }
-    let versions = dataset_lists_versions(dir);
+    let stored_delim = source["delimiter"].as_str();
+    check(
+        "delimiter",
+        stored_delim == Some(job.delimiter.as_str()),
+        stored_delim
+            .map(|s| format!("{:?}", s))
+            .unwrap_or_else(|| "not recorded".to_string()),
+        format!("{:?}", job.delimiter),
+    );
+    let stored_versions = value["versions"].as_bool();
     check(
         "versions",
-        versions == Some(job.versions),
-        versions.map_or("unknown (no readable part)".to_string(), |v| v.to_string()),
+        stored_versions == Some(job.versions),
+        stored_versions
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "not recorded".to_string()),
         job.versions.to_string(),
     );
     if differ.is_empty() {
@@ -601,27 +591,6 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
     } else {
         Finished::Other(differ)
     }
-}
-
-/// Whether a dataset's parts hold versions (`--versions`), read off a part's
-/// Parquet metadata (`s3tl.schema`); `None` when no part can be read.
-fn dataset_lists_versions(dir: &Path) -> Option<bool> {
-    use parquet::file::reader::{FileReader, SerializedFileReader};
-    let part = std::fs::read_dir(dir).ok()?.flatten().find(|e| {
-        let name = e.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with("part-") && name.ends_with(".parquet")
-    })?;
-    let reader = SerializedFileReader::new(std::fs::File::open(part.path()).ok()?).ok()?;
-    let schema = reader
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()?
-        .iter()
-        .find(|kv| kv.key == s3tl::utils::SCHEMA_METADATA_KEY)?
-        .value
-        .clone()?;
-    Some(schema == s3tl::utils::LIST_VERSIONS_SCHEMA || schema == "s3tl.list-versions/1")
 }
 
 pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
@@ -724,10 +693,9 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
             )
             .hint("add -o DIR, the directory of the run to continue"));
         };
-        // A dataset that finished (its result says so, and neither checkpoint
-        // nor WAL is left) has nothing to resume: report its result again, so
-        // a retry of `--resume` after a lost exit status succeeds.
-        if !Checkpoint::path(&dir).exists() && !s3tl::checkpoint::ManifestWal::path(&dir).exists() {
+        // A dataset that finished (its result says so, and no checkpoint is
+        // left) has nothing to resume: report its result again.
+        if !Checkpoint::path(&dir).exists() {
             match finished_dataset(&dir, &job) {
                 Finished::Same(stored) => {
                     job.already_complete = Some(stored);

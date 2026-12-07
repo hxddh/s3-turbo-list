@@ -300,6 +300,11 @@ pub(crate) const PAGE_HINT_ZERO_LM: u8 = 0b0001;
 pub(crate) const PAGE_HINT_NULL_ETAG: u8 = 0b0010;
 pub(crate) const PAGE_HINT_ZERO_SC: u8 = 0b0100;
 pub(crate) const PAGE_HINT_NON_STANDARD_SC: u8 = 0b1000;
+/// Page only carries `(key, size, row_flags)` (summary-only / probe mode);
+/// `last_modified`, `etag_md5`, `etag_parts`, and `storage_class` are left unallocated.
+pub(crate) const PAGE_HINT_SUMMARY: u8 = 0b0001_0000;
+/// Keys within this page have already been verified strictly ascending (`key(i) > key(i-1)`).
+pub(crate) const PAGE_HINT_SORTED: u8 = 0b0010_0000;
 
 #[inline]
 fn row_page_hints(last_modified: i64, has_md5: bool, storage_class: u8, row_flags: u8) -> u8 {
@@ -397,6 +402,30 @@ impl ObjectPage {
             zero_md5_rows: None,
             versioned: false,
             page_hints: 0,
+            segment_id: 0,
+        }
+    }
+
+    /// Lightweight `ObjectPage` for `summary_only` / probe listings: allocates only
+    /// `(key_data, key_offsets, sizes, row_flags)`, leaving the 27 bytes/row metadata
+    /// columns (`last_modified`, `etag_md5`, `etag_parts`, `storage_class`) unallocated.
+    pub fn with_summary_capacity(rows: usize, key_bytes: usize) -> Self {
+        let mut key_offsets = Vec::with_capacity(rows.saturating_add(1));
+        key_offsets.push(0);
+        Self {
+            key_data: Vec::with_capacity(key_bytes),
+            key_offsets,
+            sizes: Vec::with_capacity(rows),
+            last_modified: Vec::new(),
+            etag_md5: Vec::new(),
+            etag_parts: Vec::new(),
+            storage_class: Vec::new(),
+            row_flags: Vec::with_capacity(rows),
+            etag_other: None,
+            version_id: None,
+            zero_md5_rows: None,
+            versioned: false,
+            page_hints: PAGE_HINT_SUMMARY,
             segment_id: 0,
         }
     }
@@ -561,15 +590,20 @@ impl ObjectPage {
         } else {
             None
         };
+        let etag_md5 = if self.etag_md5.len() >= (idx + 1) * 16 {
+            *self.etag_md5_at(idx)
+        } else {
+            [0u8; 16]
+        };
         ObjectProps {
             flags,
             status: OBJECT_PROPS_STATUS_OPEN,
-            storage_class: self.storage_class[idx],
+            storage_class: self.storage_class.get(idx).copied().unwrap_or(0),
             vflags,
-            etag_parts: self.etag_parts[idx] as u32,
-            last_modified: self.last_modified[idx].max(0) as u64,
+            etag_parts: self.etag_parts.get(idx).copied().unwrap_or(0) as u32,
+            last_modified: self.last_modified.get(idx).copied().unwrap_or(0).max(0) as u64,
             size: self.sizes[idx],
-            etag_md5: *self.etag_md5_at(idx),
+            etag_md5,
             extra,
         }
     }
@@ -706,6 +740,14 @@ impl ObjectPage {
     /// Push a CommonPrefix ("folder") row.
     #[inline]
     pub fn push_common_prefix(&mut self, prefix: &str) {
+        if self.page_hints & PAGE_HINT_SUMMARY != 0 {
+            self.key_data.extend_from_slice(prefix.as_bytes());
+            self.key_offsets
+                .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
+            self.sizes.push(0);
+            self.row_flags.push(ROW_FLAG_COMMON_PREFIX);
+            return;
+        }
         self.push_columns_with_md5(
             prefix,
             0,
@@ -767,11 +809,19 @@ impl ObjectPage {
     }
 
     /// Expose the raw UTF-8 key arena for zero-allocation direct writing during
-    /// XML parsing; caller MUST follow with [`commit_columns`](Self::commit_columns)
-    /// or [`abort_key`](Self::abort_key) and push only valid UTF-8 bytes.
+    /// XML parsing; caller MUST follow with [`commit_columns`](Self::commit_columns),
+    /// [`commit_summary_row`](Self::commit_summary_row), or truncate `key_data`.
     #[inline]
     pub(crate) fn key_buf_mut(&mut self) -> &mut Vec<u8> {
         &mut self.key_data
+    }
+
+    #[inline]
+    pub(crate) fn commit_summary_row(&mut self, size: u64) {
+        self.key_offsets
+            .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
+        self.sizes.push(size);
+        self.row_flags.push(0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -820,6 +870,14 @@ impl ObjectPage {
     #[inline]
     pub fn copy_row_from(&mut self, src: &ObjectPage, idx: usize) {
         self.versioned |= src.versioned;
+        if src.last_modified.len() <= idx {
+            self.key_data.extend_from_slice(src.key(idx).as_bytes());
+            self.key_offsets
+                .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
+            self.sizes.push(src.sizes[idx]);
+            self.row_flags.push(src.row_flags[idx]);
+            return;
+        }
         self.push_columns_with_md5(
             src.key(idx),
             src.sizes[idx],
@@ -954,10 +1012,26 @@ impl ObjectPage {
             return ObjectPage::new();
         }
         let tail_sizes = self.sizes.split_off(at);
-        let tail_lm = self.last_modified.split_off(at);
-        let tail_md5 = self.etag_md5.split_off(at * 16);
-        let tail_parts = self.etag_parts.split_off(at);
-        let tail_sc = self.storage_class.split_off(at);
+        let tail_lm = if self.last_modified.len() > at {
+            self.last_modified.split_off(at)
+        } else {
+            Vec::new()
+        };
+        let tail_md5 = if self.etag_md5.len() > at * 16 {
+            self.etag_md5.split_off(at * 16)
+        } else {
+            Vec::new()
+        };
+        let tail_parts = if self.etag_parts.len() > at {
+            self.etag_parts.split_off(at)
+        } else {
+            Vec::new()
+        };
+        let tail_sc = if self.storage_class.len() > at {
+            self.storage_class.split_off(at)
+        } else {
+            Vec::new()
+        };
         let tail_rf = self.row_flags.split_off(at);
         let byte_split = self.key_offsets[at] as usize;
         let tail_data = self.key_data.split_off(byte_split);
@@ -2328,7 +2402,7 @@ struct RunState {
     /// Signalled whenever a task completes or the run quits.
     state_notify: tokio::sync::Notify,
     /// Woken (all waiters) when the run is asked to stop.
-    quit_notify: tokio::sync::Notify,
+    quit_notify: Arc<tokio::sync::Notify>,
     output_error_count: AtomicUsize,
     /// What the data map wrote, published when it finalizes.
     data: Mutex<DataSummary>,
@@ -2445,7 +2519,7 @@ impl GlobalState {
                 first_fatal_error: Mutex::new(None),
                 first_output_error: Mutex::new(None),
                 state_notify: tokio::sync::Notify::new(),
-                quit_notify: tokio::sync::Notify::new(),
+                quit_notify: Arc::new(tokio::sync::Notify::new()),
                 output_error_count: AtomicUsize::new(0),
                 data: Mutex::new(DataSummary::default()),
                 diff_merge_complete: AtomicBool::new(false),
@@ -2458,6 +2532,11 @@ impl GlobalState {
     /// Shared quit flag handle (e.g. for `S3Output` to abort in-flight uploads on Ctrl-C).
     pub fn quit_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.inner.quit)
+    }
+
+    /// Shared quit notification woken when `quit()` is called.
+    pub fn quit_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.inner.quit_notify)
     }
 
     /// Wait until any task state changes (completion or quit).
@@ -2527,10 +2606,6 @@ impl GlobalState {
             *first = Some((kind, summary));
         }
     }
-    /// Count a fatal listing error (by legacy errno) and keep the first one's description.
-    pub fn record_fatal_error(&self, errno: u8, summary: String) {
-        self.record_fatal_kind(crate::error::ErrorKind::from_errno(errno), summary);
-    }
     /// Log an output failure and keep the first one's description. Does not
     /// count it: callers already decide when a failure is an output error.
     pub fn note_output_error(&self, message: String) {
@@ -2545,10 +2620,6 @@ impl GlobalState {
     }
     pub fn first_fatal_error_kind(&self) -> Option<(crate::error::ErrorKind, String)> {
         self.inner.first_fatal_error.lock().unwrap().clone()
-    }
-    pub fn first_fatal_error(&self) -> Option<(u8, String)> {
-        self.first_fatal_error_kind()
-            .map(|(k, msg)| (k.as_errno(), msg))
     }
     pub fn read_fatal_error(&self) -> usize {
         self.inner.fatal_error_count.load(Ordering::Relaxed)
@@ -2861,6 +2932,12 @@ pub struct KeySpacePair {
     pub index: usize,
     pub start: String,
     pub end: Option<String>,
+    /// Optional exact leaf prefix scope (when set, the segment queries S3 with
+    /// `prefix = p` so S3 stops with `IsTruncated = false` at zero overshoot).
+    pub prefix: Option<String>,
+    /// `true` when `end` is exclusive (`k < end`), used when the following
+    /// segment is an exact leaf-prefix segment starting inclusively at `end`.
+    pub end_exclusive: bool,
 }
 
 impl KeySpacePair {
@@ -2870,6 +2947,8 @@ impl KeySpacePair {
             index,
             start,
             end: e,
+            prefix: None,
+            end_exclusive: false,
         }
     }
 }
@@ -2891,7 +2970,7 @@ impl KeySpaceHints {
     }
 
     /// Segments for exactly the given ranges — a resume from a checkpoint
-    /// that recorded the unwritten key space (0.36+).
+    /// that recorded the unwritten key space.
     pub fn from_ranges(ranges: &[crate::checkpoint::ResumeRange]) -> Self {
         let inner = ranges
             .iter()
@@ -2900,6 +2979,8 @@ impl KeySpaceHints {
                 index,
                 start: range.start_after.clone(),
                 end: range.end.clone().filter(|end| !end.is_empty()),
+                prefix: range.prefix.clone().filter(|p| !p.is_empty()),
+                end_exclusive: range.end_exclusive,
             })
             .collect();
         Self {

@@ -18,7 +18,8 @@ use chrono::{DateTime, Datelike, Timelike, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use http::HeaderValue;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, OnceLock};
+use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -36,29 +37,33 @@ struct CachedAmzSecond {
     amz_date_header: HeaderValue,
 }
 
-static AMZ_SECOND_CACHE: OnceLock<ArcSwapOption<CachedAmzSecond>> = OnceLock::new();
+thread_local! {
+    static LOCAL_AMZ_SECOND: RefCell<Option<CachedAmzSecond>> = const { RefCell::new(None) };
+}
 
 #[inline]
 fn amz_timestamps_cached(now: SystemTime) -> ([u8; 8], [u8; 16], HeaderValue) {
     if let Ok(dur) = now.duration_since(UNIX_EPOCH) {
         let unix_sec = dur.as_secs();
-        let slot = AMZ_SECOND_CACHE.get_or_init(ArcSwapOption::empty);
-        if let Some(c) = slot.load().as_deref()
-            && c.unix_sec == unix_sec
-        {
-            return (c.date_stamp, c.amz_date, c.amz_date_header.clone());
-        }
-        let dt: DateTime<Utc> = now.into();
-        let (date_stamp, amz_date) = format_amz_timestamps(&dt);
-        let amz_date_header =
-            HeaderValue::from_bytes(&amz_date).expect("ASCII amz date is valid HeaderValue");
-        slot.store(Some(Arc::new(CachedAmzSecond {
-            unix_sec,
-            date_stamp,
-            amz_date,
-            amz_date_header: amz_date_header.clone(),
-        })));
-        return (date_stamp, amz_date, amz_date_header);
+        return LOCAL_AMZ_SECOND.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some(c) = slot.as_ref()
+                && c.unix_sec == unix_sec
+            {
+                return (c.date_stamp, c.amz_date, c.amz_date_header.clone());
+            }
+            let dt: DateTime<Utc> = now.into();
+            let (date_stamp, amz_date) = format_amz_timestamps(&dt);
+            let amz_date_header =
+                HeaderValue::from_bytes(&amz_date).expect("ASCII amz date is valid HeaderValue");
+            *slot = Some(CachedAmzSecond {
+                unix_sec,
+                date_stamp,
+                amz_date,
+                amz_date_header: amz_date_header.clone(),
+            });
+            (date_stamp, amz_date, amz_date_header)
+        });
     }
     let dt: DateTime<Utc> = now.into();
     let (date_stamp, amz_date) = format_amz_timestamps(&dt);
@@ -75,6 +80,8 @@ struct DailySigningKey {
     secret_fingerprint: u64,
     /// Pre-initialized HMAC-SHA256 key schedule (saves 2 SHA-256 blocks per request).
     mac_template: HmacSha256,
+    /// Pre-formatted `"AWS4-HMAC-SHA256 Credential={akid}/{yyyymmdd}/{region}/s3/aws4_request, SignedHeaders="`.
+    auth_prefix: String,
 }
 
 impl std::fmt::Debug for DailySigningKey {
@@ -96,15 +103,16 @@ pub struct SigV4Signer {
 /// Signed headers produced for an S3 HTTP request.
 #[derive(Debug, Clone)]
 pub struct SignedHeaders {
+    #[cfg(test)]
     pub amz_date: [u8; 16],
     pub amz_date_header: HeaderValue,
     pub authorization: String,
 }
 
+#[cfg(test)]
 impl SignedHeaders {
     #[inline]
     pub fn amz_date_str(&self) -> &str {
-        // SAFETY: `format_amz_timestamps` writes strictly ASCII digits, `'T'`, `'Z'`.
         unsafe { std::str::from_utf8_unchecked(&self.amz_date) }
     }
 }
@@ -136,11 +144,6 @@ impl SigV4Signer {
     }
 
     /// Sign an S3 request at `now`.
-    ///
-    /// - `canonical_uri`: already URI-encoded path (starting with `'/'`).
-    /// - `canonical_query`: already sorted & SigV4-encoded query string (empty if none).
-    /// - `extra_headers`: optional additional headers to include in the signature
-    ///   (e.g. `x-amz-checksum-mode: ENABLED`, `content-type: ...`).
     #[allow(clippy::too_many_arguments)]
     pub fn sign(
         &self,
@@ -155,10 +158,10 @@ impl SigV4Signer {
         now: SystemTime,
     ) -> SignedHeaders {
         let (date_stamp, amz_date, amz_date_header) = amz_timestamps_cached(now);
-        let date_str = unsafe { std::str::from_utf8_unchecked(&date_stamp) };
         let amz_date_str = unsafe { std::str::from_utf8_unchecked(&amz_date) };
 
-        let mut mac = self.signing_mac(&date_stamp, region, creds);
+        let daily = self.daily_signing_key(&date_stamp, region, creds);
+        let mut mac = daily.mac_template.clone();
 
         // Collect all headers to sign, sorted strictly by lowercase header name.
         let mut headers: [(&str, &str); 8] = [("", ""); 8];
@@ -248,54 +251,55 @@ impl SigV4Signer {
         let signature = hex_lower_32_bytes(&mac.finalize().into_bytes());
         let sig_str = unsafe { std::str::from_utf8_unchecked(&signature) };
 
-        let mut authorization = String::with_capacity(
-            128 + creds.access_key_id.len() + region.len() + signed_headers.len(),
-        );
-        authorization.push_str("AWS4-HMAC-SHA256 Credential=");
-        authorization.push_str(&creds.access_key_id);
-        authorization.push('/');
-        authorization.push_str(date_str);
-        authorization.push('/');
-        authorization.push_str(region);
-        authorization.push_str("/s3/aws4_request, SignedHeaders=");
+        let mut authorization =
+            String::with_capacity(daily.auth_prefix.len() + signed_headers.len() + 12 + 64);
+        authorization.push_str(&daily.auth_prefix);
         authorization.push_str(signed_headers);
         authorization.push_str(", Signature=");
         authorization.push_str(sig_str);
 
         SignedHeaders {
+            #[cfg(test)]
             amz_date,
             amz_date_header,
             authorization,
         }
     }
 
-    fn signing_mac(
+    fn daily_signing_key(
         &self,
         date_stamp: &[u8; 8],
         region: &str,
         creds: &CachedCredentials,
-    ) -> HmacSha256 {
+    ) -> Arc<DailySigningKey> {
         {
             let guard = self.cache.load();
-            if let Some(entry) = guard.as_deref()
+            if let Some(entry) = guard.as_ref()
                 && entry.date_stamp == *date_stamp
                 && entry.secret_fingerprint == creds.secret_fingerprint
                 && entry.region == region
                 && entry.access_key_id == creds.access_key_id
             {
-                return entry.mac_template.clone();
+                return Arc::clone(entry);
             }
         }
+        let date_str = unsafe { std::str::from_utf8_unchecked(date_stamp) };
         let key = derive_signing_key(date_stamp, region, &creds.secret_access_key);
         let mac_template = HmacSha256::new_from_slice(&key).expect("HMAC accepts 32B key");
-        self.cache.store(Some(Arc::new(DailySigningKey {
+        let auth_prefix = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{}/{}/s3/aws4_request, SignedHeaders=",
+            creds.access_key_id, date_str, region
+        );
+        let entry = Arc::new(DailySigningKey {
             date_stamp: *date_stamp,
             region: region.to_string(),
             access_key_id: creds.access_key_id.clone(),
             secret_fingerprint: creds.secret_fingerprint,
-            mac_template: mac_template.clone(),
-        })));
-        mac_template
+            mac_template,
+            auth_prefix,
+        });
+        self.cache.store(Some(Arc::clone(&entry)));
+        entry
     }
 }
 

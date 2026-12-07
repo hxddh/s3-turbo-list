@@ -61,6 +61,12 @@ pub struct StartupDiscovery {
     /// entry seen holds structure discovery never saw, and without these it
     /// would be one segment however large.
     pub tails: Vec<TailRun>,
+    /// `true` when the root delimiter probe returned `keys == 0 && !truncated`
+    /// and every returned CommonPrefix fit within `boundaries` without capping
+    /// — proving every object in the listing lives inside one of these exact
+    /// leaf prefixes so segments can scope `prefix = boundary` with zero
+    /// boundary overshoot.
+    pub exact_leaf_prefixes: bool,
 }
 
 /// The unseen rest of a truncated delimiter probe: every key under `prefix`
@@ -105,65 +111,10 @@ impl StartupDiscovery {
     }
 }
 
-/// Discover key-space boundaries by probing real CommonPrefixes.
-pub async fn discover_startup_boundaries(
-    client: &crate::s3::S3Client,
-    bucket: &str,
-    prefix: &str,
-    target_boundaries: usize,
-    timeout_secs: u64,
-    window: &std::sync::Arc<crate::window::Window>,
-    emit: &(dyn Fn(&[String]) + Sync),
-    versions: bool,
-) -> StartupDiscovery {
-    discover_startup_boundaries_from(
-        client,
-        bucket,
-        prefix,
-        None,
-        target_boundaries,
-        timeout_secs,
-        window,
-        emit,
-        versions,
-    )
-    .await
-}
-
-/// Same as [`discover_startup_boundaries`], starting root discovery strictly
-/// after `start_after` when given (used by `diff --resume` so boundaries land
-/// in the remaining key range rather than before the checkpoint).
-#[allow(clippy::too_many_arguments)]
-pub async fn discover_startup_boundaries_from(
-    client: &crate::s3::S3Client,
-    bucket: &str,
-    prefix: &str,
-    start_after: Option<&str>,
-    target_boundaries: usize,
-    timeout_secs: u64,
-    window: &std::sync::Arc<crate::window::Window>,
-    emit: &(dyn Fn(&[String]) + Sync),
-    versions: bool,
-) -> StartupDiscovery {
-    discover_startup_boundaries_sized(
-        client,
-        bucket,
-        prefix,
-        start_after,
-        target_boundaries,
-        false,
-        timeout_secs,
-        window,
-        emit,
-        versions,
-    )
-    .await
-}
-
-/// Like [`discover_startup_boundaries_from`], scaling the structural boundary
-/// cap dynamically with `window.latency_target()` when `latency_sized` is true
-/// (auto-concurrency mode on high-latency WAN endpoints) once Page 1 reveals
-/// the endpoint's real RTT.
+/// Discover key-space boundaries by probing real CommonPrefixes, scaling the
+/// structural boundary cap dynamically with `window.latency_target()` when
+/// `latency_sized` is true (auto-concurrency mode on high-latency WAN endpoints)
+/// once Page 1 reveals the endpoint's real RTT.
 #[allow(clippy::too_many_arguments)]
 pub async fn discover_startup_boundaries_sized(
     client: &crate::s3::S3Client,
@@ -182,7 +133,7 @@ pub async fn discover_startup_boundaries_sized(
     let target_window = std::sync::Arc::clone(window);
     let dynamic_target = move || -> usize {
         if latency_sized && let Some(cap) = target_window.latency_target() {
-            return target_boundaries.max(cap.saturating_mul(2).min(512));
+            return target_boundaries.max(cap.saturating_mul(2).min(crate::window::AUTO_CEILING));
         }
         target_boundaries
     };
@@ -214,14 +165,33 @@ pub async fn discover_startup_boundaries_sized(
                 .then(|| root_start_after.clone())
                 .flatten();
             async move {
+                let compute_early_cap = || {
+                    if latency_sized {
+                        early_window
+                            .latency_target()
+                            .map_or(target_boundaries, |c| {
+                                target_boundaries
+                                    .max(c.saturating_mul(2).min(crate::window::AUTO_CEILING))
+                            })
+                    } else {
+                        target_boundaries
+                    }
+                };
                 if versions {
                     return versions_probe_page(
                         &client,
                         &bucket,
                         &window,
                         &p,
+                        page_start_after.as_deref(),
                         max_pages,
                         timeout_secs,
+                        &|first_page_prefixes| {
+                            let mut early_bounds = first_page_prefixes.to_vec();
+                            early_bounds.sort();
+                            early_bounds.dedup();
+                            emit(&cap_boundaries(early_bounds, compute_early_cap()));
+                        },
                     )
                     .await;
                 }
@@ -245,6 +215,7 @@ pub async fn discover_startup_boundaries_sized(
                             delimiter: Some("/"),
                             max_keys: None,
                             summary_only: true,
+                            want_trace_headers: false,
                         };
                         async move { client.list_objects_v2(&req).await }
                     })
@@ -270,16 +241,7 @@ pub async fn discover_startup_boundaries_sized(
                         let mut early_bounds = page_prefixes.clone();
                         early_bounds.sort();
                         early_bounds.dedup();
-                        let cap = if latency_sized {
-                            early_window
-                                .latency_target()
-                                .map_or(target_boundaries, |c| {
-                                    target_boundaries.max(c.saturating_mul(2).min(512))
-                                })
-                        } else {
-                            target_boundaries
-                        };
-                        emit(&cap_boundaries(early_bounds, cap));
+                        emit(&cap_boundaries(early_bounds, compute_early_cap()));
                     }
                     prefixes.extend(page_prefixes);
                     if will_continue {
@@ -305,13 +267,16 @@ pub async fn discover_startup_boundaries_sized(
 /// left (a namespace of deleted keys is empty to ListObjectsV2, and would
 /// list as one segment). Keys are counted in versions, as its listing pages
 /// are.
+#[allow(clippy::too_many_arguments)]
 async fn versions_probe_page(
     client: &crate::s3::S3Client,
     bucket: &str,
     window: &crate::window::Window,
     prefix: &str,
+    start_after: Option<&str>,
     max_pages: usize,
     timeout_secs: u64,
+    early_emit: &(dyn Fn(&[String]) + Sync),
 ) -> Result<ProbePage, String> {
     let mut page = ProbePage {
         prefixes: Vec::new(),
@@ -320,7 +285,10 @@ async fn versions_probe_page(
         first_key: None,
         last_key: None,
     };
-    let (mut key_marker, mut version_marker): (Option<String>, Option<String>) = (None, None);
+    let (mut key_marker, mut version_marker): (Option<String>, Option<String>) = (
+        start_after.filter(|s| !s.is_empty()).map(str::to_string),
+        None,
+    );
     for pages in 1.. {
         let got = crate::probe::versions_page(
             window,
@@ -345,10 +313,14 @@ async fn versions_probe_page(
         }
         page.truncated = got.truncated;
         let more = !got.prefixes.is_empty();
-        page.prefixes.extend(got.prefixes);
         let advanced = got.next_key_marker.is_some()
             && (got.next_key_marker != key_marker || got.next_version_marker != version_marker);
-        if !(got.truncated && more && pages < max_pages && advanced) {
+        let will_continue = got.truncated && more && pages < max_pages && advanced;
+        if will_continue && pages == 1 {
+            early_emit(&got.prefixes);
+        }
+        page.prefixes.extend(got.prefixes);
+        if !will_continue {
             break;
         }
         key_marker = got.next_key_marker;
@@ -447,6 +419,7 @@ where
     let mut frontier: Vec<String> = vec![prefix.to_string()];
     let mut probed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut fast_forwarded = false;
+    let mut fast_forward_wave = false;
     // Assume more pages until the root probe says otherwise: a failed probe
     // must not be read as "this bucket is tiny".
     let mut root_page_truncated = true;
@@ -458,6 +431,8 @@ where
     let mut emitted = 0usize;
 
     for depth in 0..STARTUP_DISCOVERY_NARROW_MAX_DEPTH {
+        let was_fast_forward_wave = fast_forward_wave;
+        fast_forward_wave = false;
         let target_boundaries = target_fn();
         if frontier.is_empty() || boundaries.len() >= target_boundaries {
             break;
@@ -483,7 +458,7 @@ where
         let quorum_count = (level_len * 19).div_ceil(20); // 95%
         let mut results: Vec<Option<Result<ProbePage, String>>> =
             (0..level_len).map(|_| None).collect();
-        let mut in_flight: futures::stream::FuturesUnordered<_> = level
+        let mut in_flight: futures_util::stream::FuturesUnordered<_> = level
             .iter()
             .enumerate()
             .map(|(i, p)| {
@@ -497,14 +472,14 @@ where
         while answered < level_len {
             let next = match quorum_deadline {
                 Some(dl) => {
-                    match tokio::time::timeout_at(dl, futures::StreamExt::next(&mut in_flight))
+                    match tokio::time::timeout_at(dl, futures_util::StreamExt::next(&mut in_flight))
                         .await
                     {
                         Ok(item) => item,
                         Err(_) => break, // Drop final slow stragglers after quorum grace.
                     }
                 }
-                None => futures::StreamExt::next(&mut in_flight).await,
+                None => futures_util::StreamExt::next(&mut in_flight).await,
             };
             let Some((idx, res)) = next else {
                 break;
@@ -577,6 +552,12 @@ where
                 }
             }
         }
+        if was_fast_forward_wave && boundaries.len() >= 16 {
+            // An ancestor in the fast-forwarded chain branched into >= 16
+            // directories; any flat_run found in the single speculatively-probed
+            // leaf directory below it is just one leaf among many siblings.
+            flat_runs.retain(|r| !boundaries.contains(&r.prefix));
+        }
         // Single-child deep-chain fast-forward: after two consecutive
         // single-child levels (depth >= 1, avoiding any extra probe on simple
         // 1-folder buckets like `data/obj-*`), one `max-keys=1` probe reveals
@@ -608,10 +589,23 @@ where
             }
             if !chain.is_empty() {
                 fast_forwarded = true;
+                fast_forward_wave = true;
                 frontier.extend(chain);
             }
         }
         let target_boundaries = target_fn();
+        let done_here = frontier.is_empty()
+            || boundaries.len() >= target_boundaries
+            || (depth == 0
+                && !root_page_truncated
+                && root_page_keys == 0
+                && boundaries.len() >= 512)
+            || (depth + 1 >= STARTUP_DISCOVERY_MAX_DEPTH
+                && frontier.len() > STARTUP_DISCOVERY_NARROW_WIDTH)
+            || depth + 1 >= STARTUP_DISCOVERY_NARROW_MAX_DEPTH;
+        if done_here && flat_runs.is_empty() && tails.is_empty() {
+            break;
+        }
         if boundaries.len() > emitted {
             emitted = boundaries.len();
             emit(&cap_boundaries(
@@ -619,17 +613,42 @@ where
                 target_boundaries,
             ));
         }
+        if done_here {
+            break;
+        }
     }
 
     let final_target = target_fn();
+    let total_found = boundaries.len();
+    let all_boundaries: Vec<String> = boundaries.into_iter().collect();
+    let all_exact_leaf = !root_page_truncated
+        && root_page_keys == 0
+        && !all_boundaries.is_empty()
+        && all_boundaries.len() <= crate::window::AUTO_CEILING
+        && flat_runs.is_empty()
+        && tails.is_empty()
+        && all_boundaries.iter().all(|b| b.ends_with('/'))
+        && all_boundaries.windows(2).all(|w| !w[1].starts_with(&w[0]));
+    // Keep all exact leaf prefixes when they fit within AUTO_CEILING (e.g. a
+    // single untruncated root page of 1,000 leaf directories): dropping a few
+    // to match a smaller structural target would forfeit exact prefix scoping
+    // and add hundreds of overshoot pages.
+    let cap_limit = if all_exact_leaf {
+        final_target.max(total_found)
+    } else {
+        final_target
+    };
+    let capped = cap_boundaries(all_boundaries, cap_limit);
+    let exact_leaf_prefixes = all_exact_leaf && capped.len() == total_found;
     StartupDiscovery {
-        boundaries: cap_boundaries(boundaries.into_iter().collect(), final_target),
+        boundaries: capped,
         root_page_truncated,
         root_page_keys,
         flat_runs,
         root_first_key,
         root_last_key,
         tails,
+        exact_leaf_prefixes,
     }
 }
 
@@ -770,7 +789,7 @@ where
             }
         };
         let cuts =
-            futures::future::join_all(frontier.iter().enumerate().map(|(i, (start, end))| {
+            futures_util::future::join_all(frontier.iter().enumerate().map(|(i, (start, end))| {
                 crate::flat_cut::find_flat_cuts(
                     prefix,
                     start,
@@ -858,28 +877,58 @@ where
         }
     };
     // One concurrent round sizes every run: how far along its number it
-    // reaches. Single flat runs use 1.5x dense points (covering up to 1B keys
-    // in one RTT) so Round 1 hits 67%–100% of candidates inside the run.
-    let single_run = runs.len() == 1;
-    let spans: Vec<Option<(u64, u64)>> = futures::future::join_all(runs.iter().map(|run| {
+    // reaches. Runs (up to 4) use 1.5x dense points (covering up to 1B keys
+    // in one RTT) and prove contiguity/linearity so contiguous runs synthesize
+    // cuts directly in CPU memory (0 scale-round probes).
+    let use_dense = runs.len() <= 4;
+    enum RunSpan {
+        Dense(crate::flat_cut::DenseRunSizing),
+        Coarse(u64, u64),
+    }
+    impl RunSpan {
+        fn bounds(&self) -> (u64, u64) {
+            match self {
+                Self::Dense(d) => (d.reached, d.next),
+                Self::Coarse(r, n) => (*r, *n),
+            }
+        }
+    }
+    let spans: Vec<Option<RunSpan>> = futures_util::future::join_all(runs.iter().map(|run| {
         let probe = scoped(run);
         async move {
-            let res = if single_run {
-                crate::flat_cut::size_run_pages_dense(
+            if use_dense {
+                match crate::flat_cut::size_run_pages_dense(
                     &run.first_key,
                     &run.last_key,
                     &run.prefix,
                     &probe,
                 )
                 .await
+                {
+                    Ok(Some(d)) => Some(RunSpan::Dense(d)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
+                        None
+                    }
+                }
             } else {
-                crate::flat_cut::size_run_pages(&run.first_key, &run.last_key, &run.prefix, &probe)
-                    .await
-            };
-            res.unwrap_or_else(|e| {
-                log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
-                None
-            })
+                match crate::flat_cut::size_run_pages(
+                    &run.first_key,
+                    &run.last_key,
+                    &run.prefix,
+                    &probe,
+                )
+                .await
+                {
+                    Ok(Some((r, n))) => Some(RunSpan::Coarse(r, n)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
+                        None
+                    }
+                }
+            }
         }
     }))
     .await;
@@ -887,7 +936,8 @@ where
         .iter()
         .zip(&spans)
         .map(|(run, span)| {
-            span.map(|(reached, next)| {
+            span.as_ref().map(|s| {
+                let (reached, next) = s.bounds();
                 (run.keys.max(1) as f64 * ((reached * next) as f64).sqrt()) as u64
             })
         })
@@ -902,7 +952,7 @@ where
     );
     let pages: Vec<usize> = runs.iter().map(|run| run.keys).collect();
     let shares = share_budget(&sizes, &pages, budget);
-    let found = futures::future::join_all(
+    let found = futures_util::future::join_all(
         runs.iter()
             .zip(shares)
             .zip(spans)
@@ -911,10 +961,117 @@ where
                 let (probe, emit) = (&probe, &emit);
                 let scoped = scoped(run);
                 async move {
-                    // Cuts read off the run's scale in one round; bisection
-                    // (several rounds) when the keys have no numeric reading
-                    // or the scale found too few.
-                    if let Some((reached, upto)) = span {
+                    // Breakthrough 1: Zero-RTT Synthetic Scale Cuts for proven
+                    // contiguous/linear numeric/hex/UUID runs. Immediately emits
+                    // synthetic cuts across `(first, last_hit_key]` (0 extra
+                    // probes, 0 overshoot) so ~67% of segments start listing at
+                    // RTT 2, then runs 1 tiny 52-probe tail round on
+                    // `(reached, next)` to pinpoint the true end to >= 99% and
+                    // fill the remaining `share` slots (up to AUTO_CEILING-1).
+                    if let Some(RunSpan::Dense(ref dense)) = span
+                        && dense.contiguous
+                        && let Some(ref last_hit) = dense.last_hit_key
+                    {
+                        let reached_f = dense.reached as f64;
+                        let next_f = dense.next as f64;
+                        let main_target =
+                            ((share as f64) * reached_f / next_f).floor().max(1.0) as usize;
+                        let main_target = main_target.min(share.saturating_sub(1).max(1));
+                        if let Some(mut main_cuts) = crate::flat_cut::synthesize_scale_cuts_range(
+                            &run.first_key,
+                            &run.last_key,
+                            &run.prefix,
+                            0.0,
+                            reached_f,
+                            main_target.saturating_sub(1),
+                            Some(last_hit.as_str()),
+                        ) {
+                            if main_cuts
+                                .last()
+                                .is_none_or(|c| c.as_str() < last_hit.as_str())
+                            {
+                                main_cuts.push(last_hit.clone());
+                            }
+                            if !main_cuts.is_empty() && share > 1 {
+                                emit(&main_cuts);
+                            }
+                            let mut all = main_cuts;
+                            let tail = crate::flat_cut::refine_contiguous_tail(
+                                &run.first_key,
+                                &run.last_key,
+                                &run.prefix,
+                                dense.reached,
+                                dense.next,
+                                &scoped,
+                            )
+                            .await;
+                            let tail_added_budget = share.saturating_sub(all.len());
+                            let mut tail_used = 0usize;
+                            if let Some((tail_pos, tail_key)) = tail
+                                && tail_key.as_str() > last_hit.as_str()
+                                && tail_added_budget > 0
+                            {
+                                let tail_share = ((share as f64) * (tail_pos - reached_f)
+                                    / tail_pos.max(1.0))
+                                .round()
+                                .max(1.0) as usize;
+                                let tail_share = tail_share.min(tail_added_budget);
+                                if let Some(mut tc) = crate::flat_cut::synthesize_scale_cuts_range(
+                                    &run.first_key,
+                                    &run.last_key,
+                                    &run.prefix,
+                                    reached_f,
+                                    tail_pos,
+                                    tail_share.saturating_sub(1),
+                                    Some(tail_key.as_str()),
+                                ) {
+                                    if tc.last().is_none_or(|c| c.as_str() < tail_key.as_str()) {
+                                        tc.push(tail_key);
+                                    }
+                                    tail_used = tc.len();
+                                    all.extend(tc);
+                                }
+                            }
+                            // If the true end sat close to `reached`, fill any
+                            // remaining budget by bisecting evenly spaced
+                            // intervals of `all` in CPU memory (0 RTTs, 0 probes,
+                            // zero beat-frequency slivers).
+                            let extra_need = share.saturating_sub(all.len());
+                            if extra_need > 0 && !all.is_empty() {
+                                let main_end = all.len().saturating_sub(tail_used).max(1);
+                                let mut extras = Vec::with_capacity(extra_need);
+                                for j in 0..extra_need {
+                                    let idx = j * main_end / extra_need;
+                                    let lo = if idx == 0 {
+                                        run.first_key.as_str()
+                                    } else {
+                                        all[idx - 1].as_str()
+                                    };
+                                    let hi = all[idx].as_str();
+                                    if let Some(mid) =
+                                        crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi)
+                                    {
+                                        extras.push(mid);
+                                    }
+                                }
+                                all.extend(extras);
+                            }
+                            all.sort();
+                            all.dedup();
+                            if all.len() > share {
+                                all.truncate(share);
+                            }
+                            if all.len() * 2 >= share.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1)
+                            {
+                                return all;
+                            }
+                        }
+                    }
+
+                    // Fallback for sparse, gapped, or non-uniform runs:
+                    // probe-verified scale rounds, then bisection.
+                    if let Some(ref s) = span {
+                        let (reached, upto) = s.bounds();
                         // A scale round returns at most about
                         // `MAX_SCALE_CANDIDATES` cuts: a larger share is
                         // judged against that.
@@ -989,7 +1146,7 @@ where
                                 }
                                 mid_candidates.sort();
                                 mid_candidates.dedup();
-                                let extra = futures::future::join_all(
+                                let extra = futures_util::future::join_all(
                                     mid_candidates.into_iter().map(&scoped),
                                 )
                                 .await;
@@ -1025,7 +1182,14 @@ where
                                     && more.len() > found.len()
                                     && more.last() >= found.iter().nth_back(1)
                                 {
-                                    cuts = Ok(Some((more, more_pos)));
+                                    // Merge with already-emitted Round-1 cuts
+                                    // cleanly instead of replacing them with
+                                    // offset cuts that create beat slivers.
+                                    let mut merged = found.clone();
+                                    merged.extend(more);
+                                    merged.sort();
+                                    merged.dedup();
+                                    cuts = Ok(Some((merged, more_pos)));
                                 }
                             }
                         }
@@ -1711,10 +1875,23 @@ mod tests {
         let boundaries = run_partition(&keys, &[run], 16).await;
         assert_eq!(boundaries.len(), 16);
         assert!(boundaries.windows(2).all(|w| w[0] < w[1]));
+        let first_obj = "obj-000000000.snappy.parquet";
+        let last_obj = "obj-000089999.snappy.parquet";
         assert!(
             boundaries
                 .iter()
-                .all(|b| b.starts_with("obj-") && keys.binary_search(b).is_ok())
+                .all(|b| b.starts_with("obj-") && b.as_str() > first_obj && b.as_str() <= last_obj)
+        );
+        // Every partition lies inside `obj-*` and stays evenly balanced.
+        let lo = keys.partition_point(|k| k.as_str() < first_obj);
+        let hi = keys.partition_point(|k| k.as_str() <= last_obj);
+        let mut edges = vec![lo];
+        edges.extend(boundaries.iter().map(|b| keys.partition_point(|k| k <= b)));
+        edges.push(hi);
+        let widest = edges.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(
+            widest <= 2 * 90_000 / (boundaries.len() + 1),
+            "widest obj-* segment {widest}"
         );
     }
 
@@ -1763,6 +1940,7 @@ mod tests {
             root_first_key: None,
             root_last_key: None,
             tails: Vec::new(),
+            exact_leaf_prefixes: false,
         };
         // The probe returned the whole listing in one page, and the run's page
         // size can too.
@@ -1785,6 +1963,7 @@ mod tests {
             root_first_key: None,
             root_last_key: None,
             tails: Vec::new(),
+            exact_leaf_prefixes: false,
         };
         assert!(!truncated.is_single_page_listing(None));
         // Structure found: partitioned by boundaries, not by this shortcut.
@@ -1796,6 +1975,7 @@ mod tests {
             root_first_key: None,
             root_last_key: None,
             tails: Vec::new(),
+            exact_leaf_prefixes: false,
         };
         assert!(!structured.is_single_page_listing(None));
     }
@@ -1861,18 +2041,14 @@ mod tests {
                 "{n} keys, {budget} cuts: last at {last}"
             );
             let emitted = emitted.into_inner().unwrap();
-            if budget <= 256 {
-                // Single scale round: returned directly without a second round.
-                assert!(emitted.is_empty(), "{n}: unexpected emits {emitted:?}");
-            } else {
-                // Round-1 scale cuts are handed over before round 2 runs.
-                assert_eq!(
-                    emitted.len(),
-                    1,
-                    "{n}: first scale round should be handed over before round 2: {emitted:?}"
-                );
-                assert!(emitted[0] > 0 && emitted[0] < cuts.len());
-            }
+            // Synthetic main cuts are handed over immediately after sizing
+            // (0 scale-round probes) before the tail refinement round runs.
+            assert_eq!(
+                emitted.len(),
+                1,
+                "{n} ({budget}): synthetic main cuts should stream before tail refinement: {emitted:?}"
+            );
+            assert!(emitted[0] > 0 && emitted[0] < cuts.len());
         }
     }
 

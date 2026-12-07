@@ -390,8 +390,15 @@ fn midpoint(lo: &str, hi: &str) -> Option<String> {
     let hi_c = hi[d..].chars().next()?;
     let inside = |c: &String| c.as_str() > lo && c.as_str() < hi;
 
-    // Maximal digit run through the differing position: cut numerically.
-    if lo_c.is_some_and(|c| c.is_ascii_digit()) && hi_c.is_ascii_digit() {
+    // Maximal digit run through the differing position: cut numerically,
+    // unless the token continues into letters (hex / mixed alphanumeric),
+    // which should be cut over its inferred alphabet instead.
+    let lettered = |t: &str| alnum_run(t).bytes().any(|b| b.is_ascii_alphabetic());
+    if lo_c.is_some_and(|c| c.is_ascii_digit())
+        && hi_c.is_ascii_digit()
+        && !lettered(&lo[d..])
+        && !lettered(&hi[d..])
+    {
         let start = d - lo.as_bytes()[..d]
             .iter()
             .rev()
@@ -496,7 +503,8 @@ where
             break;
         }
         let points = spread(a as u64, top as u64, PROBE_FANOUT);
-        let results = futures::future::join_all(points.iter().map(|&i| eval(i as usize))).await;
+        let results =
+            futures_util::future::join_all(points.iter().map(|&i| eval(i as usize))).await;
         let mut last_absent: Option<usize> = None;
         let mut first_present: Option<(usize, String)> = None;
         for (&i, result) in points.iter().zip(results) {
@@ -554,7 +562,7 @@ where
                 .collect(),
             None => spread(u64::from(a) + 1, u64::from(b), PROBE_FANOUT),
         };
-        let results = futures::future::join_all(points.iter().map(|&v| eval(v as u32))).await;
+        let results = futures_util::future::join_all(points.iter().map(|&v| eval(v as u32))).await;
         let mut first_absent: Option<u32> = None;
         for (&v, result) in points.iter().zip(results) {
             match result? {
@@ -795,7 +803,7 @@ where
         return Ok((Vec::new(), None));
     };
     let candidates = quantile_candidates(lo, listing_prefix, &upper, k);
-    let found = futures::future::join_all(candidates.into_iter().map(probe)).await;
+    let found = futures_util::future::join_all(candidates.into_iter().map(probe)).await;
     let mut cuts: Vec<String> = Vec::new();
     for r in found {
         if let Some(key) = r?.filter(|key| in_range(key)) {
@@ -1003,7 +1011,7 @@ impl RunScale {
 
 /// Exact `floor(a * b / den)` without intermediate `u128` overflow; returns
 /// `None` only when the quotient itself exceeds `u128::MAX`.
-fn mul_div_u128(a: u128, b: u128, den: u128) -> Option<u128> {
+pub(crate) fn mul_div_u128(a: u128, b: u128, den: u128) -> Option<u128> {
     if let Some(prod) = a.checked_mul(b) {
         return Some(prod / den);
     }
@@ -1098,7 +1106,7 @@ where
                 .map_while(|&m| scale.at(m).map(|c| (m, c)))
                 .collect();
             let found =
-                futures::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
+                futures_util::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
             let mut reached = 1u64;
             for ((m, _), key) in points.iter().zip(found) {
                 // A probe that failed or gave up says nothing: the run is
@@ -1129,14 +1137,29 @@ where
     Ok(Some((reached, next)))
 }
 
-/// Single-RTT ~1.5x sizing for a single flat run (covers 2..=1,048,576 pages
-/// in one concurrent round of at most 33 `max-keys=1` probes).
+/// Empirical sizing result from `size_run_pages_dense`.
+#[derive(Debug, Clone)]
+pub(crate) struct DenseRunSizing {
+    pub(crate) reached: u64,
+    pub(crate) next: u64,
+    /// `true` when every probed dense checkpoint in `2..=reached` returned a
+    /// real key lying within `<= 1.15 * m + 1.5` spans (proving a dense,
+    /// uniform key distribution with zero interior gaps), AND either a higher
+    /// checkpoint missed or the run spans the entire representable number space.
+    pub(crate) contiguous: bool,
+    /// Real key observed at `reached` (strictly inside the run).
+    pub(crate) last_hit_key: Option<String>,
+}
+
+/// Single-RTT ~1.5x sizing for a flat run (covers 2..=1,048,576 pages in one
+/// concurrent round of at most 33 `max-keys=1` probes), also verifying
+/// contiguity and linear density for zero-RTT synthetic cut generation.
 pub(crate) async fn size_run_pages_dense<F, Fut>(
     first: &str,
     last: &str,
     floor: &str,
     probe: &F,
-) -> Result<Option<(u64, u64)>, String>
+) -> Result<Option<DenseRunSizing>, String>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
@@ -1148,23 +1171,173 @@ where
         .iter()
         .map_while(|&m| scale.at(m).map(|c| (m, c)))
         .collect();
-    let found = futures::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
+    let hit_space_ceiling = points.len() < SIZE_DENSE_POINTS.len();
+    let found = futures_util::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
+
     let mut reached = 1u64;
-    for ((m, _), key) in points.iter().zip(found) {
-        if key
-            .ok()
-            .flatten()
-            .is_some_and(|k| k.as_str() > first && k.starts_with(&scale.scope))
-        {
-            reached = reached.max(*m);
+    let mut last_hit_key: Option<String> = None;
+    let mut outcomes: Vec<(u64, Option<Option<String>>)> = Vec::with_capacity(points.len());
+    for ((m, _), res) in points.iter().zip(found) {
+        match res {
+            Ok(Some(k)) if k.as_str() > first && k.starts_with(&scale.scope) => {
+                if *m >= reached {
+                    reached = *m;
+                    last_hit_key = Some(k.clone());
+                }
+                outcomes.push((*m, Some(Some(k))));
+            }
+            Ok(_) => {
+                outcomes.push((*m, Some(None)));
+            }
+            Err(_) => {
+                outcomes.push((*m, None));
+            }
         }
     }
+
     let next = SIZE_DENSE_POINTS
         .iter()
         .copied()
         .find(|&m| m > reached)
         .unwrap_or(reached * 2);
-    Ok(Some((reached, next)))
+
+    let found_end = outcomes
+        .iter()
+        .any(|(m, o)| *m > reached && matches!(o, Some(None)));
+    let full_space =
+        hit_space_ceiling && !found_end && points.last().is_some_and(|(m, _)| *m == reached);
+
+    // Verify contiguity & linearity across every checkpoint `<= reached`:
+    // zero interior misses, at least 2 hits, and every hit sits within
+    // `1.15 * m + 1.5` spans of its probe point (rules out sparse gaps or
+    // strongly skewed distributions).
+    let mut interior_hits = 0usize;
+    let mut linear_ok = reached >= 4 && (found_end || full_space);
+    if linear_ok {
+        for (m, o) in &outcomes {
+            if *m > reached {
+                break;
+            }
+            match o {
+                Some(Some(k)) => {
+                    interior_hits += 1;
+                    let in_band = scale
+                        .spans_to(k)
+                        .is_some_and(|s| s >= (*m as f64) * 0.85 && s <= (*m as f64) * 1.15 + 1.5);
+                    if !in_band {
+                        linear_ok = false;
+                        break;
+                    }
+                }
+                Some(None) => {
+                    linear_ok = false;
+                    break;
+                }
+                None => {
+                    // Transient single-probe error: ignore if enough linear hits exist.
+                }
+            }
+        }
+        if interior_hits < 2 {
+            linear_ok = false;
+        }
+    }
+
+    Ok(Some(DenseRunSizing {
+        reached,
+        next,
+        contiguous: linear_ok,
+        last_hit_key,
+    }))
+}
+
+/// Synthesize up to `count` evenly spaced cut strings strictly inside
+/// `(from_spans, to_spans]` along `scale` in pure CPU memory (0 RTTs, 0 probes).
+/// Every returned key is guaranteed strictly greater than `first` and strictly
+/// less than `upper_bound` (when given).
+pub(crate) fn synthesize_scale_cuts_range(
+    first: &str,
+    last: &str,
+    floor: &str,
+    from_spans: f64,
+    to_spans: f64,
+    count: usize,
+    upper_bound: Option<&str>,
+) -> Option<Vec<String>> {
+    let scale = RunScale::new(first, last, floor)?;
+    if count == 0 || to_spans <= from_spans {
+        return Some(Vec::new());
+    }
+    let mut cuts = Vec::with_capacity(count);
+    let span = to_spans - from_spans;
+    let den = (count + 1) as f64;
+    for j in 1..=count {
+        let pos = from_spans + span * (j as f64) / den;
+        let scaled = (pos * 1000.0).round() as u128;
+        if let Some(c) = scale.at_fraction(scaled, 1000)
+            && c.as_str() > first
+            && upper_bound.is_none_or(|hi| c.as_str() < hi)
+            && cuts.last().is_none_or(|prev| prev != &c)
+        {
+            cuts.push(c);
+        }
+    }
+    Some(cuts)
+}
+
+/// Pinpoint the true end of a contiguous flat run inside `(reached, next)` with
+/// a single concurrent round of `TAIL_PROBES` `max-keys=1` probes (default 32):
+/// narrows a 1.5x sizing interval to within `<= 1.5%` (typically `>= 99%` of
+/// the true run) in 1 RTT and ~32 probes instead of 512–1,024 scale probes.
+pub(crate) async fn refine_contiguous_tail<F, Fut>(
+    first: &str,
+    last: &str,
+    floor: &str,
+    reached: u64,
+    next: u64,
+    probe: &F,
+) -> Option<(f64, String)>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+{
+    let scale = RunScale::new(first, last, floor)?;
+    if next <= reached {
+        return None;
+    }
+    // 52 evenly spaced probes across a <=1.5x interval guarantee step size
+    // <= 0.5 / 53 = 0.94%, proving >= 99.06% coverage of the true run in 1 RTT.
+    const TAIL_PROBES: usize = 52;
+    let span = (next - reached) as f64;
+    let mut points: Vec<(f64, String)> = Vec::with_capacity(TAIL_PROBES);
+    for j in 1..=TAIL_PROBES {
+        let pos = reached as f64 + span * (j as f64) / ((TAIL_PROBES + 1) as f64);
+        let scaled = (pos * 1000.0).round() as u128;
+        if let Some(c) = scale.at_fraction(scaled, 1000)
+            && c.as_str() > first
+            && points.last().is_none_or(|(_, prev)| prev != &c)
+        {
+            points.push((pos, c));
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    let found = futures_util::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
+    let mut best: Option<(f64, String)> = None;
+    for ((pos, _), res) in points.into_iter().zip(found) {
+        if let Some(key) = res
+            .ok()
+            .flatten()
+            .filter(|k| k.as_str() > first && k.starts_with(&scale.scope))
+        {
+            let actual_pos = scale.spans_to(&key).unwrap_or(pos).max(pos);
+            if best.as_ref().is_none_or(|(bp, _)| actual_pos > *bp) {
+                best = Some((actual_pos, key));
+            }
+        }
+    }
+    best
 }
 
 /// Candidates `scale_cuts` probes for `target` cuts: two per cut, one round
@@ -1221,7 +1394,8 @@ where
             probe_points.push((j as usize, c));
         }
     }
-    let found = futures::future::join_all(probe_points.iter().map(|(_, c)| probe(c.clone()))).await;
+    let found =
+        futures_util::future::join_all(probe_points.iter().map(|(_, c)| probe(c.clone()))).await;
     let mut cuts: Vec<String> = Vec::new();
     let mut farthest_pos: usize = 0;
     for ((pos, _), key) in probe_points.iter().zip(found) {

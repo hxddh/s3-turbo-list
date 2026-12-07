@@ -30,7 +30,7 @@ static H_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 static H_AMZ_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
 static H_AMZ_SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token");
 static H_AMZ_CHECKSUM_MODE: HeaderName = HeaderName::from_static("x-amz-checksum-mode");
-static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/2.2");
+static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/3.0");
 static V_CHECKSUM_ENABLED: HeaderValue = HeaderValue::from_static("ENABLED");
 static V_EMPTY_SHA256: HeaderValue = HeaderValue::from_static(EMPTY_PAYLOAD_SHA256);
 
@@ -46,15 +46,18 @@ pub struct S3Shared {
 impl S3Shared {
     /// Load AWS credentials and default region from the standard `aws-config`
     /// provider chain (`env`, `~/.aws/credentials`, SSO, WebIdentity, ECS, IMDS)
-    /// and construct the shared direct HTTP/1.1 + HTTP/2 transport.
+    /// concurrently with native root-certificate loading for [`S3Transport`].
     pub async fn from_env(connect_timeout: Duration) -> Self {
+        let transport_task = tokio::task::spawn_blocking(move || S3Transport::new(connect_timeout));
         let sdk = aws_config::from_env().load().await;
         let credentials = Arc::new(CredentialsCache::new(sdk.credentials_provider()));
         let default_region = sdk
             .region()
             .map(|r| r.as_ref().trim().to_string())
             .filter(|r| super::endpoint::validate_region(r).is_ok());
-        let transport = S3Transport::new(connect_timeout);
+        let transport = transport_task
+            .await
+            .unwrap_or_else(|_| S3Transport::new(connect_timeout));
         Self {
             transport,
             credentials,
@@ -148,27 +151,6 @@ impl S3Error {
         }
     }
 
-    pub fn message(&self) -> Option<&str> {
-        match self {
-            S3Error::Service { message, .. } => message.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub fn request_id(&self) -> Option<&str> {
-        match self {
-            S3Error::Service { request_id, .. } => request_id.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub fn request_id_2(&self) -> Option<&str> {
-        match self {
-            S3Error::Service { request_id_2, .. } => request_id_2.as_deref(),
-            _ => None,
-        }
-    }
-
     pub fn bucket_region(&self) -> Option<&str> {
         match self {
             S3Error::Service { bucket_region, .. } => bucket_region.as_deref(),
@@ -176,19 +158,8 @@ impl S3Error {
         }
     }
 
-    pub fn body_excerpt(&self) -> Option<&str> {
-        match self {
-            S3Error::Service { body_excerpt, .. } => body_excerpt.as_deref(),
-            _ => None,
-        }
-    }
-
     pub fn is_timeout(&self) -> bool {
         matches!(self, S3Error::Timeout(_))
-    }
-
-    pub fn is_connect(&self) -> bool {
-        matches!(self, S3Error::Connect(_))
     }
 
     pub fn is_missing_credentials(&self) -> bool {
@@ -205,6 +176,7 @@ pub struct ListObjectsV2Request<'a> {
     pub delimiter: Option<&'a str>,
     pub max_keys: Option<i32>,
     pub summary_only: bool,
+    pub want_trace_headers: bool,
 }
 
 /// Full response from `ListObjectsV2`, including HTTP trace metadata.
@@ -224,6 +196,7 @@ pub struct ListVersionsRequest<'a> {
     pub version_id_marker: Option<&'a str>,
     pub delimiter: Option<&'a str>,
     pub max_keys: Option<i32>,
+    pub want_trace_headers: bool,
 }
 
 /// Full response from `ListObjectVersions`, including HTTP trace metadata.
@@ -316,18 +289,6 @@ impl S3Client {
         })
     }
 
-    pub fn endpoint(&self) -> &BucketEndpoint {
-        &self.inner.endpoint
-    }
-
-    pub fn bucket(&self) -> &str {
-        &self.inner.endpoint.bucket
-    }
-
-    pub fn region(&self) -> &str {
-        &self.inner.endpoint.region
-    }
-
     /// Execute one `ListObjectsV2` request and stream-parse the response body
     /// directly into an [`ObjectPage`].
     pub async fn list_objects_v2(
@@ -376,11 +337,17 @@ impl S3Client {
             .await?;
 
         let status = resp.status.as_u16();
-        let request_id = header_str(&resp.headers, "x-amz-request-id");
-        let request_id_2 = header_str(&resp.headers, "x-amz-id-2");
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
+        let (request_id, request_id_2) = if req.want_trace_headers {
+            (
+                header_str(&resp.headers, "x-amz-request-id"),
+                header_str(&resp.headers, "x-amz-id-2"),
+            )
+        } else {
+            (None, None)
+        };
 
         let mut parser = ListV2StreamParser::new(req.summary_only, req.max_keys);
         stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
@@ -440,11 +407,17 @@ impl S3Client {
             .await?;
 
         let status = resp.status.as_u16();
-        let request_id = header_str(&resp.headers, "x-amz-request-id");
-        let request_id_2 = header_str(&resp.headers, "x-amz-id-2");
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
+        let (request_id, request_id_2) = if req.want_trace_headers {
+            (
+                header_str(&resp.headers, "x-amz-request-id"),
+                header_str(&resp.headers, "x-amz-id-2"),
+            )
+        } else {
+            (None, None)
+        };
 
         let mut parser = ListVersionsStreamParser::new(req.max_keys);
         stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
@@ -546,18 +519,6 @@ impl S3Client {
         SigV4Signer::payload_sha256(body)
     }
 
-    /// Execute single-shot `PutObject`.
-    pub async fn put_object(
-        &self,
-        key: &str,
-        content_type: &str,
-        body: Bytes,
-    ) -> Result<(), S3Error> {
-        let sha = Self::compute_payload_sha256(&body).await;
-        self.put_object_with_sha256(key, content_type, body, &sha)
-            .await
-    }
-
     /// Execute single-shot `PutObject` with a precomputed `payload_sha256`
     /// (avoids re-hashing multi-MiB Parquet buffers across retries).
     pub async fn put_object_with_sha256(
@@ -608,19 +569,6 @@ impl S3Client {
         }
         let bytes = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES).await?;
         parse_upload_id_xml(&bytes).map_err(S3Error::XmlParse)
-    }
-
-    /// Execute `UploadPart` and return the server's `ETag` header.
-    pub async fn upload_part(
-        &self,
-        key: &str,
-        upload_id: &str,
-        part_number: i32,
-        body: Bytes,
-    ) -> Result<String, S3Error> {
-        let sha = Self::compute_payload_sha256(&body).await;
-        self.upload_part_with_sha256(key, upload_id, part_number, body, &sha)
-            .await
     }
 
     /// Execute `UploadPart` with a precomputed `payload_sha256`.
@@ -720,16 +668,10 @@ impl S3Client {
                 let request_id = header_str(&resp_headers, "x-amz-request-id");
                 let request_id_2 = header_str(&resp_headers, "x-amz-id-2");
                 let code = err.code.or_else(|| Some("InternalError".to_string()));
-                let errno = crate::error::s3_error_code_to_errno(code.as_deref());
-                // Only mark retryable/unknown-server codes as HTTP 500; permanent
-                // client/state errors (`NoSuchUpload`, `InvalidPart`, `EntityTooSmall`,
-                // `MalformedXML`, `AccessDenied`) get HTTP 400 so callers don't
-                // wastefully retry them 5 times.
-                let status = if crate::error::is_retryable(errno) {
-                    500
-                } else {
-                    400
-                };
+                let kind = crate::error::ErrorKind::from_s3_code(code.as_deref());
+                // Only mark retryable server codes as HTTP 500; permanent
+                // client/state errors get HTTP 400 so callers don't retry them.
+                let status = if kind.is_retryable() { 500 } else { 400 };
                 Err(S3Error::Service {
                     status,
                     code,
@@ -807,11 +749,12 @@ impl S3Client {
         };
 
         for attempt in 0..2 {
+            let now = SystemTime::now();
             let creds = self
                 .inner
                 .shared
                 .credentials
-                .get()
+                .get_at(now)
                 .await
                 .map_err(|e| match e {
                     CredsError::Missing(m) => S3Error::MissingCredentials(m),
@@ -827,7 +770,7 @@ impl S3Client {
                 &creds,
                 sha_ref,
                 extra_headers,
-                SystemTime::now(),
+                now,
             );
 
             const EMPTY_HDR: (HeaderName, HeaderValue) =
@@ -963,16 +906,21 @@ async fn stream_into_parser(
     mut body: PooledBody,
     mut feed: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<(), S3Error> {
+    use http_body::Body as _;
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|e| S3Error::Transport(format!("body read error: {e}")))?;
         if let Some(data) = frame.data_ref() {
             feed(data).map_err(S3Error::XmlParse)?;
+        }
+        if body.is_end_stream() {
+            break;
         }
     }
     Ok(())
 }
 
 async fn read_bounded_body(mut body: PooledBody, limit: usize) -> Result<Vec<u8>, S3Error> {
+    use http_body::Body as _;
     let mut out = Vec::new();
     let mut drained = 0usize;
     while let Some(frame_res) = body.frame().await {
@@ -988,12 +936,30 @@ async fn read_bounded_body(mut body: PooledBody, limit: usize) -> Result<Vec<u8>
                 break;
             }
         }
+        if body.is_end_stream() {
+            break;
+        }
     }
     Ok(out)
 }
 
 async fn drain_empty_body(mut body: PooledBody) {
-    while let Some(Ok(_)) = body.frame().await {}
+    use http_body::Body as _;
+    if body.is_end_stream() {
+        return;
+    }
+    let mut drained = 0usize;
+    while let Some(Ok(frame)) = body.frame().await {
+        if let Some(data) = frame.data_ref() {
+            drained = drained.saturating_add(data.len());
+            if drained >= MAX_SMALL_BODY_BYTES {
+                break;
+            }
+        }
+        if body.is_end_stream() {
+            break;
+        }
+    }
 }
 
 async fn read_service_error(resp: RawResponse) -> S3Error {
