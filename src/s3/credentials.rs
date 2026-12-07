@@ -120,6 +120,17 @@ pub struct CredentialsCache {
     /// Monotonic millis since `epoch` until which soft background refreshes are suppressed.
     epoch: Instant,
     cooldown_until_ms: AtomicU64,
+    /// Separate cooldown for explicit `refresh_after_expiry` calls so a failed
+    /// soft background refresh never blocks a real `ExpiredToken` recovery.
+    expiry_cooldown_until_ms: AtomicU64,
+}
+
+struct BgRefreshGuard(Arc<CredentialsCache>);
+
+impl Drop for BgRefreshGuard {
+    fn drop(&mut self) {
+        self.0.bg_refreshing.store(false, Ordering::Release);
+    }
 }
 
 impl std::fmt::Debug for CredentialsCache {
@@ -139,6 +150,7 @@ impl CredentialsCache {
             bg_refreshing: AtomicBool::new(false),
             epoch: Instant::now(),
             cooldown_until_ms: AtomicU64::new(0),
+            expiry_cooldown_until_ms: AtomicU64::new(0),
         }
     }
 
@@ -163,6 +175,7 @@ impl CredentialsCache {
             bg_refreshing: AtomicBool::new(false),
             epoch: Instant::now(),
             cooldown_until_ms: AtomicU64::new(0),
+            expiry_cooldown_until_ms: AtomicU64::new(0),
         }
     }
 
@@ -171,6 +184,7 @@ impl CredentialsCache {
     pub fn invalidate(&self) {
         self.cached.store(None);
         self.cooldown_until_ms.store(0, Ordering::Release);
+        self.expiry_cooldown_until_ms.store(0, Ordering::Release);
     }
 
     #[inline]
@@ -191,6 +205,20 @@ impl CredentialsCache {
         self.cooldown_until_ms.store(until, Ordering::Release);
     }
 
+    #[inline]
+    fn in_expiry_cooldown(&self) -> bool {
+        self.now_ms() < self.expiry_cooldown_until_ms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn arm_expiry_cooldown(&self) {
+        let until = self
+            .now_ms()
+            .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
+        self.expiry_cooldown_until_ms
+            .store(until, Ordering::Release);
+    }
+
     /// Return fresh credentials. Fast path is a single atomic `ArcSwapOption::load_full`
     /// (zero heap allocations, zero string clones).
     pub async fn get(self: &Arc<Self>) -> Result<Arc<CachedCredentials>, CredsError> {
@@ -204,10 +232,10 @@ impl CredentialsCache {
             // background refresh (respecting failure/short-TTL cooldown).
             if c.is_valid(now) {
                 if !self.in_cooldown() && !self.bg_refreshing.swap(true, Ordering::AcqRel) {
-                    let this = Arc::clone(self);
+                    let guard = BgRefreshGuard(Arc::clone(self));
                     tokio::spawn(async move {
-                        let _ = this.refresh().await;
-                        this.bg_refreshing.store(false, Ordering::Release);
+                        let _guard = guard;
+                        let _ = _guard.0.refresh().await;
                     });
                 }
                 return Ok(c);
@@ -242,6 +270,7 @@ impl CredentialsCache {
                 } else {
                     self.cooldown_until_ms.store(0, Ordering::Release);
                 }
+                self.expiry_cooldown_until_ms.store(0, Ordering::Release);
                 self.cached.store(Some(Arc::clone(&cached)));
                 Ok(cached)
             }
@@ -294,7 +323,7 @@ impl CredentialsCache {
         {
             return Ok(true);
         }
-        if self.in_cooldown() {
+        if self.in_expiry_cooldown() {
             return Ok(false);
         }
         let Some(provider) = &self.provider else {
@@ -304,17 +333,18 @@ impl CredentialsCache {
             Ok(creds) => {
                 let fresh = Arc::new(CachedCredentials::from_aws(creds));
                 if same_creds(&fresh, rejected) {
-                    // Static or non-rotating credentials: arm cooldown so we
+                    // Static or non-rotating credentials: arm expiry cooldown so we
                     // don't spin-retry against the same rejected token.
-                    self.arm_cooldown();
+                    self.arm_expiry_cooldown();
                     return Ok(false);
                 }
                 self.cooldown_until_ms.store(0, Ordering::Release);
+                self.expiry_cooldown_until_ms.store(0, Ordering::Release);
                 self.cached.store(Some(fresh));
                 Ok(true)
             }
             Err(_) => {
-                self.arm_cooldown();
+                self.arm_expiry_cooldown();
                 Ok(false)
             }
         }
@@ -399,6 +429,62 @@ mod tests {
 
         // Subsequent rejection inside cooldown skips provider call entirely.
         assert!(!cache.refresh_after_expiry(&first).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn soft_refresh_failure_cooldown_does_not_block_refresh_after_expiry() {
+        #[derive(Debug)]
+        struct SoftCooldownThenRotateProvider(Arc<AtomicUsize>);
+        impl ProvideCredentials for SoftCooldownThenRotateProvider {
+            fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                let calls = Arc::clone(&self.0);
+                future::ProvideCredentials::new(async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    match n {
+                        // Initial credential inside the 120s refresh margin: `refresh()`
+                        // arms soft `cooldown_until_ms` so background refreshes don't spin.
+                        1 => Ok(Credentials::new(
+                            "TESTKEY0000000000001",
+                            "secret-1",
+                            Some("token-1".into()),
+                            Some(SystemTime::now() + Duration::from_secs(30)),
+                            "test",
+                        )),
+                        // Explicit `refresh_after_expiry` must ignore soft cooldown and rotate!
+                        _ => Ok(Credentials::new(
+                            "TESTKEY0000000000002",
+                            "secret-2",
+                            Some("token-2".into()),
+                            Some(SystemTime::now() + Duration::from_secs(3600)),
+                            "test",
+                        )),
+                    }
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            SoftCooldownThenRotateProvider(Arc::clone(&calls)),
+        ))));
+        let c1 = cache.get().await.unwrap();
+        assert_eq!(c1.session_token.as_deref(), Some("token-1"));
+        assert!(
+            cache.in_cooldown(),
+            "short-TTL initial credential must arm soft cooldown"
+        );
+        assert!(
+            !cache.in_expiry_cooldown(),
+            "soft cooldown must not arm expiry cooldown"
+        );
+        // Real ExpiredToken must NOT be blocked by the soft cooldown.
+        assert!(cache.refresh_after_expiry(&c1).await.unwrap());
+        let c2 = cache.get().await.unwrap();
+        assert_eq!(c2.session_token.as_deref(), Some("token-2"));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -35,6 +35,31 @@ pub struct BucketEndpoint {
     pub path_style: bool,
 }
 
+/// Validate an S3 signing region name (used in both AWS hostnames and SigV4
+/// `Authorization` headers). Rejects control characters, whitespace, and
+/// characters that cannot appear in a valid region identifier.
+pub fn validate_region(region: &str) -> Result<(), String> {
+    if region.is_empty() {
+        return Err("region must not be empty".to_string());
+    }
+    if region.len() > 128 {
+        return Err("region is too long".to_string());
+    }
+    if !region
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || region.starts_with('.')
+        || region.ends_with('.')
+        || region.contains("..")
+    {
+        return Err(format!(
+            "region '{}' contains invalid characters",
+            region.escape_debug()
+        ));
+    }
+    Ok(())
+}
+
 impl BucketEndpoint {
     /// Resolve the bucket endpoint for `bucket`, `region`, optional custom
     /// `endpoint_url`, and `force_path_style`.
@@ -47,6 +72,7 @@ impl BucketEndpoint {
         let region = if region.is_empty() {
             "us-east-1"
         } else {
+            validate_region(region)?;
             region
         };
         if let Some(raw_ep) = endpoint_url.filter(|s| !s.is_empty()) {

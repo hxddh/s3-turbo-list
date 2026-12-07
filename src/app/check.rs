@@ -70,18 +70,40 @@ pub fn run(cli: &Cli) -> Outcome {
     let report = rt.block_on(async {
         let check_fut = async {
             let shared = core::S3TaskContext::load_s3_shared(&cfg.s3).await;
-            let credentials = match tokio::time::timeout(
+            let (credentials, creds_failure) = match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 shared.credentials.get(),
             )
             .await
             {
-                Ok(Ok(creds)) => json!({
-                    "found": true,
-                    "expires_at": creds.expiry.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
-                }),
-                Ok(Err(e)) => json!({"found": false, "error": e.to_string()}),
-                Err(_) => json!({"found": false, "error": "timed out resolving credentials"}),
+                Ok(Ok(creds)) => (
+                    json!({
+                        "found": true,
+                        "expires_at": creds.expiry.map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()),
+                    }),
+                    None,
+                ),
+                Ok(Err(s3tl::s3::credentials::CredsError::Missing(m))) => (
+                    json!({"found": false, "error": m}),
+                    Some(Failure::from_error_kind(
+                        s3tl::error::ErrorKind::MissingCredentials,
+                        s3tl::error::MISSING_CREDENTIALS_MESSAGE,
+                    )),
+                ),
+                Ok(Err(s3tl::s3::credentials::CredsError::Provider(m))) => (
+                    json!({"found": false, "error": m}),
+                    Some(Failure::from_error_kind(
+                        s3tl::error::ErrorKind::AccessDenied,
+                        format!("credential provider failed: {m}"),
+                    )),
+                ),
+                Err(_) => (
+                    json!({"found": false, "error": "timed out resolving credentials"}),
+                    Some(Failure::from_error_kind(
+                        s3tl::error::ErrorKind::ClientConnectionTimeout,
+                        "timed out resolving credentials",
+                    )),
+                ),
             };
             let found = credentials["found"].as_bool().unwrap_or(false);
             let region = match (&url, dry_run) {
@@ -115,10 +137,12 @@ pub fn run(cli: &Cli) -> Outcome {
             // Nothing lists without credentials: `check` fails then, with or
             // without a URL (it used to pass, and `check && list` then failed).
             if !found && !dry_run {
-                probe_failure = Some(Failure::from_error_kind(
-                    s3tl::error::ErrorKind::MissingCredentials,
-                    s3tl::error::MISSING_CREDENTIALS_MESSAGE,
-                ));
+                probe_failure = creds_failure.or_else(|| {
+                    Some(Failure::from_error_kind(
+                        s3tl::error::ErrorKind::MissingCredentials,
+                        s3tl::error::MISSING_CREDENTIALS_MESSAGE,
+                    ))
+                });
             }
             if let (Some(u), false, true) = (&url, dry_run, found) {
                 let client = core::build_s3_client(

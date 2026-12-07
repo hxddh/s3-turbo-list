@@ -6,7 +6,7 @@
 
 use super::chain::flat_list_run_to_complete;
 use super::split::{
-    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitRange,
+    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitRange, SplitSender,
     maybe_start_right_split_probes, maybe_start_split_probes,
 };
 use super::{JoinFailure, classify_join_failure};
@@ -213,10 +213,9 @@ pub const DIFF_RANGE_SIDE_CAP: usize = 2;
 pub const DIFF_OUTPUT_BUDGET: usize = 2048;
 
 /// How many ranges still listing, from the one the writer reads, a
-/// range-aligned diff runs: aligned with `SegmentOrder::NEAR_SEGMENTS` (256)
-/// so active ranges stay inside the writer's full-budget near zone and cannot
-/// accumulate unbounded far waiting tasks in memory.
-const DIFF_RANGES_AHEAD: usize = crate::segment_order::NEAR_SEGMENTS;
+/// range-aligned diff runs: matches `window::AUTO_CEILING` (1,024) so equal
+/// and sparse diffs saturate high-RTT endpoints without being capped at 256.
+const DIFF_RANGES_AHEAD: usize = crate::window::AUTO_CEILING;
 
 /// The right side of a range-aligned diff (`diff_ranges_task`).
 pub struct DiffRight {
@@ -576,7 +575,10 @@ async fn flat_reactor_task(
             let right_limit = pairs
                 .as_ref()
                 .map_or(usize::MAX, |p| p.right.window.limit());
-            let cap = window.limit().min(right_limit).min(flat_concurrency);
+            let mut cap = window.limit().min(right_limit).min(flat_concurrency);
+            if pairs.is_some() {
+                cap = cap.min(DIFF_RANGES_AHEAD);
+            }
             let discovering = late_active && tokio::time::Instant::now() < discovery_gate;
             if !discovering && probes_at_start.is_none() {
                 *probes_at_start = Some(window.stats().probes);
@@ -726,9 +728,17 @@ async fn flat_reactor_task(
                         bounds
                     }
                 };
-                let handed = hand_over(&bounds, &controls, allow_split);
-                split_count += handed.len();
-                link_children_batch(handed, &mut pending_children);
+                // Send discovery cuts into the single FIFO `split_tx` channel
+                // under each segment's `shaping` lock, then drain `split_rx`
+                // so discovery cuts NEVER leapfrog earlier runtime splits in
+                // `SegmentOrder::insert_after` or `WalCommitter`.
+                hand_over(&bounds, &controls, allow_split, &split_tx);
+                let mut drained = Vec::new();
+                while let Ok(range) = split_rx.try_recv() {
+                    split_count += 1;
+                    drained.push(range);
+                }
+                link_children_batch(drained, &mut pending_children);
                 // Discovery just finished: if slots are still idle, steal immediately.
                 if finished_discovery && !ctx.is_quit() {
                     try_steal_work(
@@ -1045,18 +1055,13 @@ fn hand_over(
     bounds: &[String],
     controls: &HashMap<usize, Arc<SegmentControl>>,
     allow_split: bool,
-) -> Vec<SplitRange> {
+    split_tx: &SplitSender,
+) {
     let mut cut = 0usize;
-    let mut children = Vec::new();
     if allow_split {
         for (index, control) in controls {
-            let created = control.apply_cuts_now(bounds);
-            if !created.is_empty() {
+            if control.apply_cuts_now_into(*index, bounds, split_tx) > 0 {
                 cut += 1;
-                for mut child in created {
-                    child.parent = *index;
-                    children.push(child);
-                }
             }
         }
     }
@@ -1065,7 +1070,6 @@ fn hand_over(
         bounds.len(),
         cut
     );
-    children
 }
 
 /// The key ranges an exiting reactor leaves unwritten: in-flight or

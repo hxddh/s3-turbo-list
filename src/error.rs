@@ -390,9 +390,10 @@ pub fn s3_error_code_to_errno(code: Option<&str>) -> u8 {
         Some("AccessDenied") | Some("AllAccessDisabled") | Some("AccountProblem") => {
             ERROR_ACCESS_DENIED
         }
-        Some("ExpiredToken") | Some("InvalidToken") | Some("TokenRefreshRequired") => {
-            ERROR_EXPIRED_TOKEN
-        }
+        Some("ExpiredToken")
+        | Some("ExpiredTokenException")
+        | Some("InvalidToken")
+        | Some("TokenRefreshRequired") => ERROR_EXPIRED_TOKEN,
         Some("InvalidAccessKeyId") => ERROR_INVALID_ACCESS_KEY,
         Some("PermanentRedirect") => ERROR_PERMANENT_REDIRECT,
         Some("SignatureDoesNotMatch") => ERROR_SIGNATURE_DOES_NOT_MATCH,

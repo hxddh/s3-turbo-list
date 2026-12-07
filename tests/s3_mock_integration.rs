@@ -7780,7 +7780,7 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
         let sa = query(&request, "start-after").unwrap_or("");
         let ct = query(&request, "continuation-token").unwrap_or("");
         if (sa >= "e/" || ct >= "e/") && !release_tail_srv.load(Ordering::Relaxed) {
-            for _ in 0..200 {
+            for _ in 0..1500 {
                 if release_tail_srv.load(Ordering::Relaxed) {
                     break;
                 }
@@ -7994,7 +7994,7 @@ fn local_mock_diff_midrun_wal_sigkill_resume_is_exact() {
         let sa = query(&request, "start-after").unwrap_or("");
         let ct = query(&request, "continuation-token").unwrap_or("");
         if (sa >= "k/01500" || ct >= "k/01500") && !release_tail_srv.load(Ordering::Relaxed) {
-            for _ in 0..200 {
+            for _ in 0..1500 {
                 if release_tail_srv.load(Ordering::Relaxed) {
                     break;
                 }
@@ -8339,4 +8339,308 @@ fn local_mock_s3_client_transparently_refreshes_expired_token() {
         assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
         assert_eq!(server.requests().len(), 2);
     });
+}
+
+#[test]
+fn local_mock_post_multipart_refreshes_expired_token_and_tolerates_large_keepalive_ws() {
+    use aws_credential_types::Credentials;
+    use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
+
+    #[derive(Debug)]
+    struct RotatingPostProvider(Arc<AtomicUsize>);
+    impl ProvideCredentials for RotatingPostProvider {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            let calls = Arc::clone(&self.0);
+            future::ProvideCredentials::new(async move {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let token = match n {
+                    1 => "tok-1",
+                    2 => "tok-2",
+                    _ => "tok-3",
+                };
+                Ok(Credentials::new(
+                    "test-access-key",
+                    "test-secret-key",
+                    Some(token.to_string()),
+                    None,
+                    "test",
+                ))
+            })
+        }
+    }
+
+    let create_attempts = Arc::new(AtomicUsize::new(0));
+    let complete_attempts = Arc::new(AtomicUsize::new(0));
+    let create_srv = Arc::clone(&create_attempts);
+    let complete_srv = Arc::clone(&complete_attempts);
+    let server = MockS3Server::start(move |request, _| {
+        let token = request
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-security-token"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        if request.method == "POST" && request.query.contains_key("uploads") {
+            let n = create_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                assert_eq!(token, "tok-1");
+                return MockResponse::error(400, "ExpiredToken", "token expired on create");
+            }
+            assert_eq!(token, "tok-2");
+            return MockResponse::ok_xml(
+                "<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
+                    .to_string(),
+            );
+        }
+        if request.method == "POST" && request.query.contains_key("uploadId") {
+            let n = complete_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                assert_eq!(token, "tok-2");
+                return MockResponse::error(
+                    403,
+                    "ExpiredTokenException",
+                    "token expired on complete",
+                );
+            }
+            assert_eq!(token, "tok-3");
+            // Stream 128 KiB (> 64 KiB MAX_SMALL_BODY_BYTES) of leading keep-alive
+            // spaces before the real XML result element.
+            let mut body = " ".repeat(128 * 1024);
+            body.push_str(
+                "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>\"ok-1\"</ETag></CompleteMultipartUploadResult>",
+            );
+            return MockResponse::ok_xml(body);
+        }
+        MockResponse::empty_ok()
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let creds = Arc::new(s3tl::s3::credentials::CredentialsCache::new(Some(
+            SharedCredentialsProvider::new(RotatingPostProvider(Arc::clone(&provider_calls))),
+        )));
+        let shared = s3tl::s3::S3Shared {
+            transport: s3tl::s3::S3Transport::new(Duration::from_secs(5)),
+            credentials: creds,
+            default_region: Some("us-east-1".to_string()),
+        };
+        let client = s3tl::s3::S3Client::new(
+            &shared,
+            "bkt",
+            Some("us-east-1"),
+            Some(&server.endpoint()),
+            true,
+        )
+        .unwrap();
+
+        let upload_id = client
+            .create_multipart_upload("out/part-00000.parquet", "application/octet-stream")
+            .await
+            .expect("POST CreateMultipartUpload must refresh ExpiredToken and retry once");
+        assert_eq!(upload_id, "up-1");
+
+        client
+            .complete_multipart_upload(
+                "out/part-00000.parquet",
+                &upload_id,
+                &[s3tl::s3::CompletedPart {
+                    part_number: 1,
+                    etag: "\"etag1\"".to_string(),
+                }],
+            )
+            .await
+            .expect("POST CompleteMultipartUpload must refresh ExpiredToken and tolerate >=64 KiB keep-alive spaces");
+
+        assert_eq!(create_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(complete_attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 3);
+    });
+}
+
+#[test]
+fn local_mock_whitespace_endpoint_and_control_char_region_never_panic() {
+    let server = MockS3Server::start(|_, _| {
+        MockResponse::ok_xml(list_bucket_xml("", 1, &["a.txt"], &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let sv = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| (*s).to_string()).collect() };
+
+    // 1. Endpoint with leading/trailing spaces: trimmed consistently in dry-run and real run.
+    let padded_ep = format!("  {}  ", server.endpoint());
+    let (code, stdout, stderr) = run_cli(
+        &sv(&[
+            "list",
+            "s3://mock-bucket",
+            "--endpoint-url",
+            &padded_ep,
+            "--dry-run",
+        ]),
+        dir.path(),
+    );
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let plan: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(plan["ok"], true);
+    assert_eq!(plan["status"], "planned");
+    assert_eq!(plan["source"]["endpoint_url"], server.endpoint());
+    assert_eq!(plan["source"]["path_style"], true);
+
+    let (code, stdout, stderr) = run_cli(
+        &sv(&["list", "s3://mock-bucket", "--endpoint-url", &padded_ep]),
+        dir.path(),
+    );
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 1);
+    assert_eq!(res["source"]["endpoint_url"], server.endpoint());
+
+    // 2. Control-char `--region` must fail with exit code 2 (`usage.invalid_region`)
+    // in BOTH `--dry-run` and real `list`/`diff`/`check` — never exit 1 (`internal.panic`).
+    for args in [
+        sv(&[
+            "list",
+            "s3://mock-bucket",
+            "--region",
+            "us-east-1\n",
+            "--dry-run",
+        ]),
+        sv(&["list", "s3://mock-bucket", "--region", "us-east-1\n"]),
+        sv(&[
+            "diff",
+            "s3://left-bkt",
+            "s3://right-bkt",
+            "--region",
+            "us-east-1\n",
+            "--dry-run",
+        ]),
+        sv(&["check", "s3://mock-bucket", "--region", "us-east-1\n"]),
+    ] {
+        let (code, stdout, stderr) = run_cli(&args, dir.path());
+        assert_eq!(
+            code, 2,
+            "args={args:?} must return usage exit 2, got code={code} stdout={stdout} stderr={stderr}"
+        );
+        let doc: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["error"]["code"], "usage.invalid_region");
+    }
+
+    // 3. Control-char `AWS_REGION` env var also fails cleanly with exit code 2.
+    let (code, stdout, stderr) = run_cli_with_env(
+        &sv(&["list", "s3://mock-bucket", "--dry-run"]),
+        dir.path(),
+        &[("AWS_REGION", "us-east-1\n")],
+    );
+    assert_eq!(code, 2, "stdout={stdout} stderr={stderr}");
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(doc["error"]["code"], "usage.invalid_region");
+}
+
+#[test]
+fn local_mock_diff_s3_output_commits_cleanly_without_self_abort() {
+    // Regression test for v2.1.0 bug where normal completion triggered `g_state.quit()`
+    // before `S3Output::commit()` and aborted `-o s3://` with exit code 5.
+    let left_keys = vec![
+        "a/001".to_string(),
+        "a/002".to_string(),
+        "b/001".to_string(),
+    ];
+    let right_keys = vec!["a/001".to_string(), "b/002".to_string()];
+    type UploadParts = BTreeMap<i32, Vec<u8>>;
+    let stored: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let uploads: Arc<Mutex<BTreeMap<String, UploadParts>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let stored_srv = Arc::clone(&stored);
+    let uploads_srv = Arc::clone(&uploads);
+    let server = MockS3Server::start(move |request, _| {
+        if request.method == "GET"
+            && request.query.get("list-type").map(String::as_str) == Some("2")
+        {
+            if request.path.starts_with("/out-bkt") {
+                return MockResponse::ok_xml(list_bucket_xml("", 1, &[], &[], false, None));
+            }
+            let keys = if request.path.starts_with("/left-bkt") {
+                &left_keys
+            } else {
+                &right_keys
+            };
+            return MockResponse::ok_xml(emulated_list(keys, &request.query));
+        }
+        if request.method == "POST" && request.query.contains_key("uploads") {
+            let id = format!("u-{}", uploads_srv.lock().unwrap().len() + 1);
+            uploads_srv
+                .lock()
+                .unwrap()
+                .insert(id.clone(), BTreeMap::new());
+            return MockResponse::ok_xml(format!(
+                "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+            ));
+        }
+        if request.method == "PUT" {
+            if let (Some(id), Some(pn)) = (
+                request.query.get("uploadId"),
+                request
+                    .query
+                    .get("partNumber")
+                    .and_then(|s| s.parse::<i32>().ok()),
+            ) {
+                uploads_srv
+                    .lock()
+                    .unwrap()
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(pn, request.body.clone());
+                return MockResponse::empty_ok().with_header("ETag", &format!("\"p-{pn}\""));
+            }
+            stored_srv
+                .lock()
+                .unwrap()
+                .insert(request.path.clone(), request.body.clone());
+            return MockResponse::empty_ok().with_header("ETag", "\"put\"");
+        }
+        if request.method == "POST" && request.query.contains_key("uploadId") {
+            let id = request.query.get("uploadId").unwrap();
+            let parts = uploads_srv.lock().unwrap().remove(id).unwrap_or_default();
+            let assembled: Vec<u8> = parts.into_values().flatten().collect();
+            stored_srv
+                .lock()
+                .unwrap()
+                .insert(request.path.clone(), assembled);
+            return MockResponse::ok_xml(
+                "<CompleteMultipartUploadResult><ETag>\"done\"</ETag></CompleteMultipartUploadResult>"
+                    .to_string(),
+            );
+        }
+        MockResponse::empty_ok()
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left-bkt",
+            "s3://right-bkt",
+            "-o",
+            "s3://out-bkt/diff-out/",
+            "-c",
+            "2",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["ok"], true);
+    assert!(
+        !res["output"]["files"].as_array().unwrap().is_empty(),
+        "expected committed S3 parquet part"
+    );
+    let objects = stored.lock().unwrap();
+    assert!(
+        objects.contains_key("/out-bkt/diff-out/_result.json"),
+        "expected _result.json to be committed to S3: keys={:?}",
+        objects.keys().collect::<Vec<_>>()
+    );
 }

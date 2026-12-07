@@ -462,6 +462,8 @@ pub struct Window {
     /// 3-unit page waiter and starves waiting probes for `RECHECK` (50 ms).
     page_freed: Notify,
     probe_freed: Notify,
+    /// Number of full-slot (`List`/`Head`) waiters currently parked on `page_freed`.
+    page_waiters: AtomicUsize,
     /// Per-run probe trace writer (replaces process-global `probe::TRACE`).
     trace: TraceSlot,
 }
@@ -570,6 +572,7 @@ impl Window {
             state: Mutex::new(State::new(m)),
             page_freed: Notify::new(),
             probe_freed: Notify::new(),
+            page_waiters: AtomicUsize::new(0),
             trace: TraceSlot::default(),
         }
     }
@@ -666,9 +669,11 @@ impl Window {
         let units = self.units.load(Ordering::Acquire);
         let cap = self.cap_units.load(Ordering::Acquire);
         let avail = cap.saturating_sub(units);
-        if avail >= PAGE_UNITS {
+        if avail >= PAGE_UNITS && self.page_waiters.load(Ordering::Acquire) > 0 {
             self.page_freed.notify_one();
-            self.probe_freed.notify_one();
+            if avail >= PAGE_UNITS + PROBE_UNITS {
+                self.probe_freed.notify_one();
+            }
         } else if avail >= PROBE_UNITS {
             self.probe_freed.notify_one();
         }
@@ -686,6 +691,18 @@ impl Window {
         if let Some(permit) = self.try_acquire(kind) {
             return permit;
         }
+        struct PageWaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for PageWaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
+        let _waiter_guard = if kind != Kind::Probe {
+            self.page_waiters.fetch_add(1, Ordering::AcqRel);
+            Some(PageWaiterGuard(&self.page_waiters))
+        } else {
+            None
+        };
         let queue = match kind {
             Kind::Probe => &self.probe_freed,
             Kind::List | Kind::Head => &self.page_freed,
@@ -695,6 +712,7 @@ impl Window {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(permit) = self.try_acquire(kind) {
+                drop(_waiter_guard);
                 self.notify_available();
                 return permit;
             }

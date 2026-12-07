@@ -1061,20 +1061,10 @@ where
         }))
 }
 
-/// Result of sizing a flat run: `(reached, next)` page spans plus all real
-/// keys returned by the sizing probes (which can be emitted immediately as
-/// early boundaries instead of discarded).
-pub(crate) struct SizedRunPages {
-    pub reached: u64,
-    pub next: u64,
-    pub sample_keys: Vec<String>,
-}
-
 /// How many page spans past `first` a flat run reaches: `(reached, next)`,
 /// the farthest point of `SIZE_POINTS` a probe still found the run at and
 /// the first one it did not (the run ends between them).  One concurrent
 /// round of probes; `None` when the keys have no numeric reading.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn size_run_pages<F, Fut>(
     first: &str,
     last: &str,
@@ -1085,28 +1075,9 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
-    Ok(size_run_pages_with_samples(first, last, floor, probe)
-        .await?
-        .map(|s| (s.reached, s.next)))
-}
-
-/// Like [`size_run_pages`], also returning the sorted distinct real keys
-/// discovered by the sizing probes so callers can hand them to the reactor
-/// immediately instead of discarding them.
-pub(crate) async fn size_run_pages_with_samples<F, Fut>(
-    first: &str,
-    last: &str,
-    floor: &str,
-    probe: &F,
-) -> Result<Option<SizedRunPages>, String>
-where
-    F: Fn(String) -> Fut,
-    Fut: Future<Output = Result<Option<String>, String>>,
-{
     let Some(scale) = RunScale::new(first, last, floor) else {
         return Ok(None);
     };
-    let mut sample_keys: Vec<String> = Vec::new();
     // The farthest of `points` the run still reaches (1 when none).
     let farthest = |points: &'static [u64]| {
         let scale = &scale;
@@ -1120,44 +1091,33 @@ where
             let found =
                 futures::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
             let mut reached = 1u64;
-            let mut hits = Vec::new();
             for ((m, _), key) in points.iter().zip(found) {
                 // A probe that failed or gave up says nothing: the run is
                 // sized by the points that answered (a failed probe must not
                 // hold back or void the round).
-                if let Some(k) = key
+                if key
                     .ok()
                     .flatten()
-                    .filter(|k| k.as_str() > first && k.starts_with(&scale.scope))
+                    .is_some_and(|k| k.as_str() > first && k.starts_with(&scale.scope))
                 {
                     reached = reached.max(*m);
-                    hits.push(k);
                 }
             }
-            (reached, hits)
+            reached
         }
     };
-    let (mut reached, hits) = farthest(&SIZE_POINTS).await;
-    sample_keys.extend(hits);
+    let mut reached = farthest(&SIZE_POINTS).await;
     let last_pt = SIZE_POINTS[SIZE_POINTS.len() - 1];
     if reached == last_pt {
-        let (far_reached, far_hits) = farthest(&SIZE_FAR_POINTS).await;
-        reached = reached.max(far_reached);
-        sample_keys.extend(far_hits);
+        reached = reached.max(farthest(&SIZE_FAR_POINTS).await);
     }
-    sample_keys.sort();
-    sample_keys.dedup();
     let next = SIZE_POINTS
         .iter()
         .chain(&SIZE_FAR_POINTS)
         .copied()
         .find(|&m| m > reached)
         .unwrap_or(reached * 4);
-    Ok(Some(SizedRunPages {
-        reached,
-        next,
-        sample_keys,
-    }))
+    Ok(Some((reached, next)))
 }
 
 /// Candidates `scale_cuts` probes for `target` cuts: two per cut, one round

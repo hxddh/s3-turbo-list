@@ -1291,6 +1291,15 @@ impl XmlSink for ListV2Sink {
     }
 
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
+        if depth == 1 {
+            if name != b"ListBucketResult" {
+                return Err(format!(
+                    "unexpected empty root element <{}/> for ListObjectsV2",
+                    String::from_utf8_lossy(name)
+                ));
+            }
+            return Ok(());
+        }
         if depth == 2 && name == b"NextContinuationToken" {
             self.next_continuation_token = Some(String::new());
         } else if depth == 3 {
@@ -1627,6 +1636,15 @@ impl XmlSink for ListVersionsSink {
     }
 
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
+        if depth == 1 {
+            if name != b"ListVersionsResult" {
+                return Err(format!(
+                    "unexpected empty root element <{}/> for ListObjectVersions",
+                    String::from_utf8_lossy(name)
+                ));
+            }
+            return Ok(());
+        }
         if depth == 2 {
             match name {
                 b"NextKeyMarker" => {
@@ -1891,7 +1909,13 @@ impl XmlSink for UploadIdSink {
         Ok(self.is_init_root && depth == 2 && name == b"UploadId")
     }
 
-    fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
+    fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
+        if depth == 1 && name != b"InitiateMultipartUploadResult" {
+            return Err(format!(
+                "unexpected empty root element <{}/> for CreateMultipartUpload",
+                String::from_utf8_lossy(name)
+            ));
+        }
         Ok(())
     }
 
@@ -2921,5 +2945,21 @@ mod tests {
         assert!(!page.objects.is_zero_md5_at(1));
         assert!(page.objects.etag_other_at(1).is_none());
         assert_eq!(page.objects.props_at(1).etag_text(&mut buf), None);
+    }
+
+    #[test]
+    fn self_closing_unexpected_root_elements_are_rejected() {
+        let mut v2 = ListV2StreamParser::new(false, Some(10));
+        assert!(v2.feed(b"<UnexpectedRoot/>").is_err());
+
+        let mut ver = ListVersionsStreamParser::new(Some(10));
+        assert!(ver.feed(b"<UnexpectedRoot/>").is_err());
+
+        assert!(parse_upload_id_xml(b"<UnexpectedRoot/>").is_err());
+        assert!(parse_complete_multipart_xml(b"<UnexpectedRoot/>").is_err());
+
+        let mut ok_v2 = ListV2StreamParser::new(false, Some(10));
+        ok_v2.feed(b"<ListBucketResult/>").unwrap();
+        assert!(ok_v2.finish().unwrap().objects.is_empty());
     }
 }

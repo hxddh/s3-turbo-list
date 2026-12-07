@@ -70,7 +70,7 @@ pub struct OutputConfig {
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
-            row_group_size: 256_000,
+            row_group_size: 100_000,
             compression: "zstd".to_string(),
             compression_level: 1,
             versions: false,

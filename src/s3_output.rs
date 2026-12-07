@@ -181,6 +181,9 @@ pub struct S3Output {
     /// Optional run-level quit flag so Ctrl-C cancels in-flight uploads and
     /// retry sleeps promptly instead of waiting out the full 60s timeout.
     quit: OnceLock<Arc<AtomicBool>>,
+    /// Set once `finish()` decides to commit a completed run (`failure.is_none()`),
+    /// so a late Ctrl-C after listing finished or normal shutdown never aborts commit.
+    committing: AtomicBool,
     /// Uploads by part index: opened, then filled in when the part is done.
     uploads: Mutex<BTreeMap<usize, Upload>>,
 }
@@ -278,6 +281,7 @@ impl S3Output {
             part_bytes: part_bytes.max(1),
             upload_slots: Arc::new(Semaphore::new(MAX_TOTAL_UPLOADS_IN_FLIGHT)),
             quit: OnceLock::new(),
+            committing: AtomicBool::new(false),
             uploads: Mutex::new(BTreeMap::new()),
         })
     }
@@ -289,15 +293,28 @@ impl S3Output {
         let _ = self.quit.set(quit);
     }
 
+    /// Enter the final commit phase after listing succeeded cleanly, disarming
+    /// `quit_flag` cancellation for `commit()` and `put_result()`.
+    pub fn enter_commit(&self) {
+        self.committing.store(true, Ordering::Release);
+    }
+
     fn is_quit(&self) -> bool {
-        self.quit.get().is_some_and(|f| f.load(Ordering::Relaxed))
+        !self.committing.load(Ordering::Acquire)
+            && self.quit.get().is_some_and(|f| f.load(Ordering::Relaxed))
     }
 
     async fn wait_quit(&self) {
+        if self.committing.load(Ordering::Acquire) {
+            return std::future::pending().await;
+        }
         let Some(flag) = self.quit.get() else {
             return std::future::pending().await;
         };
         while !flag.load(Ordering::Relaxed) {
+            if self.committing.load(Ordering::Acquire) {
+                return std::future::pending().await;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }

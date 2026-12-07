@@ -49,7 +49,10 @@ impl S3Shared {
     pub async fn from_env(connect_timeout: Duration) -> Self {
         let sdk = aws_config::from_env().load().await;
         let credentials = Arc::new(CredentialsCache::new(sdk.credentials_provider()));
-        let default_region = sdk.region().map(|r| r.to_string());
+        let default_region = sdk
+            .region()
+            .map(|r| r.as_ref().trim().to_string())
+            .filter(|r| super::endpoint::validate_region(r).is_ok());
         let transport = S3Transport::new(connect_timeout);
         Self {
             transport,
@@ -692,8 +695,11 @@ impl S3Client {
         // S3 returns HTTP 200 immediately and streams keep-alive whitespace
         // during assembly, then emits either `<CompleteMultipartUploadResult>`
         // or an embedded `<Error ...>` (which may carry `xmlns` attributes or
-        // namespace prefixes). Truncated/empty 200 bodies MUST NOT succeed.
-        let bytes = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES).await?;
+        // namespace prefixes). Skip arbitrary leading ASCII whitespace in O(1)
+        // memory so long multi-part assemblies (>= 64 KiB of keep-alive spaces)
+        // never truncate the trailing XML payload, while still rejecting
+        // truncated/empty 200 bodies.
+        let bytes = read_bounded_body_skipping_leading_ws(resp.body, MAX_SMALL_BODY_BYTES).await?;
         match parse_complete_multipart_xml(&bytes) {
             Ok(CompleteMultipartOutcome::Ok) => Ok(()),
             Ok(CompleteMultipartOutcome::Error(err)) => Err(S3Error::Service {
@@ -772,11 +778,6 @@ impl S3Client {
             computed_sha = Self::compute_payload_sha256(&body).await;
             &computed_sha
         };
-
-        let idempotent = matches!(
-            method,
-            Method::GET | Method::HEAD | Method::PUT | Method::DELETE
-        );
 
         for attempt in 0..2 {
             let creds = self
@@ -877,7 +878,12 @@ impl S3Client {
                 .await
                 .map_err(map_transport_error)?;
 
-            if attempt == 0 && idempotent && matches!(resp.status.as_u16(), 400 | 403) {
+            // HTTP 400/403 with ExpiredToken / InvalidToken / TokenRefreshRequired
+            // means S3 rejected the request at SigV4 auth before executing any
+            // state mutation, so refreshing credentials and re-signing once is
+            // safe even for non-idempotent POST requests (e.g. CreateMultipartUpload
+            // and CompleteMultipartUpload).
+            if attempt == 0 && matches!(resp.status.as_u16(), 400 | 403) {
                 let err = read_service_error(resp).await;
                 let expired = matches!(
                     err.code(),
@@ -942,6 +948,43 @@ async fn read_bounded_body(mut body: PooledBody, limit: usize) -> Result<Vec<u8>
             drained = drained.saturating_add(data.len());
             if drained >= MAX_ERROR_DRAIN_BYTES {
                 // Drop oversized error/unexpected bodies instead of stalling until timeout.
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Like [`read_bounded_body`], but discards arbitrary leading ASCII whitespace
+/// (` `, `\t`, `\r`, `\n`) in O(1) memory before buffering up to `limit` bytes
+/// of payload. Used for `CompleteMultipartUpload`, where S3 streams periodic
+/// keep-alive spaces while assembling large multipart objects.
+async fn read_bounded_body_skipping_leading_ws(
+    mut body: PooledBody,
+    limit: usize,
+) -> Result<Vec<u8>, S3Error> {
+    let mut out = Vec::new();
+    let mut drained = 0usize;
+    let mut saw_non_ws = false;
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| S3Error::Transport(format!("body read error: {e}")))?;
+        if let Some(data) = frame.data_ref() {
+            let slice = if saw_non_ws {
+                data.as_ref()
+            } else {
+                let first_non_ws = data.iter().position(|b| !b.is_ascii_whitespace());
+                let Some(idx) = first_non_ws else {
+                    continue;
+                };
+                saw_non_ws = true;
+                &data[idx..]
+            };
+            let take = limit.saturating_sub(out.len()).min(slice.len());
+            if take > 0 {
+                out.extend_from_slice(&slice[..take]);
+            }
+            drained = drained.saturating_add(slice.len());
+            if drained >= MAX_ERROR_DRAIN_BYTES {
                 break;
             }
         }

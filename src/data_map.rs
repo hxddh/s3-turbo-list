@@ -446,6 +446,7 @@ async fn list_output_worker(
             if open_rows >= wal_ref.rotate_rows() && !seg_max_keys.is_empty() {
                 let closing = parquet.take().expect("open parquet writer");
                 if let Err(e) = closing.close().await {
+                    sink.discard(current_index).await;
                     g_state.note_output_error(format!("{}: {}", part_path, e));
                     output_ok = false;
                     g_state.inc_output_error();
@@ -461,6 +462,7 @@ async fn list_output_worker(
                 .map_err(|e| format!("WAL commit task failed: {}", e))
                 .and_then(|r| r);
                 if let Err(e) = commit_res {
+                    sink.discard(finished_idx).await;
                     g_state.note_output_error(e);
                     output_ok = false;
                     g_state.inc_output_error();
@@ -490,17 +492,22 @@ async fn list_output_worker(
     }
 
     if let Some(closing) = parquet.take() {
-        let final_rows = closing.total_rows();
-        if let Err(e) = closing.close().await {
-            g_state.note_output_error(format!("{}: {}", part_path, e));
-            output_ok = false;
-            g_state.inc_output_error();
+        if output_ok {
+            let final_rows = closing.total_rows();
+            if let Err(e) = closing.close().await {
+                g_state.note_output_error(format!("{}: {}", part_path, e));
+                output_ok = false;
+                g_state.inc_output_error();
+            }
+            parts.push(core::OutputPart {
+                index: current_index,
+                rows: final_rows,
+            });
+            total_parquet_rows += final_rows;
+        } else {
+            drop(closing);
+            sink.discard(current_index).await;
         }
-        parts.push(core::OutputPart {
-            index: current_index,
-            rows: final_rows,
-        });
-        total_parquet_rows += final_rows;
     }
 
     ListWorkerResult {
@@ -702,7 +709,6 @@ pub async fn data_map_task_list_streaming_with_wal(
             coordinator_finalize(senders, handles, &ctx.g_state, started_at, write_started_at)
                 .await;
             ctx.complete();
-            ctx.quit();
             return;
         }
 
@@ -1012,7 +1018,6 @@ where
             info!("Data Map Task — list stdout all list tasks done, finalizing");
             finalize_list_stdout(&ctx.g_state, &mut writer, &prefix_stats, stats, started_at).await;
             ctx.complete();
-            ctx.quit();
             return;
         }
 
@@ -2740,7 +2745,6 @@ pub async fn data_map_task_diff_streaming_with_wal(
     }
 
     g_state.data_map_task_complete();
-    g_state.quit();
 }
 
 // ── Range-aligned diff ─────────────────────────────────────

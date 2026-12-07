@@ -18,8 +18,8 @@ use std::sync::Arc;
 /// list its whole range alone at the end; runtime splitting covers skew).
 pub fn startup_targets(slots: usize) -> (usize, usize) {
     (
-        slots.saturating_mul(2).clamp(16, 2048),
-        slots.saturating_sub(1).clamp(1, 1023),
+        slots.saturating_mul(2).clamp(16, 512),
+        slots.saturating_sub(1).clamp(1, 255),
     )
 }
 
@@ -207,8 +207,8 @@ pub async fn startup_boundaries_from(
             .await;
             let (effective_structural, effective_flat) = match window.latency_target() {
                 Some(cap) if latency_sized => (
-                    structural_target.max(cap.saturating_mul(2).min(2048)),
-                    flat_target.max(cap.saturating_sub(1)),
+                    structural_target.max(cap.saturating_mul(2).min(512)),
+                    flat_target.max(cap.saturating_sub(1).min(511)),
                 ),
                 _ => (structural_target, flat_target),
             };

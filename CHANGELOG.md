@@ -5,6 +5,37 @@ All notable changes to s3tl (formerly s3-turbo-list) are documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-12-06
+
+### Fixed
+- **HTTP/2 transport timer panic & HTTPS proxy/IPv6 TLS (`src/s3/pool.rs`)**:
+  - Wired `TokioTimer::new()` into `hyper::client::conn::http2::Builder` (`handshake_h2`) so HTTP/2 connections with keep-alive timers never panic (`"You must supply a timer."`).
+  - Added a dedicated HTTP/1.1 ALPN TLS config (`tls_h1`) for `https://` proxies so proxy `CONNECT` tunnels never negotiate `h2` against an HTTP/1.1 handshake.
+  - Stripped IPv6 brackets (`[::1]` → `::1`) in `parse_proxy_target` / `handshake_tls_with` so `https://[::1]:port` proxies complete TLS handshakes cleanly.
+  - Hardened pool recovery: shared `DnsEntry` refresh state across rotations so `note_failure` never wedges DNS refreshes, demoted timed-out Happy Eyeballs VIPs, allowed pre-send dead pooled connection retries for `POST`, excluded failed H2 connections on `REFUSED_STREAM` retries, and extended single-flight cold dial locking to empty-H2 reconnects.
+- **`-o s3://` normal-completion self-abort (`src/data_map.rs`, `src/s3_output.rs`, `src/app/run.rs`)**:
+  - Removed erroneous `quit()` calls on normal completion in `data_map.rs` and introduced `S3Output::enter_commit()` so normal exit (and late interrupts after listing finishes) never abort `S3Output::commit()` or `put_result()` with exit code 5 (`committing ... interrupted`).
+  - Cleaned up orphaned `.tmp` parts on mid-run WAL rotation failure and avoided calling `close()` after a writer error.
+- **Intermittent `diff` out-of-order (`endpoint.inconsistent_listing`) & split-state races (`src/tasks_s3/split.rs`, `src/tasks_s3/reactor.rs`)**:
+  - Routed discovery handover cuts through the single FIFO `split_tx` channel under `shaping()` (`apply_cuts_now_into`) so discovery cuts never leapfrog earlier runtime splits and invert `SegmentOrder::insert_after` (also closing a matching list-mode WAL split-linking gap).
+  - Updated `accept_split_now_into` / `accept_right_split_now_into` to pass proposed cuts and call `record_too_short()` atomically under `shaping()` before clearing `splitting`.
+- **WAN `diff` & `wide` prefix performance, RSS, and Parquet size regressions (`src/tasks_s3/split.rs`, `src/startup.rs`, `src/auto_hints.rs`, `src/flat_cut.rs`, `src/window.rs`, `src/config.rs`, `src/utils.rs`)**:
+  - Restored `DIFF_RANGES_AHEAD = 1024` and clamped `try_steal_work` to `DIFF_RANGES_AHEAD` in diff mode, removing the 200 ms WAN diff throughput cap and split storms.
+  - Restored bounded startup discovery targets (`512` structural / `511` flat), sequential early-return ancestor rung probing, and removed premature RTT-2 sizing-key early emits.
+  - Restored `row_group_size = 100_000`, encoded Parquet row groups column-by-column (freeing each `ZSTD_CCtx` before opening the next column to slash concurrent RSS), restored ZSTD compression on `etag_md5`/`left_etag_md5`/`right_etag_md5`, removed `EnabledStatistics::Page` sparse-diff footer bloat, and prioritized `page_freed` wakeups in `Window::notify_available`.
+- **Endpoint & region pre-validation (`src/s3/endpoint.rs`, `src/app/job.rs`, `src/app/run.rs`, `src/app/check.rs`, `src/s3/client.rs`)**:
+  - Returned trimmed endpoints from `resolve_endpoint`, fixed `needs_path_style` to trim and split authority on `['/', '?', '#']`, validated `--region` / `AWS_REGION` / `AWS_DEFAULT_REGION` and full `BucketEndpoint::resolve` during planning (consistent exit code 2 in `--dry-run`, `list`, `diff`, and `check` — never `internal.panic`), sanitized `x-amz-bucket-region` and `default_region`, and distinguished `CredsError::Provider` / timeouts from `MissingCredentials` in `s3tl check`.
+- **Multipart `POST` `ExpiredToken` refresh, `>= 64 KiB` keep-alive whitespace & XML/WAL hardening (`src/s3/client.rs`, `src/s3/credentials.rs`, `src/s3/xml.rs`, `src/error.rs`, `src/checkpoint.rs`)**:
+  - Allowed 1× single-flight credential refresh & re-sign on HTTP 400/403 `ExpiredToken` / `ExpiredTokenException` / `InvalidToken` / `TokenRefreshRequired` for all signed requests including `POST` (`CreateMultipartUpload` / `CompleteMultipartUpload`), while keeping transport retries idempotent-only (except pre-send dead pooled sockets).
+  - Replaced `CompleteMultipartUpload`'s 64 KiB body read with `read_bounded_body_skipping_leading_ws` to tolerate arbitrary leading keep-alive whitespace in O(1) memory before buffering up to 64 KiB of XML.
+  - Isolated `CredentialsCache::refresh_after_expiry` cooldown from soft background refresh cooldown and guarded `bg_refreshing` with a `Drop` guard.
+  - Enforced `depth == 1` root-element checks in `on_empty` for `ListV2Sink`, `ListVersionsSink`, and `UploadIdSink`.
+  - Rolled back `_manifest.jsonl` on `Checkpoint::save` failure and unconditionally truncated WAL in `WalCommitter::rollback` even when no mid-run rotation occurred.
+- **Public Parquet compression helpers (`src/utils.rs`)**:
+  - Aligned `SUPPORTED_COMPRESSION`, `is_supported_compression`, `compression_setting_error`, and `parse_compression` strictly with the compiled codecs (`"uncompressed"`, `"zstd"`) so disabled codecs never reach `parquet` and panic.
+- **macOS CI WAL test stability (`tests/s3_mock_integration.rs`)**:
+  - Raised mock tail-gate timeout from 4 s to 30 s in the two SIGKILL incremental WAL integration tests (still released immediately once mid-run WAL commit is observed).
+
 ## [2.1.0] - 2026-12-06
 
 ### Fixed
