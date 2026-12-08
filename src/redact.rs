@@ -59,24 +59,29 @@ pub fn redact_url(url: &str) -> String {
 
         // Candidate `@` positions past `auth_end`: evaluate from right to left,
         // preferring an `@` that introduces a clean host/authority (not inside a
-        // later query/fragment).
+        // later query/fragment or path after an earlier real `@host/`).
         let mut search_end = rest.len();
         while let Some(at) = rest[..search_end].rfind('@') {
             if at <= auth_end {
                 break;
             }
             let after_at = &rest[at + 1..];
-            // If there is already a `?` or `#` after a `/` before this `@` that
-            // looks like a query parameter (e.g. `http://alice:p?w@host:9000/x?email=bob@example.com`),
-            // skip `@`s that belong to a query/fragment after an earlier `@host/`.
+            // If an earlier `@` already introduced a real host followed by `/` or
+            // `?`/`#` (e.g. `http://alice:p/w@host:9000/users/bob@example.com` or
+            // `http://alice:p?w@host:9000/x?email=bob@example.com`), skip `@`s in
+            // the trailing path/query/fragment so the real host is preserved.
             let earlier_at_in_rest = rest[auth_end..at].rfind('@').map(|rel| auth_end + rel);
             if let Some(prev_at) = earlier_at_in_rest {
                 let between = &rest[prev_at + 1..at];
-                // If `between` contains a host/path followed by `?` or `#`, the
-                // current `at` is inside the query/fragment of the real URL!
-                if let Some(qf) = between.find(['?', '#'])
-                    && !between[..qf].is_empty()
-                {
+                let in_query_or_frag = between
+                    .find(['?', '#'])
+                    .is_some_and(|qf| !between[..qf].is_empty());
+                let after_real_host_path = between.find('/').is_some_and(|sl| {
+                    let host = &between[..sl];
+                    !host.is_empty()
+                        && (has_port(host) || host.starts_with('[') || host.contains('.'))
+                });
+                if in_query_or_frag || after_real_host_path {
                     search_end = at;
                     continue;
                 }
@@ -85,7 +90,15 @@ pub fn redact_url(url: &str) -> String {
             let before_at = &rest[auth_end..at];
             if let Some(valid_port) = colon_info {
                 if first_slash < qf_end && at < qf_end {
-                    if !valid_port || looks_like_host_after_at(clean, before_at) {
+                    let host_after = clean.split('/').next().unwrap_or("");
+                    let dotted_host_with_path = host_after.contains('.')
+                        && clean.contains('/')
+                        && !before_at.contains('=')
+                        && before_at.matches('/').count() <= 1;
+                    if !valid_port
+                        || looks_like_host_after_at(clean, before_at)
+                        || dotted_host_with_path
+                    {
                         return format!("{}<redacted>@{}", &url[..scheme_end], clean);
                     }
                 } else {
@@ -94,11 +107,10 @@ pub fn redact_url(url: &str) -> String {
                         return format!("{}<redacted>@{}", &url[..scheme_end], clean);
                     }
                 }
-            } else if first_slash < qf_end
-                && at < qf_end
-                && looks_like_host_after_at(clean, before_at)
-            {
-                // Token-only userinfo containing `/` (e.g. `https://tok/secret@s3.example.com/b`).
+            } else if first_slash < qf_end && looks_like_host_after_at(clean, before_at) {
+                // Token-only userinfo containing `/` (and optionally `?`/`#`, e.g.
+                // `https://tok/secret@s3.example.com/b` or
+                // `https://tok/secret?a=b@s3.example.com/b`).
                 return format!("{}<redacted>@{}", &url[..scheme_end], clean);
             }
             search_end = at;
@@ -170,6 +182,26 @@ mod tests {
         assert_eq!(
             r("http://alice:p?w@host:9000/x?email=bob@example.com"),
             "http://<redacted>@host:9000/x"
+        );
+        // Raw password with `/` plus a path containing `@`: must preserve real host and path.
+        assert_eq!(
+            r("http://alice:p/w@host:9000/users/bob@example.com"),
+            "http://<redacted>@host:9000/users/bob@example.com"
+        );
+        // Dotted username with numeric password prefix before `/`.
+        assert_eq!(
+            r("https://alice.smith:9000/secret@s3.example.com/b"),
+            "https://<redacted>@s3.example.com/b"
+        );
+        // Token-only userinfo containing `/` and `?a=b`.
+        assert_eq!(
+            r("https://tok/secret?a=b@s3.example.com/b"),
+            "https://<redacted>@s3.example.com/b"
+        );
+        // Path-style S3 endpoint URL containing an email address deep in the object key must NOT be redacted.
+        assert_eq!(
+            r("http://minio.local:9000/mybucket/users/alice@example.com/file.parquet"),
+            "http://minio.local:9000/mybucket/users/alice@example.com/file.parquet"
         );
         assert_eq!(r("http://host:9000/a@b"), "http://host:9000/a@b");
         assert_eq!(r("http://host?email=a@b.com"), "http://host");

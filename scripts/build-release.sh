@@ -29,10 +29,22 @@ STRIP="${STRIP:-0}"
 # ── Determine OS/arch for naming ───────────────────────────
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
+case "$OS" in
+  darwin) OS="macos" ;;
+esac
+case "$ARCH" in
+  arm64) ARCH="aarch64" ;;
+esac
 VERSION="$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)"
 
 if [ -n "$TARGET" ]; then
-  SUFFIX="$TARGET"
+  case "$TARGET" in
+    x86_64-apple-darwin) SUFFIX="macos-x86_64" ;;
+    aarch64-apple-darwin) SUFFIX="macos-aarch64" ;;
+    x86_64-unknown-linux-*) SUFFIX="linux-x86_64" ;;
+    aarch64-unknown-linux-*) SUFFIX="linux-aarch64" ;;
+    *) SUFFIX="$TARGET" ;;
+  esac
 else
   SUFFIX="${OS}-${ARCH}"
 fi
@@ -53,11 +65,11 @@ echo ""
 # ── Build ──────────────────────────────────────────────────
 case "$BUILD_MODE" in
   default)
-    echo "==> cargo build --profile $RELEASE_PROFILE"
+    echo "==> cargo build --locked --profile $RELEASE_PROFILE"
     if [ -n "$TARGET" ]; then
-      cargo build --profile "$RELEASE_PROFILE" --target "$TARGET"
+      cargo build --locked --profile "$RELEASE_PROFILE" --target "$TARGET"
     else
-      cargo build --profile "$RELEASE_PROFILE"
+      cargo build --locked --profile "$RELEASE_PROFILE"
     fi
     ;;
   clang)
@@ -65,11 +77,11 @@ case "$BUILD_MODE" in
       echo "ERROR: BUILD_MODE=clang but clang is not installed." >&2
       exit 1
     fi
-    echo "==> CC=clang cargo build --profile $RELEASE_PROFILE"
+    echo "==> CC=clang cargo build --locked --profile $RELEASE_PROFILE"
     if [ -n "$TARGET" ]; then
-      CC=clang cargo build --profile "$RELEASE_PROFILE" --target "$TARGET"
+      CC=clang cargo build --locked --profile "$RELEASE_PROFILE" --target "$TARGET"
     else
-      CC=clang cargo build --profile "$RELEASE_PROFILE"
+      CC=clang cargo build --locked --profile "$RELEASE_PROFILE"
     fi
     ;;
   gcc10)
@@ -77,19 +89,19 @@ case "$BUILD_MODE" in
       echo "ERROR: BUILD_MODE=gcc10 but gcc-10 is not installed." >&2
       exit 1
     fi
-    echo "==> CC=gcc-10 cargo build --profile $RELEASE_PROFILE"
+    echo "==> CC=gcc-10 cargo build --locked --profile $RELEASE_PROFILE"
     if [ -n "$TARGET" ]; then
-      CC=gcc-10 cargo build --profile "$RELEASE_PROFILE" --target "$TARGET"
+      CC=gcc-10 cargo build --locked --profile "$RELEASE_PROFILE" --target "$TARGET"
     else
-      CC=gcc-10 cargo build --profile "$RELEASE_PROFILE"
+      CC=gcc-10 cargo build --locked --profile "$RELEASE_PROFILE"
     fi
     ;;
   no-asm)
-    echo "==> AWS_LC_SYS_CFLAGS=-DAWS_LC_NO_ASM=1 cargo build --profile $RELEASE_PROFILE"
+    echo "==> AWS_LC_SYS_CFLAGS=-DAWS_LC_NO_ASM=1 cargo build --locked --profile $RELEASE_PROFILE"
     if [ -n "$TARGET" ]; then
-      AWS_LC_SYS_CFLAGS=-DAWS_LC_NO_ASM=1 cargo build --profile "$RELEASE_PROFILE" --target "$TARGET"
+      AWS_LC_SYS_CFLAGS=-DAWS_LC_NO_ASM=1 cargo build --locked --profile "$RELEASE_PROFILE" --target "$TARGET"
     else
-      AWS_LC_SYS_CFLAGS=-DAWS_LC_NO_ASM=1 cargo build --profile "$RELEASE_PROFILE"
+      AWS_LC_SYS_CFLAGS=-DAWS_LC_NO_ASM=1 cargo build --locked --profile "$RELEASE_PROFILE"
     fi
     ;;
   *)

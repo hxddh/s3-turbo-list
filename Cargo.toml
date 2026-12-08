@@ -1,7 +1,7 @@
 # Releases are driven by this version field: see docs/releasing.md.
 [package]
 name = "s3tl"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
 authors = ["S3 Turbo List Contributors"]
 repository = "https://github.com/hxddh/s3-turbo-list"
@@ -14,18 +14,18 @@ license = "Apache-2.0"
 # Global allocator: the listing allocates per key and per request.
 mimalloc = { version = "0.1", default-features = false }
 log = "0.4"
-env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net", "signal"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
 # AWS credential chain and region discovery only (no S3 SDK on the hot path;
 # HTTP transport is provided by our own S3Transport adapter).
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "credentials-process", "sso"] }
 aws-credential-types = "1"
 aws-smithy-runtime-api = { version = "1", default-features = false, features = ["client", "http-1x"] }
 aws-smithy-types = { version = "1", default-features = false, features = ["http-body-1-x"] }
-# Direct S3 HTTP/1.1 + HTTP/2 transport (shared rustls, pooled H2/H1, cached SigV4).
+# Direct S3 HTTP/1.1 + HTTP/2 transport (shared rustls + aws-lc-rs hardware crypto, pooled H2/H1, cached SigV4).
 arc-swap = "1.9"
-hmac = "0.13"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -42,7 +42,6 @@ zstd = { version = "0.14", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
 socket2 = "0.6"
-sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 itoa = "1"
@@ -58,8 +57,8 @@ aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio"] 
 aws-sigv4 = "1.6"
 hex = "0.4"
 tempfile = "3"
-# A paused clock for timing tests (`#[tokio::test(start_paused = true)]`).
-tokio = { version = "1", features = ["test-util"] }
+# A paused clock for timing tests (`#[tokio::test(start_paused = true)]`), plus `fs` for bench/tests.
+tokio = { version = "1", features = ["test-util", "fs"] }
 
 
 # Release artifacts ship from `cargo build --release` (see the release workflow),

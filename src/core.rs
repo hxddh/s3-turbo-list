@@ -195,6 +195,7 @@ impl SparseStringArena {
         }
         let byte_base = u32::try_from(self.data.len()).expect("sparse arena fits u32");
         self.data.extend_from_slice(&other.data);
+        let _ = u32::try_from(self.data.len()).expect("sparse arena fits u32");
         self.entries.reserve(other.entries.len());
         let row_offset = row_offset as u32;
         for &(r, s, e) in &other.entries {
@@ -731,7 +732,8 @@ impl ObjectPage {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        self.page_hints |= row_page_hints(lm, has_md5, storage_class, row_flags);
+        self.page_hints = (self.page_hints | row_page_hints(lm, has_md5, storage_class, row_flags))
+            & !PAGE_HINT_SORTED;
         if let Some(other) = etag_other {
             self.etag_other
                 .get_or_insert_with(SparseStringArena::default)
@@ -753,6 +755,7 @@ impl ObjectPage {
                 .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
             self.sizes.push(0);
             self.row_flags.push(ROW_FLAG_COMMON_PREFIX);
+            self.page_hints = (self.page_hints | PAGE_HINT_NULL_ETAG) & !PAGE_HINT_SORTED;
             return;
         }
         self.push_columns_with_md5(
@@ -829,6 +832,7 @@ impl ObjectPage {
             .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
         self.sizes.push(size);
         self.row_flags.push(0);
+        self.page_hints &= !PAGE_HINT_SORTED;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -860,7 +864,8 @@ impl ObjectPage {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        self.page_hints |= row_page_hints(lm, has_md5, storage_class, row_flags);
+        self.page_hints = (self.page_hints | row_page_hints(lm, has_md5, storage_class, row_flags))
+            & !PAGE_HINT_SORTED;
         if let Some(other) = etag_other {
             self.etag_other
                 .get_or_insert_with(SparseStringArena::default)
@@ -878,11 +883,16 @@ impl ObjectPage {
     pub fn copy_row_from(&mut self, src: &ObjectPage, idx: usize) {
         self.versioned |= src.versioned;
         if src.last_modified.len() <= idx {
+            let rf = src.row_flags[idx];
             self.key_data.extend_from_slice(src.key(idx).as_bytes());
             self.key_offsets
                 .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
             self.sizes.push(src.sizes[idx]);
-            self.row_flags.push(src.row_flags[idx]);
+            self.row_flags.push(rf);
+            if rf & ROW_FLAG_COMMON_PREFIX != 0 {
+                self.page_hints |= PAGE_HINT_NULL_ETAG;
+            }
+            self.page_hints &= !PAGE_HINT_SORTED;
             return;
         }
         self.push_columns_with_md5(
@@ -974,6 +984,10 @@ impl ObjectPage {
             return;
         }
         let was_empty = self.is_empty();
+        debug_assert!(
+            was_empty || ((self.page_hints ^ other.page_hints) & PAGE_HINT_SUMMARY == 0),
+            "cannot append summary ObjectPage to full ObjectPage"
+        );
         let sorted_preserved = if was_empty {
             (other.page_hints & PAGE_HINT_SORTED) != 0
         } else {
@@ -1638,6 +1652,9 @@ impl DiffColumnBatch {
     /// Return a compacted batch retaining only rows where `keep[i]` is true.
     pub fn filter_mask(&self, keep: &[bool]) -> DiffColumnBatch {
         let kept = keep.iter().filter(|&&b| b).count();
+        if kept == 0 {
+            return DiffColumnBatch::new_for(self.track_checksum);
+        }
         let mut out =
             DiffColumnBatch::with_capacity_for(kept, self.key_data.len(), self.track_checksum);
         out.hints = self.hints;

@@ -20,6 +20,7 @@
 
 use bytes::Bytes;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::core::{
     DIFF_HINT_LEFT_ABSENT, DIFF_HINT_LEFT_NULL_ETAG, DIFF_HINT_LEFT_ZERO_LM,
@@ -35,9 +36,13 @@ use crate::parquet_thrift::{
 };
 use crate::utils::Layout;
 
-/// One pre-encoded column chunk ready to stream directly to the output sink.
+/// One pre-encoded column chunk ready to stream directly to the output sink:
+/// `prefix` carries the optional `DictionaryPage`, `DataPageV2` header, and
+/// definition levels; `body` carries the `DataPageV2` values payload (zero-copy
+/// `Bytes::from(values_raw)` for uncompressed columns such as random `etag_md5`).
 pub(crate) struct EncodedColumnChunk {
-    pub(crate) data: Bytes,
+    pub(crate) prefix: Vec<u8>,
+    pub(crate) body: Bytes,
     pub(crate) meta: ColumnChunkMeta,
 }
 
@@ -67,16 +72,21 @@ impl CompressionConfig {
     }
 }
 
-// ── Thread-local reusable ZSTD compressor & probe buffer ───
+// ── Thread-local reusable ZSTD compressor & scratch buffers ─
 
 struct CachedZstd {
     level: i32,
     compressor: zstd::bulk::Compressor<'static>,
 }
 
+/// Maximum retained capacity of `LOCAL_COMPRESS_SCRATCH` per blocking thread
+/// so a rare huge column never permanently pins >32 MiB.
+const MAX_LOCAL_COMPRESS_SCRATCH_CAP: usize = 32 * 1024 * 1024;
+
 thread_local! {
     static LOCAL_ZSTD: RefCell<Option<CachedZstd>> = const { RefCell::new(None) };
     static LOCAL_PROBE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static LOCAL_COMPRESS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn zstd_compress_into(level: i32, src: &[u8], dst: &mut Vec<u8>) -> Result<(), String> {
@@ -140,42 +150,92 @@ fn bit_width_u64(v: u64) -> u8 {
     (64 - v.leading_zeros()) as u8
 }
 
+#[inline]
+fn bit_width_u32(v: u32) -> u8 {
+    (32 - v.leading_zeros()) as u8
+}
+
+/// Pack 32 `u32` values (each fitting in `bw` bits, `1 <= bw <= 32`) LSB-first
+/// into `4 * bw` bytes appended to `out` with zero pre-zeroing.
+#[inline]
+fn pack_32_u32(out: &mut Vec<u8>, vals: &[u32; 32], bw: u8) {
+    if bw == 0 {
+        return;
+    }
+    let bw_usize = bw as usize;
+    out.reserve(bw_usize * 4);
+    if bw_usize <= 8 {
+        // 8 values of width <= 8 fit in a single u64 and align to `bw` exact bytes.
+        for g in 0..4 {
+            let v = &vals[g * 8..g * 8 + 8];
+            let acc = (v[0] as u64)
+                | ((v[1] as u64) << bw_usize)
+                | ((v[2] as u64) << (bw_usize * 2))
+                | ((v[3] as u64) << (bw_usize * 3))
+                | ((v[4] as u64) << (bw_usize * 4))
+                | ((v[5] as u64) << (bw_usize * 5))
+                | ((v[6] as u64) << (bw_usize * 6))
+                | ((v[7] as u64) << (bw_usize * 7));
+            let bytes = acc.to_le_bytes();
+            out.extend_from_slice(&bytes[..bw_usize]);
+        }
+    } else {
+        // General 9..=32 bit width in a single u64 accumulator (bits_in_acc <= 31 + 32 = 63).
+        let mut acc: u64 = 0;
+        let mut bits_in_acc = 0usize;
+        for &v in vals {
+            acc |= (v as u64) << bits_in_acc;
+            bits_in_acc += bw_usize;
+            if bits_in_acc >= 32 {
+                out.extend_from_slice(&(acc as u32).to_le_bytes());
+                acc >>= 32;
+                bits_in_acc -= 32;
+            }
+        }
+        debug_assert_eq!(bits_in_acc, 0);
+    }
+}
+
 /// Pack 32 `u64` values (each fitting in `bw` bits, `1 <= bw <= 64`) LSB-first
-/// into `4 * bw` bytes appended to `out`.
+/// into `4 * bw` bytes appended to `out` with zero pre-zeroing.
 #[inline]
 fn pack_32_values(out: &mut Vec<u8>, vals: &[u64; 32], bw: u8) {
     if bw == 0 {
         return;
     }
-    let bw = bw as usize;
-    let total_bytes = bw * 4;
-    let start = out.len();
-    out.resize(start + total_bytes, 0);
-    let dst = &mut out[start..start + total_bytes];
-
-    // Fast path for byte-aligned widths or general 128-bit accumulator.
-    let mut bit_pos = 0usize;
-    let mut acc: u128 = 0;
-    let mut bits_in_acc = 0usize;
-    let mut byte_idx = 0usize;
-    for &v in vals {
-        acc |= (v as u128) << bits_in_acc;
-        bits_in_acc += bw;
-        while bits_in_acc >= 64 {
-            let chunk = (acc as u64).to_le_bytes();
-            dst[byte_idx..byte_idx + 8].copy_from_slice(&chunk);
-            byte_idx += 8;
-            acc >>= 64;
-            bits_in_acc -= 64;
+    let bw_usize = bw as usize;
+    out.reserve(bw_usize * 4);
+    if bw_usize <= 8 {
+        for g in 0..4 {
+            let v = &vals[g * 8..g * 8 + 8];
+            let acc = v[0]
+                | (v[1] << bw_usize)
+                | (v[2] << (bw_usize * 2))
+                | (v[3] << (bw_usize * 3))
+                | (v[4] << (bw_usize * 4))
+                | (v[5] << (bw_usize * 5))
+                | (v[6] << (bw_usize * 6))
+                | (v[7] << (bw_usize * 7));
+            let bytes = acc.to_le_bytes();
+            out.extend_from_slice(&bytes[..bw_usize]);
         }
-        bit_pos += bw;
-    }
-    let _ = bit_pos;
-    while bits_in_acc > 0 {
-        dst[byte_idx] = acc as u8;
-        byte_idx += 1;
-        acc >>= 8;
-        bits_in_acc = bits_in_acc.saturating_sub(8);
+    } else {
+        let mut acc: u128 = 0;
+        let mut bits_in_acc = 0usize;
+        for &v in vals {
+            acc |= (v as u128) << bits_in_acc;
+            bits_in_acc += bw_usize;
+            while bits_in_acc >= 64 {
+                out.extend_from_slice(&(acc as u64).to_le_bytes());
+                acc >>= 64;
+                bits_in_acc -= 64;
+            }
+        }
+        while bits_in_acc > 0 {
+            out.push(acc as u8);
+            acc >>= 8;
+            bits_in_acc = bits_in_acc.saturating_sub(8);
+        }
     }
 }
 
@@ -510,17 +570,17 @@ impl DeltaI32Encoder {
                 break;
             }
             let n = (m - start).min(32);
-            let mut adj = [0u64; 32];
-            let mut or_all = 0u64;
+            let mut adj = [0u32; 32];
+            let mut or_all = 0u32;
             for j in 0..n {
-                let a = u64::from(self.block[start + j].wrapping_sub(min_delta) as u32);
+                let a = self.block[start + j].wrapping_sub(min_delta) as u32;
                 adj[j] = a;
                 or_all |= a;
             }
-            let bw = bit_width_u64(or_all);
+            let bw = bit_width_u32(or_all);
             self.out[bw_pos + mb] = bw;
             if bw > 0 {
-                pack_32_values(&mut self.out, &adj, bw);
+                pack_32_u32(&mut self.out, &adj, bw);
             }
         }
         self.in_block = 0;
@@ -575,8 +635,9 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 // ── Page & Column Chunk Finalizer ──────────────────────────
 
 /// Finalize a column chunk containing a single `DataPageV2` (optionally preceded
-/// by a `DictionaryPage`) into an exact-sized `EncodedColumnChunk` ready to
-/// stream directly to the output sink with zero intermediate `TrackedWrite` slack.
+/// by a `DictionaryPage`) into an `EncodedColumnChunk` whose `prefix` holds the
+/// page headers + definition levels and whose `body` holds the values payload
+/// (zero-copy `Bytes::from(values_raw)` when uncompressed).
 #[allow(clippy::too_many_arguments)]
 fn finalize_column_chunk(
     col: &'static ColumnSpec,
@@ -630,52 +691,102 @@ fn finalize_column_chunk(
     };
 
     // 2. DataPageV2: `[def_levels][compressed_or_raw values]`.
-    // Build `page_buf` BEFORE allocating the output buffer, avoiding copies when
-    // `def_levels` is empty and uncompressed, and releasing `values_raw` early.
+    // Compress via thread-local scratch (zero per-column mmap/munmap) and pack
+    // compressed chunks directly into one contiguous buffer (1 allocation,
+    // 1 async write), while keeping uncompressed payloads (e.g. 16 MiB random
+    // etag_md5) zero-copy via `Bytes::from(values_raw)`.
     let def_len = def_levels.len();
     let uncomp_size = def_len + values_raw.len();
-    let (page_buf, is_compressed) = if let Some(lvl) = compression.zstd_level
-        && !values_raw.is_empty()
-    {
-        let mut buf = def_levels;
-        let before = buf.len();
-        zstd_compress_into(lvl, &values_raw, &mut buf)?;
-        let comp_val_len = buf.len() - before;
-        if comp_val_len >= values_raw.len() {
-            buf.truncate(before);
-            buf.extend_from_slice(&values_raw);
-            drop(values_raw);
-            (buf, false)
-        } else {
-            drop(values_raw);
-            (buf, true)
-        }
-    } else if def_levels.is_empty() {
-        (values_raw, false)
-    } else {
-        let mut buf = Vec::with_capacity(def_len + values_raw.len());
-        buf.extend_from_slice(&def_levels);
-        buf.extend_from_slice(&values_raw);
-        drop(def_levels);
-        drop(values_raw);
-        (buf, false)
-    };
-
+    let mut values_opt = Some(values_raw);
     let mut data_hdr = Vec::with_capacity(40);
-    write_data_page_v2_header(
-        &mut data_hdr,
-        i32::try_from(uncomp_size).map_err(|_| "Parquet data page exceeds i32::MAX")?,
-        i32::try_from(page_buf.len())
-            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-        i32::try_from(num_rows).map_err(|_| "Parquet row group exceeds i32::MAX rows")?,
-        i32::try_from(num_nulls).map_err(|_| "Parquet null count exceeds i32::MAX")?,
-        i32::try_from(num_rows).map_err(|_| "Parquet row count exceeds i32::MAX")?,
-        encoding,
-        i32::try_from(def_len).map_err(|_| "Parquet def_levels exceeds i32::MAX")?,
-        is_compressed,
-    );
+    let mut compressed_out: Option<(Vec<u8>, usize)> = None;
+
+    if let Some(lvl) = compression.zstd_level
+        && !values_opt.as_ref().expect("values_raw present").is_empty()
+    {
+        compressed_out =
+            LOCAL_COMPRESS_SCRATCH.with(|slot| -> Result<Option<(Vec<u8>, usize)>, String> {
+                let mut scratch = slot.borrow_mut();
+                scratch.clear();
+                let raw_ref = values_opt.as_ref().expect("values_raw present");
+                zstd_compress_into(lvl, raw_ref, &mut scratch)?;
+                let out = if scratch.len() < raw_ref.len() {
+                    // Drop uncompressed payload before allocating `combined` to bound peak RSS.
+                    drop(values_opt.take());
+                    let val_len = scratch.len();
+                    write_data_page_v2_header(
+                        &mut data_hdr,
+                        i32::try_from(uncomp_size)
+                            .map_err(|_| "Parquet data page exceeds i32::MAX")?,
+                        i32::try_from(def_len + val_len)
+                            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
+                        i32::try_from(num_rows)
+                            .map_err(|_| "Parquet row group exceeds i32::MAX rows")?,
+                        i32::try_from(num_nulls)
+                            .map_err(|_| "Parquet null count exceeds i32::MAX")?,
+                        i32::try_from(num_rows)
+                            .map_err(|_| "Parquet row count exceeds i32::MAX")?,
+                        encoding,
+                        i32::try_from(def_len)
+                            .map_err(|_| "Parquet def_levels exceeds i32::MAX")?,
+                        true,
+                    );
+                    let dict_len = dict_encoded
+                        .as_ref()
+                        .map_or(0, |(dh, dp)| dh.len() + dp.len());
+                    let mut combined =
+                        Vec::with_capacity(dict_len + data_hdr.len() + def_len + val_len);
+                    if let Some((dh, dp)) = dict_encoded.as_ref() {
+                        combined.extend_from_slice(dh);
+                        combined.extend_from_slice(dp);
+                    }
+                    combined.extend_from_slice(&data_hdr);
+                    combined.extend_from_slice(&def_levels);
+                    combined.extend_from_slice(&scratch);
+                    Some((combined, val_len))
+                } else {
+                    None
+                };
+                if scratch.capacity() > MAX_LOCAL_COMPRESS_SCRATCH_CAP {
+                    scratch.clear();
+                    scratch.shrink_to(4 * 1024 * 1024);
+                }
+                Ok(out)
+            })?;
+    }
+
+    let (prefix, body, val_len) = match compressed_out {
+        Some((combined, val_len)) => (combined, Bytes::new(), val_len),
+        None => {
+            let raw = values_opt.expect("values_raw retained when uncompressed");
+            let val_len = raw.len();
+            write_data_page_v2_header(
+                &mut data_hdr,
+                i32::try_from(uncomp_size).map_err(|_| "Parquet data page exceeds i32::MAX")?,
+                i32::try_from(def_len + val_len)
+                    .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
+                i32::try_from(num_rows).map_err(|_| "Parquet row group exceeds i32::MAX rows")?,
+                i32::try_from(num_nulls).map_err(|_| "Parquet null count exceeds i32::MAX")?,
+                i32::try_from(num_rows).map_err(|_| "Parquet row count exceeds i32::MAX")?,
+                encoding,
+                i32::try_from(def_len).map_err(|_| "Parquet def_levels exceeds i32::MAX")?,
+                false,
+            );
+            let dict_len = dict_encoded
+                .as_ref()
+                .map_or(0, |(dh, dp)| dh.len() + dp.len());
+            let mut prefix = Vec::with_capacity(dict_len + data_hdr.len() + def_len);
+            if let Some((dh, dp)) = dict_encoded.as_ref() {
+                prefix.extend_from_slice(dh);
+                prefix.extend_from_slice(dp);
+            }
+            prefix.extend_from_slice(&data_hdr);
+            prefix.extend_from_slice(&def_levels);
+            (prefix, Bytes::from(raw), val_len)
+        }
+    };
     total_uncompressed_size += data_hdr.len() + uncomp_size;
-    total_compressed_size += data_hdr.len() + page_buf.len();
+    total_compressed_size += data_hdr.len() + def_len + val_len;
     encodings.push(encoding);
     encoding_stats.push(PageEncodingStat {
         page_type: PageType::DataPageV2,
@@ -687,19 +798,11 @@ fn finalize_column_chunk(
         Some((dh, dp)) => (Some(0i64), (dh.len() + dp.len()) as i64),
         None => (None, 0i64),
     };
-
-    // Exact-size single allocation for the serialized column chunk bytes (no 2x growth slack).
-    let mut raw_bytes = Vec::with_capacity(total_compressed_size);
-    if let Some((dh, dp)) = dict_encoded {
-        raw_bytes.extend_from_slice(&dh);
-        raw_bytes.extend_from_slice(&dp);
-    }
-    raw_bytes.extend_from_slice(&data_hdr);
-    raw_bytes.extend_from_slice(&page_buf);
-    debug_assert_eq!(raw_bytes.len(), total_compressed_size);
+    debug_assert_eq!(prefix.len() + body.len(), total_compressed_size);
 
     Ok(EncodedColumnChunk {
-        data: Bytes::from(raw_bytes),
+        prefix,
+        body,
         meta: ColumnChunkMeta {
             col,
             codec: compression.codec,
@@ -952,7 +1055,7 @@ fn encode_adaptive_md5_slices(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
     def_levels: Vec<u8>,
-    present_slices: Option<Vec<&[u8]>>,
+    present_slices: Option<Vec<&[u8; 16]>>,
     flat_all_present: Option<&[&[u8]]>,
     total_rows: usize,
     num_nulls: usize,
@@ -1038,14 +1141,14 @@ fn encode_adaptive_md5_slices(
         );
     }
 
-    // Sparse/nullable path: consume pre-collected non-null slices without cloning.
+    // Sparse/nullable path: consume pre-collected non-null 16-byte slices without cloning.
     let items = present_slices.unwrap_or_default();
     let stride = (items.len() / 64).max(1);
     let mut sample = [0u128; 17];
     let mut uniq = 0usize;
     let mut i = 0;
     while i < items.len() {
-        let v = u128::from_ne_bytes(items[i].try_into().unwrap());
+        let v = u128::from_ne_bytes(*items[i]);
         if !sample[..uniq].contains(&v) {
             if uniq >= 17 {
                 uniq = 18;
@@ -1115,105 +1218,125 @@ fn effective_md5_compression(raw: &[u8], requested: CompressionConfig) -> Compre
     }
 }
 
-fn try_encode_md5_dict_chunks(chunks: &[&[u8]], total: usize) -> Option<(Vec<u8>, u32, Vec<u8>)> {
-    let mut dict: Vec<u128> = Vec::with_capacity(16);
-    let mut dict_bytes: Vec<u8> = Vec::with_capacity(256);
-    let mut indices: Vec<u8> = Vec::with_capacity(total);
-    let mut last_val = 0u128;
-    let mut last_idx = 0u8;
-    let mut has_last = false;
-
-    for ch in chunks {
-        for item in ch.as_chunks::<16>().0 {
-            let v = u128::from_ne_bytes(*item);
-            let idx = if has_last && v == last_val {
-                last_idx
-            } else if let Some(pos) = dict.iter().position(|&d| d == v) {
-                last_val = v;
-                last_idx = pos as u8;
-                has_last = true;
-                pos as u8
-            } else {
-                if dict.len() >= 256 {
-                    return None;
-                }
-                let pos = dict.len() as u8;
-                dict.push(v);
-                dict_bytes.extend_from_slice(item);
-                last_val = v;
-                last_idx = pos;
-                has_last = true;
-                pos
-            };
-            indices.push(idx);
-        }
-    }
-    let bw = bit_width_u64((dict.len().saturating_sub(1)) as u64).max(1);
-    let mut rle = RleU8Encoder::new(bw, 64);
-    if dict.len() == 1 {
-        rle.put_run(0, total);
-    } else {
-        for &idx in &indices {
-            rle.put(idx);
-        }
-    }
-    let body = rle.finish();
-    let mut val_buf = Vec::with_capacity(1 + body.len());
-    val_buf.push(bw);
-    val_buf.extend_from_slice(&body);
-    Some((dict_bytes, dict.len() as u32, val_buf))
+/// 512-slot stack open-addressed hash table for O(1) MD5 dictionary lookup
+/// (max 256 entries -> load factor <= 0.5) with lazy `indices` allocation so
+/// single-value columns skip the 1 MiB index buffer entirely.
+struct Md5DictBuilder {
+    table: [u16; 512],
+    dict: Vec<u128>,
+    dict_bytes: Vec<u8>,
+    indices: Vec<u8>,
+    seen: usize,
+    total: usize,
+    last_val: u128,
+    last_idx: u8,
+    has_last: bool,
 }
 
-fn try_encode_md5_dict_items(items: &[&[u8]]) -> Option<(Vec<u8>, u32, Vec<u8>)> {
-    let mut dict: Vec<u128> = Vec::with_capacity(16);
-    let mut dict_bytes: Vec<u8> = Vec::with_capacity(256);
-    let mut indices: Vec<u8> = Vec::with_capacity(items.len());
-    let mut last_val = 0u128;
-    let mut last_idx = 0u8;
-    let mut has_last = false;
-
-    for &item in items {
-        let v = u128::from_ne_bytes(item.try_into().unwrap());
-        let idx = if has_last && v == last_val {
-            last_idx
-        } else if let Some(pos) = dict.iter().position(|&d| d == v) {
-            last_val = v;
-            last_idx = pos as u8;
-            has_last = true;
-            pos as u8
-        } else {
-            if dict.len() >= 256 {
-                return None;
-            }
-            let pos = dict.len() as u8;
-            dict.push(v);
-            dict_bytes.extend_from_slice(item);
-            last_val = v;
-            last_idx = pos;
-            has_last = true;
-            pos
-        };
-        indices.push(idx);
-    }
-    let bw = bit_width_u64((dict.len().saturating_sub(1)) as u64).max(1);
-    let mut rle = RleU8Encoder::new(bw, 64);
-    if dict.len() == 1 {
-        rle.put_run(0, items.len());
-    } else {
-        for &idx in &indices {
-            rle.put(idx);
+impl Md5DictBuilder {
+    fn new(total: usize) -> Self {
+        Self {
+            table: [u16::MAX; 512],
+            dict: Vec::with_capacity(16),
+            dict_bytes: Vec::with_capacity(256),
+            indices: Vec::new(),
+            seen: 0,
+            total,
+            last_val: 0,
+            last_idx: 0,
+            has_last: false,
         }
     }
-    let body = rle.finish();
-    let mut val_buf = Vec::with_capacity(1 + body.len());
-    val_buf.push(bw);
-    val_buf.extend_from_slice(&body);
-    Some((dict_bytes, dict.len() as u32, val_buf))
+
+    #[inline]
+    fn push(&mut self, item: &[u8; 16]) -> bool {
+        let v = u128::from_ne_bytes(*item);
+        let idx = if self.has_last && v == self.last_val {
+            self.last_idx
+        } else {
+            let h = ((v as u64) ^ ((v >> 64) as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut slot = ((h >> 55) as usize) & 511;
+            let found = loop {
+                let entry = self.table[slot];
+                if entry == u16::MAX {
+                    break None;
+                }
+                if self.dict[entry as usize] == v {
+                    break Some(entry as u8);
+                }
+                slot = (slot + 1) & 511;
+            };
+            let pos = if let Some(pos) = found {
+                pos
+            } else {
+                if self.dict.len() >= 256 {
+                    return false;
+                }
+                let pos = self.dict.len() as u8;
+                self.table[slot] = pos as u16;
+                self.dict.push(v);
+                self.dict_bytes.extend_from_slice(item);
+                if self.dict.len() == 2 {
+                    self.indices = Vec::with_capacity(self.total);
+                    self.indices.resize(self.seen, 0);
+                }
+                pos
+            };
+            self.last_val = v;
+            self.last_idx = pos;
+            self.has_last = true;
+            pos
+        };
+        if self.dict.len() > 1 {
+            self.indices.push(idx);
+        }
+        self.seen += 1;
+        true
+    }
+
+    fn finish(self) -> (Vec<u8>, u32, Vec<u8>) {
+        let bw = bit_width_u64((self.dict.len().saturating_sub(1)) as u64).max(1);
+        let mut rle = RleU8Encoder::new(bw, 64);
+        if self.dict.len() == 1 {
+            rle.put_run(0, self.seen);
+        } else {
+            for &idx in &self.indices {
+                rle.put(idx);
+            }
+        }
+        let body = rle.finish();
+        let mut val_buf = Vec::with_capacity(1 + body.len());
+        val_buf.push(bw);
+        val_buf.extend_from_slice(&body);
+        (self.dict_bytes, self.dict.len() as u32, val_buf)
+    }
+}
+
+fn try_encode_md5_dict_chunks(chunks: &[&[u8]], total: usize) -> Option<(Vec<u8>, u32, Vec<u8>)> {
+    let mut builder = Md5DictBuilder::new(total);
+    for ch in chunks {
+        for item in ch.as_chunks::<16>().0 {
+            if !builder.push(item) {
+                return None;
+            }
+        }
+    }
+    Some(builder.finish())
+}
+
+fn try_encode_md5_dict_items(items: &[&[u8; 16]]) -> Option<(Vec<u8>, u32, Vec<u8>)> {
+    let mut builder = Md5DictBuilder::new(items.len());
+    for &item in items {
+        if !builder.push(item) {
+            return None;
+        }
+    }
+    Some(builder.finish())
 }
 
 #[inline]
-fn md5_is_zero(bytes: &[u8]) -> bool {
-    u128::from_ne_bytes(bytes.try_into().expect("16-byte md5")) == 0
+fn md5_is_zero(bytes: &[u8; 16]) -> bool {
+    u128::from_ne_bytes(*bytes) == 0
 }
 
 fn encode_list_etag_md5(
@@ -1240,12 +1363,13 @@ fn encode_list_etag_md5(
 
     let mut def = RleU8Encoder::new(1, 32);
     let mut num_nulls = 0usize;
-    let mut present_slices: Vec<&[u8]> = Vec::new();
+    let mut present_slices: Vec<&[u8; 16]> = Vec::new();
     for p in pages {
         let n = p.row_flags.len();
+        let md5_chunks = p.etag_md5.as_chunks::<16>().0;
         for i in 0..n {
             let is_folder = p.row_flags[i] & ROW_FLAG_COMMON_PREFIX != 0;
-            let slice = &p.etag_md5[i * 16..(i + 1) * 16];
+            let slice = &md5_chunks[i];
             let present = !is_folder
                 && (p.etag_parts[i] != 0
                     || !md5_is_zero(slice)
@@ -1903,7 +2027,7 @@ fn encode_diff_side_md5(
 
     let mut def = RleU8Encoder::new(1, 64);
     let mut num_nulls = 0usize;
-    let mut present_slices: Vec<&[u8]> = Vec::new();
+    let mut present_slices: Vec<&[u8; 16]> = Vec::new();
     for b in batches {
         let md5s = if is_left {
             &b.left_etag_md5
@@ -1920,8 +2044,9 @@ fn encode_diff_side_md5(
         } else {
             b.right_zero_md5_rows.as_ref()
         };
+        let md5_chunks = md5s.as_chunks::<16>().0;
         for i in 0..b.len() {
-            let slice = &md5s[i * 16..(i + 1) * 16];
+            let slice = &md5_chunks[i];
             let present = b.status[i] != absent_status
                 && (parts[i] != 0 || !md5_is_zero(slice) || zeros.is_some_and(|r| r.contains(i)));
             if present {
@@ -2089,11 +2214,22 @@ fn encode_diff_side_parts(
 
 // ── Row-Group Encoders ─────────────────────────────────────
 
+#[inline]
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        Err("Parquet row group encoding cancelled".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn encode_list_row_group(
     mut pages: Vec<ObjectPage>,
     layout: Layout,
     compression: CompressionConfig,
+    cancelled: &AtomicBool,
 ) -> Result<EncodedRowGroup, String> {
+    check_cancelled(cancelled)?;
     if pages.len() > 1 && !pages.is_sorted_by(|a, b| a.first_key() <= b.first_key()) {
         pages.sort_by(|a, b| a.first_key().cmp(&b.first_key()));
     }
@@ -2103,6 +2239,7 @@ pub(crate) fn encode_list_row_group(
     let mut chunks = Vec::with_capacity(cols.len());
 
     // 0. key — encode & immediately free the largest arena (`key_data` + `key_offsets`).
+    check_cancelled(cancelled)?;
     chunks.push(encode_keys_column(
         &cols[0],
         compression,
@@ -2118,6 +2255,7 @@ pub(crate) fn encode_list_row_group(
     }
 
     // 1. size
+    check_cancelled(cancelled)?;
     chunks.push(encode_u64_required_column(
         &cols[1],
         compression,
@@ -2129,6 +2267,7 @@ pub(crate) fn encode_list_row_group(
     }
 
     // 2. last_modified
+    check_cancelled(cancelled)?;
     chunks.push(encode_list_last_modified(
         &cols[2],
         compression,
@@ -2140,6 +2279,7 @@ pub(crate) fn encode_list_row_group(
     }
 
     // 3. etag_md5 (adaptive dictionary vs 4 KiB Zstd probe vs raw PLAIN)
+    check_cancelled(cancelled)?;
     chunks.push(encode_list_etag_md5(
         &cols[3],
         compression,
@@ -2152,6 +2292,7 @@ pub(crate) fn encode_list_row_group(
     }
 
     // 4. etag_parts
+    check_cancelled(cancelled)?;
     chunks.push(encode_u16_required_column(
         &cols[4],
         compression,
@@ -2163,6 +2304,7 @@ pub(crate) fn encode_list_row_group(
     }
 
     // 5. etag_other (O(1) when all null)
+    check_cancelled(cancelled)?;
     chunks.push(encode_sparse_string_column(
         &cols[5],
         compression,
@@ -2176,6 +2318,7 @@ pub(crate) fn encode_list_row_group(
     }
 
     // 6. storage_class
+    check_cancelled(cancelled)?;
     chunks.push(encode_storage_class_column(
         &cols[6],
         compression,
@@ -2188,6 +2331,7 @@ pub(crate) fn encode_list_row_group(
 
     if layout == Layout::ListVersions {
         // 7. version_id
+        check_cancelled(cancelled)?;
         chunks.push(encode_sparse_string_column(
             &cols[7],
             compression,
@@ -2200,6 +2344,7 @@ pub(crate) fn encode_list_row_group(
             p.version_id = None;
         }
         // 8. is_latest
+        check_cancelled(cancelled)?;
         chunks.push(encode_flag_bool_column(
             &cols[8],
             compression,
@@ -2208,6 +2353,7 @@ pub(crate) fn encode_list_row_group(
             total_rows,
         )?);
         // 9. is_delete_marker
+        check_cancelled(cancelled)?;
         chunks.push(encode_flag_bool_column(
             &cols[9],
             compression,
@@ -2226,7 +2372,9 @@ pub(crate) fn encode_list_row_group(
 pub(crate) fn encode_diff_row_group(
     mut batches: Vec<DiffColumnBatch>,
     compression: CompressionConfig,
+    cancelled: &AtomicBool,
 ) -> Result<EncodedRowGroup, String> {
+    check_cancelled(cancelled)?;
     let total_rows: usize = batches.iter().map(DiffColumnBatch::len).sum();
     let total_key_bytes: usize = batches.iter().map(|b| b.key_data.len()).sum();
     for b in &mut batches {
@@ -2237,6 +2385,7 @@ pub(crate) fn encode_diff_row_group(
     let mut chunks = Vec::with_capacity(cols.len());
 
     // 0. key — drop largest buffer first.
+    check_cancelled(cancelled)?;
     chunks.push(encode_keys_column(
         &cols[0],
         compression,
@@ -2252,6 +2401,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 1. status
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_status_column(
         &cols[1],
         compression,
@@ -2260,6 +2410,7 @@ pub(crate) fn encode_diff_row_group(
     )?);
 
     // 2. left_size
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_side_u64(
         &cols[2],
         compression,
@@ -2272,6 +2423,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 3. left_last_modified
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_side_lm(
         &cols[3],
         compression,
@@ -2284,6 +2436,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 4. left_etag_md5
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_side_md5(
         &cols[4],
         compression,
@@ -2297,6 +2450,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 5. left_etag_parts
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_side_parts(
         &cols[5],
         compression,
@@ -2309,6 +2463,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 6. left_etag_other
+    check_cancelled(cancelled)?;
     chunks.push(encode_sparse_string_column(
         &cols[6],
         compression,
@@ -2322,6 +2477,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 7. right_size
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_side_u64(
         &cols[7],
         compression,
@@ -2334,6 +2490,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 8. right_last_modified
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_side_lm(
         &cols[8],
         compression,
@@ -2346,6 +2503,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 9. right_etag_md5
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_side_md5(
         &cols[9],
         compression,
@@ -2359,6 +2517,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 10. right_etag_parts
+    check_cancelled(cancelled)?;
     chunks.push(encode_diff_side_parts(
         &cols[10],
         compression,
@@ -2371,6 +2530,7 @@ pub(crate) fn encode_diff_row_group(
     }
 
     // 11. right_etag_other
+    check_cancelled(cancelled)?;
     chunks.push(encode_sparse_string_column(
         &cols[11],
         compression,

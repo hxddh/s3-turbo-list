@@ -108,9 +108,8 @@ impl CachedCredentials {
 }
 
 fn fingerprint_secret(secret: &str) -> u64 {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(secret.as_bytes());
-    u64::from_le_bytes(digest[..8].try_into().expect("sha256 >= 8 bytes"))
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, secret.as_bytes());
+    u64::from_le_bytes(digest.as_ref()[..8].try_into().expect("sha256 >= 8 bytes"))
 }
 
 /// Lock-free credential cache with zero-allocation fast path and single-flight

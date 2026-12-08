@@ -16,13 +16,18 @@ impl HttpStatusCodeTracker {
     }
 
     pub fn inc_sync(&self, code: u16) {
-        *self.map.lock().unwrap().entry(code).or_insert(0) += 1;
+        *self
+            .map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(code)
+            .or_insert(0) += 1;
     }
 
     pub fn snapshot(&self) -> Vec<(u16, usize)> {
         self.map
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(code, count)| (*code, *count))
             .collect()

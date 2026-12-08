@@ -45,7 +45,7 @@ fi
 if command -v gcc &>/dev/null; then
   GCC_VER=$(gcc --version 2>/dev/null | head -1 || echo 'unknown')
   echo "gcc:     $GCC_VER"
-  GCC_MAJOR=$(echo "$GCC_VER" | grep -oP '\d+' | head -1 || echo "0")
+  GCC_MAJOR=$(gcc -dumpversion 2>/dev/null | cut -d. -f1 || echo "0")
 else
   echo "gcc:     NOT FOUND"
   GCC_MAJOR=0
@@ -173,8 +173,7 @@ if [ -d "dist" ]; then
     echo "dist:           EXISTS but NOT WRITABLE"
   fi
 else
-  mkdir -p dist 2>/dev/null && rmdir dist 2>/dev/null
-  if [ $? -eq 0 ]; then
+  if mkdir -p dist 2>/dev/null && rmdir dist 2>/dev/null; then
     echo "dist:           can be created"
   else
     echo "dist:           CANNOT CREATE (permissions?)"

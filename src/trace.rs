@@ -184,9 +184,14 @@ impl JsonlTraceWriter {
                             return;
                         }
                     }
-                    let _ = writer.flush();
+                    if let Err(e) = writer.flush() {
+                        log::warn!("trace writer flush failed: {}", e);
+                        return;
+                    }
                 }
-                let _ = writer.flush();
+                if let Err(e) = writer.flush() {
+                    log::warn!("trace writer final flush failed: {}", e);
+                }
             })?;
         Ok(Self {
             tx: Mutex::new(Some(tx)),

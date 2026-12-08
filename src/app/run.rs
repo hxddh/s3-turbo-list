@@ -305,6 +305,9 @@ pub(super) async fn resolve_region(
     timeout_secs: u64,
     g_state: Option<&core::GlobalState>,
 ) -> Result<String, Failure> {
+    if g_state.is_some_and(core::GlobalState::is_quit) {
+        return Err(Failure::interrupted("interrupted by a signal"));
+    }
     if let Some(region) = &side.region {
         return Ok(region.clone());
     }
@@ -314,9 +317,6 @@ pub(super) async fn resolve_region(
         .unwrap_or_else(|| "us-east-1".to_string());
     if side.endpoint.is_some() {
         return Ok(fallback);
-    }
-    if g_state.is_some_and(core::GlobalState::is_quit) {
-        return Err(Failure::interrupted("interrupted by a signal"));
     }
     let client = core::build_s3_client(
         shared,
@@ -429,7 +429,11 @@ async fn run_listing(
     cfg: &EngineConfig,
     g_state: &core::GlobalState,
 ) -> Result<Listing, Failure> {
-    let shared = core::S3TaskContext::load_s3_shared(&cfg.s3).await;
+    let shared = tokio::select! {
+        biased;
+        _ = g_state.quit_signalled() => return Err(Failure::interrupted("interrupted by a signal")),
+        shared = core::S3TaskContext::load_s3_shared(&cfg.s3) => shared,
+    };
     let timeout = cfg.s3.operation_timeout_secs;
     let (source_region, target_region) = match &job.target {
         None => (
@@ -482,6 +486,9 @@ async fn run_listing(
         }
         _ => None,
     };
+    if g_state.is_quit() {
+        return Err(Failure::interrupted("interrupted by a signal"));
+    }
     let trace = open_trace(job)?;
     let contexts = Contexts {
         job,
@@ -1085,6 +1092,9 @@ fn finish(
                                     },
                                     |w| w.next_seq(),
                                 );
+                                if let Some(wal) = &listing.wal {
+                                    wal.close_wal_handle();
+                                }
                                 Checkpoint::new(job.identity(), progress.remaining)
                                     .with_parts_of(dir)
                                     .with_seq(next_seq)
@@ -1331,7 +1341,34 @@ fn finish(
                             });
                         } else if let Ok(surviving) = Checkpoint::load(dir, &job.identity()) {
                             // Fresh run whose mid-run WAL could not be removed:
-                            // preserve WAL-committed parts so `--resume` stays valid.
+                            // preserve only WAL-committed parts so `--resume` stays valid
+                            // without leaving unaccounted final parts on disk.
+                            let saved_names: std::collections::HashSet<&str> = surviving
+                                .parts
+                                .as_deref()
+                                .unwrap_or(&[])
+                                .iter()
+                                .map(String::as_str)
+                                .collect();
+                            let extra_published: Vec<PathBuf> = published
+                                .iter()
+                                .filter(|p| {
+                                    p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_none_or(|name| !saved_names.contains(name))
+                                })
+                                .cloned()
+                                .collect();
+                            unpublish(dir, &extra_published);
+                            if let Some(output) = result.output.as_mut() {
+                                output.files.retain(|f| {
+                                    Path::new(&f.path)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|name| saved_names.contains(name))
+                                });
+                                output.rows = output.files.iter().map(|f| f.rows).sum();
+                            }
                             result.resume = Some(ResumeInfo {
                                 resumed: false,
                                 checkpoint: Some(Checkpoint::path(dir).display().to_string()),

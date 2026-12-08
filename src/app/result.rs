@@ -171,6 +171,13 @@ impl Failure {
                     "the endpoint does not implement this request (e.g. ListObjectVersions for --versions); `s3tl check` shows what it supports",
                 ),
             ),
+            ErrorKind::BadRequest => (
+                ExitCode::Setup,
+                "endpoint.bad_request",
+                Some(
+                    "the endpoint rejected the request parameters; check --region, --path-style, --max-keys and --endpoint-url",
+                ),
+            ),
             ErrorKind::ClockSkew => (
                 ExitCode::Setup,
                 "config.clock_skew",
@@ -428,6 +435,7 @@ mod tests {
             e::ErrorKind::NoSuchBucket,
             e::ErrorKind::InconsistentListing,
             e::ErrorKind::NotImplemented,
+            e::ErrorKind::BadRequest,
             e::ErrorKind::ClockSkew,
             e::ErrorKind::EndpointUnreachable,
         ] {

@@ -476,6 +476,10 @@ pub struct Window {
     /// (including probes), distinguishing transient connect errors from an
     /// unreachable endpoint.
     answered: AtomicBool,
+    /// Notified whenever the integer concurrency limit grows (e.g. `open_auto`
+    /// RTT calibration or AIMD recovery) so the reactor spawns queued segments
+    /// immediately instead of waiting on its 80 ms periodic timer.
+    limit_grew: Notify,
     /// Per-run probe trace writer (replaces process-global `probe::TRACE`).
     trace: TraceSlot,
 }
@@ -587,6 +591,7 @@ impl Window {
             probe_freed: Notify::new(),
             page_waiters: AtomicUsize::new(0),
             answered: AtomicBool::new(false),
+            limit_grew: Notify::new(),
             trace: TraceSlot::default(),
         }
     }
@@ -945,9 +950,15 @@ impl Window {
         // returning request's slot and the newly added slot(s): wake all waiters.
         if cap_grew {
             self.notify_all_waiters();
+            self.limit_grew.notify_waiters();
         } else {
             self.notify_available();
         }
+    }
+
+    /// Resolves when the window's integer concurrency limit increases.
+    pub fn limit_grew(&self) -> tokio::sync::futures::Notified<'_> {
+        self.limit_grew.notified()
     }
 
     /// Without `-c`, how many requests the endpoint's latency so far calls
