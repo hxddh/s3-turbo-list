@@ -1119,7 +1119,7 @@ fn shape_page(
                     cp.as_str() <= end
                 }
             });
-            if cp.as_str() != start_after && !ended && within {
+            if cp.as_str() != start_after && within {
                 folders.push_common_prefix(&cp);
             }
         }

@@ -81,7 +81,8 @@ capabilities: {start_after, versions}}`. `check --dry-run` is strictly offline
 | `config.no_such_bucket` | 3 | Bucket does not exist. |
 | `config.clock_skew` | 3 | System clock outside S3 skew window. |
 | `endpoint.inconsistent_listing` | 3 | Keys returned out of order or duplicated. |
-| `endpoint.unsupported` | 3 | Operation not supported (HTTP 501/505 / `NotImplemented`). |
+| `endpoint.unsupported` | 3 | Operation not supported (HTTP 405/501/505 / `NotImplemented` / `NotSupported`). |
+| `endpoint.bad_request` | 3 | Endpoint rejected request parameters (HTTP 400 / `InvalidArgument` / `BadRequest`). |
 | `endpoint.unreachable` | 3 | DNS, proxy, or TCP connect failure before any response. |
 | `compat.pagination_broken` | 3 | `IsTruncated=true` with missing or ignored token. |
 | `net.throttled` | 4 | Rate-limited past retry budget (429/503/`SlowDown`). |
@@ -151,5 +152,5 @@ JSONL, one event per request (`ListObjectsV2`, `ListObjectVersions`,
 `request_id_2`, `retry_attempt`, `latency_ms`, `retryable`, `fatal`,
 `is_truncated`, `next_continuation_token`, `key_count`, `contents_count`,
 `common_prefixes_count`, `first_key`, `last_key`, `hedged`, and segment summary
-fields (`segment_index`, `pages`, `objects`, `common_prefixes`, `ended_by`,
-`end_before`).
+fields (`segment_index`, `segment_pages`, `segment_objects`,
+`segment_common_prefixes`, `ended_by`, `end_before`).

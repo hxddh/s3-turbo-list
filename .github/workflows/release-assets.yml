@@ -20,6 +20,7 @@ jobs:
   validate:
     name: Validate release source (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       matrix:
         include:
@@ -42,11 +43,11 @@ jobs:
             exit 1
           fi
 
-      - name: Install Rust toolchain
-        run: |
-          rustup set profile minimal
-          rustup toolchain install stable
-          rustup default stable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: cargo fmt --check
         if: matrix.platform == 'linux'
@@ -54,28 +55,33 @@ jobs:
 
       - name: cargo check
         if: matrix.platform == 'linux'
-        run: cargo check
+        run: cargo check --all-targets --locked
 
       - name: cargo clippy
         if: matrix.platform == 'linux'
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: cargo test
-        run: cargo test
+        run: cargo test --locked
 
   build:
     needs: validate
+    timeout-minutes: 45
     strategy:
       matrix:
         include:
           - platform: linux-x86_64
             runner: ubuntu-latest
+            target: ''
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
+            target: ''
           - platform: macos-aarch64
             runner: macos-15
+            target: ''
           - platform: macos-x86_64
-            runner: macos-15-intel
+            runner: macos-15
+            target: x86_64-apple-darwin
 
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
@@ -94,11 +100,13 @@ jobs:
             exit 1
           fi
 
-      - name: Install Rust toolchain
-        run: |
-          rustup set profile minimal
-          rustup toolchain install stable
-          rustup default stable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
 
       - name: Derive release asset name
         run: |
@@ -110,14 +118,26 @@ jobs:
           echo "asset=${ASSET}"
 
       - name: cargo build --release --locked
-        run: cargo build --release --locked
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --locked --target "${{ matrix.target }}"
+          else
+            cargo build --release --locked
+          fi
 
       - name: Rename and verify binary
         run: |
-          cp target/release/s3tl "$ASSET"
-          chmod +x "$ASSET"
-          ./"$ASSET" --version
-          ./"$ASSET" --help > help.txt
+          if [ -n "${{ matrix.target }}" ]; then
+            cp "target/${{ matrix.target }}/release/s3tl" "$ASSET"
+            chmod +x "$ASSET"
+            lipo -info "$ASSET"
+            lipo -info "$ASSET" | grep -q 'x86_64'
+          else
+            cp target/release/s3tl "$ASSET"
+            chmod +x "$ASSET"
+            ./"$ASSET" --version
+            ./"$ASSET" --help > help.txt
+          fi
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v6
@@ -129,6 +149,7 @@ jobs:
     name: Finalize release assets
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v6
@@ -145,7 +166,7 @@ jobs:
           TAG="$INPUT_TAG"
           VERSION="${TAG#v}"
           awk -v ver="$VERSION" '
-            $0 ~ "^## \\[" ver "\\]" { found=1; next }
+            index($0, "## [" ver "]") == 1 { found=1; next }
             found && /^## \[/ { exit }
             found { print }
           ' CHANGELOG.md > /tmp/release-notes.md
@@ -157,14 +178,14 @@ jobs:
       - name: Ensure GitHub release exists
         run: |
           TAG="$INPUT_TAG"
-          if gh release view "$TAG" --repo hxddh/s3-turbo-list >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $TAG already exists — refreshing notes"
             gh release edit "$TAG" \
-              --repo hxddh/s3-turbo-list \
+              --repo "$GITHUB_REPOSITORY" \
               --notes-file /tmp/release-notes.md
           else
             gh release create "$TAG" \
-              --repo hxddh/s3-turbo-list \
+              --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
               --title "$TAG" \
               --notes-file /tmp/release-notes.md
@@ -187,7 +208,7 @@ jobs:
           # external arm64 host.
           if [ ! -s "flat/s3tl-${VERSION}-linux-aarch64" ]; then
             if ! gh release download "$INPUT_TAG" \
-              --repo hxddh/s3-turbo-list \
+              --repo "$GITHUB_REPOSITORY" \
               --dir flat \
               --pattern "s3tl-${VERSION}-linux-aarch64"; then
               echo "::error::Missing s3tl-${VERSION}-linux-aarch64 from both the build matrix and the release. Build and upload the arm64 asset, then rerun."
@@ -263,7 +284,7 @@ jobs:
           gh release upload "$INPUT_TAG" \
             s3tl-* \
             SHA256SUMS \
-            --repo hxddh/s3-turbo-list \
+            --repo "$GITHUB_REPOSITORY" \
             --clobber
         env:
           GH_TOKEN: ${{ github.token }}
@@ -271,7 +292,7 @@ jobs:
       - name: List release assets for audit
         run: |
           gh release view "$INPUT_TAG" \
-            --repo hxddh/s3-turbo-list \
+            --repo "$GITHUB_REPOSITORY" \
             --json assets \
             --jq '.assets[].name'
         env:

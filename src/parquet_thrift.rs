@@ -825,6 +825,9 @@ impl<'a> CompactReader<'a> {
         let mut shift = 0u32;
         loop {
             let b = self.read_u8()?;
+            if shift == 63 && b > 1 {
+                return None;
+            }
             res |= ((b & 0x7F) as u64) << shift;
             if b & 0x80 == 0 {
                 return Some(res);
@@ -924,6 +927,11 @@ impl<'a> CompactReader<'a> {
                     self.skip(ft, depth + 1)?;
                     last = fid;
                 }
+            }
+            13 => {
+                // UUID (16 bytes, Thrift Compact Protocol type 13)
+                self.pos = self.pos.checked_add(16)?;
+                (self.pos <= self.buf.len()).then_some(())
             }
             _ => None,
         }

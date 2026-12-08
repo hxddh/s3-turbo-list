@@ -982,6 +982,15 @@ where
                         while (reached_f / main_step).ceil() as usize > max_main_cuts + 1 {
                             main_step += 1.0;
                         }
+                        let scale = crate::flat_cut::RunScale::new(
+                            &run.first_key,
+                            &run.last_key,
+                            &run.prefix,
+                        );
+                        let last_hit_pos = scale
+                            .as_ref()
+                            .and_then(|s| s.spans_to(last_hit))
+                            .map_or(reached_f, |p| p.max(reached_f));
                         if let Some(mut main_cuts) = crate::flat_cut::synthesize_scale_cuts_step(
                             &run.first_key,
                             &run.last_key,
@@ -1017,7 +1026,7 @@ where
                                 && tail_key.as_str() > last_hit.as_str()
                                 && tail_added_budget > 0
                             {
-                                let tail_span = (tail_pos - reached_f).max(0.0);
+                                let tail_span = (tail_pos - last_hit_pos).max(0.0);
                                 // Tail segments launch 1 RTT after main segments:
                                 // prefer `main_step - 1` pages/segment when it fits
                                 // the remaining budget so main and tail finish together.
@@ -1029,7 +1038,7 @@ where
                                     &run.first_key,
                                     &run.last_key,
                                     &run.prefix,
-                                    reached_f,
+                                    last_hit_pos,
                                     tail_pos,
                                     tail_step,
                                     tail_added_budget.saturating_sub(1),
@@ -1043,40 +1052,98 @@ where
                                 }
                             }
                             // If the true end sat close to `reached`, fill any
-                            // remaining budget by bisecting evenly spaced main
-                            // intervals at an integer page boundary (0 RTTs,
-                            // 0 probes, zero fractional-page overshoot).
+                            // remaining budget across true interval spans (supporting
+                            // multiple cuts per interval when `extra_need > main_end`).
                             let extra_need = share.saturating_sub(all.len());
                             if extra_need > 0 && !all.is_empty() && main_step >= 2.0 {
                                 let main_end = all.len().saturating_sub(tail_used).max(1);
-                                let half_step = (main_step / 2.0).floor().max(1.0);
-                                let scale = crate::flat_cut::RunScale::new(
-                                    &run.first_key,
-                                    &run.last_key,
-                                    &run.prefix,
-                                );
                                 let mut extras = Vec::with_capacity(extra_need);
-                                for j in 0..extra_need {
-                                    let idx = j * main_end / extra_need;
-                                    let lo = if idx == 0 {
-                                        run.first_key.as_str()
-                                    } else {
-                                        all[idx - 1].as_str()
-                                    };
-                                    let hi = all[idx].as_str();
-                                    let mid = scale
-                                        .as_ref()
-                                        .and_then(|s| {
-                                            let pos = (idx as f64) * main_step + half_step;
-                                            let scaled = (pos * 1000.0).round() as u128;
-                                            s.at_fraction(scaled, 1000)
-                                        })
-                                        .filter(|c| c.as_str() > lo && c.as_str() < hi)
-                                        .or_else(|| {
-                                            crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi)
-                                        });
-                                    if let Some(mid) = mid {
-                                        extras.push(mid);
+                                if extra_need <= main_end {
+                                    for j in 0..extra_need {
+                                        let idx = j * main_end / extra_need;
+                                        let lo = if idx == 0 {
+                                            run.first_key.as_str()
+                                        } else {
+                                            all[idx - 1].as_str()
+                                        };
+                                        let hi = all[idx].as_str();
+                                        let mid = scale
+                                            .as_ref()
+                                            .and_then(|s| {
+                                                let lo_p = if idx == 0 {
+                                                    0.0
+                                                } else {
+                                                    s.spans_to(lo)
+                                                        .unwrap_or((idx as f64) * main_step)
+                                                };
+                                                let hi_p =
+                                                    s.spans_to(hi).unwrap_or(lo_p + main_step);
+                                                let pos =
+                                                    lo_p + ((hi_p - lo_p) / 2.0).floor().max(1.0);
+                                                let scaled = (pos * 1000.0).round() as u128;
+                                                s.at_fraction(scaled, 1000)
+                                            })
+                                            .filter(|c| c.as_str() > lo && c.as_str() < hi)
+                                            .or_else(|| {
+                                                crate::flat_cut::flat_cut_candidate(
+                                                    lo,
+                                                    &run.prefix,
+                                                    hi,
+                                                )
+                                            });
+                                        if let Some(mid) = mid {
+                                            extras.push(mid);
+                                        }
+                                    }
+                                } else {
+                                    let base = extra_need / main_end;
+                                    let rem = extra_need % main_end;
+                                    for idx in 0..main_end {
+                                        let count = base + usize::from(idx < rem);
+                                        let lo = if idx == 0 {
+                                            run.first_key.as_str()
+                                        } else {
+                                            all[idx - 1].as_str()
+                                        };
+                                        let hi = all[idx].as_str();
+                                        let lo_p = if idx == 0 {
+                                            0.0
+                                        } else {
+                                            scale
+                                                .as_ref()
+                                                .and_then(|s| s.spans_to(lo))
+                                                .unwrap_or((idx as f64) * main_step)
+                                        };
+                                        let hi_p = scale
+                                            .as_ref()
+                                            .and_then(|s| s.spans_to(hi))
+                                            .unwrap_or(lo_p + main_step);
+                                        let span_p = (hi_p - lo_p).max(1.0);
+                                        let mut prev = lo.to_string();
+                                        for k in 1..=count {
+                                            let pos =
+                                                lo_p + span_p * (k as f64) / ((count + 1) as f64);
+                                            let cand = scale
+                                                .as_ref()
+                                                .and_then(|s| {
+                                                    let scaled = (pos * 1000.0).round() as u128;
+                                                    s.at_fraction(scaled, 1000)
+                                                })
+                                                .filter(|c| {
+                                                    c.as_str() > prev.as_str() && c.as_str() < hi
+                                                })
+                                                .or_else(|| {
+                                                    crate::flat_cut::flat_cut_candidate(
+                                                        &prev,
+                                                        &run.prefix,
+                                                        hi,
+                                                    )
+                                                });
+                                            if let Some(c) = cand {
+                                                prev = c.clone();
+                                                extras.push(c);
+                                            }
+                                        }
                                     }
                                 }
                                 all.extend(extras);

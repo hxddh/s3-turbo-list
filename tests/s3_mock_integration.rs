@@ -9041,3 +9041,130 @@ fn local_mock_diff_disjoint_flat_key_spans_cover_both_sides() {
     expected.extend(right_keys);
     assert_eq!(got, expected);
 }
+
+#[test]
+fn local_mock_verbose_logs_include_millisecond_timestamps() {
+    let server = MockS3Server::start(|_request, _| {
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["a.txt"], &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&server, "list", &["s3://mock-bucket/", "-v"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let _ = ok_result(code, &stdout, &stderr);
+    // env_logger `humantime` must format `[YYYY-MM-DDTHH:MM:SS.mmmZ ...` timestamps.
+    assert!(
+        stderr.contains("T") && stderr.contains("Z INFO"),
+        "expected millisecond ISO timestamp in -v stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn local_mock_http_400_and_405_classify_as_setup_errors_exit_3() {
+    let server_400 = MockS3Server::start(|_request, _| {
+        MockResponse::error(400, "InvalidArgument", "Invalid max-keys argument")
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args_400 = cli(
+        &server_400,
+        "list",
+        &["s3://mock-bucket/", "--no-auto-hints"],
+    );
+    let (code, stdout, stderr) = run_cli(&args_400, dir.path());
+    let res_400 = failed_result(code, &stdout, &stderr, 3, "endpoint.bad_request");
+    assert_eq!(res_400["error"]["retryable"], false);
+
+    let server_405 = MockS3Server::start(|_request, _| {
+        MockResponse::error(405, "MethodNotAllowed", "Method Not Allowed")
+    });
+    let args_405 = cli(
+        &server_405,
+        "list",
+        &["s3://mock-bucket/", "--no-auto-hints"],
+    );
+    let (code2, stdout2, stderr2) = run_cli(&args_405, dir.path());
+    let res_405 = failed_result(code2, &stdout2, &stderr2, 3, "endpoint.unsupported");
+    assert_eq!(res_405["error"]["retryable"], false);
+}
+
+#[test]
+fn local_mock_check_prioritizes_list_throttled_over_head_403() {
+    let server = MockS3Server::start(|request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::error(403, "AccessDenied", "HeadBucket forbidden");
+        }
+        MockResponse::error(429, "TooManyRequests", "Rate exceeded")
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&server, "check", &["s3://mock-bucket/"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = failed_result(code, &stdout, &stderr, 4, "net.throttled");
+    assert_eq!(res["error"]["retryable"], true);
+}
+
+#[test]
+fn local_mock_short_flag_cluster_vo_dash_routes_usage_error_to_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let args: Vec<String> = ["list", "s3://mock-bucket/", "-vo", "-", "--bogus-flag"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.trim().is_empty(),
+        "stdout must stay empty on `-vo -` usage error, got: {stdout}"
+    );
+    let last_line = stderr.lines().last().unwrap_or("");
+    let res: Value = serde_json::from_str(last_line).expect("last line of stderr must be JSON");
+    assert_eq!(res["command"], "list");
+    assert_eq!(res["exit_code"], 2);
+    assert_eq!(res["error"]["code"], "usage.invalid_argument");
+}
+
+#[test]
+fn local_mock_diff_skewed_secondary_tail_partitions_and_covers_all_keys() {
+    let left_keys = sorted((0..120).map(|i| format!("obj-{i:06}")).collect());
+    let right_keys = sorted((0..600).map(|i| format!("obj-{i:06}")).collect());
+    let left_srv = left_keys.clone();
+    let right_srv = right_keys.clone();
+    let server = MockS3Server::start(move |request, _| {
+        let bucket = request
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let keys = if bucket == "left" {
+            &left_srv
+        } else {
+            &right_srv
+        };
+        MockResponse::ok_xml(emulated_list(keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("diff-skewed");
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "-o",
+            out.to_str().unwrap(),
+            "--max-keys",
+            "25",
+            "-c",
+            "8",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["left_only"], 0);
+    assert_eq!(result["diff"]["right_only"], 480);
+    assert_eq!(result["diff"]["changed"], 0);
+    assert_eq!(result["diff"]["equal"], 120);
+    assert_eq!(result["output"]["rows"], 480);
+    let got = dataset_keys(&out);
+    let expected: Vec<String> = (120..600).map(|i| format!("obj-{i:06}")).collect();
+    assert_eq!(got, expected);
+}

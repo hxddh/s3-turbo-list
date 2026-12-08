@@ -250,14 +250,16 @@ fn resolve_and_validate_region(
         return Ok((Some(region.to_string()), region.to_string()));
     }
     for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
-        if let Ok(val) = std::env::var(var)
-            && !val.is_empty()
-        {
-            s3tl::s3::endpoint::validate_region(&val).map_err(|err| {
+        if let Ok(val) = std::env::var(var) {
+            if val.bytes().all(|b| b == b' ' || b == b'\t') {
+                continue;
+            }
+            let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
+            s3tl::s3::endpoint::validate_region(trimmed).map_err(|err| {
                 Failure::usage("usage.invalid_region", format!("invalid {var}: {err}"))
                     .hint("set AWS_REGION to a valid ASCII region name such as us-east-1")
             })?;
-            return Ok((None, val));
+            return Ok((None, trimmed.to_string()));
         }
     }
     Ok((None, "us-east-1".to_string()))

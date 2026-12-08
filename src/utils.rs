@@ -129,11 +129,21 @@ struct ParallelRowGroups<W: AsyncByteSink> {
     row_groups: Vec<WrittenRowGroup>,
     in_flight: std::collections::VecDeque<tokio::task::JoinHandle<Result<EncodedRowGroup, String>>>,
     max_in_flight: Arc<AtomicUsize>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Row groups encoding at once (bounded at 6 to saturate CPU/I/O while keeping
 /// pinned row-group buffers and thread-local `ZSTD_CCtx` count compact).
 const MAX_ROW_GROUPS_IN_FLIGHT: usize = 6;
+
+impl<W: AsyncByteSink> Drop for ParallelRowGroups<W> {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        for handle in self.in_flight.drain(..) {
+            handle.abort();
+        }
+    }
+}
 
 impl<W: AsyncByteSink> ParallelRowGroups<W> {
     fn try_new(
@@ -154,6 +164,7 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
             row_groups: Vec::new(),
             in_flight: std::collections::VecDeque::new(),
             max_in_flight: Arc::new(AtomicUsize::new(default_in_flight)),
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -192,9 +203,10 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
         self.ensure_header().await?;
         self.drain_ready_or_full().await?;
         let compression = self.compression;
+        let cancelled = Arc::clone(&self.cancelled);
         self.in_flight
             .push_back(tokio::task::spawn_blocking(move || {
-                encode_list_row_group(pages, layout, compression)
+                encode_list_row_group(pages, layout, compression, &cancelled)
             }));
         Ok(())
     }
@@ -203,9 +215,10 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
         self.ensure_header().await?;
         self.drain_ready_or_full().await?;
         let compression = self.compression;
+        let cancelled = Arc::clone(&self.cancelled);
         self.in_flight
             .push_back(tokio::task::spawn_blocking(move || {
-                encode_diff_row_group(batches, compression)
+                encode_diff_row_group(batches, compression, &cancelled)
             }));
         Ok(())
     }
@@ -226,16 +239,25 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
 
         for chunk in rg.chunks {
             let col_base = self.file_offset;
-            let len = chunk.data.len() as i64;
+            let len = (chunk.prefix.len() + chunk.body.len()) as i64;
+            debug_assert_eq!(len, chunk.meta.total_compressed_size);
             let data_page_offset = col_base + chunk.meta.rel_data_page_offset;
             let dict_page_offset = chunk.meta.rel_dict_page_offset.map(|rel| col_base + rel);
             let file_offset = dict_page_offset.unwrap_or(data_page_offset);
             total_byte_size += chunk.meta.total_uncompressed_size;
             total_compressed_size += chunk.meta.total_compressed_size;
-            self.out
-                .write(chunk.data)
-                .await
-                .map_err(|e| format!("Parquet write error: {}", e))?;
+            if !chunk.prefix.is_empty() {
+                self.out
+                    .write(Bytes::from(chunk.prefix))
+                    .await
+                    .map_err(|e| format!("Parquet write error: {}", e))?;
+            }
+            if !chunk.body.is_empty() {
+                self.out
+                    .write(chunk.body)
+                    .await
+                    .map_err(|e| format!("Parquet write error: {}", e))?;
+            }
             self.file_offset += len;
             written_cols.push(WrittenColumnChunk {
                 file_offset,

@@ -118,41 +118,43 @@ async fn diff_boundaries_pair_inner(
     let right_sa = right.start_after.as_deref().filter(|s| !s.is_empty());
 
     // Shared deduplication + cross-side sliver suppression for `early` rounds
-    // so structured/mixed diff discovery never emits redundant shifted flat cuts.
+    // and final `Done` return so structured/mixed diff discovery never emits
+    // redundant shifted flat cuts.
     let early_state: std::sync::Mutex<(Vec<String>, Vec<String>, Vec<String>)> =
         std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new()));
-    let emit_filtered = |from_left: bool, mut sorted: Vec<String>| {
+    let absorb_filtered = |from_left: bool, mut sorted: Vec<String>| -> Vec<String> {
         sorted.sort();
         sorted.dedup();
         if sorted.is_empty() {
-            return;
+            return Vec::new();
         }
-        let added = {
-            let mut st = early_state.lock().unwrap_or_else(|e| e.into_inner());
-            let filtered = {
-                let other_side = if from_left { &st.1 } else { &st.0 };
-                crate::tasks_s3::filter_non_redundant_boundaries(other_side, &sorted)
-            };
-            let added: Vec<String> = filtered
-                .into_iter()
-                .filter(|k| st.2.binary_search(k).is_err())
-                .collect();
-            if !added.is_empty() {
-                if from_left {
-                    st.0.extend(added.iter().cloned());
-                    st.0.sort();
-                    st.0.dedup();
-                } else {
-                    st.1.extend(added.iter().cloned());
-                    st.1.sort();
-                    st.1.dedup();
-                }
-                st.2.extend(added.iter().cloned());
-                st.2.sort();
-                st.2.dedup();
-            }
-            added
+        let mut st = early_state.lock().unwrap_or_else(|e| e.into_inner());
+        let filtered = {
+            let other_side = if from_left { &st.1 } else { &st.0 };
+            crate::tasks_s3::filter_non_redundant_boundaries(other_side, &sorted)
         };
+        let added: Vec<String> = filtered
+            .into_iter()
+            .filter(|k| st.2.binary_search(k).is_err())
+            .collect();
+        if !added.is_empty() {
+            if from_left {
+                st.0.extend(added.iter().cloned());
+                st.0.sort();
+                st.0.dedup();
+            } else {
+                st.1.extend(added.iter().cloned());
+                st.1.sort();
+                st.1.dedup();
+            }
+            st.2.extend(added.iter().cloned());
+            st.2.sort();
+            st.2.dedup();
+        }
+        added
+    };
+    let emit_filtered = |from_left: bool, sorted: Vec<String>| {
+        let added = absorb_filtered(from_left, sorted);
         if !added.is_empty() {
             let _ = early.send(added);
         }
@@ -217,9 +219,9 @@ async fn diff_boundaries_pair_inner(
 
     // Single-Primary Flat Diff Discovery: when both sides are flat and have
     // overlapping key spans (or only one side is multi-page), partition ONCE
-    // on the faster multi-page primary side sized to max(left, right). If both
-    // sides are multi-page with disjoint root spans (e.g. `a-*` vs `z-*`),
-    // fall through to concurrent two-side discovery so both halves partition.
+    // on the faster multi-page primary side sized to max(left, right), then
+    // verify in 1 parallel RTT whether the secondary side extends significantly
+    // beyond primary's final boundary (e.g. 100k vs 5M skewed-size diff).
     if left_disc.boundaries.is_empty() && right_disc.boundaries.is_empty() {
         if left_disc.is_single_page_listing(max_keys) && right_disc.is_single_page_listing(max_keys)
         {
@@ -302,13 +304,107 @@ async fn diff_boundaries_pair_inner(
             }
             bounds.sort();
             bounds.dedup();
+            // Hand all primary cuts (including tail + midpoint fill) to the
+            // reactor immediately so equal-sized diffs never wait an extra RTT
+            // for the secondary tail check below.
+            if !bounds.is_empty() {
+                emit_left(&bounds);
+            }
+
+            // Check in 1 parallel RTT whether the secondary side has a multi-page
+            // tail past the primary's final boundary while the primary ended there.
+            if left_has_run
+                && right_has_run
+                && let Some(last_left) = bounds.last().cloned()
+            {
+                let last_right = keys.to_right(&last_left);
+                let (left_tail, right_tail) = tokio::join!(
+                    probe_tail_run(
+                        &left_client,
+                        &left.window,
+                        &left.prefix,
+                        &last_left,
+                        timeout_secs
+                    ),
+                    probe_tail_run(
+                        &right_client,
+                        &right.window,
+                        &right.prefix,
+                        &last_right,
+                        timeout_secs,
+                    ),
+                );
+                let sec_tail = if use_right {
+                    (right_tail.is_none())
+                        .then_some((true, left_tail))
+                        .and_then(|(ok, t)| ok.then_some(t))
+                        .flatten()
+                } else {
+                    (left_tail.is_none())
+                        .then_some((false, right_tail))
+                        .and_then(|(ok, t)| ok.then_some(t))
+                        .flatten()
+                };
+                if let Some(sec_run) = sec_tail {
+                    let tail_mapped: Vec<String> = if use_right {
+                        auto_hints::partition_flat_runs_emitting(
+                            &[sec_run],
+                            max_flat,
+                            |p, sa| {
+                                single_key_probe(
+                                    &left_client,
+                                    &left.bucket,
+                                    &left.window,
+                                    p,
+                                    sa,
+                                    timeout_secs,
+                                    false,
+                                )
+                            },
+                            &emit_left,
+                        )
+                        .await
+                    } else {
+                        auto_hints::partition_flat_runs_emitting(
+                            &[sec_run],
+                            max_flat,
+                            |p, sa| {
+                                single_key_probe(
+                                    &right_client,
+                                    &right.bucket,
+                                    &right.window,
+                                    p,
+                                    sa,
+                                    timeout_secs,
+                                    false,
+                                )
+                            },
+                            &emit_right,
+                        )
+                        .await
+                        .iter()
+                        .filter(|k| keys.holds_right(k))
+                        .map(|k| keys.to_left(k))
+                        .collect()
+                    };
+                    let added =
+                        crate::tasks_s3::filter_non_redundant_boundaries(&bounds, &tail_mapped);
+                    bounds.extend(added);
+                    if let Some(sa) = left_sa {
+                        bounds.retain(|b| b.as_str() > sa);
+                    }
+                    bounds.sort();
+                    bounds.dedup();
+                }
+            }
             return bounds;
         }
     }
 
     // At least one side has prefix structure: refine both sides concurrently
-    // and merge non-redundant boundaries into left key space.
-    let (mut left_bounds, right_bounds_raw) = tokio::join!(
+    // and absorb final results through `early_state` so cross-side sliver
+    // suppression matches every earlier emitted round.
+    let (left_bounds_raw, right_bounds_raw) = tokio::join!(
         finish_side_discovery(
             &left_client,
             &left.bucket,
@@ -338,23 +434,58 @@ async fn diff_boundaries_pair_inner(
             &emit_right,
         ),
     );
-    let mut right_mapped: Vec<String> = right_bounds_raw
+    let left_filtered: Vec<String> = match left_sa {
+        Some(sa) => left_bounds_raw
+            .into_iter()
+            .filter(|b| b.as_str() > sa)
+            .collect(),
+        None => left_bounds_raw,
+    };
+    let right_mapped: Vec<String> = right_bounds_raw
         .iter()
         .filter(|k| keys.holds_right(k))
         .map(|k| keys.to_left(k))
+        .filter(|k| left_sa.is_none_or(|sa| k.as_str() > sa))
         .collect();
-    left_bounds.sort();
-    left_bounds.dedup();
-    right_mapped.sort();
-    right_mapped.dedup();
-    let added = crate::tasks_s3::filter_non_redundant_boundaries(&left_bounds, &right_mapped);
-    left_bounds.extend(added);
-    if let Some(sa) = left_sa {
-        left_bounds.retain(|b| b.as_str() > sa);
+    let _ = absorb_filtered(true, left_filtered);
+    let _ = absorb_filtered(false, right_mapped);
+    early_state
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .2
+}
+
+/// Probe one page past `start_after` to detect a multi-page secondary tail
+/// without affecting single-primary fast paths on equal-sized buckets.
+async fn probe_tail_run(
+    client: &crate::s3::S3Client,
+    window: &Window,
+    prefix: &str,
+    start_after: &str,
+    timeout_secs: u64,
+) -> Option<auto_hints::FlatRun> {
+    let out = crate::probe::send(window, timeout_secs, || async {
+        let req = crate::s3::ListObjectsV2Request {
+            prefix,
+            start_after: Some(start_after),
+            max_keys: Some(1000),
+            summary_only: true,
+            ..Default::default()
+        };
+        client.list_objects_v2(&req).await
+    })
+    .await
+    .ok()?;
+    let page = out.page.objects;
+    if !out.page.is_truncated || page.len() < 2 {
+        return None;
     }
-    left_bounds.sort();
-    left_bounds.dedup();
-    left_bounds
+    Some(auto_hints::FlatRun {
+        prefix: prefix.to_string(),
+        first_key: page.first_key()?.to_string(),
+        last_key: page.last_key()?.to_string(),
+        keys: page.len(),
+    })
 }
 
 /// Startup partitioning of one listing: structural discovery (up to

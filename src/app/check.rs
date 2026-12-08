@@ -46,28 +46,70 @@ pub fn run(cli: &Cli) -> Outcome {
         }
     };
     // Reuse the job rules for endpoint and path style.
+    let dry_run = cli.global.dry_run;
+    let offline_dry_creds = || {
+        let has_env_creds = std::env::var("AWS_ACCESS_KEY_ID")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            && std::env::var("AWS_SECRET_ACCESS_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+        if has_env_creds {
+            json!({"found": true, "source": "environment"})
+        } else {
+            json!({"found": null, "skipped": "dry_run"})
+        }
+    };
     let side = match super::job::side_for_check(url.clone(), cli) {
         Ok(side) => side,
         Err(f) => {
+            let fallback_region = cli.global.region.clone().or_else(|| {
+                std::env::var("AWS_REGION")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| {
+                        std::env::var("AWS_DEFAULT_REGION")
+                            .ok()
+                            .filter(|v| !v.trim().is_empty())
+                    })
+                    .map(|v| v.trim().to_string())
+            });
+            let fallback_endpoint = cli
+                .global
+                .endpoint_url
+                .clone()
+                .or_else(|| {
+                    std::env::var("AWS_ENDPOINT_URL_S3")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| {
+                            std::env::var("AWS_ENDPOINT_URL")
+                                .ok()
+                                .filter(|v| !v.trim().is_empty())
+                        })
+                })
+                .as_deref()
+                .map(s3tl::redact::redact_url);
             if let Some(u) = url.as_ref() {
                 result.source = Some(super::result::Side {
                     url: u.url(),
                     bucket: u.bucket.clone(),
                     prefix: u.prefix.clone(),
-                    region: cli.global.region.clone(),
-                    endpoint_url: cli
-                        .global
-                        .endpoint_url
-                        .as_deref()
-                        .map(s3tl::redact::redact_url),
+                    region: fallback_region.clone(),
+                    endpoint_url: fallback_endpoint.clone(),
                     path_style: cli.global.path_style,
                     delimiter: None,
                 });
             }
+            let early_creds = if dry_run {
+                offline_dry_creds()
+            } else {
+                json!({"found": false})
+            };
             result.check = Some(json!({
-                "credentials": {"found": false},
-                "region": cli.global.region,
-                "endpoint_url": cli.global.endpoint_url.as_deref().map(s3tl::redact::redact_url),
+                "credentials": early_creds,
+                "region": fallback_region,
+                "endpoint_url": fallback_endpoint,
                 "path_style": cli.global.path_style,
                 "request_url": null,
                 "proxy": null,
@@ -117,28 +159,21 @@ pub fn run(cli: &Cli) -> Outcome {
         if url.is_some() {
             result.source = Some(side.describe(Some(&region)));
         }
-        let (_, report) = build_report_skeleton(json!({"found": false}), &region);
+        let early_creds = if dry_run {
+            offline_dry_creds()
+        } else {
+            json!({"found": false})
+        };
+        let (_, report) = build_report_skeleton(early_creds, &region);
         result.check = Some(report);
         return fail(result, failure);
     }
 
-    let dry_run = cli.global.dry_run;
     if dry_run {
         let region = env_region();
         // Strictly offline: inspect static env credentials without invoking the
         // AWS SDK provider chain (no IMDS / ECS / SSO / STS network I/O).
-        let has_env_creds = std::env::var("AWS_ACCESS_KEY_ID")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty())
-            && std::env::var("AWS_SECRET_ACCESS_KEY")
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty());
-        let dry_creds = if has_env_creds {
-            json!({"found": true, "source": "environment"})
-        } else {
-            json!({"found": null, "skipped": "dry_run"})
-        };
-        let (_, report) = build_report_skeleton(dry_creds, &region);
+        let (_, report) = build_report_skeleton(offline_dry_creds(), &region);
         if url.is_some() {
             result.source = Some(side.describe(Some(&region)));
         }
@@ -169,7 +204,7 @@ pub fn run(cli: &Cli) -> Outcome {
         let check_fut = async {
             let shared = core::S3TaskContext::load_s3_shared(&cfg.s3).await;
             let (credentials, creds_failure) = match tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(cfg.s3.operation_timeout_secs.max(1)),
                 shared.credentials.get(),
             )
             .await
@@ -271,38 +306,81 @@ pub fn run(cli: &Cli) -> Outcome {
                 // s3tl requires working ListObjectsV2 (including delimiter and
                 // pagination); any ListObjectsV2 test failing fails `check`
                 // even when HeadBucket succeeded (`overall_status == "partial"`).
-                let any_listing_failed = probe
+                let list_errors: Vec<&s3tl::compat_probe::ProbeTestResult> = probe
                     .tests
                     .iter()
-                    .filter(|t| t.test.starts_with("ListObjectsV2"))
-                    .any(|t| t.status == "error");
+                    .filter(|t| t.status == "error" && t.test.starts_with("ListObjectsV2"))
+                    .collect();
+                let any_listing_failed = !list_errors.is_empty();
                 if probe.overall_status == "incompatible" || any_listing_failed {
-                    let pagination_broken = probe.tests.iter().find(|t| {
-                        t.status == "error"
-                            && t.diagnostic_code.as_deref() == Some("pagination_token_missing")
-                    });
+                    // Prefer failing ListObjectsV2 tests over HeadBucket so a
+                    // restricted-IAM HeadBucket 403 does not mask a real
+                    // ListObjectsV2 429/503/timeout.
+                    let primary_errors: Vec<&s3tl::compat_probe::ProbeTestResult> =
+                        if any_listing_failed {
+                            list_errors
+                        } else {
+                            probe.tests.iter().filter(|t| t.status == "error").collect()
+                        };
+                    let pagination_broken = primary_errors
+                        .iter()
+                        .copied()
+                        .find(|t| t.diagnostic_code.as_deref() == Some("pagination_token_missing"));
                     let failed = pagination_broken
                         .or_else(|| {
-                            probe.tests.iter().find(|t| {
-                                t.status == "error"
-                                    && t.s3_error_code.is_some()
-                                    && t.error_message.is_some()
-                            })
+                            primary_errors
+                                .iter()
+                                .copied()
+                                .find(|t| t.s3_error_code.is_some() && t.error_message.is_some())
                         })
                         .or_else(|| {
-                            probe
-                                .tests
+                            primary_errors
                                 .iter()
-                                .find(|t| t.status == "error" && t.error_message.is_some())
+                                .copied()
+                                .find(|t| t.error_message.is_some())
                         });
                     let message = failed
                         .and_then(|t| t.error_message.clone())
                         .unwrap_or_else(|| "every probe request failed".to_string());
-                    let unreachable = probe
-                        .tests
-                        .iter()
-                        .filter(|t| t.status == "error")
-                        .all(|t| t.diagnostic_code.as_deref() == Some("endpoint_unreachable"));
+                    let unreachable = !primary_errors.is_empty()
+                        && primary_errors
+                            .iter()
+                            .all(|t| t.diagnostic_code.as_deref() == Some("endpoint_unreachable"));
+                    let classify_probe_test = |t: &s3tl::compat_probe::ProbeTestResult| {
+                        use s3tl::error::ErrorKind;
+                        if let Some(code) = t.s3_error_code.as_deref() {
+                            let k = ErrorKind::from_service_response(
+                                Some(code),
+                                t.http_status.unwrap_or(0),
+                            );
+                            if k != ErrorKind::Unknown {
+                                return Some(k);
+                            }
+                        }
+                        match t.diagnostic_code.as_deref() {
+                            Some("credentials_missing") => Some(ErrorKind::MissingCredentials),
+                            Some("credentials_provider") => Some(ErrorKind::AccessDenied),
+                            Some("proxy_config" | "endpoint_unreachable") => {
+                                Some(ErrorKind::EndpointUnreachable)
+                            }
+                            Some("timeout") => Some(ErrorKind::ClientConnectionTimeout),
+                            Some("throttled") => Some(ErrorKind::TooManyRequests),
+                            Some("server_error") => Some(ErrorKind::InternalError),
+                            _ => t
+                                .http_status
+                                .map(|s| ErrorKind::from_service_response(None, s))
+                                .filter(|k| *k != ErrorKind::Unknown),
+                        }
+                    };
+                    let primary_are_setup = !primary_errors.is_empty()
+                        && primary_errors.iter().all(|t| {
+                            matches!(
+                                t.diagnostic_code.as_deref(),
+                                Some(
+                                    "credentials_missing" | "credentials_provider" | "proxy_config"
+                                )
+                            ) || classify_probe_test(t).is_some_and(s3tl::error::ErrorKind::is_setup_error)
+                        });
                     let failure = if let Some(t) = pagination_broken {
                         Failure::setup(
                             "compat.pagination_broken",
@@ -315,38 +393,10 @@ pub fn run(cli: &Cli) -> Outcome {
                             s3tl::error::ErrorKind::EndpointUnreachable,
                             message,
                         )
-                    } else if probe.failures_are_setup_errors() {
-                        let kind = probe
-                            .tests
+                    } else if primary_are_setup {
+                        let kind = primary_errors
                             .iter()
-                            .filter(|t| t.status == "error")
-                            .find_map(|t| {
-                                t.s3_error_code.as_deref().map(|code| {
-                                    s3tl::error::ErrorKind::from_service_response(
-                                        Some(code),
-                                        t.http_status.unwrap_or(0),
-                                    )
-                                })
-                            })
-                            .or_else(|| {
-                                probe
-                                    .tests
-                                    .iter()
-                                    .filter(|t| t.status == "error")
-                                    .find_map(|t| match t.diagnostic_code.as_deref() {
-                                        Some("credentials_missing") => {
-                                            Some(s3tl::error::ErrorKind::MissingCredentials)
-                                        }
-                                        Some("proxy_config") => {
-                                            Some(s3tl::error::ErrorKind::EndpointUnreachable)
-                                        }
-                                        _ => t.http_status.map(|status| {
-                                            s3tl::error::ErrorKind::from_service_response(
-                                                None, status,
-                                            )
-                                        }),
-                                    })
-                            })
+                            .find_map(|t| classify_probe_test(t))
                             .unwrap_or(s3tl::error::ErrorKind::AccessDenied);
                         let f = Failure::from_error_kind(kind, message.clone());
                         if f.exit == ExitCode::Setup {
@@ -355,7 +405,14 @@ pub fn run(cli: &Cli) -> Outcome {
                             Failure::setup("auth.access_denied", message)
                         }
                     } else {
-                        Failure::new(ExitCode::Retryable, "net.error", message)
+                        let kind = primary_errors
+                            .iter()
+                            .find_map(|t| {
+                                classify_probe_test(t)
+                                    .filter(|k| !k.is_setup_error())
+                            })
+                            .unwrap_or(s3tl::error::ErrorKind::Unknown);
+                        Failure::from_error_kind(kind, message)
                     };
                     // The probe's own advice when the code has none.
                     let failure = match (

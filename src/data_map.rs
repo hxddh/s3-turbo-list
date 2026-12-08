@@ -47,6 +47,7 @@ struct PrefixStats {
     entries: HashMap<String, PrefixAggregate, foldhash::fast::RandomState>,
     total_objects: usize,
     total_bytes: u64,
+    evict_scratch: String,
 }
 
 impl PrefixStats {
@@ -90,13 +91,19 @@ impl PrefixStats {
         }
         // Classic Space-Saving (Metwally et al.): evict the minimum-estimate
         // slot and reuse its String allocation for the incoming prefix.
-        let min_entry: Option<(String, usize)> = self
+        let min_est = if let Some((k, a)) = self
             .entries
             .iter()
             .min_by_key(|(_, a)| (a.est_objects, a.objects, a.bytes))
-            .map(|(k, a)| (k.clone(), a.est_objects));
-        if let Some((evict_key, min_est)) = min_entry {
-            let mut key_buf = match self.entries.remove_entry(&evict_key) {
+        {
+            self.evict_scratch.clear();
+            self.evict_scratch.push_str(k);
+            Some(a.est_objects)
+        } else {
+            None
+        };
+        if let Some(min_est) = min_est {
+            let mut key_buf = match self.entries.remove_entry(self.evict_scratch.as_str()) {
                 Some((mut k, _)) => {
                     k.clear();
                     k.push_str(prefix);
@@ -203,7 +210,7 @@ fn open_list_parquet(
 ) -> crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter> {
     let max_in_flight = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
-        .clamp(2, 16);
+        .clamp(2, 6);
     crate::utils::AsyncParquetOutput::with_settings(
         writer,
         if output_config.versions {
@@ -2297,6 +2304,8 @@ async fn aborted_signal(
     if let Some(n) = notify {
         loop {
             let fut = n.notified();
+            tokio::pin!(fut);
+            fut.as_mut().enable();
             if aborted() {
                 return;
             }
@@ -2837,6 +2846,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
 
     let started_at = Instant::now();
     let mut output_ok = true;
+    let is_s3_sink = matches!(sink, Some(PartSink::S3(_)));
     let abort_state = g_state.clone();
     let quit_notify = g_state.quit_notify();
     let aborted = move || abort_state.is_quit();
@@ -2893,11 +2903,11 @@ pub async fn data_map_task_diff_streaming_with_wal(
             // A merge stopped because the run is quitting (a side failed
             // or the run was interrupted) is explained by that error. An
             // ordering violation is the endpoint breaking the listing
-            // contract; anything else (a write error) is an output failure.
+            // contract; anything else (a write or WAL error) is an output failure.
             if e.contains(DIFF_ORDER_VIOLATION) {
                 g_state.record_fatal_kind(crate::error::ErrorKind::InconsistentListing, e);
                 g_state.quit();
-            } else if !g_state.is_quit() {
+            } else if !g_state.is_quit() || (e != DIFF_ABORTED && !is_s3_sink) {
                 g_state.note_output_error(format!("diff merge failed: {}", e));
                 output_ok = false;
             } else if let Some(progress) = &progress {
@@ -2998,18 +3008,19 @@ pub async fn data_map_task_diff_streaming_with_wal(
     } else if outcome.is_some() {
         g_state.set_diff_merge_complete();
     }
-    if outcome.is_none()
+    if (outcome.is_none() || !output_ok)
         && let Some(sink) = &sink
     {
         // A partial merge describes part of one side against an unfinished
-        // other side; it parses, which is what makes it dangerous.
+        // other side; it parses, which is what makes it dangerous. Likewise a
+        // failed final close leaves a corrupt/incomplete temp file.
         sink.discard(current_part).await;
     }
 
     if let Some(outcome) = outcome {
         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
         let mut all_parts = committed_parts;
-        if sink.is_some() {
+        if sink.is_some() && output_ok {
             all_parts.push(core::OutputPart {
                 index: current_part,
                 rows: open_rows,
@@ -3019,7 +3030,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
             objects: outcome.plus + outcome.minus + outcome.astrisk + outcome.equal,
             folders: 0,
             bytes: outcome.bytes_total,
-            rows_written: committed_rows + open_rows,
+            rows_written: committed_rows + if output_ok { open_rows } else { 0 },
             top_prefixes: top_prefixes(&outcome.prefix_stats, TOP_PREFIXES),
             parts: all_parts,
             diff: Some(core::DiffCounts {

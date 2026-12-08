@@ -3,6 +3,40 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-12-07
+
+Transport & auth reliability hardening, CLI UX restoration (`clap` suggestions/color + `-v` millisecond timestamps), hardware-accelerated `aws-lc-rs` crypto consolidation, Parquet v2 & H2/WAN scheduling refinements, and comprehensive edge-case bug fixes across S3, diff, WAL, CLI, and release automation.
+
+### Architecture, UX & Performance
+- **Hardware-Accelerated Crypto & UX Restoration (`Cargo.toml`, `src/s3/sigv4.rs`, `src/s3/credentials.rs`)**:
+  - Consolidated SigV4 HMAC-SHA256 and payload SHA-256 onto the already-linked `aws-lc-rs` crate (hardware SHA-NI / ARMv8 Crypto, removing duplicate `hmac`/`sha2` crates), borrowed `&DailySigningKey` directly through `ArcSwap` guards, and moved `tokio`'s `fs` feature to `[dev-dependencies]`.
+  - Restored `clap` default UX features (`suggestions` + `color`) and `env_logger`'s `humantime` feature so `-v`/`-vv` logs once again emit ISO millisecond timestamps.
+- **Hardened `S3TransportHttpClient` & H2 Fan-Out (`src/s3/pool.rs`, `src/s3/client.rs`, `src/s3/xml.rs`)**:
+  - Preserved unified `S3TransportHttpClient` (consistent proxy + native TLS roots across `aws-config` and data plane) while bypassing HTTP proxies for AWS link-local metadata endpoints (`169.254.0.0/16` and `fd00:ec2::254`), normalizing `Host`/authority headers, and setting `DEFAULT_AUTH_READ_TIMEOUT = 30s` and `V_USER_AGENT = "s3tl/<CARGO_PKG_VERSION>"`.
+  - Added lock-free H2 scale-failure backoff (`AtomicU64`), snapshotted `NO_PROXY`, balanced H2 startup fan-out (`H2_MAX_STREAMS_PER_CONN = 100`, `h2_conn_ready`, `pick_h2_balanced`), and inline leaf fast paths for `Key`/`VersionId`/`IsLatest` in `ListVersionsSink`.
+- **Faster Parquet v2 Encoding & Responsive Reactor (`src/parquet_v2.rs`, `src/window.rs`, `src/tasks_s3/reactor.rs`)**:
+  - Packed compressed column chunks directly from thread-local `LOCAL_COMPRESS_SCRATCH` (32 MiB cap, freeing `values_raw` before allocating the output chunk) while keeping uncompressed chunks zero-copy (`Bytes::from(values_raw)`), replaced `HashMap` in `Md5DictBuilder` with a 512-slot stack open-addressed table + lazy `indices`, and eliminated stack zeroing in `pack_32_u32`/`pack_32_values` (`+18%` Parquet encode throughput on 1M rows in interleaved `bench_local`, `-2%` to `-16 MiB` lower RSS across WAN/LAN workloads).
+  - Added `Window::limit_grew` notification so `flat_reactor_task` wakes immediately when auto-concurrency grows instead of waiting for the 80 ms timer, and cooperative cancellation (`AtomicBool` + `Drop` abort) in `ParallelRowGroups`.
+
+### Fixed
+- **S3 Transport, `S3Output` & URL Redaction (`src/s3/pool.rs`, `src/s3/client.rs`, `src/s3_output.rs`, `src/redact.rs`)**:
+  - Detected HTTP/2 `GOAWAY`, `REFUSED_STREAM`, `Reset`, and I/O errors cleanly in `send_on_h2`/`send_on_h1`, formatted underlying `hyper::Error::source()` details, added RAII `ColdFlightGuard` in `DnsCache::resolve` so cancelled lookups never wedge single-flight waiters, and computed `header_budget = connect + read` with `.never_connected()` on connect failures.
+  - Fixed `S3Output` abort-on-quit stalls and `UploadPart`/`AbortMultipartUpload` races (deferred quit abort with bounded timeout + 404/NoSuchUpload warning suppression, `commit_failed` short-circuit, quit check in `complete()`, precomputed `sha256` on small uploads, `upload_timeout.max(timeout)`, and `spawn_blocking` local discard).
+  - Fixed `redact_url` for passwords containing `?`, `:` or `/` before `@host` while preserving path-style email keys.
+- **Parquet, Thrift, Core & Data Pipeline (`src/parquet_thrift.rs`, `src/core.rs`, `src/data_map.rs`)**:
+  - Rejected overflowing Thrift Compact varints (`shift == 63 && b > 1`) and handled UUID field type `13` when skipping unknown fields.
+  - Guarded `SparseStringArena::append` post-extend `u32` bounds, cleared `PAGE_HINT_SORTED` on mutating pushes/commits, marked summary folder rows with `PAGE_HINT_NULL_ETAG`, and early-returned empty `DiffColumnBatch::filter_mask`.
+  - Fixed `data_map_task_diff_streaming` to discard corrupt parts on failure, gate `all_parts`/`rows_written` on `output_ok`, surface non-abort local write errors during quit, pinned/enabled `aborted_signal` before checking `is_quit()`, clamped `open_list_parquet` to `2..=6`, and reused zero-alloc `evict_scratch` in `PrefixStats`.
+- **Partitioning, Startup & Diff Skew (`src/auto_hints.rs`, `src/startup.rs`, `src/tasks_s3/chain.rs`)**:
+  - Anchored contiguous flat-run tail synthesis at `last_hit_pos` and distributed `extra_need` across true interval spans (supporting `extra_need > main_end`).
+  - Absorbed final `Done` bounds through `early_state` for consistent cross-side sliver suppression, emitted primary final bounds immediately before running the 1-RTT skewed-secondary tail probe (`probe_tail_run`), and removed a spurious `&& !ended` guard from `CommonPrefixes` collection in `chain.rs`.
+- **Error Classification, CLI, `check`, WAL & Observability (`src/error.rs`, `src/app/`, `src/trace.rs`, `src/stats.rs`)**:
+  - Added `ErrorKind::BadRequest` (`endpoint.bad_request`, exit `3`, non-retryable) for HTTP `400` / `InvalidArgument` / `BadRequest` / `MalformedXML`, mapped HTTP `405` / `NotSupported` / `MethodNotAllowed` to `NotImplemented`, and mapped `InvalidBucketName` to `NoSuchBucket`.
+  - Fixed `s3tl check` to prioritize failing `ListObjectsV2*` over `HeadBucket`, classify retryable errors precisely (`net.throttled` / `net.timeout` / `net.unavailable` / `net.error`), honor `operation_timeout_secs` during credential resolution, and preserve environment/dry-run metadata on early errors.
+  - Added short-flag cluster parsing (`-vo -`, `-vo-`, `-vvo -`, `-vc 8`) in `detect_command` / `output_is_stdout`, added quit checks across region/credentials/trace startup, closed the WAL handle before `Checkpoint::save` and pruned unaccounted parts on fresh-run checkpoint removal failure, ignored space/tab-only `AWS_REGION` while still rejecting control characters, logged trace flush errors, and made `HttpStatusCodeTracker` poison-safe.
+- **CI, Release Scripts & Docs (`.github/workflows/`, `scripts/`, `docs/`)**:
+  - Added workflow `concurrency`, `timeout-minutes`, `Swatinem/rust-cache@v2`, `--locked` release builds, `macos-x86_64` cross-compilation on `macos-15` (verified with `lipo -info`), BSD-portable `scripts/check-release-env.sh`, normalized `macos-*` naming in `scripts/build-release.sh`, and aligned `docs/agent-usage.md` / `docs/tuning.md`.
+
 ## [3.1.0] - 2026-12-07
 
 Zero-dependency Parquet Thrift writer, unified `S3Transport` HTTP adapter for `aws-config`, major peak-RSS and WAN/Parquet performance gains, and comprehensive correctness hardening across Parquet v2, WAL crash recovery, runtime splitting, H2 pooling, and CLI/signal handling.

@@ -164,6 +164,44 @@ fn option_takes_value(arg: &str) -> bool {
     )
 }
 
+enum ShortCluster<'a> {
+    FlagsOnly,
+    OutputInline(&'a str),
+    OutputNext,
+    OtherValueNext,
+    OtherValueInline,
+}
+
+fn parse_short_cluster(arg: &str) -> Option<ShortCluster<'_>> {
+    let rest = arg.strip_prefix('-')?;
+    if rest.is_empty() || rest.starts_with('-') {
+        return None;
+    }
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            'v' => continue,
+            'o' => {
+                let tail = &rest[idx + ch.len_utf8()..];
+                return Some(if tail.is_empty() {
+                    ShortCluster::OutputNext
+                } else {
+                    ShortCluster::OutputInline(tail)
+                });
+            }
+            'c' => {
+                let tail = &rest[idx + ch.len_utf8()..];
+                return Some(if tail.is_empty() {
+                    ShortCluster::OtherValueNext
+                } else {
+                    ShortCluster::OtherValueInline
+                });
+            }
+            _ => return Some(ShortCluster::FlagsOnly),
+        }
+    }
+    Some(ShortCluster::FlagsOnly)
+}
+
 fn detect_command(args: &[String]) -> &'static str {
     let mut i = 0;
     while i < args.len() {
@@ -173,6 +211,15 @@ fn detect_command(args: &[String]) -> &'static str {
         }
         if option_takes_value(a) {
             i += 2;
+            continue;
+        }
+        if let Some(cluster) = parse_short_cluster(a) {
+            match cluster {
+                ShortCluster::OutputNext | ShortCluster::OtherValueNext => i += 2,
+                ShortCluster::FlagsOnly
+                | ShortCluster::OutputInline(_)
+                | ShortCluster::OtherValueInline => i += 1,
+            }
             continue;
         }
         if a.starts_with('-') {
@@ -198,15 +245,39 @@ fn output_is_stdout(args: &[String]) -> bool {
         if a == "--" {
             break;
         }
-        if matches!(a, "-o-" | "--output=-") {
+        if a == "--output=-" {
             return true;
         }
-        if matches!(a, "-o" | "--output") {
+        if a == "--output" {
             if args.get(i + 1).is_some_and(|v| v == "-") {
                 return true;
             }
             i += 2;
             continue;
+        }
+        if let Some(cluster) = parse_short_cluster(a) {
+            match cluster {
+                ShortCluster::OutputInline("-") => return true,
+                ShortCluster::OutputInline(_) | ShortCluster::OtherValueInline => {
+                    i += 1;
+                    continue;
+                }
+                ShortCluster::OutputNext => {
+                    if args.get(i + 1).is_some_and(|v| v == "-") {
+                        return true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                ShortCluster::OtherValueNext => {
+                    i += 2;
+                    continue;
+                }
+                ShortCluster::FlagsOnly => {
+                    i += 1;
+                    continue;
+                }
+            }
         }
         if option_takes_value(a) {
             i += 2;
@@ -366,6 +437,14 @@ mod usage_tests {
         assert!(!output_is_stdout(&args(&[
             "list", "s3://b/", "--", "-o", "-"
         ])));
+        // Short-flag clusters with -v / -o / -c.
+        assert!(output_is_stdout(&args(&["list", "s3://b/", "-vo", "-"])));
+        assert!(output_is_stdout(&args(&["list", "s3://b/", "-vo-"])));
+        assert!(output_is_stdout(&args(&["list", "s3://b/", "-vvo", "-"])));
+        assert!(!output_is_stdout(&args(&["list", "s3://b/", "-vo", "out"])));
+        assert!(!output_is_stdout(&args(&[
+            "list", "s3://b/", "-vc", "-o", "-"
+        ])));
     }
 
     #[test]
@@ -378,6 +457,9 @@ mod usage_tests {
             detect_command(&args(&["--endpoint-url", "check", "list", "s3://a/"])),
             "list"
         );
+        assert_eq!(detect_command(&args(&["-vc", "list", "check"])), "check");
+        assert_eq!(detect_command(&args(&["-vc8", "list", "s3://a/"])), "list");
+        assert_eq!(detect_command(&args(&["-vo-", "list", "s3://a/"])), "list");
         assert_eq!(detect_command(&args(&["--", "list", "s3://a/"])), "unknown");
         assert_eq!(detect_command(&args(&["check", "--dry-run"])), "check");
     }

@@ -39,9 +39,10 @@ use rustls::client::ClientSessionMemoryCache;
 use rustls_pki_types::ServerName;
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::error::Error as StdError;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -57,7 +58,11 @@ const H1_IDLE_TTL: Duration = Duration::from_secs(55);
 const H1_MAX_IDLE_PER_ORIGIN: usize = 1024;
 const H2_MAX_CONNS_PER_ORIGIN: usize = 32;
 const H2_TARGET_STREAMS_PER_CONN: usize = 6;
-const H2_MAX_PARALLEL_DIALS: usize = 6;
+/// Soft per-connection stream cap during startup fan-out so burst requests
+/// spread across newly dialed H2 connections instead of piling up behind
+/// Connection #0's `SETTINGS_MAX_CONCURRENT_STREAMS`.
+const H2_MAX_STREAMS_PER_CONN: usize = 100;
+const H2_MAX_PARALLEL_DIALS: usize = 8;
 const H2_SCALE_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const H2_INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 const H2_INITIAL_CONN_WINDOW: u32 = 32 * 1024 * 1024;
@@ -69,7 +74,7 @@ const PROTO_UNKNOWN: u8 = 0;
 const PROTO_H1_ONLY: u8 = 1;
 const PROTO_H2: u8 = 2;
 
-static P2C_THREAD_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static P2C_THREAD_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static LOCAL_P2C_RNG: Cell<u64> = Cell::new({
@@ -102,9 +107,20 @@ fn is_idempotent(method: &Method) -> bool {
     )
 }
 
+/// Format a `hyper::Error` together with its underlying source error (since
+/// `hyper::Error::Display` prints only a generic description like `"http2 error"`).
+fn format_hyper_error(e: &hyper::Error) -> String {
+    match e.source() {
+        Some(src) => format!("{e}: {src}"),
+        None => e.to_string(),
+    }
+}
+
 /// Transport-level error from the direct HTTP pool.
 #[derive(Debug)]
 pub enum TransportError {
+    /// Non-retryable malformed URI / invalid HTTP header request construction error.
+    InvalidRequest(String),
     ConnectTimeout(String),
     Connect(std::io::Error),
     Tls(String),
@@ -118,6 +134,7 @@ pub enum TransportError {
 impl std::fmt::Display for TransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            TransportError::InvalidRequest(m) => write!(f, "invalid HTTP request: {m}"),
             TransportError::ConnectTimeout(m) => f.write_str(m),
             TransportError::Connect(e) => write!(f, "connection error: {e}"),
             TransportError::Tls(m) => write!(f, "TLS error: {m}"),
@@ -232,7 +249,24 @@ impl DnsCache {
             return Ok(addrs);
         }
 
-        // Per-hostname single-flight cold lookup.
+        // Per-hostname single-flight cold lookup with RAII cleanup so entries
+        // never leak on cancellation or contended cache hits.
+        struct ColdFlightGuard<'a> {
+            map: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+            host: &'a str,
+            lock: Arc<tokio::sync::Mutex<()>>,
+        }
+        impl Drop for ColdFlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cur) = map.get(self.host)
+                    && Arc::ptr_eq(cur, &self.lock)
+                    && Arc::strong_count(&self.lock) == 2
+                {
+                    map.remove(self.host);
+                }
+            }
+        }
         let host_lock = {
             let mut map = self.cold_flights.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
@@ -240,23 +274,17 @@ impl DnsCache {
                     .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
             )
         };
-        let _flight = host_lock.lock().await;
+        let guard = ColdFlightGuard {
+            map: &self.cold_flights,
+            host,
+            lock: host_lock,
+        };
+        let _flight = guard.lock.lock().await;
         if let Some(entry) = self.entries.load().get(host) {
             return Ok(select_ips(entry, Instant::now()));
         }
         let lookup_res = blocking_lookup(host.to_string()).await;
-        let result = lookup_res.map(|fresh| self.store(host.to_string(), fresh));
-        drop(_flight);
-        {
-            let mut map = self.cold_flights.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cur) = map.get(host)
-                && Arc::ptr_eq(cur, &host_lock)
-                && Arc::strong_count(&host_lock) == 2
-            {
-                map.remove(host);
-            }
-        }
-        result
+        lookup_res.map(|fresh| self.store(host.to_string(), fresh))
     }
 
     fn store(&self, host: String, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
@@ -438,12 +466,16 @@ impl H2Conn {
 /// response body hits EOF or is dropped.
 struct H2InFlightGuard {
     conn: Arc<H2Conn>,
+    pool: Arc<OriginPool>,
 }
 
 impl Drop for H2InFlightGuard {
     #[inline]
     fn drop(&mut self) {
-        self.conn.in_flight.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.conn.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == H2_MAX_STREAMS_PER_CONN {
+            self.pool.h2_conn_ready.notify_waiters();
+        }
     }
 }
 
@@ -454,7 +486,11 @@ struct H2DialGuard {
 
 impl Drop for H2DialGuard {
     fn drop(&mut self) {
-        self.pool.h2_dialing.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.pool.h2_dialing.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            // Wake any fan-out waiters if the last in-flight dial finished or failed.
+            self.pool.h2_conn_ready.notify_waiters();
+        }
     }
 }
 
@@ -538,7 +574,11 @@ pub struct OriginPool {
     h2_conns: ArcSwap<Vec<Arc<H2Conn>>>,
     h2_write_lock: Mutex<()>,
     h2_dialing: AtomicUsize,
-    h2_scale_backoff_until: Mutex<Option<Instant>>,
+    /// Monotonic epoch for lock-free H2 scale-failure backoff timestamps.
+    epoch: Instant,
+    h2_scale_backoff_until_ms: AtomicU64,
+    /// Signaled when a new H2 connection lands or an overloaded conn frees a stream.
+    h2_conn_ready: tokio::sync::Notify,
     /// Single-flight lock for the very first HTTPS ALPN probe so 64 cold workers
     /// don't stampede 64 redundant TCP+TLS handshakes on an H2 origin.
     cold_dial_lock: tokio::sync::Mutex<()>,
@@ -561,22 +601,29 @@ impl OriginPool {
             h2_conns: ArcSwap::from_pointee(Vec::new()),
             h2_write_lock: Mutex::new(()),
             h2_dialing: AtomicUsize::new(0),
-            h2_scale_backoff_until: Mutex::new(None),
+            epoch: Instant::now(),
+            h2_scale_backoff_until_ms: AtomicU64::new(0),
+            h2_conn_ready: tokio::sync::Notify::new(),
             cold_dial_lock: tokio::sync::Mutex::new(()),
             protocol: AtomicU8::new(PROTO_UNKNOWN),
         }
     }
 
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
     /// Claim one parallel H2 scale-out dial slot if below both `H2_MAX_PARALLEL_DIALS`
     /// and `H2_MAX_CONNS_PER_ORIGIN` (accounting for live + in-flight dials) and not in
-    /// scale-failure backoff.
+    /// scale-failure backoff. 100% lock-free on the hot path.
     fn try_claim_h2_scale_slot(&self) -> bool {
-        if let Some(until) = *self
-            .h2_scale_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            && Instant::now() < until
-        {
+        let mut cur = self.h2_dialing.load(Ordering::Relaxed);
+        if cur >= H2_MAX_PARALLEL_DIALS {
+            return false;
+        }
+        let until_ms = self.h2_scale_backoff_until_ms.load(Ordering::Acquire);
+        if until_ms != 0 && self.now_ms() < until_ms {
             return false;
         }
         let live = self.h2_conns.load().len();
@@ -584,7 +631,6 @@ impl OriginPool {
             return false;
         }
         let max_dials = H2_MAX_PARALLEL_DIALS.min(H2_MAX_CONNS_PER_ORIGIN - live);
-        let mut cur = self.h2_dialing.load(Ordering::Acquire);
         loop {
             if cur >= max_dials {
                 return false;
@@ -602,10 +648,11 @@ impl OriginPool {
     }
 
     fn note_h2_scale_failure(&self) {
-        *self
-            .h2_scale_backoff_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + H2_SCALE_FAILURE_BACKOFF);
+        let until = self
+            .now_ms()
+            .saturating_add(H2_SCALE_FAILURE_BACKOFF.as_millis() as u64);
+        self.h2_scale_backoff_until_ms
+            .store(until, Ordering::Release);
     }
 
     fn take_h1(&self) -> Option<H1Conn> {
@@ -751,6 +798,8 @@ impl OriginPool {
             next.push(conn);
         }
         self.h2_conns.store(Arc::new(next));
+        drop(_guard);
+        self.h2_conn_ready.notify_waiters();
     }
 
     fn prune_closed_h2(&self) {
@@ -778,9 +827,10 @@ enum EstablishedConn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StaleRetry {
     /// Failed before any request bytes were written (`sender.ready().await`
-    /// rejected a dead idle socket): safe to retry for ALL methods including POST.
+    /// rejected a dead idle socket, or RFC 9113 §8.7 `REFUSED_STREAM`): safe
+    /// to retry for ALL methods including POST.
     PreSend,
-    /// Failed after sending (`REFUSED_STREAM`, `GOAWAY`, or stale H1 EOF):
+    /// Failed after sending (`GOAWAY`, reset, or stale H1 EOF/RST):
     /// safe to retry only for idempotent methods (`GET`/`HEAD`/`PUT`/`DELETE`).
     PostSend,
     /// Non-retryable error.
@@ -813,6 +863,7 @@ struct S3TransportInner {
     /// HTTPS proxy TLS connector (ALPN `http/1.1` only), built lazily on first HTTPS proxy use.
     tls_h1: OnceLock<TlsConnector>,
     proxy: ProxyMatcher,
+    no_proxy_raw: String,
     pools: RwLock<HashMap<OriginKey, Arc<OriginPool>>>,
 }
 
@@ -838,6 +889,7 @@ impl S3Transport {
                 tls: TlsConnector::from(tls_cfg),
                 tls_h1: OnceLock::new(),
                 proxy: ProxyMatcher::from_env(),
+                no_proxy_raw: read_env_no_proxy(),
                 pools: RwLock::new(HashMap::default()),
             }),
             connect_timeout,
@@ -868,12 +920,12 @@ impl S3Transport {
             Some(s) if s.eq_ignore_ascii_case("https") => "https",
             Some(s) if s.eq_ignore_ascii_case("http") => "http",
             Some(other) => {
-                return Err(TransportError::Http(format!(
+                return Err(TransportError::InvalidRequest(format!(
                     "unsupported URI scheme '{other}'"
                 )));
             }
             None => {
-                return Err(TransportError::Http("URI missing scheme".into()));
+                return Err(TransportError::InvalidRequest("URI missing scheme".into()));
             }
         };
         let uri_scheme = if scheme == "https" {
@@ -881,30 +933,56 @@ impl S3Transport {
         } else {
             Scheme::HTTP
         };
-        let authority = uri
-            .authority()
-            .cloned()
-            .ok_or_else(|| TransportError::Http("URI missing authority".into()))?;
+        if uri.authority().is_none() {
+            return Err(TransportError::InvalidRequest(
+                "URI missing authority".into(),
+            ));
+        }
         let raw_host = uri
             .host()
-            .ok_or_else(|| TransportError::Http("URI missing host".into()))?;
-        let host = strip_ipv6_brackets(raw_host);
+            .ok_or_else(|| TransportError::InvalidRequest("URI missing host".into()))?;
+        let raw_host_lower = raw_host.to_ascii_lowercase();
+        let host = strip_ipv6_brackets(&raw_host_lower);
         let default_port = if scheme == "https" { 443 } else { 80 };
         let port = uri.port_u16().unwrap_or(default_port);
-        let host_header = if port == default_port {
-            raw_host.to_string()
+        let default_host_header = if port == default_port {
+            raw_host_lower.clone()
         } else {
-            format!("{raw_host}:{port}")
+            format!("{raw_host_lower}:{port}")
         };
-        let host_header_value = HeaderValue::from_str(&host_header).map_err(|e| {
-            TransportError::Http(format!("invalid Host header '{host_header}': {e}"))
+        // Honor an explicit caller-supplied `Host` header for both H1 and H2
+        // `:authority`; otherwise use the normalized `host[:non-default-port]`
+        // (never raw `uri.authority()`, which could leak `userinfo@` or `:443`).
+        let explicit_host = headers
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == http::header::HOST)
+            .and_then(|(_, v)| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effective_authority_str = explicit_host.unwrap_or(default_host_header.as_str());
+        let authority: Authority = effective_authority_str.parse().map_err(|e| {
+            TransportError::InvalidRequest(format!(
+                "invalid authority '{effective_authority_str}': {e}"
+            ))
+        })?;
+        let host_header_value = HeaderValue::from_str(effective_authority_str).map_err(|e| {
+            TransportError::InvalidRequest(format!(
+                "invalid Host header '{effective_authority_str}': {e}"
+            ))
         })?;
         let path_and_query = uri
             .path_and_query()
             .cloned()
             .unwrap_or_else(|| PathAndQuery::from_static("/"));
         let pool = self.origin_pool(scheme, host, port);
-        let proxy_intercept = self.proxy_for_origin(scheme, &host_header);
+        // Never route AWS link-local metadata endpoints (EC2 IMDSv2 / ECS / EKS)
+        // through HTTP_PROXY even when the user omitted them from NO_PROXY.
+        let proxy_intercept = if is_aws_link_local_host(host) {
+            None
+        } else {
+            self.proxy_for_origin(scheme, &default_host_header)
+        };
         self.send_on_pool(
             &pool,
             proxy_intercept.as_ref(),
@@ -934,7 +1012,13 @@ impl S3Transport {
     /// transport would route `url` through, for `s3tl check`.
     pub fn proxy_display_for_url(url: &str) -> Option<String> {
         let uri: Uri = url.parse().ok()?;
-        if env_no_proxy_bypass(&uri) {
+        if uri
+            .host()
+            .is_some_and(|h| is_aws_link_local_host(strip_ipv6_brackets(h)))
+        {
+            return None;
+        }
+        if no_proxy_matches(&read_env_no_proxy(), &uri) {
             return None;
         }
         let intercept = ProxyMatcher::from_env().intercept(&uri)?;
@@ -950,7 +1034,7 @@ impl S3Transport {
     /// Pre-resolve the proxy decision for an origin once per `S3Client`.
     pub fn proxy_for_origin(&self, scheme: &'static str, host_header: &str) -> Option<Intercept> {
         let probe_uri: Uri = format!("{scheme}://{host_header}/").parse().ok()?;
-        if env_no_proxy_bypass(&probe_uri) {
+        if no_proxy_matches(&self.inner.no_proxy_raw, &probe_uri) {
             return None;
         }
         self.inner.proxy.intercept(&probe_uri)
@@ -1006,6 +1090,48 @@ impl S3Transport {
         });
     }
 
+    /// Pick an H2 connection, waiting briefly when an overloaded connection
+    /// (`>= H2_MAX_STREAMS_PER_CONN`) has parallel scale-out dials in flight
+    /// so burst fan-outs distribute across new connections instead of pinning
+    /// hundreds of requests behind Connection #0's `MAX_CONCURRENT_STREAMS`.
+    async fn pick_h2_balanced(
+        &self,
+        pool: &Arc<OriginPool>,
+        host: &str,
+        port: u16,
+        proxy_intercept: Option<&Intercept>,
+    ) -> Option<Arc<H2Conn>> {
+        let mut waited = false;
+        loop {
+            let (maybe_h2, should_scale) = pool.pick_h2();
+            if maybe_h2.is_some() && should_scale {
+                self.maybe_spawn_h2_scale_out(pool, host, port, proxy_intercept);
+            }
+            let h2 = maybe_h2?;
+            if h2.in_flight.load(Ordering::Relaxed) < H2_MAX_STREAMS_PER_CONN || waited {
+                return Some(h2);
+            }
+            // Only wait when new H2 connections are actively dialing and the
+            // pool still has room to grow; never stall if dialing is idle.
+            if pool.h2_dialing.load(Ordering::Acquire) == 0
+                || pool.h2_conns.load().len() >= H2_MAX_CONNS_PER_ORIGIN
+            {
+                return Some(h2);
+            }
+            let notified = pool.h2_conn_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if pool.h2_dialing.load(Ordering::Acquire) == 0
+                || h2.in_flight.load(Ordering::Relaxed) < H2_MAX_STREAMS_PER_CONN
+            {
+                return Some(h2);
+            }
+            let wait_cap = self.connect_timeout.min(Duration::from_secs(2));
+            let _ = tokio::time::timeout(wait_cap, notified).await;
+            waited = true;
+        }
+    }
+
     /// Send one signed HTTP request using pre-bound `pool` and `proxy_intercept`.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_on_pool(
@@ -1041,13 +1167,12 @@ impl S3Transport {
 
         // 1. Fast path: existing HTTP/2 pool (skipped completely on HTTP and H1-only origins!).
         if scheme == "https" && proto != PROTO_H1_ONLY {
-            let (maybe_h2, should_scale) = pool.pick_h2();
-            if maybe_h2.is_some() && should_scale {
-                self.maybe_spawn_h2_scale_out(pool, host, port, proxy_intercept);
-            }
-            if let Some(h2) = maybe_h2 {
+            if let Some(h2) = self
+                .pick_h2_balanced(pool, host, port, proxy_intercept)
+                .await
+            {
                 let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                match send_on_h2(&h2, &method, &abs_uri, headers, body.clone()).await {
+                match send_on_h2(&h2, pool, &method, &abs_uri, headers, body.clone()).await {
                     Ok(resp) => return Ok(resp),
                     Err((e, retry_kind))
                         if retry_kind.allowed(can_retry_post_send)
@@ -1060,8 +1185,15 @@ impl S3Transport {
                         // Try a *different* healthy pooled H2 connection before falling
                         // through to single-flight step 3.
                         if let (Some(h2_alt), _) = pool.pick_h2_excluding(&[&h2]) {
-                            match send_on_h2(&h2_alt, &method, &abs_uri, headers, body.clone())
-                                .await
+                            match send_on_h2(
+                                &h2_alt,
+                                pool,
+                                &method,
+                                &abs_uri,
+                                headers,
+                                body.clone(),
+                            )
+                            .await
                             {
                                 Ok(resp) => return Ok(resp),
                                 Err((err, alt_retry))
@@ -1089,7 +1221,7 @@ impl S3Transport {
         }
 
         // 2. Fast path: existing HTTP/1.1 idle connection (pre-send dead sockets
-        // retry for all methods; post-send stale EOF retries only for idempotent).
+        // retry for all methods; post-send stale EOF/RST retries only for idempotent).
         if let Some(h1) = pool.take_h1() {
             let target_uri = build_origin_uri(path_and_query)?;
             match send_on_h1(
@@ -1147,7 +1279,7 @@ impl S3Transport {
                         self.maybe_spawn_h2_scale_out(pool, host, port, proxy_intercept);
                     }
                     let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                    return send_on_h2(&h2, &method, &abs_uri, headers, body)
+                    return send_on_h2(&h2, pool, &method, &abs_uri, headers, body)
                         .await
                         .map_err(|(e, _)| e);
                 }
@@ -1160,7 +1292,7 @@ impl S3Transport {
                         pool.add_h2(Arc::clone(&h2));
                         drop(_cold_guard);
                         let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                        return send_on_h2(&h2, &method, &abs_uri, headers, body)
+                        return send_on_h2(&h2, pool, &method, &abs_uri, headers, body)
                             .await
                             .map_err(|(e, _)| e);
                     }
@@ -1226,7 +1358,7 @@ impl S3Transport {
             EstablishedConn::H2(h2) => {
                 pool.add_h2(Arc::clone(&h2));
                 let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                send_on_h2(&h2, &method, &abs_uri, headers, body)
+                send_on_h2(&h2, pool, &method, &abs_uri, headers, body)
                     .await
                     .map_err(|(e, _)| e)
             }
@@ -1535,11 +1667,23 @@ fn strip_ipv6_brackets(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-/// Extra `NO_PROXY` / `no_proxy` bypass checks for cases that `hyper-util`'s
-/// `NoProxy` misses for IP-literal endpoints: wildcard `*` and bracketed IPv6
-/// literals like `[::1]` or `[::1]:9000`.
-fn env_no_proxy_bypass(uri: &Uri) -> bool {
-    let raw = std::env::var("NO_PROXY")
+/// Returns `true` for AWS instance/container link-local metadata endpoints
+/// (`169.254.0.0/16` — EC2 IMDSv2, ECS, EKS Pod Identity — and IPv6 EC2 IMDS
+/// `fd00:ec2::254`), which must never be forwarded through an HTTP proxy.
+#[inline]
+fn is_aws_link_local_host(host: &str) -> bool {
+    const EC2_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(IpAddr::V6(v6)) => v6 == EC2_IMDS_V6,
+        Err(_) => false,
+    }
+}
+
+/// Snapshot `NO_PROXY` / `no_proxy` once at transport creation so hot-path
+/// proxy checks never acquire the process environment lock.
+fn read_env_no_proxy() -> String {
+    std::env::var("NO_PROXY")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
@@ -1547,8 +1691,7 @@ fn env_no_proxy_bypass(uri: &Uri) -> bool {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .unwrap_or_default();
-    no_proxy_matches(&raw, uri)
+        .unwrap_or_default()
 }
 
 fn no_proxy_matches(raw: &str, uri: &Uri) -> bool {
@@ -1891,6 +2034,7 @@ fn should_keep_h1_alive(version: http::Version, headers: &HeaderMap) -> bool {
 
 async fn send_on_h2(
     h2: &Arc<H2Conn>,
+    pool: &Arc<OriginPool>,
     method: &Method,
     abs_uri: &Uri,
     headers: &[(HeaderName, HeaderValue)],
@@ -1900,12 +2044,16 @@ async fn send_on_h2(
     h2.in_flight.fetch_add(1, Ordering::AcqRel);
     let guard = H2InFlightGuard {
         conn: Arc::clone(h2),
+        pool: Arc::clone(pool),
     };
 
     let mut sender = h2.sender.clone();
     if let Err(e) = sender.ready().await {
         h2.mark_draining();
-        return Err((TransportError::Http(e.to_string()), StaleRetry::PreSend));
+        return Err((
+            TransportError::Http(format_hyper_error(&e)),
+            StaleRetry::PreSend,
+        ));
     }
 
     let req = build_http_request(method, abs_uri, None, None, headers, body)
@@ -1913,17 +2061,25 @@ async fn send_on_h2(
     let resp = sender.try_send_request(req).await.map_err(|try_err| {
         let unsent = try_err.message().is_some();
         let e = try_err.into_error();
-        let msg = e.to_string();
-        if e.is_closed() || msg.contains("GOAWAY") {
+        let msg = format_hyper_error(&e);
+        // `hyper::Error::Display` prints only `"http2 error"` without `source()`;
+        // inspect the underlying `h2::Error` Debug representation for GOAWAY,
+        // REFUSED_STREAM, Reset, and I/O errors.
+        let src_debug = e.source().map(|s| format!("{s:?}")).unwrap_or_default();
+        let is_goaway = src_debug.contains("GoAway");
+        let is_refused_stream = src_debug.contains("REFUSED_STREAM");
+        let is_reset = src_debug.contains("Reset(");
+        let is_io = src_debug.contains("Io(");
+        if e.is_closed() || is_goaway || is_io {
             h2.mark_draining();
         }
         // RFC 9113 §8.7 guarantees REFUSED_STREAM means zero application
         // processing occurred on the server; `TrySendError::message().is_some()`
         // guarantees hyper returned the request without transmitting it. Both
         // are safe PreSend retries even for non-idempotent POST requests.
-        let retry = if unsent || msg.contains("REFUSED_STREAM") {
+        let retry = if unsent || is_refused_stream {
             StaleRetry::PreSend
-        } else if e.is_closed() || e.is_canceled() || msg.contains("GOAWAY") {
+        } else if e.is_closed() || e.is_canceled() || is_goaway || is_reset || is_io {
             StaleRetry::PostSend
         } else {
             StaleRetry::None
@@ -1953,7 +2109,10 @@ async fn send_on_h1(
     pool: Arc<OriginPool>,
 ) -> Result<RawResponse, (TransportError, StaleRetry)> {
     if let Err(e) = h1.sender.ready().await {
-        return Err((TransportError::Http(e.to_string()), StaleRetry::PreSend));
+        return Err((
+            TransportError::Http(format_hyper_error(&e)),
+            StaleRetry::PreSend,
+        ));
     }
     let req = build_http_request(
         method,
@@ -1987,14 +2146,15 @@ async fn send_on_h1(
         Err(try_err) => {
             let unsent = try_err.message().is_some();
             let e = try_err.into_error();
+            let is_io = format!("{e:?}").contains("Io(");
             let retry = if unsent {
                 StaleRetry::PreSend
-            } else if e.is_incomplete_message() || e.is_closed() || e.is_canceled() {
+            } else if e.is_incomplete_message() || e.is_closed() || e.is_canceled() || is_io {
                 StaleRetry::PostSend
             } else {
                 StaleRetry::None
             };
-            Err((TransportError::Http(e.to_string()), retry))
+            Err((TransportError::Http(format_hyper_error(&e)), retry))
         }
     }
 }
@@ -2076,11 +2236,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
 
+        let pool = Arc::new(OriginPool::new());
         let h2 = handshake_h2(client_io)
             .await
             .expect("HTTP/2 handshake with TokioTimer must succeed");
         let uri: Uri = "https://example.test/ping".parse().unwrap();
-        let resp = send_on_h2(&h2, &Method::GET, &uri, &[], Bytes::new())
+        let resp = send_on_h2(&h2, &pool, &Method::GET, &uri, &[], Bytes::new())
             .await
             .expect("HTTP/2 GET must succeed");
         assert_eq!(resp.status, StatusCode::OK);
@@ -2088,6 +2249,136 @@ mod tests {
         assert_eq!(&bytes[..], b"ok");
         assert_eq!(h2.in_flight.load(Ordering::Acquire), 0);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn aws_link_local_metadata_ips_bypass_proxy() {
+        assert!(is_aws_link_local_host("169.254.169.254"));
+        assert!(is_aws_link_local_host("169.254.170.2"));
+        assert!(is_aws_link_local_host("169.254.170.23"));
+        assert!(is_aws_link_local_host("fd00:ec2::254"));
+        assert!(!is_aws_link_local_host("s3.us-east-1.amazonaws.com"));
+        assert!(!is_aws_link_local_host("127.0.0.1"));
+        assert!(!is_aws_link_local_host("::1"));
+    }
+
+    #[tokio::test]
+    async fn send_on_h2_detects_refused_stream_as_pre_send_and_goaway_as_draining_post_send() {
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(async move {
+            let mut preface = [0u8; 24];
+            server_io.read_exact(&mut preface).await.unwrap();
+            server_io
+                .write_all(&[0, 0, 0, 0x04, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
+            let mut hdr = [0u8; 9];
+            loop {
+                server_io.read_exact(&mut hdr).await.unwrap();
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                if len > 0 {
+                    let mut payload = vec![0u8; len];
+                    server_io.read_exact(&mut payload).await.unwrap();
+                }
+                if hdr[3] == 0x04 && (hdr[4] & 0x01) == 0 {
+                    server_io
+                        .write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    server_io.flush().await.unwrap();
+                } else if hdr[3] == 0x01 {
+                    // RST_STREAM (0x03) on stream 1 with REFUSED_STREAM (7).
+                    server_io
+                        .write_all(&[0, 0, 4, 0x03, 0, 0, 0, 0, 1, 0, 0, 0, 7])
+                        .await
+                        .unwrap();
+                    server_io.flush().await.unwrap();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let pool = Arc::new(OriginPool::new());
+        let h2 = handshake_h2(client_io).await.unwrap();
+        let uri: Uri = "https://example.test/refused".parse().unwrap();
+        let (err, retry) = send_on_h2(&h2, &pool, &Method::POST, &uri, &[], Bytes::new())
+            .await
+            .err()
+            .expect("REFUSED_STREAM must error");
+        assert_eq!(
+            retry,
+            StaleRetry::PreSend,
+            "REFUSED_STREAM must be PreSend even for POST; err={err}"
+        );
+        assert!(
+            err.to_string().contains("refused stream"),
+            "error message should preserve underlying h2 reason: {err}"
+        );
+        server.await.unwrap();
+
+        let (client_io2, mut server_io2) = tokio::io::duplex(16 * 1024);
+        let server2 = tokio::spawn(async move {
+            let mut preface = [0u8; 24];
+            server_io2.read_exact(&mut preface).await.unwrap();
+            server_io2
+                .write_all(&[0, 0, 0, 0x04, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            server_io2.flush().await.unwrap();
+            let mut hdr = [0u8; 9];
+            loop {
+                server_io2.read_exact(&mut hdr).await.unwrap();
+                let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+                if len > 0 {
+                    let mut payload = vec![0u8; len];
+                    server_io2.read_exact(&mut payload).await.unwrap();
+                }
+                if hdr[3] == 0x04 && (hdr[4] & 0x01) == 0 {
+                    server_io2
+                        .write_all(&[0, 0, 0, 0x04, 0x01, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    server_io2.flush().await.unwrap();
+                } else if hdr[3] == 0x01 {
+                    // GOAWAY (0x07), stream 0, last_stream_id=0, NO_ERROR(0).
+                    server_io2
+                        .write_all(&[0, 0, 8, 0x07, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                    server_io2.flush().await.unwrap();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let h2_goaway = handshake_h2(client_io2).await.unwrap();
+        let (_err2, retry2) = send_on_h2(&h2_goaway, &pool, &Method::GET, &uri, &[], Bytes::new())
+            .await
+            .err()
+            .expect("GOAWAY must fail stream 1");
+        assert!(
+            h2_goaway.is_unavailable(),
+            "GOAWAY must mark H2 connection draining/unavailable"
+        );
+        assert_ne!(
+            retry2,
+            StaleRetry::None,
+            "GOAWAY must allow retry on healthy/fresh connection"
+        );
+        server2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dns_cold_flights_cleans_up_after_contended_lookup() {
+        let dns = Arc::new(DnsCache::new(Duration::from_secs(30)));
+        let (r1, r2) = tokio::join!(dns.resolve("localhost"), dns.resolve("localhost"));
+        assert!(r1.is_ok());
+        assert!(r2.is_ok());
+        assert!(
+            dns.cold_flights.lock().unwrap().is_empty(),
+            "cold_flights must be empty after contended cold lookup"
+        );
     }
 
     #[test]

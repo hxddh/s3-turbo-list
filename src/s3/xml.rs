@@ -2022,6 +2022,53 @@ impl XmlSink for ListVersionsSink {
             return None;
         }
         match name {
+            b"Key" => {
+                let (text, has_amp, _) = match scan_leaf_key_no_cdata(raw) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                self.key_scratch.clear();
+                if !has_amp {
+                    self.key_scratch.push_str(text);
+                } else {
+                    let s = match unescape_into_scratch(text, false, &mut self.scratch) {
+                        Ok(s) => s,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    self.key_scratch.push_str(s);
+                }
+                self.active.has_key = true;
+                Some(Ok(()))
+            }
+            b"VersionId" => {
+                let (text, has_amp, _) = match scan_leaf_key_no_cdata(raw) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                self.version_id_scratch.clear();
+                if !has_amp {
+                    self.version_id_scratch.push_str(text);
+                } else {
+                    let s = match unescape_into_scratch(text, false, &mut self.scratch) {
+                        Ok(s) => s,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    self.version_id_scratch.push_str(s);
+                }
+                self.active.has_version_id = true;
+                Some(Ok(()))
+            }
+            b"IsLatest" => match raw {
+                b"true" => {
+                    self.active.is_latest = true;
+                    Some(Ok(()))
+                }
+                b"false" => {
+                    self.active.is_latest = false;
+                    Some(Ok(()))
+                }
+                _ => None,
+            },
             b"Size" => {
                 let n = parse_u64_ascii_fast(raw)?;
                 self.active.size = n;

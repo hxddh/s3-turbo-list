@@ -62,23 +62,24 @@ concurrently and hands cuts to running and queued segments as they arrive.
 ## 3. Direct S3 Transport, Congestion Window & Hedging
 
 - **Direct HTTP/2 + HTTP/1.1 engine (`src/s3/`)**: built directly on `hyper`,
-  `rustls`, and `socket2` (and also bridged into `aws-config` via
-  `S3TransportHttpClient`, eliminating `aws-smithy-http-client`/`hyper-rustls`
-  at runtime) with RFC 8305 Happy Eyeballs (and bad-VIP quarantine), per-host
-  single-flight DNS cache, 64 KiB H1 socket buffers, TCP keep-alive, lock-free
-  `ArcSwap` H2 pool with inline per-connection `in_flight` tracking and
-  parallel dial + backoff, stack-allocated SigV4 signing, single-flight STS
-  credential refresh on `ExpiredToken` (including multipart `POST` and
-  cooldown-protected `HEAD`), and full `HTTP_PROXY` / `HTTPS_PROXY` /
-  `ALL_PROXY` / `NO_PROXY` support (IPv6-safe).
+  `rustls`, `aws-lc-rs`, and `socket2` (and bridged into `aws-config` via
+  `S3TransportHttpClient` with link-local IMDS/ECS/EKS proxy bypass) with
+  RFC 8305 Happy Eyeballs (and bad-VIP quarantine), RAII single-flight DNS
+  cache, 64 KiB H1 socket buffers, TCP keep-alive, lock-free `ArcSwap` H2 pool
+  with balanced load distribution, parallel dialing (up to 16), and full
+  `GOAWAY`/`REFUSED_STREAM` recovery, hardware-accelerated `aws-lc-rs` SigV4
+  and multipart payload SHA-256, single-flight STS credential refresh, and full
+  `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` support (IPv6-safe).
 - **Streaming SWAR XML parser (`src/s3/xml.rs`)**: single-pass 8-byte SWAR leaf
-  scanner with per-second RFC 3339 timestamp cache, zero-alloc metadata skipping
-  in summary-only mode, strict root-element validation, and streaming keep-alive
-  parsing for `CompleteMultipartUpload`.
+  scanner with inline fast paths for both `ListObjectsV2` and
+  `ListObjectVersions`, per-second RFC 3339 timestamp cache, zero-alloc metadata
+  skipping in summary-only mode, strict root-element validation, and streaming
+  keep-alive parsing for `CompleteMultipartUpload`.
 - **Adaptive request window (`src/window.rs`)**: one per side. Without `-c`,
-  starts at 100 and auto-sizes from the first quiet responses (`3,000`
-  pages/core/s × RTT, up to `1,024`). Shrinks to 70% on 429/503/`SlowDown` or
-  timeout (at most once per RTT) and recovers concavely via CUBIC/AIMD.
+  starts at 100 and auto-sizes from the first quiet responses (`1,200`
+  pages/core/s × RTT, up to `1,024`), waking the reactor immediately on limit
+  growth. Shrinks to 70% on 429/503/`SlowDown` or timeout (at most once per
+  RTT) and recovers concavely via CUBIC/AIMD.
 - **Tail-latency hedging (`src/hedge.rs`)**: re-sends outlier requests past
   `max(4×p50, 2×p90, 100ms)` (up to 2 hedges, suppressed during throttling)
   with independent budgets for pages, probes, and `HeadObject` checks.
@@ -88,20 +89,24 @@ concurrently and hands cuts to running and queued segments as they arrive.
 - **Zero Arrow and zero Parquet crate runtime dependencies**: `s3tl` encodes
   Parquet v2 pages and Thrift Compact Protocol headers/footers directly from
   SoA `ObjectPage` / `DiffColumnBatch` buffers using `zstd` (level 1,
-  thread-local reusable `ZSTD_CCtx` per worker):
-  - `DELTA_BYTE_ARRAY` with word-wise common-prefix scan for `key`
+  thread-local reusable `ZSTD_CCtx` + reusable compression scratch buffer per
+  worker) and streams split `prefix + body` chunks zero-copy (eliminating
+  multi-MiB `memcpy` and `mmap`/`munmap` churn):
+  - `DELTA_BYTE_ARRAY` with word-wise common-prefix scan and fast native `u32`
+    bit-packing (`pack_32_u32`) for `key`
   - `DELTA_BINARY_PACKED` for `size` / `last_modified` (O(n/128) fast path for
     all-zero/constant runs)
   - Direct `RLE_DICTIONARY` for `storage_class` and `status`
-  - **Adaptive `etag_md5`**: uses `RLE_DICTIONARY` when low-cardinality and
-    switches automatically to raw uncompressed `PLAIN` for high-entropy random
+  - **Adaptive `etag_md5`**: uses a 512-slot stack hash table + lazy index
+    allocation for `RLE_DICTIONARY` when low-cardinality and switches
+    automatically to zero-copy raw uncompressed `PLAIN` for high-entropy random
     MD5 hashes (avoiding futile Zstd compression CPU on random bytes)
   - O(1) all-null chunk short-circuit for sparse optional columns (`etag_parts`,
     `etag_other`, `version_id`)
 - **Multi-core scaling**: Parquet starts with 1 writer and doubles up to CPU
   core count (max 32) when CPU-bound, streaming row groups with
-  `MAX_ROW_GROUPS_IN_FLIGHT = 6` to cap peak RSS; NDJSON (`-o -`) parallelizes
-  formatting across cores with bounded in-flight memory and a dedicated
-  blocking stdout writer.
+  `MAX_ROW_GROUPS_IN_FLIGHT = 6` and cooperative `Drop` cancellation; NDJSON
+  (`-o -`) parallelizes formatting across cores with bounded in-flight memory
+  and a dedicated blocking stdout writer.
 - **Memory**: uses `mimalloc` globally and incremental WAL part rotation every
   2M rows (`S3TL_WAL_PART_ROWS`).

@@ -25,6 +25,7 @@ pub enum ErrorKind {
     InconsistentListing,
     EndpointUnreachable,
     NotImplemented,
+    BadRequest,
     ClockSkew,
     Unknown,
 }
@@ -52,6 +53,7 @@ impl ErrorKind {
             | Self::InconsistentListing
             | Self::EndpointUnreachable
             | Self::NotImplemented
+            | Self::BadRequest
             | Self::ClockSkew
             | Self::Unknown => false,
         }
@@ -73,6 +75,7 @@ impl ErrorKind {
             | Self::InconsistentListing
             | Self::EndpointUnreachable
             | Self::NotImplemented
+            | Self::BadRequest
             | Self::ClockSkew => true,
             Self::StreamTimeout
             | Self::ClientGeneric
@@ -112,6 +115,7 @@ impl ErrorKind {
             Self::InconsistentListing => "InconsistentListing",
             Self::EndpointUnreachable => "EndpointUnreachable",
             Self::NotImplemented => "NotImplemented",
+            Self::BadRequest => "BadRequest",
             Self::ClockSkew => "RequestTimeTooSkewed",
             Self::Unknown => "Unknown",
         }
@@ -120,7 +124,7 @@ impl ErrorKind {
     /// Map an S3 error code string to the closest [`ErrorKind`].
     pub fn from_s3_code(code: Option<&str>) -> Self {
         match code {
-            Some("NoSuchBucket") => Self::NoSuchBucket,
+            Some("NoSuchBucket") | Some("InvalidBucketName") => Self::NoSuchBucket,
             Some("AccessDenied") | Some("AllAccessDisabled") | Some("AccountProblem") => {
                 Self::AccessDenied
             }
@@ -136,7 +140,14 @@ impl ErrorKind {
             Some(c) if THROTTLE_CODES.contains(&c) => Self::TooManyRequests,
             Some("InternalError") | Some("InternalFailure") => Self::InternalError,
             Some("ServiceUnavailable") | Some("RequestTimeout") => Self::ServiceUnavailable,
-            Some("NotImplemented") => Self::NotImplemented,
+            Some("NotImplemented") | Some("NotSupported") | Some("MethodNotAllowed") => {
+                Self::NotImplemented
+            }
+            Some("InvalidArgument")
+            | Some("InvalidRequest")
+            | Some("BadRequest")
+            | Some("AuthorizationQueryParametersError")
+            | Some("MalformedXML") => Self::BadRequest,
             Some("RequestTimeTooSkewed") => Self::ClockSkew,
             _ => Self::Unknown,
         }
@@ -151,9 +162,10 @@ impl ErrorKind {
                 429 => Self::TooManyRequests,
                 503 => Self::SlowDown,
                 408 => Self::ServiceUnavailable,
-                501 | 505 => Self::NotImplemented,
+                405 | 501 | 505 => Self::NotImplemented,
                 500..=599 => Self::InternalError,
                 301 | 307 | 308 => Self::PermanentRedirect,
+                400 => Self::BadRequest,
                 401 | 403 => Self::AccessDenied,
                 404 => Self::NoSuchBucket,
                 _ => Self::Unknown,
@@ -348,13 +360,25 @@ mod tests {
                 "HTTP {status} should retry"
             );
         }
-        for status in [301, 307, 308, 401, 403, 404, 501, 505] {
+        for status in [301, 307, 308, 400, 401, 403, 404, 405, 501, 505] {
             let k = ErrorKind::from_service_response(None, status);
             assert!(!k.is_retryable(), "HTTP {status} should not retry");
             assert!(k.is_setup_error(), "HTTP {status} should be a setup error");
         }
         assert_eq!(
             ErrorKind::from_service_response(None, 400),
+            ErrorKind::BadRequest
+        );
+        assert_eq!(
+            ErrorKind::from_service_response(None, 405),
+            ErrorKind::NotImplemented
+        );
+        assert_eq!(
+            ErrorKind::from_service_response(Some("InvalidBucketName"), 400),
+            ErrorKind::NoSuchBucket
+        );
+        assert_eq!(
+            ErrorKind::from_service_response(None, 418),
             ErrorKind::Unknown
         );
     }

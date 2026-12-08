@@ -682,8 +682,34 @@ async fn flat_reactor_task(
             }
         };
 
+        let has_queued = !pending_children.is_empty() || !hints.is_empty() || held.is_some();
+        if has_queued && !ctx.is_quit() && set.len() < max_spawned {
+            let cur_cap = match pairs.as_ref() {
+                Some(p) => {
+                    let l_lim = window.limit();
+                    let r_lim = p.right.window.limit();
+                    let combined = if window.is_throttled() || p.right.window.is_throttled() {
+                        l_lim.min(r_lim)
+                    } else {
+                        l_lim.max(r_lim)
+                    };
+                    combined.min(flat_concurrency).clamp(1, DIFF_RANGES_AHEAD)
+                }
+                None => window.limit().min(flat_concurrency).max(1),
+            };
+            if cur_cap > spawn_cap {
+                continue;
+            }
+        }
         let wake = WakeOn::new(set.len(), held.is_some(), pending_children.len());
         tokio::select! {
+            _ = window.limit_grew(), if has_queued && !ctx.is_quit() => {},
+            _ = async {
+                match pairs.as_ref() {
+                    Some(p) => p.right.window.limit_grew().await,
+                    None => std::future::pending().await,
+                }
+            }, if has_queued && pairs.is_some() && !ctx.is_quit() => {},
             joined = set.join_next(), if wake.join => match joined {
                 Some(Ok(outcome)) => {
                     // Drain any split children emitted by the finishing segment

@@ -40,9 +40,13 @@ static H_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 static H_AMZ_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
 static H_AMZ_SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token");
 static H_AMZ_CHECKSUM_MODE: HeaderName = HeaderName::from_static("x-amz-checksum-mode");
-static V_USER_AGENT: HeaderValue = HeaderValue::from_static("s3tl/3.1");
+static V_USER_AGENT: HeaderValue =
+    HeaderValue::from_static(concat!("s3tl/", env!("CARGO_PKG_VERSION")));
 static V_CHECKSUM_ENABLED: HeaderValue = HeaderValue::from_static("ENABLED");
 static V_EMPTY_SHA256: HeaderValue = HeaderValue::from_static(EMPTY_PAYLOAD_SHA256);
+/// Default read timeout for `aws-config` calls (STS/SSO) when `BehaviorVersion`
+/// leaves `HttpConnectorSettings::read_timeout()` unset (`None`).
+const DEFAULT_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Minimal `aws-smithy-runtime-api` `HttpClient` backed by our own [`S3Transport`].
 /// Allows `aws-config` (IMDSv2, ECS, STS, WebIdentity, SSO) to reuse our single
@@ -64,12 +68,14 @@ impl HttpClient for S3TransportHttpClient {
         settings: &HttpConnectorSettings,
         _components: &RuntimeComponents,
     ) -> SharedHttpConnector {
-        let transport = match settings.connect_timeout() {
+        let connect_timeout = settings.connect_timeout();
+        let transport = match connect_timeout {
             Some(ct) => self.transport.with_connect_timeout(ct),
             None => self.transport.clone(),
         };
         SharedHttpConnector::new(S3TransportHttpConnector {
             transport,
+            connect_timeout,
             read_timeout: settings.read_timeout(),
         })
     }
@@ -78,13 +84,21 @@ impl HttpClient for S3TransportHttpClient {
 #[derive(Debug, Clone)]
 struct S3TransportHttpConnector {
     transport: S3Transport,
+    connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
 }
 
 impl HttpConnector for S3TransportHttpConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let transport = self.transport.clone();
-        let read_timeout = self.read_timeout;
+        let connect_timeout = self.connect_timeout;
+        let read_timeout = self.read_timeout.unwrap_or(DEFAULT_AUTH_READ_TIMEOUT);
+        // `send_uri` covers both connect (enforced internally by `transport`)
+        // and waiting for response headers; budget connect + read so slow
+        // connects don't eat into `read_timeout` (e.g. IMDS 1s+1s).
+        let header_budget = connect_timeout
+            .map(|ct| ct.saturating_add(read_timeout))
+            .unwrap_or(read_timeout);
         HttpConnectorFuture::new(async move {
             let http_req = request
                 .try_into_http1x()
@@ -103,22 +117,20 @@ impl HttpConnector for S3TransportHttpConnector {
             for (name, value) in &parts.headers {
                 headers.push((name.clone(), value.clone()));
             }
-            let raw_fut = transport.send_uri(parts.method, parts.uri, &headers, body_bytes);
-            let raw = match read_timeout {
-                Some(rt) => tokio::time::timeout(rt, raw_fut)
-                    .await
-                    .map_err(|_| ConnectorError::timeout("HTTP request timed out".into()))?,
-                None => raw_fut.await,
-            }
+            let raw = tokio::time::timeout(
+                header_budget,
+                transport.send_uri(parts.method, parts.uri, &headers, body_bytes),
+            )
+            .await
+            .map_err(|_| ConnectorError::timeout("HTTP request timed out".into()))?
             .map_err(transport_to_connector_error)?;
 
-            let body_read = read_bounded_auth_body(raw.body, MAX_AUTH_RESPONSE_BYTES);
-            let resp_bytes = match read_timeout {
-                Some(rt) => tokio::time::timeout(rt, body_read)
-                    .await
-                    .map_err(|_| ConnectorError::timeout("HTTP response body timed out".into()))?,
-                None => body_read.await,
-            }?;
+            let resp_bytes = tokio::time::timeout(
+                read_timeout,
+                read_bounded_auth_body(raw.body, MAX_AUTH_RESPONSE_BYTES),
+            )
+            .await
+            .map_err(|_| ConnectorError::timeout("HTTP response body timed out".into()))??;
 
             let mut builder = http::Response::builder().status(raw.status);
             for (name, value) in &raw.headers {
@@ -134,8 +146,9 @@ impl HttpConnector for S3TransportHttpConnector {
 
 fn transport_to_connector_error(err: TransportError) -> ConnectorError {
     match err {
-        TransportError::ConnectTimeout(m) => ConnectorError::timeout(m.into()),
-        TransportError::Connect(e) => ConnectorError::io(e.into()),
+        TransportError::InvalidRequest(m) => ConnectorError::user(m.into()),
+        TransportError::ConnectTimeout(m) => ConnectorError::timeout(m.into()).never_connected(),
+        TransportError::Connect(e) => ConnectorError::io(e.into()).never_connected(),
         TransportError::ProxyConfig(m) => ConnectorError::user(m.into()),
         TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
             ConnectorError::io(m.into())
@@ -1089,9 +1102,18 @@ fn map_transport_error(err: TransportError) -> S3Error {
         TransportError::ConnectTimeout(m) => S3Error::Timeout(m),
         TransportError::Connect(e) => S3Error::Connect(e.to_string()),
         TransportError::ProxyConfig(m) => S3Error::ProxyConfig(m),
-        TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
-            S3Error::Transport(m)
-        }
+        TransportError::InvalidRequest(m)
+        | TransportError::Tls(m)
+        | TransportError::Proxy(m)
+        | TransportError::Http(m) => S3Error::Transport(m),
+    }
+}
+
+fn format_body_error(e: &hyper::Error) -> String {
+    use std::error::Error as _;
+    match e.source() {
+        Some(src) => format!("body read error: {e}: {src}"),
+        None => format!("body read error: {e}"),
     }
 }
 
@@ -1101,7 +1123,7 @@ async fn stream_into_parser(
 ) -> Result<(), S3Error> {
     use http_body::Body as _;
     while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|e| S3Error::Transport(format!("body read error: {e}")))?;
+        let frame = frame_res.map_err(|e| S3Error::Transport(format_body_error(&e)))?;
         if let Some(data) = frame.data_ref() {
             feed(data).map_err(S3Error::XmlParse)?;
         }
@@ -1117,7 +1139,7 @@ async fn read_bounded_body(mut body: PooledBody, limit: usize) -> Result<Vec<u8>
     let mut out = Vec::new();
     let mut drained = 0usize;
     while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|e| S3Error::Transport(format!("body read error: {e}")))?;
+        let frame = frame_res.map_err(|e| S3Error::Transport(format_body_error(&e)))?;
         if let Some(data) = frame.data_ref() {
             let take = limit.saturating_sub(out.len()).min(data.len());
             if take > 0 {

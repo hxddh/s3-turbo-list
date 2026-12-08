@@ -125,7 +125,8 @@ impl PartSink {
     pub async fn discard(&self, index: usize) {
         match self {
             PartSink::Dir(dir) => {
-                let _ = tokio::fs::remove_file(crate::data_map::tmp_part_path(dir, index)).await;
+                let path = crate::data_map::tmp_part_path(dir, index);
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
             }
             PartSink::S3(out) => out.abort(index).await,
         }
@@ -139,6 +140,7 @@ enum Upload {
     Small {
         key: String,
         body: Bytes,
+        sha256: String,
     },
     Multipart {
         key: String,
@@ -262,8 +264,12 @@ impl S3Output {
         };
         let timeout = Duration::from_secs(timeout_secs.max(1));
         // Scale body-upload timeout (60s at the default 10s operation timeout,
-        // while still failing fast when tests lower `S3TL_TIMEOUT_SECS`).
-        let upload_timeout = timeout.saturating_mul(6).min(Duration::from_secs(120));
+        // while still failing fast when tests lower `S3TL_TIMEOUT_SECS` and
+        // never clamping below an explicit high `--timeout`).
+        let upload_timeout = timeout
+            .saturating_mul(6)
+            .min(Duration::from_secs(120))
+            .max(timeout);
         Arc::new(Self {
             client,
             bucket: bucket.to_string(),
@@ -552,7 +558,7 @@ impl S3Output {
                     format!("cannot upload {}: {}", self.url(key), err)
                 }
             })?;
-        self.uploads.lock().unwrap().insert(
+        if let Some(Upload::Small { body, .. }) = self.uploads.lock().unwrap().insert(
             index,
             Upload::Multipart {
                 key: key.to_string(),
@@ -560,17 +566,35 @@ impl S3Output {
                 parts: Vec::new(),
                 bytes: 0,
             },
-        );
+        ) {
+            self.release_small_buffer(body.len());
+        }
         Ok(upload_id)
     }
 
     async fn abort(&self, index: usize) {
+        if self.is_quit() {
+            // Defer to `abort_all()` after all writer tasks join so individual
+            // writers neither stall per-writer on a dead endpoint nor race
+            // `AbortMultipartUpload` against sibling in-flight `UploadPart` calls.
+            return;
+        }
         let upload = self.uploads.lock().unwrap().remove(&index);
         if let Some(upload) = upload {
             if let Upload::Small { ref body, .. } = upload {
                 self.release_small_buffer(body.len());
             }
-            self.abort_upload(&upload).await;
+            if tokio::time::timeout(ABORT_ALL_DEADLINE, self.abort_upload(&upload))
+                .await
+                .is_err()
+            {
+                log::warn!(
+                    "aborting incomplete multipart upload {} timed out after {}s; \
+                     a bucket lifecycle rule for incomplete multipart uploads removes it",
+                    self.url(upload.key()),
+                    ABORT_ALL_DEADLINE.as_secs()
+                );
+            }
         }
     }
 
@@ -583,12 +607,23 @@ impl S3Output {
                 self.client.abort_multipart_upload(key, upload_id)
             })
             .await;
-        if res.is_err() {
-            log::warn!(
-                "could not abort the upload of {}; a bucket lifecycle rule for \
-                 incomplete multipart uploads removes it",
-                self.url(key)
-            );
+        match res {
+            Ok(()) => {}
+            Err(OutputCallError::S3 {
+                err: S3Error::Service { status: 404, .. },
+                ..
+            }) => {}
+            Err(OutputCallError::S3 {
+                err: S3Error::Service { code, .. },
+                ..
+            }) if code.as_deref() == Some("NoSuchUpload") => {}
+            Err(_) => {
+                log::warn!(
+                    "could not abort the upload of {}; a bucket lifecycle rule for \
+                     incomplete multipart uploads removes it",
+                    self.url(key)
+                );
+            }
         }
     }
 
@@ -696,6 +731,7 @@ impl S3Output {
 
         enum CommitOutcome {
             Ok(usize, CommittedObject),
+            Skipped(Upload),
             Err {
                 message: String,
                 upload: Upload,
@@ -703,111 +739,151 @@ impl S3Output {
             },
         }
 
+        // Short-circuit queued commits as soon as any part fails so we don't
+        // publish remaining parts only to immediately delete them during rollback.
+        let commit_failed = Arc::new(AtomicBool::new(false));
         let results: Vec<CommitOutcome> = futures_util::stream::iter(to_complete)
-            .map(|(order, part, upload)| async move {
-                match upload {
-                    Upload::Small { key, body } => {
-                        let bytes = body.len() as u64;
-                        let sha = S3Client::compute_payload_sha256(&body).await;
-                        let res = self
-                            .retry_call(self.upload_timeout, || {
-                                self.client.put_object_with_sha256(
-                                    &key,
-                                    "application/vnd.apache.parquet",
-                                    body.clone(),
-                                    &sha,
-                                )
-                            })
-                            .await;
-                        match res {
-                            Ok(_) => CommitOutcome::Ok(
-                                order,
-                                CommittedObject {
-                                    url: self.url(&key),
-                                    rows: part.rows,
-                                    bytes,
-                                },
-                            ),
-                            Err(OutputCallError::S3 {
-                                err,
-                                attempts,
-                                ever_ambiguous,
-                            }) => CommitOutcome::Err {
-                                message: format!("cannot commit {}: {}", self.url(&key), err),
-                                upload: Upload::Small { key, body },
-                                maybe_committed: ever_ambiguous
-                                    || commit_error_may_have_committed(&err, attempts > 1),
-                            },
-                            Err(OutputCallError::Interrupted) => CommitOutcome::Err {
-                                message: format!("committing {} interrupted", self.url(&key)),
-                                upload: Upload::Small { key, body },
-                                maybe_committed: true,
-                            },
-                            Err(OutputCallError::TimedOut) => CommitOutcome::Err {
-                                message: format!("committing {} timed out", self.url(&key)),
-                                upload: Upload::Small { key, body },
-                                maybe_committed: true,
-                            },
-                        }
+            .map(|(order, part, upload)| {
+                let commit_failed = Arc::clone(&commit_failed);
+                async move {
+                    if commit_failed.load(Ordering::Acquire) {
+                        return CommitOutcome::Skipped(upload);
                     }
-                    Upload::Multipart {
-                        key,
-                        upload_id,
-                        parts: mp_parts,
-                        bytes,
-                    } => {
-                        // Use upload_timeout (60s default) because server-side
-                        // CompleteMultipartUpload assembly can take >10s on large parts.
-                        let res = self
-                            .retry_call(self.upload_timeout, || {
-                                self.client
-                                    .complete_multipart_upload(&key, &upload_id, &mp_parts)
-                            })
-                            .await;
-                        match res {
-                            Ok(_) => CommitOutcome::Ok(
-                                order,
-                                CommittedObject {
-                                    url: self.url(&key),
-                                    rows: part.rows,
-                                    bytes,
-                                },
-                            ),
-                            Err(OutputCallError::S3 {
-                                err,
-                                attempts,
-                                ever_ambiguous,
-                            }) => CommitOutcome::Err {
-                                message: format!("cannot commit {}: {}", self.url(&key), err),
-                                upload: Upload::Multipart {
-                                    key,
-                                    upload_id,
-                                    parts: mp_parts,
-                                    bytes,
-                                },
-                                maybe_committed: ever_ambiguous
-                                    || commit_error_may_have_committed(&err, attempts > 1),
-                            },
-                            Err(OutputCallError::Interrupted) => CommitOutcome::Err {
-                                message: format!("committing {} interrupted", self.url(&key)),
-                                upload: Upload::Multipart {
-                                    key,
-                                    upload_id,
-                                    parts: mp_parts,
-                                    bytes,
-                                },
-                                maybe_committed: true,
-                            },
-                            Err(OutputCallError::TimedOut) => CommitOutcome::Err {
-                                message: format!("committing {} timed out", self.url(&key)),
-                                upload: Upload::Multipart {
-                                    key,
-                                    upload_id,
-                                    parts: mp_parts,
-                                    bytes,
-                                },
-                                maybe_committed: true,
-                            },
+                    match upload {
+                        Upload::Small { key, body, sha256 } => {
+                            let bytes = body.len() as u64;
+                            let res = self
+                                .retry_call(self.upload_timeout, || {
+                                    self.client.put_object_with_sha256(
+                                        &key,
+                                        "application/vnd.apache.parquet",
+                                        body.clone(),
+                                        &sha256,
+                                    )
+                                })
+                                .await;
+                            match res {
+                                Ok(_) => CommitOutcome::Ok(
+                                    order,
+                                    CommittedObject {
+                                        url: self.url(&key),
+                                        rows: part.rows,
+                                        bytes,
+                                    },
+                                ),
+                                Err(OutputCallError::S3 {
+                                    err,
+                                    attempts,
+                                    ever_ambiguous,
+                                }) => {
+                                    commit_failed.store(true, Ordering::Release);
+                                    CommitOutcome::Err {
+                                        message: format!(
+                                            "cannot commit {}: {}",
+                                            self.url(&key),
+                                            err
+                                        ),
+                                        upload: Upload::Small { key, body, sha256 },
+                                        maybe_committed: ever_ambiguous
+                                            || commit_error_may_have_committed(&err, attempts > 1),
+                                    }
+                                }
+                                Err(OutputCallError::Interrupted) => {
+                                    commit_failed.store(true, Ordering::Release);
+                                    CommitOutcome::Err {
+                                        message: format!(
+                                            "committing {} interrupted",
+                                            self.url(&key)
+                                        ),
+                                        upload: Upload::Small { key, body, sha256 },
+                                        maybe_committed: true,
+                                    }
+                                }
+                                Err(OutputCallError::TimedOut) => {
+                                    commit_failed.store(true, Ordering::Release);
+                                    CommitOutcome::Err {
+                                        message: format!("committing {} timed out", self.url(&key)),
+                                        upload: Upload::Small { key, body, sha256 },
+                                        maybe_committed: true,
+                                    }
+                                }
+                            }
+                        }
+                        Upload::Multipart {
+                            key,
+                            upload_id,
+                            parts: mp_parts,
+                            bytes,
+                        } => {
+                            // Use upload_timeout (60s default) because server-side
+                            // CompleteMultipartUpload assembly can take >10s on large parts.
+                            let res = self
+                                .retry_call(self.upload_timeout, || {
+                                    self.client
+                                        .complete_multipart_upload(&key, &upload_id, &mp_parts)
+                                })
+                                .await;
+                            match res {
+                                Ok(_) => CommitOutcome::Ok(
+                                    order,
+                                    CommittedObject {
+                                        url: self.url(&key),
+                                        rows: part.rows,
+                                        bytes,
+                                    },
+                                ),
+                                Err(OutputCallError::S3 {
+                                    err,
+                                    attempts,
+                                    ever_ambiguous,
+                                }) => {
+                                    commit_failed.store(true, Ordering::Release);
+                                    CommitOutcome::Err {
+                                        message: format!(
+                                            "cannot commit {}: {}",
+                                            self.url(&key),
+                                            err
+                                        ),
+                                        upload: Upload::Multipart {
+                                            key,
+                                            upload_id,
+                                            parts: mp_parts,
+                                            bytes,
+                                        },
+                                        maybe_committed: ever_ambiguous
+                                            || commit_error_may_have_committed(&err, attempts > 1),
+                                    }
+                                }
+                                Err(OutputCallError::Interrupted) => {
+                                    commit_failed.store(true, Ordering::Release);
+                                    CommitOutcome::Err {
+                                        message: format!(
+                                            "committing {} interrupted",
+                                            self.url(&key)
+                                        ),
+                                        upload: Upload::Multipart {
+                                            key,
+                                            upload_id,
+                                            parts: mp_parts,
+                                            bytes,
+                                        },
+                                        maybe_committed: true,
+                                    }
+                                }
+                                Err(OutputCallError::TimedOut) => {
+                                    commit_failed.store(true, Ordering::Release);
+                                    CommitOutcome::Err {
+                                        message: format!("committing {} timed out", self.url(&key)),
+                                        upload: Upload::Multipart {
+                                            key,
+                                            upload_id,
+                                            parts: mp_parts,
+                                            bytes,
+                                        },
+                                        maybe_committed: true,
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -822,6 +898,7 @@ impl S3Output {
         for outcome in results {
             match outcome {
                 CommitOutcome::Ok(order, obj) => published.push((order, obj)),
+                CommitOutcome::Skipped(upload) => to_abort.push(upload),
                 CommitOutcome::Err {
                     message,
                     upload,
@@ -1034,19 +1111,29 @@ impl AsyncByteSink for S3PartWriter {
 
     fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            if self.out.is_quit() {
+                return Err(format!("uploading {} interrupted", self.out.url(&self.key)));
+            }
             if self.upload_id.is_none() {
                 let body = std::mem::take(&mut self.buf).freeze();
                 if self.out.try_reserve_small_buffer(body.len()) {
                     // Entire part fit below `part_bytes` and within the small-upload
-                    // RAM cap: defer to 1-RTT PutObject in commit().
+                    // RAM cap: precompute SHA-256 off the commit critical path and
+                    // defer to 1-RTT PutObject in commit().
+                    let sha256 = S3Client::compute_payload_sha256(&body).await;
                     self.bytes = body.len() as u64;
-                    self.out.uploads.lock().unwrap().insert(
-                        self.index,
-                        Upload::Small {
-                            key: self.key.clone(),
-                            body,
-                        },
-                    );
+                    if let Some(Upload::Small { body: prev, .. }) =
+                        self.out.uploads.lock().unwrap().insert(
+                            self.index,
+                            Upload::Small {
+                                key: self.key.clone(),
+                                body,
+                                sha256,
+                            },
+                        )
+                    {
+                        self.out.release_small_buffer(prev.len());
+                    }
                     return Ok(());
                 }
                 // Small-upload RAM budget reached: stream this part through a
