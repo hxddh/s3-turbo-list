@@ -306,6 +306,45 @@ async fn test_merge_same_side_duplicate_keeps_latest() {
     assert!(rows.is_empty(), "equal keys are not written");
 }
 
+#[tokio::test]
+async fn test_merge_cross_batch_duplicate_keeps_latest_deterministically() {
+    // Same duplicate key split across a pagination batch boundary must behave
+    // identically to an intra-batch duplicate: latest entry wins.
+    let left = vec![
+        vec![
+            left_obj("a.txt", 10, [10; 16]),
+            left_obj("dup.txt", 1, [1; 16]),
+        ],
+        vec![
+            left_obj("dup.txt", 2, [2; 16]),
+            left_obj("z.txt", 30, [30; 16]),
+        ],
+    ];
+    let right = vec![vec![
+        right_obj("a.txt", 10, [10; 16]),
+        right_obj("dup.txt", 2, [2; 16]),
+        right_obj("z.txt", 30, [30; 16]),
+    ]];
+    let (outcome, rows) = merge(left, right).await.unwrap();
+    assert_eq!(
+        outcome.equal, 3,
+        "cross-batch duplicate must keep latest entry"
+    );
+    assert_eq!(outcome.astrisk, 0);
+    assert!(rows.is_empty());
+
+    // Also test triple duplicate spanning 3 single-row batches.
+    let left_triple = vec![
+        vec![left_obj("dup.txt", 1, [1; 16])],
+        vec![left_obj("dup.txt", 2, [2; 16])],
+        vec![left_obj("dup.txt", 3, [3; 16])],
+    ];
+    let right_triple = vec![vec![right_obj("dup.txt", 3, [3; 16])]];
+    let (outcome2, rows2) = merge(left_triple, right_triple).await.unwrap();
+    assert_eq!(outcome2.equal, 1);
+    assert!(rows2.is_empty());
+}
+
 /// Guards the parallel-diff completion contract: the merge consumes each
 /// side's per-segment receivers strictly in index order while producers fill
 /// them concurrently under bounded backpressure. With many segments, small

@@ -444,7 +444,11 @@ impl ProbeCallError {
             Self::S3(S3Error::Service { .. }) => Some("service"),
             Self::S3(S3Error::MissingCredentials(_)) => Some("credentials"),
             Self::S3(S3Error::Credentials(_)) => Some("credentials_provider"),
+            Self::S3(S3Error::CredentialsTransient(_)) => Some("credentials_transient"),
             Self::S3(S3Error::ProxyConfig(_)) => Some("proxy_config"),
+            Self::S3(S3Error::Tls(_)) => Some("tls_error"),
+            Self::S3(S3Error::InvalidRequest(_)) => Some("invalid_request"),
+            Self::S3(S3Error::UnsupportedResponse(_)) => Some("unsupported_response"),
             Self::S3(S3Error::Timeout(_)) | Self::Timeout(_) => Some("timeout"),
             Self::S3(S3Error::Connect(_)) => Some("connect"),
             Self::S3(S3Error::Transport(_)) => Some("dispatch"),
@@ -478,7 +482,7 @@ async fn pagination_probe_result(
                 .clone()
                 .filter(|t| !t.is_empty());
             let page1_last_key = resp.page.objects.last_key().map(str::to_string);
-            if !is_truncated && content_count < 3 {
+            if !is_truncated && content_count <= 3 {
                 ProbeTestResult {
                     test: "ListObjectsV2 pagination check".to_string(),
                     status: "skipped".to_string(),
@@ -486,7 +490,7 @@ async fn pagination_probe_result(
                     http_status: Some(200),
                     s3_error_code: None,
                     error_message: Some(format!(
-                        "insufficient_objects: only {} objects; need >= max_keys (3) to test pagination",
+                        "insufficient_objects: only {} objects; need > max_keys (3) to test pagination",
                         content_count
                     )),
                     error_kind: None,
@@ -512,13 +516,30 @@ async fn pagination_probe_result(
                 )
                 .await
             } else {
-                let mut result =
-                    probe_result_from::<()>("ListObjectsV2 pagination check", Ok(()), evt.clone());
-                result.is_truncated = Some(is_truncated);
-                result.key_count = Some(key_count);
-                result.contents_count = Some(content_count);
-                result.next_continuation_token_present = Some(false);
-                result
+                // `!is_truncated && content_count > 3`: the endpoint ignored `max-keys=3`.
+                ProbeTestResult {
+                    test: "ListObjectsV2 pagination check".to_string(),
+                    status: "error".to_string(),
+                    latency_ms: evt.latency_ms,
+                    http_status: Some(200),
+                    s3_error_code: None,
+                    error_message: Some(format!(
+                        "Endpoint ignored max-keys=3 and returned {} objects with IsTruncated=false",
+                        content_count
+                    )),
+                    error_kind: Some("pagination".to_string()),
+                    diagnostic_code: Some("max_keys_ignored".to_string()),
+                    recommendation: Some(
+                        "Endpoint did not honor max-keys=3; verify S3 ListObjectsV2 pagination compatibility"
+                            .to_string(),
+                    ),
+                    request_id: evt.request_id.clone(),
+                    request_id_2: evt.request_id_2.clone(),
+                    is_truncated: Some(false),
+                    key_count: Some(key_count),
+                    contents_count: Some(content_count),
+                    next_continuation_token_present: Some(false),
+                }
             }
         }
         Err(_) => probe_result_from("ListObjectsV2 pagination check", res, evt.clone()),
@@ -800,7 +821,7 @@ fn diagnostic_for(
         Some("InvalidAccessKeyId") | Some("AccessDenied") => {
             return ("access_denied", "Check credentials, bucket permissions");
         }
-        Some("NoSuchBucket") => {
+        Some("NoSuchBucket") | Some("InvalidBucketName") => {
             return (
                 "bucket_not_found",
                 "Check bucket name, account/project scope, region, and addressing style",
@@ -863,9 +884,25 @@ fn diagnostic_for(
                 "credentials_provider",
                 "Credential provider failed to load or refresh credentials: check AWS_PROFILE, SSO login, STS role, or credential_process",
             ),
+            Some("credentials_transient") => (
+                "credentials_transient",
+                "Credential provider failed transiently (timeout or temporary error); retry later",
+            ),
             Some("proxy_config") => (
                 "proxy_config",
                 "Proxy configuration or authentication failed: check HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY",
+            ),
+            Some("tls_error") => (
+                "tls_error",
+                "TLS handshake or certificate verification failed: check --endpoint-url, system CA roots, or SSL_CERT_FILE",
+            ),
+            Some("invalid_request") => (
+                "bad_request",
+                "Invalid HTTP request parameters; check --endpoint-url, bucket name, and headers",
+            ),
+            Some("unsupported_response") => (
+                "operation_not_supported",
+                "Endpoint returned an unexpected XML response type for this S3 operation",
             ),
             Some("connect") => (
                 "endpoint_unreachable",

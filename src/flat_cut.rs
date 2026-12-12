@@ -639,15 +639,39 @@ where
         };
         if (current as u32) < ceiling {
             let scope = high[..pos].to_string();
-            // A digit is usually followed by more digits: probe every larger
-            // digit plus a few points past '9' at once, so the common numeric
-            // position resolves in a single round.
+            // A digit or hex character usually climbs within digits, hex
+            // (`0-9A-F` / `0-9a-f`), or alphanumerics: probe the remaining
+            // characters in that block plus key alphabet boundaries at once so
+            // decimal and hex positions both resolve in a single round.
             // Past ASCII the domain spans a million code points while a
             // script's keys use a narrow block: step geometrically first.
             let first_round: Vec<u64> = if current.is_ascii_digit() {
-                (u64::from(current) + 1..=u64::from('9'))
-                    .chain(spread(u64::from(':'), u64::from(ceiling), 4))
-                    .collect()
+                let mut pts: Vec<u64> = (u64::from(current) + 1..=u64::from('9')).collect();
+                for ch in [':', 'F', 'G', 'Z', 'f', 'g', 'z'] {
+                    let v = u64::from(ch);
+                    if v <= u64::from(ceiling) {
+                        pts.push(v);
+                    }
+                }
+                pts.push(u64::from(ceiling));
+                pts.dedup();
+                pts
+            } else if current.is_ascii_hexdigit() {
+                let block_end = if current.is_ascii_uppercase() {
+                    'F'
+                } else {
+                    'f'
+                };
+                let mut pts: Vec<u64> = (u64::from(current) + 1..=u64::from(block_end)).collect();
+                for ch in ['G', 'Z', 'f', 'g', 'z'] {
+                    let v = u64::from(ch);
+                    if v > u64::from(block_end) && v <= u64::from(ceiling) {
+                        pts.push(v);
+                    }
+                }
+                pts.push(u64::from(ceiling));
+                pts.dedup();
+                pts
             } else if !current.is_ascii() {
                 (0..PROBE_FANOUT as u32)
                     .map(|j| u64::from(current) + 4u64.pow(j))
@@ -1306,16 +1330,20 @@ where
     Fut: Future<Output = Result<Option<String>, String>>,
 {
     let scale = RunScale::new(first, last, floor)?;
-    if next <= reached {
+    let span_pages = next.saturating_sub(reached) as usize;
+    if span_pages <= 1 {
         return None;
     }
-    // 52 evenly spaced probes across a <=1.5x interval guarantee step size
-    // <= 0.5 / 53 = 0.94%, proving >= 99.06% coverage of the true run in 1 RTT.
+    // Up to 52 evenly spaced probes across a <=1.5x interval guarantee step size
+    // <= 0.5 / 53 = 0.94%, proving >= 99.06% coverage of large runs in 1 RTT,
+    // while capping probes to `span_pages - 1` avoids firing 52 requests on
+    // small buckets whose `(reached, next)` gap is only a handful of pages.
     const TAIL_PROBES: usize = 52;
-    let span = (next - reached) as f64;
-    let mut points: Vec<(f64, String)> = Vec::with_capacity(TAIL_PROBES);
-    for j in 1..=TAIL_PROBES {
-        let pos = reached as f64 + span * (j as f64) / ((TAIL_PROBES + 1) as f64);
+    let probe_count = TAIL_PROBES.min(span_pages.saturating_sub(1));
+    let span = span_pages as f64;
+    let mut points: Vec<(f64, String)> = Vec::with_capacity(probe_count);
+    for j in 1..=probe_count {
+        let pos = reached as f64 + span * (j as f64) / ((probe_count + 1) as f64);
         let scaled = (pos * 1000.0).round() as u128;
         if let Some(c) = scale.at_fraction(scaled, 1000)
             && c.as_str() > first
@@ -2009,5 +2037,57 @@ mod candidate_tests {
         let c = flat_cut_candidate("中文键", "", "中文键键").unwrap();
         assert!(std::str::from_utf8(c.as_bytes()).is_ok());
         assert!(c.as_str() > "中文键" && c.as_str() < "中文键键", "{}", c);
+    }
+
+    #[tokio::test]
+    async fn test_discover_high_key_hex_resolves_in_single_round_per_position() {
+        let keys: Vec<String> = (0..4096u32).map(|i| format!("{i:04x}/obj")).collect();
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let high = super::discover_high_key("", &keys[0], None, &|sa: String| {
+            probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let next = keys.iter().find(|k| k.as_str() > sa.as_str()).cloned();
+            std::future::ready(Ok::<Option<String>, String>(next))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            high.starts_with("0fff/"),
+            "expected high near 0fff/, got {high}"
+        );
+        // Uppercase hex test as well (`0000/`..`FFFF/`).
+        let ukeys: Vec<String> = (0..65536u32)
+            .step_by(17)
+            .map(|i| format!("{i:04X}/obj"))
+            .collect();
+        let high_upper = super::discover_high_key("", &ukeys[0], None, &|sa: String| {
+            let next = ukeys.iter().find(|k| k.as_str() > sa.as_str()).cloned();
+            std::future::ready(Ok::<Option<String>, String>(next))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            high_upper.starts_with("FFF"),
+            "expected uppercase hex high near FFF*, got {high_upper}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refine_contiguous_tail_caps_probes_for_small_gap() {
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let keys: Vec<String> = (0..12_000).map(|i| format!("obj-{i:06}")).collect();
+        let res = super::refine_contiguous_tail(&keys[0], &keys[999], "", 10, 14, &|sa: String| {
+            probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let next = keys.iter().find(|k| k.as_str() > sa.as_str()).cloned();
+            std::future::ready(Ok::<Option<String>, String>(next))
+        })
+        .await;
+        assert!(res.is_some());
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "4-page gap should issue at most 3 probes, not 52"
+        );
     }
 }

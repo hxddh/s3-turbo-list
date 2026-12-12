@@ -2869,8 +2869,10 @@ fn local_mock_truncated_page_that_never_advances_fails_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
     let (code, stdout, stderr) = run_cli(&guard_list_args(&server, &out), dir.path());
-    assert_ne!(code, 0, "stdout: {}\nstderr: {}", stdout, stderr);
-    assert_eq!(result_of(&stdout)["ok"], false);
+    assert_eq!(code, 3, "stdout: {}\nstderr: {}", stdout, stderr);
+    let result = result_of(&stdout);
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"]["code"], "compat.pagination_broken");
     // One advancing attempt, then max_attempts (3) that make no progress.
     assert_eq!(requests_served.load(Ordering::SeqCst), 4);
     // What was listed is kept with a checkpoint to resume from (since 1.6;
@@ -6593,9 +6595,9 @@ fn local_mock_versions_page_repeating_its_markers_fails_instead_of_looping() {
         ],
     );
     let (code, stdout, stderr) = run_cli(&args, dir.path());
-    assert_eq!(code, 4, "stdout: {}\nstderr: {}", stdout, stderr);
+    assert_eq!(code, 3, "stdout: {}\nstderr: {}", stdout, stderr);
     let result = stderr_result(&stderr);
-    assert_eq!(result["error"]["code"], "net.error");
+    assert_eq!(result["error"]["code"], "compat.pagination_broken");
     assert!(
         result["error"]["message"]
             .as_str()
@@ -7148,8 +7150,9 @@ fn local_mock_versions_markers_alternating_within_a_key_fail_instead_of_looping(
         ],
     );
     let (code, stdout, stderr) = run_cli(&args, dir.path());
-    assert_eq!(code, 4, "stdout: {}\nstderr: {}", stdout, stderr);
+    assert_eq!(code, 3, "stdout: {}\nstderr: {}", stdout, stderr);
     let result = stderr_result(&stderr);
+    assert_eq!(result["error"]["code"], "compat.pagination_broken");
     assert!(
         result["error"]["message"]
             .as_str()
@@ -9167,4 +9170,432 @@ fn local_mock_diff_skewed_secondary_tail_partitions_and_covers_all_keys() {
     let got = dataset_keys(&out);
     let expected: Vec<String> = (120..600).map(|i| format!("obj-{i:06}")).collect();
     assert_eq!(got, expected);
+}
+
+#[test]
+fn local_mock_connect_failure_redacts_endpoint_password() {
+    // Bind and immediately drop a loopback listener to obtain a guaranteed closed port.
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let secret = "SuperSecretEndpointPass9876";
+    let ep = format!("http://alice:{secret}@127.0.0.1:{closed_port}");
+    let dir = tempfile::tempdir().unwrap();
+    let args: Vec<String> = [
+        "list",
+        "s3://mock-bucket/",
+        "--endpoint-url",
+        &ep,
+        "--region",
+        "us-east-1",
+        "--path-style",
+        "--no-auto-hints",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (code, stdout, stderr) = run_cli_with_env(&args, dir.path(), &[("S3TL_MAX_ATTEMPTS", "1")]);
+    assert_eq!(code, 3, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        !stdout.contains(secret) && !stderr.contains(secret),
+        "endpoint password leaked!\nstdout={stdout}\nstderr={stderr}"
+    );
+    let res = result_of(&stdout);
+    assert_eq!(res["error"]["code"], "endpoint.unreachable");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("<redacted>@"),
+        "expected redacted URL in connect error: {res}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_mock_stdout_write_failure_exits_5_without_panic() {
+    let keys = sorted(vec!["a/1".into(), "a/2".into()]);
+    let server = MockS3Server::start(move |request, _| {
+        MockResponse::ok_xml(emulated_list(&keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&server, "list", &["s3://mock-bucket/", "--no-auto-hints"]);
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let output = mock_command(dir.path(), &[])
+        .args(&args)
+        .stdout(std::process::Stdio::from(dev_full))
+        .output()
+        .expect("run s3tl with stdout=/dev/full");
+    let code = output.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        code, 5,
+        "expected exit 5 (output error), got {code}, stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("panicked"),
+        "stdout write failure must not panic: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_mock_trace_path_rejects_stdout_aliases_and_symlinks() {
+    let server = MockS3Server::start(|_, _| {
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let link_path = dir.path().join("stdout-link.jsonl");
+    std::os::unix::fs::symlink("/dev/stdout", &link_path).unwrap();
+
+    for bad_trace in ["/dev//stdout", link_path.to_str().unwrap()] {
+        let args = cli(
+            &server,
+            "list",
+            &["s3://mock-bucket/", "--trace", bad_trace, "--no-auto-hints"],
+        );
+        let (code, stdout, stderr) = run_cli(&args, dir.path());
+        let res = failed_result(code, &stdout, &stderr, 2, "usage.invalid_trace");
+        assert_eq!(res["ok"], false);
+    }
+    assert!(
+        server.requests().is_empty(),
+        "rejected --trace paths must fail before issuing any S3 request"
+    );
+}
+
+#[test]
+fn local_mock_versions_returning_list_bucket_result_fails_fast_unsupported() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let server = MockS3Server::start(move |_, _| {
+        calls_srv.fetch_add(1, Ordering::SeqCst);
+        // Server ignores `?versions` and responds with HTTP 200 ListBucketResult.
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["k1"], &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket/", "--versions", "--no-auto-hints"],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = failed_result(code, &stdout, &stderr, 3, "endpoint.unsupported");
+    assert_eq!(res["error"]["retryable"], false);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "unsupported --versions response must fail fast without retrying"
+    );
+}
+
+#[test]
+fn local_mock_check_classifies_invalid_bucket_name_and_pagination_probes() {
+    let find_pagination_test = |res: &Value| -> Value {
+        res["check"]["probe"]["tests"]
+            .as_array()
+            .expect("probe tests array")
+            .iter()
+            .find(|t| t["test"] == "ListObjectsV2 pagination check")
+            .expect("pagination check entry")
+            .clone()
+    };
+
+    // 1. InvalidBucketName -> config.no_such_bucket
+    let bad_server = MockS3Server::start(|_, _| {
+        MockResponse::error(
+            400,
+            "InvalidBucketName",
+            "The specified bucket is not valid.",
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&bad_server, "check", &["s3://mock-bucket/"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = failed_result(code, &stdout, &stderr, 3, "config.no_such_bucket");
+    assert_eq!(res["error"]["retryable"], false);
+
+    // 2. Bucket with exact 3 objects -> pagination cannot be exercised -> "skipped" (not "ok")
+    let exact3 = sorted(vec!["a".into(), "b".into(), "c".into()]);
+    let exact3_server = MockS3Server::start(move |request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::ok_xml(String::new());
+        }
+        MockResponse::ok_xml(emulated_list(&exact3, &request.query))
+    });
+    let args = cli(&exact3_server, "check", &["s3://mock-bucket/"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    let pag = find_pagination_test(&res);
+    assert_eq!(
+        pag["status"], "skipped",
+        "exact 3 objects never tests page 2 and must report skipped: {res}"
+    );
+
+    // 3. Broken endpoint that ignores max-keys=3 and returns 5 objects untruncated -> error!
+    let broken_server = MockS3Server::start(|request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::ok_xml(String::new());
+        }
+        MockResponse::ok_xml(list_bucket_xml(
+            "",
+            3,
+            &["k1", "k2", "k3", "k4", "k5"],
+            &[],
+            false,
+            None,
+        ))
+    });
+    let args = cli(&broken_server, "check", &["s3://mock-bucket/"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = failed_result(code, &stdout, &stderr, 3, "compat.pagination_broken");
+    let pag = find_pagination_test(&res);
+    assert_eq!(pag["status"], "error");
+}
+
+#[test]
+fn local_mock_blank_aws_region_and_blackhole_imds_resolve_fast() {
+    // Open a TCP listener that accepts and stalls forever (blackhole IMDS).
+    let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bh_port = blackhole.local_addr().unwrap().port();
+    let _bh_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = blackhole.accept() {
+            held.push(stream);
+        }
+    });
+
+    let keys = sorted(vec!["k1".into(), "k2".into()]);
+    let server = MockS3Server::start(move |request, _| {
+        MockResponse::ok_xml(emulated_list(&keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let ep = server.endpoint();
+    let args: Vec<String> = [
+        "list",
+        "s3://mock-bucket/",
+        "--endpoint-url",
+        &ep,
+        "--path-style",
+        "--no-auto-hints",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let imds_url = format!("http://127.0.0.1:{bh_port}");
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) = run_cli_with_env(
+        &args,
+        dir.path(),
+        &[
+            ("AWS_REGION", "   "),
+            ("AWS_DEFAULT_REGION", "eu-west-1"),
+            ("AWS_EC2_METADATA_SERVICE_ENDPOINT", &imds_url),
+        ],
+    );
+    let elapsed = started.elapsed();
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(
+        res["source"]["region"], "eu-west-1",
+        "blank AWS_REGION must fall through to AWS_DEFAULT_REGION: {res}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "explicit/local region must never stall on IMDS (took {:?})",
+        elapsed
+    );
+}
+
+#[test]
+fn local_mock_resume_reports_cumulative_stats_and_diff_counts() {
+    // List --resume cumulative stats: 6 keys, max-keys=2, fail subsequent pages in Run 1.
+    let keys = sorted((0..6).map(|i| format!("k{i:02}")).collect());
+    let fail_enabled = Arc::new(AtomicBool::new(true));
+    let fail_srv = Arc::clone(&fail_enabled);
+    let keys_srv = keys.clone();
+    let server = MockS3Server::start(move |request, _| {
+        let is_subsequent = request.query.contains_key("continuation-token")
+            || request.query.contains_key("start-after");
+        if is_subsequent && fail_srv.load(Ordering::SeqCst) {
+            return MockResponse::error(500, "InternalError", "injected failure");
+        }
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("list-cum");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/",
+            "-o",
+            out.to_str().unwrap(),
+            "--max-keys",
+            "2",
+            "--no-auto-hints",
+        ],
+    );
+    let (code1, stdout1, stderr1) =
+        run_cli_with_env(&args, dir.path(), &[("S3TL_MAX_ATTEMPTS", "1")]);
+    assert_ne!(code1, 0, "stdout1={stdout1}\nstderr1={stderr1}");
+    assert!(checkpoint_path(&out).exists());
+
+    fail_enabled.store(false, Ordering::SeqCst);
+    let mut resume_args = args.clone();
+    resume_args.push("--resume".into());
+    let (code2, stdout2, stderr2) = run_cli(&resume_args, dir.path());
+    let res2 = ok_result(code2, &stdout2, &stderr2);
+    assert_eq!(
+        res2["stats"]["objects"], 6,
+        "resumed list stats.objects must be cumulative across runs: {res2}"
+    );
+    assert_eq!(
+        res2["output"]["rows"], 4,
+        "output.rows remains per-run rows written: {res2}"
+    );
+    assert_eq!(dataset_keys(&out), keys);
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(out.join("_result.json")).unwrap()).unwrap();
+    assert_eq!(stored["stats"]["objects"], 6);
+}
+
+#[test]
+fn local_mock_sparse_diff_interrupted_saves_progress_checkpoint() {
+    // 10,000 identical keys across left and right (0 diffs), with right failing
+    // after 9,000 keys (well past the 4,096 equal-key progress marker interval)
+    // so the run fails mid-way with 0 differing rows written while still
+    // persisting a resumable checkpoint.
+    let all_keys = sorted((0..10_000).map(|i| format!("eq-{i:06}")).collect());
+    let left_keys = all_keys.clone();
+    let right_keys = all_keys.clone();
+    let server = MockS3Server::start(move |request, _| {
+        let bucket = request
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if bucket == "right" {
+            let sa = request
+                .query
+                .get("start-after")
+                .or_else(|| request.query.get("continuation-token"))
+                .map(String::as_str)
+                .unwrap_or("");
+            if sa >= "eq-008900" {
+                return MockResponse::error(500, "InternalError", "injected late failure");
+            }
+            return MockResponse::ok_xml(emulated_list(&right_keys, &request.query));
+        }
+        MockResponse::ok_xml(emulated_list(&left_keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("sparse-diff");
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "-o",
+            out.to_str().unwrap(),
+            "--max-keys",
+            "500",
+            "--no-auto-hints",
+            "-c",
+            "1",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli_with_env(&args, dir.path(), &[("S3TL_MAX_ATTEMPTS", "1")]);
+    assert_ne!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        checkpoint_path(&out).exists(),
+        "sparse 0-diff run interrupted after >4,096 equal keys must leave a checkpoint"
+    );
+    let res = result_of(&stdout);
+    assert_eq!(res["resume"]["remaining_ranges"], 1);
+}
+
+#[test]
+fn local_mock_s3_output_rotates_multi_part_objects_for_list_and_diff() {
+    let store = Arc::new(Mutex::new(MockStore::default()));
+    let server = store_server(Arc::clone(&store), source_keys(), false);
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/src/",
+            "-o",
+            "s3://mock-bucket/out/rot-list",
+            "--max-keys",
+            "10",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) =
+        run_cli_with_env(&args, dir.path(), &[("S3TL_S3_PART_ROWS", "15")]);
+    let res = ok_result(code, &stdout, &stderr);
+    let files = res["output"]["files"].as_array().unwrap();
+    assert!(
+        files.len() >= 2,
+        "expected S3 output to rotate into multiple part objects, got: {files:?}"
+    );
+    assert_eq!(res["output"]["rows"], 50);
+    let mut keys = Vec::new();
+    {
+        let st = store.lock().unwrap();
+        for (name, body) in &st.objects {
+            if name.starts_with("out/rot-list/part-") && name.ends_with(".parquet") {
+                keys.extend(parquet_keys(body));
+            }
+        }
+    }
+    keys.sort();
+    assert_eq!(keys, source_keys());
+}
+
+#[test]
+fn local_mock_wide_hex_prefixes_discover_fast_and_cover_all_keys() {
+    // 2,048 hex top-level prefixes (`0000/`..`07ff/`), 1 object each:
+    // Page 1 returns 1,000 CommonPrefixes (`0000/`..`03e7/`, truncated=true),
+    // triggering the Page-1 wide RunScale fast path instead of walking 8 root pages.
+    let keys = sorted((0..2048u32).map(|i| format!("{i:04x}/obj.bin")).collect());
+    let keys_srv = keys.clone();
+    let root_delim_pages = Arc::new(AtomicUsize::new(0));
+    let root_delim_srv = Arc::clone(&root_delim_pages);
+    let server = MockS3Server::start(move |request, _| {
+        if request.query.get("delimiter").map(String::as_str) == Some("/")
+            && request
+                .query
+                .get("prefix")
+                .map(String::as_str)
+                .unwrap_or("")
+                .is_empty()
+        {
+            root_delim_srv.fetch_add(1, Ordering::SeqCst);
+        }
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("hex-out");
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket/", "-o", out.to_str().unwrap(), "-c", "16"],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 2048);
+    assert_eq!(dataset_keys(&out), keys);
+    assert_eq!(
+        root_delim_pages.load(Ordering::SeqCst),
+        1,
+        "wide hex prefix root discovery must stop at Page 1 instead of paging sequentially"
+    );
 }

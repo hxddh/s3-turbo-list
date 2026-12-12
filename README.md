@@ -84,8 +84,9 @@ duckdb.sql("SELECT count(*), sum(size) FROM 'out/part-*.parquet'")
 ```
 
 - **`list` (`s3tl.list/2`)**: `key` (string), `size` (uint64), `last_modified`
-  (timestamp ms UTC), `etag_md5` (fixed_size_binary(16)), `etag_parts` (uint16),
-  `etag_other` (string), `storage_class` (string, dictionary-encoded in Parquet).
+  (timestamp ms UTC; timestamps `<= 1970-01-01T00:00:00Z` are stored as `NULL`),
+  `etag_md5` (fixed_size_binary(16)), `etag_parts` (uint16), `etag_other`
+  (string), `storage_class` (string, dictionary-encoded in Parquet).
   `--delimiter` adds folder rows (`size = 0`, metadata null).
 - **`list --versions` (`s3tl.list-versions/2`)**: adds `version_id` (string),
   `is_latest` (bool), `is_delete_marker` (bool), ordered newest-first per key.
@@ -97,8 +98,9 @@ duckdb.sql("SELECT count(*), sum(size) FROM 'out/part-*.parquet'")
 - **NDJSON (`list -o -`)**: `{"key","size","last_modified","etag","storage_class"}`
   (plus `version_id`, `is_latest`, `is_delete_marker` with `--versions`).
 - **S3 output (`-o s3://bucket/prefix/`)**: streams 16 MiB multipart parts
-  directly to S3; commits all parts and `_result.json` atomically on success,
-  or aborts and cleans up on error/interrupt (not resumable).
+  directly to S3, rotating across `part-NNNNN.parquet` every 10M rows to stay
+  well below S3's 10,000-part limit; commits all parts and `_result.json`
+  atomically on success, or aborts and cleans up on error/interrupt (not resumable).
 
 ## Interrupt and Resume
 
@@ -112,8 +114,10 @@ s3tl list s3://my-bucket/ -o out/            # stopped: exit 130
 s3tl list s3://my-bucket/ -o out/ --resume   # completes missing ranges
 ```
 
-`_checkpoint.wal` is removed when the run succeeds. Resuming a completed
-dataset with matching parameters replays `_result.json` (exit 0).
+`_checkpoint.wal` is removed when the run succeeds, and `_result.json` reports
+cumulative `stats.{objects,folders,bytes}` and `diff.*` counts across all
+resumed runs. Resuming a completed dataset with matching parameters replays
+`_result.json` (exit 0).
 
 ## Docs
 

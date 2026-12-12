@@ -202,7 +202,9 @@ pub fn run(cli: &Cli) -> Outcome {
     let last_region = std::sync::Mutex::new(env_region());
     let report = rt.block_on(async {
         let check_fut = async {
-            let shared = core::S3TaskContext::load_s3_shared(&cfg.s3).await;
+            let shared =
+                core::S3TaskContext::load_s3_shared_with_region(&cfg.s3, side.region.as_deref())
+                    .await;
             let (credentials, creds_failure) = match tokio::time::timeout(
                 std::time::Duration::from_secs(cfg.s3.operation_timeout_secs.max(1)),
                 shared.credentials.get(),
@@ -223,10 +225,17 @@ pub fn run(cli: &Cli) -> Outcome {
                         s3tl::error::MISSING_CREDENTIALS_MESSAGE,
                     )),
                 ),
+                Ok(Err(s3tl::s3::credentials::CredsError::Transient(m))) => (
+                    json!({"found": false, "error": m}),
+                    Some(Failure::from_error_kind(
+                        s3tl::error::ErrorKind::CredentialsTransient,
+                        format!("credential provider failed transiently: {m}"),
+                    )),
+                ),
                 Ok(Err(s3tl::s3::credentials::CredsError::Provider(m))) => (
                     json!({"found": false, "error": m}),
                     Some(Failure::from_error_kind(
-                        s3tl::error::ErrorKind::AccessDenied,
+                        s3tl::error::ErrorKind::CredentialsProvider,
                         format!("credential provider failed: {m}"),
                     )),
                 ),
@@ -322,10 +331,12 @@ pub fn run(cli: &Cli) -> Outcome {
                         } else {
                             probe.tests.iter().filter(|t| t.status == "error").collect()
                         };
-                    let pagination_broken = primary_errors
-                        .iter()
-                        .copied()
-                        .find(|t| t.diagnostic_code.as_deref() == Some("pagination_token_missing"));
+                    let pagination_broken = primary_errors.iter().copied().find(|t| {
+                        matches!(
+                            t.diagnostic_code.as_deref(),
+                            Some("pagination_token_missing" | "max_keys_ignored")
+                        )
+                    });
                     let failed = pagination_broken
                         .or_else(|| {
                             primary_errors
@@ -359,10 +370,14 @@ pub fn run(cli: &Cli) -> Outcome {
                         }
                         match t.diagnostic_code.as_deref() {
                             Some("credentials_missing") => Some(ErrorKind::MissingCredentials),
-                            Some("credentials_provider") => Some(ErrorKind::AccessDenied),
+                            Some("credentials_provider") => Some(ErrorKind::CredentialsProvider),
+                            Some("credentials_transient") => Some(ErrorKind::CredentialsTransient),
                             Some("proxy_config" | "endpoint_unreachable") => {
                                 Some(ErrorKind::EndpointUnreachable)
                             }
+                            Some("tls_error") => Some(ErrorKind::TlsError),
+                            Some("operation_not_supported") => Some(ErrorKind::NotImplemented),
+                            Some("bad_request") => Some(ErrorKind::BadRequest),
                             Some("timeout") => Some(ErrorKind::ClientConnectionTimeout),
                             Some("throttled") => Some(ErrorKind::TooManyRequests),
                             Some("server_error") => Some(ErrorKind::InternalError),
@@ -377,9 +392,13 @@ pub fn run(cli: &Cli) -> Outcome {
                             matches!(
                                 t.diagnostic_code.as_deref(),
                                 Some(
-                                    "credentials_missing" | "credentials_provider" | "proxy_config"
+                                    "credentials_missing"
+                                        | "credentials_provider"
+                                        | "proxy_config"
+                                        | "tls_error"
                                 )
-                            ) || classify_probe_test(t).is_some_and(s3tl::error::ErrorKind::is_setup_error)
+                            ) || classify_probe_test(t)
+                                .is_some_and(s3tl::error::ErrorKind::is_setup_error)
                         });
                     let failure = if let Some(t) = pagination_broken {
                         Failure::setup(

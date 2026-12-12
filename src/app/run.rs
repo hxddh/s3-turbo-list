@@ -429,10 +429,15 @@ async fn run_listing(
     cfg: &EngineConfig,
     g_state: &core::GlobalState,
 ) -> Result<Listing, Failure> {
+    let region_hint = job
+        .source
+        .region
+        .as_deref()
+        .or_else(|| job.target.as_ref().and_then(|t| t.region.as_deref()));
     let shared = tokio::select! {
         biased;
         _ = g_state.quit_signalled() => return Err(Failure::interrupted("interrupted by a signal")),
-        shared = core::S3TaskContext::load_s3_shared(&cfg.s3) => shared,
+        shared = core::S3TaskContext::load_s3_shared_with_region(&cfg.s3, region_hint) => shared,
     };
     let timeout = cfg.s3.operation_timeout_secs;
     let (source_region, target_region) = match &job.target {
@@ -475,14 +480,21 @@ async fn run_listing(
                         })
                         .collect()
                 });
-            Some(Arc::new(s3tl::checkpoint::WalCommitter::new(
-                dir.clone(),
-                job.identity(),
-                job.first_part,
-                initial_seq,
-                existing_parts,
-                s3tl::checkpoint::wal_part_rows_from_env(),
-            )))
+            let base_totals = job
+                .resume_from
+                .as_ref()
+                .map_or_else(s3tl::checkpoint::WalTotals::default, |cp| cp.totals);
+            Some(Arc::new(
+                s3tl::checkpoint::WalCommitter::new(
+                    dir.clone(),
+                    job.identity(),
+                    job.first_part,
+                    initial_seq,
+                    existing_parts,
+                    s3tl::checkpoint::wal_part_rows_from_env(),
+                )
+                .with_base_totals(base_totals),
+            ))
         }
         _ => None,
     };
@@ -922,6 +934,7 @@ fn commit_parts(
     let has_committed = !super::job::committed_parts(dir).is_empty();
     let total: usize = parts.iter().map(|p| p.rows).sum();
     let mut published: Vec<PathBuf> = Vec::new();
+    let mut newly_published: Vec<PathBuf> = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         let tmp = data_map::tmp_part_path(dir, part.index);
         let target = dir.join(data_map::part_file_name(part.index));
@@ -939,14 +952,16 @@ fn commit_parts(
             std::fs::rename(&tmp, &target)
         };
         if let Err(e) = commit() {
-            // All or nothing: un-publish what this commit already renamed.
-            unpublish(dir, &published);
+            // Only unpublish parts renamed in this call; mid-run WAL-committed
+            // parts must stay on disk until `wal.rollback()` truncates WAL first.
+            unpublish(dir, &newly_published);
             return Err(format!("cannot commit {}: {}", tmp.display(), e));
         }
+        newly_published.push(target.clone());
         published.push(target);
     }
     if let Err(e) = s3tl::utils::sync_dir(dir) {
-        unpublish(dir, &published);
+        unpublish(dir, &newly_published);
         return Err(format!("cannot sync {}: {}", dir.display(), e));
     }
     Ok(published)
@@ -1028,12 +1043,30 @@ fn finish(
     let mut failure = run_failure(g_state, &metrics, interrupted);
     let mut result_dir = None;
 
-    // Disarm 2nd-signal immediate `process::exit` while performing brief local
-    // atomic rename / WAL / `_result.json` filesystem commits so a rapid
-    // double Ctrl-C cannot tear on-disk dataset state.
-    if job.output.dir().is_some() {
+    // Disarm 2nd-signal immediate `process::exit` while performing local
+    // atomic rename/WAL/`_result.json` commits or bounded S3 commit/abort
+    // cleanup so a rapid double Ctrl-C cannot tear dataset atomicity or
+    // abandon multipart uploads.
+    if matches!(job.output, Output::Dir(_) | Output::S3(_)) {
         signal_state.can_force_exit.store(false, Ordering::Release);
     }
+
+    let prior_totals = job
+        .resume_from
+        .as_ref()
+        .map_or_else(s3tl::checkpoint::WalTotals::default, |cp| cp.totals);
+    let run_totals = s3tl::checkpoint::WalTotals {
+        objects: data.objects,
+        folders: data.folders,
+        bytes: data.bytes,
+        left_only: data.diff.as_ref().map_or(0, |d| d.left_only),
+        right_only: data.diff.as_ref().map_or(0, |d| d.right_only),
+        changed: data.diff.as_ref().map_or(0, |d| d.changed),
+        equal: data.diff.as_ref().map_or(0, |d| d.equal),
+        verified_equal: data.diff.as_ref().map_or(0, |d| d.verified_equal),
+        unverified: data.diff.as_ref().map_or(0, |d| d.unverified),
+    };
+    let cumulative_totals = prior_totals.saturating_add(run_totals);
 
     // Commit (or discard) the dataset and the checkpoint.
     let mut checkpoint_saved: Option<(String, usize)> = None;
@@ -1098,6 +1131,7 @@ fn finish(
                                 Checkpoint::new(job.identity(), progress.remaining)
                                     .with_parts_of(dir)
                                     .with_seq(next_seq)
+                                    .with_totals(cumulative_totals)
                                     .save(dir)
                                     .map(|()| remaining)
                             }
@@ -1109,10 +1143,10 @@ fn finish(
                                     Some((Checkpoint::path(dir).display().to_string(), remaining))
                             }
                             Err(e) => {
-                                unpublish(dir, &published);
                                 if let Some(wal) = &listing.wal {
                                     wal.rollback();
                                 }
+                                unpublish(dir, &published);
                                 output_kept = false;
                                 let resumable = job.resume_from.is_some();
                                 if !resumable {
@@ -1188,10 +1222,15 @@ fn finish(
     }
     result.output = Some(output);
     let window = s3tl::window::aggregate_stats(&listing.windows);
+    let reported_totals = if !output_kept && job.resume_from.is_some() {
+        prior_totals
+    } else {
+        cumulative_totals
+    };
     result.stats = Some(Stats {
-        objects: data.objects,
-        folders: data.folders,
-        bytes: data.bytes,
+        objects: reported_totals.objects,
+        folders: reported_totals.folders,
+        bytes: reported_totals.bytes,
         elapsed_secs: (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
         throttled: metrics.throttled_responses + window.probes_throttled as usize,
         timeouts: metrics.s3_client_timeouts + metrics.stream_timeouts,
@@ -1204,7 +1243,14 @@ fn finish(
         avg_concurrency: (window.avg_concurrency * 10.0).round() / 10.0,
         peak_concurrency: window.peak_concurrency,
     });
-    result.diff = data.diff.clone();
+    result.diff = data.diff.as_ref().map(|_| s3tl::core::DiffCounts {
+        left_only: reported_totals.left_only,
+        right_only: reported_totals.right_only,
+        changed: reported_totals.changed,
+        equal: reported_totals.equal,
+        verified_equal: reported_totals.verified_equal,
+        unverified: reported_totals.unverified,
+    });
     let refused = listing
         .refused_heads
         .as_ref()
@@ -1274,10 +1320,10 @@ fn finish(
         let resumed = job.resume_from.as_ref();
         match super::write_result_file(dir, &result) {
             Err(e) => {
-                unpublish(dir, &published);
                 if let Some(wal) = &listing.wal {
                     wal.rollback();
                 }
+                unpublish(dir, &published);
                 if resumed.is_none() {
                     cleanup_failed_output(&job, &[]);
                 }
@@ -1324,10 +1370,10 @@ fn finish(
                     }
                     Err(e) => {
                         if let Some(cp) = resumed {
-                            unpublish(dir, &published);
                             if let Some(wal) = &listing.wal {
                                 wal.rollback();
                             }
+                            unpublish(dir, &published);
                             if let Some(output) = result.output.as_mut() {
                                 output
                                     .files
@@ -1375,10 +1421,10 @@ fn finish(
                                 remaining_ranges: surviving.remaining.len(),
                             });
                         } else {
-                            unpublish(dir, &published);
                             if let Some(wal) = &listing.wal {
                                 wal.rollback();
                             }
+                            unpublish(dir, &published);
                             if let Some(output) = result.output.as_mut() {
                                 output
                                     .files

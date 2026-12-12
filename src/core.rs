@@ -1299,6 +1299,10 @@ pub struct DiffColumnBatch {
     pub(crate) right_checksum_mask: Vec<u8>,
     pub(crate) hints: u8,
     pub(crate) track_checksum: bool,
+    /// Optional relative key checkpoint emitted on empty batches when a range
+    /// scans many equal keys without differing rows, so `diff -o DIR` still
+    /// saves resume progress if interrupted.
+    pub(crate) progress_key: Option<String>,
 }
 
 impl Default for DiffColumnBatch {
@@ -1310,6 +1314,12 @@ impl Default for DiffColumnBatch {
 impl DiffColumnBatch {
     pub fn new() -> Self {
         Self::new_for(true)
+    }
+
+    pub fn progress_marker(rel_key: String) -> Self {
+        let mut b = Self::new_for(false);
+        b.progress_key = Some(rel_key);
+        b
     }
 
     pub fn new_for(track_checksum: bool) -> Self {
@@ -1333,6 +1343,7 @@ impl DiffColumnBatch {
             right_checksum_mask: Vec::new(),
             hints: 0,
             track_checksum,
+            progress_key: None,
         }
     }
 
@@ -1364,6 +1375,7 @@ impl DiffColumnBatch {
             right_checksum_mask: Vec::with_capacity(mask_cap),
             hints: 0,
             track_checksum,
+            progress_key: None,
         }
     }
 
@@ -1808,6 +1820,7 @@ impl DiffColumnBatch {
             right_checksum_mask: tail_rc,
             hints: self.hints,
             track_checksum: self.track_checksum,
+            progress_key: None,
         }
     }
 }
@@ -2324,7 +2337,7 @@ pub(crate) fn parse_etag(text: &str) -> ParsedEtag {
 }
 
 /// The MD5 reading of an unquoted ETag: `<32 hex>` or `<32 hex>-<parts>`
-/// (with `parts >= 1`), else `None`.
+/// (with canonical decimal `1 <= parts <= u16::MAX`, no leading zeros), else `None`.
 pub(crate) fn parse_etag_inner(inner: &[u8]) -> Option<([u8; 16], u32)> {
     let mut md5 = [0u8; 16];
     if inner.len() == 32 {
@@ -2333,13 +2346,16 @@ pub(crate) fn parse_etag_inner(inner: &[u8]) -> Option<([u8; 16], u32)> {
         }
     } else if inner.len() >= 34 && inner[32] == b'-' {
         let part_bytes = &inner[33..];
-        let parts = part_bytes
-            .iter()
-            .all(u8::is_ascii_digit)
-            .then(|| std::str::from_utf8(part_bytes).ok())
-            .flatten()
-            .and_then(|p| p.parse::<u32>().ok())
-            .filter(|&p| p > 0);
+        // Reject leading zeros (so `"-01"` is never treated equal to `"-1"` or
+        // silently rewritten) and require `u16` range so XML and `ObjectPage::push`
+        // agree identically on huge non-standard part counts (`etag_other`).
+        let parts = (!part_bytes.is_empty()
+            && part_bytes[0] != b'0'
+            && part_bytes.iter().all(u8::is_ascii_digit))
+        .then(|| std::str::from_utf8(part_bytes).ok())
+        .flatten()
+        .and_then(|p| p.parse::<u16>().ok())
+        .map(u32::from);
         if let Some(parts) = parts
             && decode_hex16(&inner[..32], &mut md5)
         {
@@ -2876,9 +2892,17 @@ pub struct TaskContextParams<'a> {
 
 impl S3TaskContext {
     pub async fn load_s3_shared(s3_config: &S3Config) -> crate::s3::S3Shared {
-        crate::s3::S3Shared::from_env(std::time::Duration::from_secs(
-            s3_config.connect_timeout_secs,
-        ))
+        Self::load_s3_shared_with_region(s3_config, None).await
+    }
+
+    pub async fn load_s3_shared_with_region(
+        s3_config: &S3Config,
+        region_hint: Option<&str>,
+    ) -> crate::s3::S3Shared {
+        crate::s3::S3Shared::from_env_with_region(
+            std::time::Duration::from_secs(s3_config.connect_timeout_secs),
+            region_hint,
+        )
         .await
     }
 
@@ -2893,7 +2917,9 @@ impl S3TaskContext {
             dir: p.dir,
             g_state: p.g_state,
             trace_writer: p.trace_writer,
-            endpoint_url: p.endpoint.unwrap_or("https://s3.amazonaws.com").to_string(),
+            endpoint_url: crate::redact::redact_url(
+                p.endpoint.unwrap_or("https://s3.amazonaws.com"),
+            ),
             region: p.region.map(str::to_string),
             addressing_style: p.addressing_style.to_string(),
             delimiter: p.delimiter.map(str::to_string),
@@ -3644,5 +3670,59 @@ mod tests {
         );
         assert_eq!(key_prefix("a/b/c.txt"), "a/b/");
         assert_eq!(key_prefix("plain.txt"), "");
+    }
+
+    #[test]
+    fn test_parse_etag_rejects_leading_zero_and_caps_structured_part_count() {
+        let md5 = "d41d8cd98f00b204e9800998ecf8427e";
+        // `-1` parses as structured multipart ETag, while `-01` and `-0` stay raw in etag_other
+        // so `-01` and `-1` are never treated as equal.
+        let p1 = parse_etag(&format!("\"{md5}-1\""));
+        assert!(p1.has_md5);
+        assert_eq!(p1.parts, 1);
+        assert!(p1.other.is_none());
+
+        let p01 = parse_etag(&format!("\"{md5}-01\""));
+        assert!(!p01.has_md5);
+        assert_eq!(p01.parts, 0);
+        assert_eq!(p01.other.as_deref(), Some(format!("{md5}-01").as_str()));
+
+        let p0 = parse_etag(&format!("\"{md5}-0\""));
+        assert!(!p0.has_md5);
+        assert_eq!(p0.parts, 0);
+        assert_eq!(p0.other.as_deref(), Some(format!("{md5}-0").as_str()));
+
+        // Part counts > u16::MAX stay raw consistently (both in parse_etag and ObjectPage::push).
+        let pmax = parse_etag(&format!("\"{md5}-65535\""));
+        assert!(pmax.has_md5);
+        assert_eq!(pmax.parts, 65535);
+        assert!(pmax.other.is_none());
+
+        let pover = parse_etag(&format!("\"{md5}-65536\""));
+        assert!(!pover.has_md5);
+        assert_eq!(pover.parts, 0);
+        assert_eq!(
+            pover.other.as_deref(),
+            Some(format!("{md5}-65536").as_str())
+        );
+
+        // Verify ObjectPage diff equality treats `-01` and `-1` as distinct.
+        let mut left = ObjectPage::new();
+        let mut lp = ObjectProps::new_open(0, 10, [0; 16]);
+        lp.set_etag(&format!("\"{md5}-01\""));
+        left.push("k", lp);
+
+        let mut right = ObjectPage::new();
+        let mut rp = ObjectProps::new_open(0, 10, [0; 16]);
+        rp.set_etag(&format!("\"{md5}-1\""));
+        right.push("k", rp);
+
+        assert!(!ObjectPage::pair_is_equal(
+            CompareMode::Etag,
+            &left,
+            0,
+            &right,
+            0
+        ));
     }
 }

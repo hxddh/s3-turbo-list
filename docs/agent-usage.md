@@ -43,8 +43,8 @@ All top-level keys are always present (`null` when not applicable):
 | `versions` | bool \| null | `list`: whether `--versions` was enabled (`null` for `diff` / `check`) |
 | `compare` | string \| null | `diff`: comparison mode (`etag`, `size`, `checksum`; `null` for `list` / `check`) |
 | `output` | object \| null | `{format, path, files: [{path, rows, bytes}], rows}` (`rows` = rows written in this run; `0` if rolled back) |
-| `stats` | object \| null | `{objects, folders, bytes, elapsed_secs, throttled, timeouts, top_prefixes, requests, probes, hedged, head_requests, segments, avg_concurrency, peak_concurrency}` |
-| `diff` | object \| null | `{left_only, right_only, changed, equal, verified_equal, unverified}` |
+| `stats` | object \| null | `{objects, folders, bytes, elapsed_secs, throttled, timeouts, top_prefixes, requests, probes, hedged, head_requests, segments, avg_concurrency, peak_concurrency}` (`objects`, `folders`, `bytes` are cumulative across `--resume` runs; timing/request metrics are per-run) |
+| `diff` | object \| null | `{left_only, right_only, changed, equal, verified_equal, unverified}` (cumulative across `--resume` runs) |
 | `resume` | object \| null | `{resumed, checkpoint, remaining_ranges}` |
 | `plan` | object \| null | `--dry-run` only: `{partitioning, partitioning_reason, concurrency, compare, versions, max_keys, resume_ranges, first_part, already_complete, region}` |
 | `check` | object \| null | `check` only: `{credentials, region, endpoint_url, path_style, request_url, proxy, probe}` |
@@ -69,27 +69,29 @@ capabilities: {start_after, versions}}`. `check --dry-run` is strictly offline
 | `usage.resume_needs_output` | 2 | `--resume` requires a local `-o DIR`. |
 | `usage.no_checkpoint` | 2 | No resumable WAL and no matching completed dataset. |
 | `usage.checkpoint_mismatch` | 2 | Checkpoint belongs to a different source/target/options. |
-| `usage.checkpoint_unreadable` | 2 | Corrupt or non-WAL `_checkpoint.wal`. |
-| `usage.invalid_trace` | 2 | `--trace` conflicts with stdout result stream. |
+| `usage.checkpoint_unreadable` | 2 | Corrupt or non-WAL `_checkpoint.wal`, or missing referenced part file. |
+| `usage.invalid_trace` | 2 | `--trace` conflicts with stdout result stream (including aliases/symlinks). |
 | `auth.missing_credentials` | 3 | No credentials found in AWS chain. |
+| `auth.credentials_error` | 3 | Credential provider failed (SSO/process/profile/IMDS configuration error). |
 | `auth.expired_token` | 3 | Session token expired or invalid. |
 | `auth.invalid_access_key` | 3 | Access key ID rejected. |
 | `auth.access_denied` | 3 | Missing `s3:ListBucket` (or `s3:GetObject` in checksum diff). |
 | `auth.signature_mismatch` | 3 | Secret key, region, or addressing mismatch. |
 | `config.wrong_region` | 3 | Bucket belongs to another region. |
 | `config.missing_region` | 3 | Region could not be resolved. |
-| `config.no_such_bucket` | 3 | Bucket does not exist. |
+| `config.no_such_bucket` | 3 | Bucket does not exist or bucket name is invalid (`NoSuchBucket` / `InvalidBucketName`). |
 | `config.clock_skew` | 3 | System clock outside S3 skew window. |
 | `endpoint.inconsistent_listing` | 3 | Keys returned out of order or duplicated. |
-| `endpoint.unsupported` | 3 | Operation not supported (HTTP 405/501/505 / `NotImplemented` / `NotSupported`). |
+| `endpoint.tls_error` | 3 | TLS certificate verification or handshake configuration failure (non-retryable). |
+| `endpoint.unsupported` | 3 | Operation not supported (HTTP 405/501/505 / `NotImplemented` / `NotSupported` / unexpected XML root). |
 | `endpoint.bad_request` | 3 | Endpoint rejected request parameters (HTTP 400 / `InvalidArgument` / `BadRequest`). |
 | `endpoint.unreachable` | 3 | DNS, proxy, or TCP connect failure before any response. |
-| `compat.pagination_broken` | 3 | `IsTruncated=true` with missing or ignored token. |
+| `compat.pagination_broken` | 3 | `IsTruncated=true` with missing, repeating, or ignored pagination tokens/markers. |
 | `net.throttled` | 4 | Rate-limited past retry budget (429/503/`SlowDown`). |
 | `net.timeout` | 4 | Requests timed out past retry budget. |
 | `net.unavailable` | 4 | Repeated 5xx server errors. |
-| `net.error` | 4 | Other transient transport/service failure. |
-| `output.write_failed` | 5 | Local file, stdout pipe, or S3 multipart upload failed. |
+| `net.error` | 4 | Other transient transport, service, or credential-refresh failure. |
+| `output.write_failed` | 5 | Local file, stdout result/pipe write, or S3 multipart upload failed. |
 | `internal.error`, `internal.panic` | 1 | Unexpected internal failure. |
 | `interrupted` | 130 | Stopped by `SIGINT` / `SIGTERM`. |
 
@@ -101,24 +103,30 @@ Local `-o DIR` datasets contain:
 |---|---|
 | `part-NNNNN.parquet` | Committed Parquet v2 parts (atomic rename from `.part-NNNNN.parquet.tmp`). |
 | `_result.json` | Copy of the result JSON written on commit. |
-| `_checkpoint.wal` | Single-file CRC32-framed binary WAL (`s3tl.wal/3`, magic `S3TLWAL3`), present only while incomplete/resumable and deleted on completion. |
+| `_checkpoint.wal` | Single-file CRC32-framed binary WAL (`s3tl.wal/3`, magic `S3TLWAL3`), created atomically and deleted on completion. |
 
-- Long runs rotate parts incrementally and append synced WAL commits, so even
-  `SIGKILL` or OOM preserves durable progress for `--resume`.
-- Recovery validates every frame's CRC32 from raw bytes, stops cleanly before
-  any torn or corrupt tail, and deletes unaccounted parts and `.tmp` files.
+- Long runs rotate parts incrementally and append synced WAL commits (with
+  cumulative totals), so even `SIGKILL` or OOM preserves durable progress for
+  `--resume`. Sparse-diff runs also emit periodic equal-key progress markers so
+  interrupted low-diff runs keep resumable checkpoints.
+- Recovery validates every frame's CRC32 from raw bytes, verifies all
+  referenced parts exist on disk, stops cleanly before any torn or corrupt tail,
+  and deletes unaccounted parts and `.tmp` files.
 - **A dataset is complete when `_result.json` has `ok: true` and
   `_checkpoint.wal` is absent.**
 - Resuming an already-complete dataset with matching parameters replays
   `_result.json` (exit 0).
 - Parquet file key-value metadata records `s3tl.schema` = `s3tl.list/2`,
-  `s3tl.list-versions/2`, or `s3tl.diff/2`.
+  `s3tl.list-versions/2`, or `s3tl.diff/2`. `last_modified` values at or before
+  `1970-01-01T00:00:00Z` are written as `NULL`.
 
 ## S3 Output (`-o s3://bucket/prefix/`)
 
-Streams 16 MiB multipart parts directly to S3 with no local disk spooling. All
-parts and `prefix/_result.json` are committed only on full success; any error
-or interrupt aborts uploads and rolls back. Not resumable.
+Streams 16 MiB multipart parts directly to S3 with no local disk spooling,
+rotating to a new `part-NNNNN.parquet` object every 10M rows so large datasets
+never hit S3's 10,000-part per-object limit. All parts and `prefix/_result.json`
+are committed only on full success; any error or interrupt drains in-flight part
+uploads, aborts uploads, and rolls back. Not resumable.
 
 ## Recipes
 

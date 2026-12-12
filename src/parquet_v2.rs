@@ -2545,3 +2545,221 @@ pub(crate) fn encode_diff_row_group(
         chunks,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE};
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::record::RowAccessor;
+
+    fn read_uleb128(data: &[u8], pos: &mut usize) -> u64 {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = data[*pos];
+            *pos += 1;
+            out |= u64::from(b & 0x7F) << shift;
+            if b & 0x80 == 0 {
+                return out;
+            }
+            shift += 7;
+        }
+    }
+
+    fn decode_rle_u8(data: &[u8], bw: u8, expected_len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(expected_len);
+        let mut pos = 0;
+        let mask = if bw == 8 { 0xFFu64 } else { (1u64 << bw) - 1 };
+        while pos < data.len() && out.len() < expected_len {
+            let hdr = read_uleb128(data, &mut pos);
+            if hdr & 1 == 0 {
+                let count = (hdr >> 1) as usize;
+                let val = data[pos];
+                pos += 1;
+                out.extend(std::iter::repeat_n(val, count));
+            } else {
+                let groups = (hdr >> 1) as usize;
+                for _ in 0..groups {
+                    let mut acc = 0u64;
+                    for b in 0..bw as usize {
+                        acc |= u64::from(data[pos + b]) << (b * 8);
+                    }
+                    pos += bw as usize;
+                    for i in 0..8 {
+                        out.push(((acc >> (i * bw as usize)) & mask) as u8);
+                    }
+                }
+            }
+        }
+        assert_eq!(pos, data.len(), "RLE stream must be consumed cleanly");
+        out
+    }
+
+    #[test]
+    fn rle_u8_encoder_round_trips_all_bit_widths_and_edge_runs() {
+        for bw in 1u8..=8 {
+            let max_val = if bw == 8 { 255u8 } else { (1u8 << bw) - 1 };
+            let mut input = Vec::new();
+            // Short alternating literals (> 504 to force chunk split at 63 groups).
+            for i in 0..600usize {
+                input.push((i as u8) & max_val);
+            }
+            // Long RLE run (>= 8).
+            input.extend(std::iter::repeat_n(max_val, 37));
+            // Partial 5-value literal tail (non-multiple of 8) followed by another RLE run.
+            for i in 0..5u8 {
+                input.push(i & max_val);
+            }
+            input.extend(std::iter::repeat_n(0, 19));
+            // Trailing 3 literals.
+            for i in 1..=3u8 {
+                input.push(i & max_val);
+            }
+
+            let mut enc = RleU8Encoder::new(bw, input.len());
+            for &v in &input {
+                enc.put(v);
+            }
+            let bytes = enc.finish();
+            let decoded = decode_rle_u8(&bytes, bw, input.len());
+            assert_eq!(decoded, input, "mismatch at bit_width={bw}");
+        }
+    }
+
+    #[test]
+    fn bit_pack_32_u32_and_u64_exact_across_all_widths() {
+        for bw in 1u8..=32 {
+            let mask = if bw == 32 { u32::MAX } else { (1u32 << bw) - 1 };
+            let mut vals = [0u32; 32];
+            for (i, slot) in vals.iter_mut().enumerate() {
+                *slot = ((i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A) & mask;
+            }
+            let mut packed = Vec::new();
+            pack_32_u32(&mut packed, &vals, bw);
+            assert_eq!(packed.len(), 4 * bw as usize);
+            // Unpack LSB-first bit-by-bit and verify exact equality.
+            for (i, &expected) in vals.iter().enumerate() {
+                let bit_start = i * bw as usize;
+                let mut got = 0u32;
+                for b in 0..bw as usize {
+                    let byte = packed[(bit_start + b) / 8];
+                    let bit = (byte >> ((bit_start + b) % 8)) & 1;
+                    got |= u32::from(bit) << b;
+                }
+                assert_eq!(got, expected, "u32 unpack mismatch at bw={bw} idx={i}");
+            }
+        }
+
+        for bw in 1u8..=64 {
+            let mask = if bw == 64 { u64::MAX } else { (1u64 << bw) - 1 };
+            let mut vals = [0u64; 32];
+            for (i, slot) in vals.iter_mut().enumerate() {
+                *slot =
+                    ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5A5A_A5A5_1234_5678) & mask;
+            }
+            let mut packed = Vec::new();
+            pack_32_values(&mut packed, &vals, bw);
+            assert_eq!(packed.len(), 4 * bw as usize);
+            for (i, &expected) in vals.iter().enumerate() {
+                let bit_start = i * bw as usize;
+                let mut got = 0u64;
+                for b in 0..bw as usize {
+                    let byte = packed[(bit_start + b) / 8];
+                    let bit = (byte >> ((bit_start + b) % 8)) & 1;
+                    got |= u64::from(bit) << b;
+                }
+                assert_eq!(got, expected, "u64 unpack mismatch at bw={bw} idx={i}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
+        // Exercise both low-cardinality dictionary MD5 and high-entropy plain MD5,
+        // NULL timestamps (<= 1970), folder rows, multipart ETags, raw etag_other,
+        // and custom storage classes across multi-batch row groups.
+        let mut page = ObjectPage::with_capacity(6, 128);
+        let mut p0 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 0, [0x11; 16]);
+        p0.set_etag("\"11111111111111111111111111111111\"");
+        p0.set_last_modified_millis(1_700_000_000_000);
+        p0.set_storage_class("STANDARD");
+        page.push("a/zero.bin", p0);
+
+        let mut p1 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 123_456, [0; 16]);
+        p1.set_etag("\"22222222222222222222222222222222-7\"");
+        p1.set_last_modified_millis(0); // NULL timestamp sentinel
+        p1.set_storage_class("GLACIER");
+        page.push("a/multi.bin", p1);
+
+        let mut p2 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 42, [0; 16]);
+        p2.set_etag("\"non-md5-custom-etag\"");
+        p2.set_storage_class("CUSTOM_TIER");
+        page.push("b/custom.bin", p2);
+
+        page.push_common_prefix("c/dir/");
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut writer = crate::utils::AsyncParquetOutput::new(&mut buf, Layout::List);
+        writer.write_list_page(page).await.unwrap();
+        writer.close().await.unwrap();
+
+        let reader = SerializedFileReader::new(Bytes::from(buf)).unwrap();
+        let rows: Vec<_> = reader
+            .get_row_iter(None)
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].get_string(0).unwrap(), "a/zero.bin");
+        assert_eq!(rows[0].get_ulong(1).unwrap(), 0);
+        assert_eq!(rows[0].get_timestamp_millis(2).unwrap(), 1_700_000_000_000);
+        assert_eq!(rows[0].get_string(6).unwrap(), "STANDARD");
+
+        assert_eq!(rows[1].get_string(0).unwrap(), "a/multi.bin");
+        assert_eq!(rows[1].get_ulong(1).unwrap(), 123_456);
+        assert!(
+            rows[1].get_timestamp_millis(2).is_err(),
+            "0 sentinel must decode as NULL"
+        );
+        assert_eq!(rows[1].get_ushort(4).unwrap(), 7);
+        assert_eq!(rows[1].get_string(6).unwrap(), "GLACIER");
+
+        assert_eq!(rows[2].get_string(0).unwrap(), "b/custom.bin");
+        assert_eq!(rows[2].get_string(5).unwrap(), "non-md5-custom-etag");
+        assert_eq!(rows[2].get_string(6).unwrap(), "CUSTOM_TIER");
+
+        assert_eq!(rows[3].get_string(0).unwrap(), "c/dir/");
+        assert_eq!(rows[3].get_ulong(1).unwrap(), 0);
+        assert!(rows[3].get_timestamp_millis(2).is_err());
+
+        // Also test high-entropy random MD5 path (> 4 KiB raw, > 64 distinct values) uses Plain + Uncompressed.
+        let mut big = ObjectPage::with_capacity(400, 8192);
+        let splitmix64 = |mut x: u64| -> u64 {
+            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+        for i in 0..400u64 {
+            let mut md5 = [0u8; 16];
+            md5[..8].copy_from_slice(&splitmix64(i * 2 + 1).to_le_bytes());
+            md5[8..].copy_from_slice(&splitmix64(i * 2 + 2).to_le_bytes());
+            let mut p = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, i * 100, md5);
+            p.set_last_modified_millis(1_700_000_000_000 + i);
+            big.push(&format!("k/{i:05}"), p);
+        }
+        let cancelled = AtomicBool::new(false);
+        let rg = encode_list_row_group(
+            vec![big],
+            Layout::List,
+            CompressionConfig::zstd(3),
+            &cancelled,
+        )
+        .unwrap();
+        assert_eq!(rg.num_rows, 400);
+        // Column 3 is `etag_md5`: high-entropy random MD5 must choose Plain + Uncompressed.
+        assert_eq!(rg.chunks[3].meta.codec, CompressionCodec::Uncompressed);
+        assert!(rg.chunks[3].meta.rel_dict_page_offset.is_none());
+    }
+}

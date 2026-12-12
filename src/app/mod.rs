@@ -134,18 +134,17 @@ fn usage_error(err: clap::Error) -> i32 {
     result.fail(
         Failure::usage("usage.invalid_argument", message).hint("run `s3tl --help` for usage"),
     );
-    eprint!("{}", rendered);
+    write_stderr_raw(&rendered);
     if command == "list" && output_is_stdout(&args) {
         // `list -o -`: stdout carries rows only, the result is the last
         // line of stderr — also when the rest of the command line is wrong.
-        eprintln!(
-            "{}",
-            serde_json::to_string(&result).unwrap_or_else(|_| result.to_json())
-        );
+        write_stderr_line(&serde_json::to_string(&result).unwrap_or_else(|_| result.to_json()));
+        ExitCode::Usage.code()
+    } else if let Err(e) = write_stdout_line(&result.to_json()) {
+        report_stdout_write_failure(&e, &mut result)
     } else {
-        println!("{}", result.to_json());
+        ExitCode::Usage.code()
     }
-    ExitCode::Usage.code()
 }
 
 fn option_takes_value(arg: &str) -> bool {
@@ -288,17 +287,64 @@ fn output_is_stdout(args: &[String]) -> bool {
     false
 }
 
+fn write_stdout_line(line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{}", line)?;
+    stdout.flush()
+}
+
+fn write_stderr_raw(text: &str) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = write!(stderr, "{}", text);
+}
+
+fn write_stderr_line(line: &str) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{}", line);
+}
+
+/// Report a failed stdout write (e.g. `/dev/full` or broken pipe) on stderr
+/// without panicking with exit code 101.
+fn report_stdout_write_failure(err: &std::io::Error, result: &mut RunResult) -> i32 {
+    if result.ok {
+        result.fail(Failure::output(format!(
+            "cannot write result to stdout: {}",
+            err
+        )));
+    } else {
+        result
+            .warnings
+            .push(format!("cannot write result to stdout: {}", err));
+        result.exit_code = ExitCode::Output.code();
+    }
+    write_stderr_line(&format!(
+        "s3tl: output_failed (exit {}): output.write_failed: cannot write result to stdout: {}",
+        ExitCode::Output.code(),
+        err
+    ));
+    write_stderr_line(&serde_json::to_string(result).unwrap_or_else(|_| result.to_json()));
+    ExitCode::Output.code()
+}
+
 /// Print the result, keep a copy in the dataset directory, and return the
 /// exit code.
 fn emit(mut outcome: Outcome) -> i32 {
     if let Some(stored) = &outcome.stored {
-        eprintln!("s3tl: the dataset is already complete; its result follows");
+        write_stderr_line("s3tl: the dataset is already complete; its result follows");
         if outcome.stdout_is_data {
-            eprintln!("{}", stored);
-        } else {
-            println!("{}", stored);
+            write_stderr_line(stored);
+            return 0;
         }
-        return 0;
+        return match write_stdout_line(stored) {
+            Ok(()) => 0,
+            Err(e) => {
+                let mut fallback = RunResult::new(outcome.result.command);
+                report_stdout_write_failure(&e, &mut fallback)
+            }
+        };
     }
     if let Some(dir) = &outcome.result_dir
         && let Err(e) = write_result_file(dir, &outcome.result)
@@ -315,16 +361,15 @@ fn emit(mut outcome: Outcome) -> i32 {
                 .push(format!("cannot write {}: {}", RESULT_FILE, e));
         }
     }
-    let result = &outcome.result;
-    if let Some(error) = &result.error {
+    if let Some(error) = &outcome.result.error {
         // One line for humans; agents read the JSON.
-        eprintln!(
+        write_stderr_line(&format!(
             "s3tl: {} (exit {}): {}: {}{}",
-            serde_json::to_value(result.status)
+            serde_json::to_value(outcome.result.status)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default(),
-            result.exit_code,
+            outcome.result.exit_code,
             error.code,
             error.message,
             error
@@ -332,17 +377,18 @@ fn emit(mut outcome: Outcome) -> i32 {
                 .as_deref()
                 .map(|h| format!(" (hint: {})", h))
                 .unwrap_or_default()
-        );
+        ));
     }
     if outcome.stdout_is_data {
-        eprintln!(
-            "{}",
-            serde_json::to_string(result).unwrap_or_else(|_| result.to_json())
+        write_stderr_line(
+            &serde_json::to_string(&outcome.result).unwrap_or_else(|_| outcome.result.to_json()),
         );
+        outcome.result.exit_code
+    } else if let Err(e) = write_stdout_line(&outcome.result.to_json()) {
+        report_stdout_write_failure(&e, &mut outcome.result)
     } else {
-        println!("{}", result.to_json());
+        outcome.result.exit_code
     }
-    result.exit_code
 }
 
 /// Atomically write `_result.json` into the dataset directory.

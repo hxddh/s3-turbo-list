@@ -1,5 +1,30 @@
 //! Redaction of URLs shown in results, logs and traces.
 
+/// Strictly RFC 3986 authority-scoped redaction matching `http::Uri`:
+/// replaces `userinfo@` only within the authority (before the first `/`, `?`, `#`)
+/// and drops any query/fragment. Used for checkpoint/resume endpoint identity so
+/// valid endpoints with `@` in their base path (e.g. `http://gw:9000/tenant@org.example/s3`)
+/// never collide with a different host (`http://org.example/s3`).
+pub fn redact_uri_strict(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some(scheme_end) = trimmed.find("://").map(|i| i + 3) else {
+        return trimmed
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(trimmed)
+            .to_string();
+    };
+    let rest = &trimmed[scheme_end..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let clean_rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    if let Some(at) = rest[..auth_end].rfind('@') {
+        let after_at = &clean_rest[at + 1..];
+        format!("{}<redacted>@{}", &trimmed[..scheme_end], after_at)
+    } else {
+        format!("{}{}", &trimmed[..scheme_end], clean_rest)
+    }
+}
+
 /// `url` without credentials: userinfo (`user:pass@`) is replaced by
 /// `<redacted>`, and a query string or fragment (a presigned URL's
 /// `X-Amz-Security-Token`, ...) is dropped.
@@ -224,6 +249,29 @@ mod tests {
         assert_eq!(
             r("s3://bucket/users/alice@example.com/report.parquet"),
             "s3://bucket/users/alice@example.com/report.parquet"
+        );
+    }
+
+    #[test]
+    fn redact_uri_strict_matches_rfc3986_authority_only() {
+        use super::redact_uri_strict as strict;
+        // `@` inside the path must never collide with a different host.
+        assert_eq!(
+            strict("http://gw:9000/tenant@org.example/s3"),
+            "http://gw:9000/tenant@org.example/s3"
+        );
+        assert_ne!(
+            strict("http://gw:9000/tenant@org.example/s3"),
+            strict("http://org.example/s3")
+        );
+        // Authority userinfo is redacted while preserving path `@` and stripping query/fragment.
+        assert_eq!(
+            strict("http://user:pass@gw:9000/tenant@org.example/s3?tok=1#frag"),
+            "http://<redacted>@gw:9000/tenant@org.example/s3"
+        );
+        assert_eq!(
+            strict("https://[::1]:8443/v1/tenant@org"),
+            "https://[::1]:8443/v1/tenant@org"
         );
     }
 }

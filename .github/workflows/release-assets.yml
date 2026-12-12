@@ -132,6 +132,10 @@ jobs:
             chmod +x "$ASSET"
             lipo -info "$ASSET"
             lipo -info "$ASSET" | grep -q 'x86_64'
+            if [ "${{ matrix.platform }}" = "macos-x86_64" ]; then
+              arch -x86_64 ./"$ASSET" --version
+              arch -x86_64 ./"$ASSET" --help > help.txt
+            fi
           else
             cp target/release/s3tl "$ASSET"
             chmod +x "$ASSET"
