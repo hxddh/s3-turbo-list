@@ -130,6 +130,13 @@ impl Failure {
                     "the credentials need s3:ListBucket on the bucket (and s3:GetObject for diff --compare checksum)",
                 ),
             ),
+            ErrorKind::CredentialsProvider => (
+                ExitCode::Setup,
+                "auth.credentials_error",
+                Some(
+                    "the credential provider failed; check AWS_PROFILE, SSO login, STS role, or credential_process",
+                ),
+            ),
             ErrorKind::SignatureDoesNotMatch => (
                 ExitCode::Setup,
                 "auth.signature_mismatch",
@@ -157,11 +164,25 @@ impl Failure {
                     "the endpoint broke the ListObjectsV2 ordering contract; run `s3tl check` against it",
                 ),
             ),
+            ErrorKind::PaginationBroken => (
+                ExitCode::Setup,
+                "compat.pagination_broken",
+                Some(
+                    "the endpoint reported truncated pages without advancing pagination; run `s3tl check` against it",
+                ),
+            ),
             ErrorKind::EndpointUnreachable => (
                 ExitCode::Setup,
                 "endpoint.unreachable",
                 Some(
                     "check --endpoint-url, DNS and any proxy (HTTPS_PROXY); `s3tl check s3://BUCKET` tests the connection",
+                ),
+            ),
+            ErrorKind::TlsError => (
+                ExitCode::Setup,
+                "endpoint.tls_error",
+                Some(
+                    "TLS handshake or certificate verification failed; check --endpoint-url, system CA roots, or SSL_CERT_FILE",
                 ),
             ),
             ErrorKind::NotImplemented => (
@@ -175,7 +196,7 @@ impl Failure {
                 ExitCode::Setup,
                 "endpoint.bad_request",
                 Some(
-                    "the endpoint rejected the request parameters; check --region, --path-style, --max-keys and --endpoint-url",
+                    "the endpoint rejected the request; check bucket name, credentials, --region, --path-style, --max-keys and --endpoint-url",
                 ),
             ),
             ErrorKind::ClockSkew => (
@@ -198,7 +219,7 @@ impl Failure {
                 "net.unavailable",
                 Some("the endpoint reported a server error; retry later"),
             ),
-            ErrorKind::ClientGeneric | ErrorKind::Unknown => (
+            ErrorKind::ClientGeneric | ErrorKind::CredentialsTransient | ErrorKind::Unknown => (
                 ExitCode::Retryable,
                 "net.error",
                 Some("retry later; `s3tl check s3://BUCKET` diagnoses the connection"),

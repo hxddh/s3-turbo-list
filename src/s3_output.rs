@@ -166,6 +166,44 @@ pub struct CommittedObject {
     pub bytes: u64,
 }
 
+/// Default rows per Parquet part object when writing to `-o s3://` so huge
+/// datasets rotate cleanly across `part-00000.parquet`, `part-00001.parquet`, …
+/// without ever hitting S3's 10,000-part single-object multipart limit.
+pub const DEFAULT_S3_ROTATE_ROWS: usize = 10_000_000;
+
+/// Read optional `S3TL_S3_PART_ROWS` override (primarily for tests), defaulting
+/// to [`DEFAULT_S3_ROTATE_ROWS`].
+pub fn s3_part_rows_from_env() -> usize {
+    std::env::var("S3TL_S3_PART_ROWS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_S3_ROTATE_ROWS)
+}
+
+struct ActiveUploadGuard {
+    count: Arc<AtomicUsize>,
+    done: Arc<Notify>,
+}
+
+impl ActiveUploadGuard {
+    fn acquire(out: &S3Output) -> Self {
+        out.active_uploads.fetch_add(1, Ordering::AcqRel);
+        Self {
+            count: Arc::clone(&out.active_uploads),
+            done: Arc::clone(&out.active_uploads_done),
+        }
+    }
+}
+
+impl Drop for ActiveUploadGuard {
+    fn drop(&mut self) {
+        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.done.notify_waiters();
+        }
+    }
+}
+
 /// The S3 prefix a run writes its dataset to.
 pub struct S3Output {
     client: S3Client,
@@ -195,6 +233,10 @@ pub struct S3Output {
     uploads: Mutex<BTreeMap<usize, Upload>>,
     /// Total bytes currently buffered in `Upload::Small` entries awaiting commit.
     small_buffered_bytes: AtomicUsize,
+    /// Live spawned `UploadPart` tasks across all part writers; awaited briefly
+    /// before issuing `AbortMultipartUpload` so aborts do not race in-flight parts.
+    active_uploads: Arc<AtomicUsize>,
+    active_uploads_done: Arc<Notify>,
 }
 
 /// Retryability of a failed S3 output call: `(retryable, throttled)`.
@@ -206,10 +248,14 @@ fn output_error_retryable(err: &S3Error) -> (bool, bool) {
                 || crate::error::is_throttle_response(code.as_deref(), Some(*status));
             (kind.is_retryable(), throttled)
         }
-        S3Error::MissingCredentials(_) | S3Error::Credentials(_) | S3Error::ProxyConfig(_) => {
-            (false, false)
-        }
-        S3Error::Timeout(_)
+        S3Error::MissingCredentials(_)
+        | S3Error::Credentials(_)
+        | S3Error::ProxyConfig(_)
+        | S3Error::Tls(_)
+        | S3Error::InvalidRequest(_)
+        | S3Error::UnsupportedResponse(_) => (false, false),
+        S3Error::CredentialsTransient(_)
+        | S3Error::Timeout(_)
         | S3Error::Connect(_)
         | S3Error::Transport(_)
         | S3Error::XmlParse(_) => (true, false),
@@ -228,7 +274,11 @@ fn commit_error_may_have_committed(err: &S3Error, retried: bool) -> bool {
         }
         S3Error::MissingCredentials(_)
         | S3Error::Credentials(_)
+        | S3Error::CredentialsTransient(_)
         | S3Error::ProxyConfig(_)
+        | S3Error::Tls(_)
+        | S3Error::InvalidRequest(_)
+        | S3Error::UnsupportedResponse(_)
         | S3Error::Connect(_) => false,
     }
 }
@@ -284,7 +334,25 @@ impl S3Output {
             committing: AtomicBool::new(false),
             uploads: Mutex::new(BTreeMap::new()),
             small_buffered_bytes: AtomicUsize::new(0),
+            active_uploads: Arc::new(AtomicUsize::new(0)),
+            active_uploads_done: Arc::new(Notify::new()),
         })
+    }
+
+    async fn wait_active_uploads_drained(&self) {
+        const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+        let drain = async {
+            loop {
+                let notified = self.active_uploads_done.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active_uploads.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
     }
 
     fn try_reserve_small_buffer(&self, bytes: usize) -> bool {
@@ -506,10 +574,14 @@ impl S3Output {
                     let message = format!("cannot list the output {}: {}", self.root_url(), err);
                     let kind = match &err {
                         S3Error::MissingCredentials(_) => ErrorKind::MissingCredentials,
-                        S3Error::Credentials(_) => ErrorKind::AccessDenied,
+                        S3Error::Credentials(_) => ErrorKind::CredentialsProvider,
+                        S3Error::CredentialsTransient(_) => ErrorKind::CredentialsTransient,
                         S3Error::Connect(_) | S3Error::ProxyConfig(_) => {
                             ErrorKind::EndpointUnreachable
                         }
+                        S3Error::Tls(_) => ErrorKind::TlsError,
+                        S3Error::InvalidRequest(_) => ErrorKind::BadRequest,
+                        S3Error::UnsupportedResponse(_) => ErrorKind::NotImplemented,
                         S3Error::Service { status, code, .. } => {
                             ErrorKind::from_service_response(code.as_deref(), *status)
                         }
@@ -579,6 +651,7 @@ impl S3Output {
             // `AbortMultipartUpload` against sibling in-flight `UploadPart` calls.
             return;
         }
+        self.wait_active_uploads_drained().await;
         let upload = self.uploads.lock().unwrap().remove(&index);
         if let Some(upload) = upload {
             if let Upload::Small { ref body, .. } = upload {
@@ -652,6 +725,7 @@ impl S3Output {
     /// Abort every upload of a run that does not commit, concurrently, within
     /// a bounded deadline so Ctrl-C against a stalled endpoint exits promptly.
     pub async fn abort_all(&self) {
+        self.wait_active_uploads_drained().await;
         let uploads: Vec<Upload> = std::mem::take(&mut *self.uploads.lock().unwrap())
             .into_values()
             .collect();
@@ -1035,7 +1109,9 @@ impl S3PartWriter {
         self.bytes += body.len() as u64;
         let out = Arc::clone(&self.out);
         let key = self.key.clone();
+        let active_guard = ActiveUploadGuard::acquire(&self.out);
         self.in_flight.spawn(async move {
+            let _active = active_guard;
             let _permit = permit;
             let sha = S3Client::compute_payload_sha256(&body).await;
             let etag = out
@@ -1112,6 +1188,7 @@ impl AsyncByteSink for S3PartWriter {
     fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             if self.out.is_quit() {
+                self.in_flight.shutdown().await;
                 return Err(format!("uploading {} interrupted", self.out.url(&self.key)));
             }
             if self.upload_id.is_none() {

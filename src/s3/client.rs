@@ -149,7 +149,9 @@ fn transport_to_connector_error(err: TransportError) -> ConnectorError {
         TransportError::InvalidRequest(m) => ConnectorError::user(m.into()),
         TransportError::ConnectTimeout(m) => ConnectorError::timeout(m.into()).never_connected(),
         TransportError::Connect(e) => ConnectorError::io(e.into()).never_connected(),
-        TransportError::ProxyConfig(m) => ConnectorError::user(m.into()),
+        TransportError::ProxyConfig(m) | TransportError::TlsConfig(m) => {
+            ConnectorError::user(m.into())
+        }
         TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
             ConnectorError::io(m.into())
         }
@@ -188,23 +190,69 @@ pub struct S3Shared {
     pub default_region: Option<String>,
 }
 
+/// Resolve the signing region strictly from local sources (CLI `--region`,
+/// non-blank `AWS_REGION` / `AWS_DEFAULT_REGION`, and `~/.aws/config` profile)
+/// without hitting the EC2 IMDS network endpoint.
+async fn resolve_local_region(explicit: Option<&str>) -> Option<String> {
+    if let Some(r) = explicit.map(str::trim).filter(|r| !r.is_empty())
+        && super::endpoint::validate_region(r).is_ok()
+    {
+        return Some(r.to_string());
+    }
+    for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+        if let Ok(val) = std::env::var(var) {
+            if val.bytes().all(|b| b == b' ' || b == b'\t') {
+                continue;
+            }
+            let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
+            if super::endpoint::validate_region(trimmed).is_ok() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    use aws_config::meta::region::ProvideRegion as _;
+    let profile = aws_config::profile::ProfileFileRegionProvider::builder().build();
+    profile
+        .region()
+        .await
+        .map(|r| r.as_ref().trim().to_string())
+        .filter(|r| super::endpoint::validate_region(r).is_ok())
+}
+
 impl S3Shared {
-    /// Load AWS credentials and default region from the standard `aws-config`
-    /// provider chain (`env`, `~/.aws/credentials`, SSO, WebIdentity, ECS, IMDS)
-    /// using our shared [`S3Transport`].
+    /// Load AWS credentials and local default region from the standard
+    /// `aws-config` provider chain (`env`, `~/.aws/credentials`, SSO,
+    /// WebIdentity, ECS, IMDS) using our shared [`S3Transport`].
     pub async fn from_env(connect_timeout: Duration) -> Self {
+        Self::from_env_with_region(connect_timeout, None).await
+    }
+
+    /// Like [`Self::from_env`], accepting an explicit CLI `--region` hint so
+    /// `aws-config` never stalls on serial IMDS region probes.
+    pub async fn from_env_with_region(
+        connect_timeout: Duration,
+        region_hint: Option<&str>,
+    ) -> Self {
         let transport = tokio::task::spawn_blocking(move || S3Transport::new(connect_timeout))
             .await
             .unwrap_or_else(|_| S3Transport::new(connect_timeout));
+        let default_region = resolve_local_region(region_hint).await;
+        // Always pass a concrete `Region` into `aws_config` so `ConfigLoader`,
+        // `DefaultCredentialsChain`, and `DefaultTokenChain` never issue 3
+        // sequential IMDS region requests (~3-6s stall on non-IMDS machines).
+        // `self.default_region` preserves the true local value (`None` when
+        // unset) so AWS S3 still auto-discovers bucket region via HeadBucket.
+        let sdk_region = aws_config::Region::new(
+            default_region
+                .clone()
+                .unwrap_or_else(|| "us-east-1".to_string()),
+        );
         let sdk = aws_config::from_env()
+            .region(sdk_region)
             .http_client(S3TransportHttpClient::shared(transport.clone()))
             .load()
             .await;
         let credentials = Arc::new(CredentialsCache::new(sdk.credentials_provider()));
-        let default_region = sdk
-            .region()
-            .map(|r| r.as_ref().trim().to_string())
-            .filter(|r| super::endpoint::validate_region(r).is_ok());
         Self {
             transport,
             credentials,
@@ -242,15 +290,24 @@ pub enum S3Error {
     },
     /// No AWS credentials were found in any provider.
     MissingCredentials(String),
-    /// A credential provider failed to load/refresh credentials.
+    /// A credential provider failed permanently (configuration or refusal).
     Credentials(String),
+    /// A credential provider failed transiently (e.g. IMDS/STS timeout or 5xx).
+    CredentialsTransient(String),
     /// Non-retryable proxy configuration or authentication failure (e.g. 407, socks5).
     ProxyConfig(String),
+    /// Non-retryable TLS certificate, SNI, or handshake configuration failure.
+    Tls(String),
+    /// Non-retryable malformed HTTP request construction error.
+    InvalidRequest(String),
+    /// Endpoint returned an HTTP 200 XML body with an unexpected root element
+    /// (e.g. `<ListBucketResult>` in response to `?versions`).
+    UnsupportedResponse(String),
     /// Connect, DNS, TLS, or read timed out.
     Timeout(String),
     /// TCP connect or DNS resolution failed (endpoint unreachable).
     Connect(String),
-    /// TLS, proxy, or HTTP stream transport error.
+    /// Transient TLS, proxy, or HTTP stream transport error.
     Transport(String),
     /// Response XML was malformed or truncated.
     XmlParse(String),
@@ -272,7 +329,11 @@ impl std::fmt::Display for S3Error {
             },
             S3Error::MissingCredentials(m)
             | S3Error::Credentials(m)
+            | S3Error::CredentialsTransient(m)
             | S3Error::ProxyConfig(m)
+            | S3Error::Tls(m)
+            | S3Error::InvalidRequest(m)
+            | S3Error::UnsupportedResponse(m)
             | S3Error::Timeout(m)
             | S3Error::Connect(m)
             | S3Error::Transport(m)
@@ -498,7 +559,7 @@ impl S3Client {
 
         let mut parser = ListV2StreamParser::new(req.summary_only, req.max_keys);
         stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
-        let page = parser.finish().map_err(S3Error::XmlParse)?;
+        let page = parser.finish().map_err(map_xml_parse_error)?;
         Ok(ListObjectsV2Response {
             page,
             status,
@@ -568,7 +629,7 @@ impl S3Client {
 
         let mut parser = ListVersionsStreamParser::new(req.max_keys);
         stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
-        let page = parser.finish().map_err(S3Error::XmlParse)?;
+        let page = parser.finish().map_err(map_xml_parse_error)?;
         Ok(ListVersionsResponse {
             page,
             status,
@@ -953,6 +1014,7 @@ impl S3Client {
                 .await
                 .map_err(|e| match e {
                     CredsError::Missing(m) => S3Error::MissingCredentials(m),
+                    CredsError::Transient(m) => S3Error::CredentialsTransient(m),
                     CredsError::Provider(m) => S3Error::Credentials(m),
                 })?;
 
@@ -1102,10 +1164,19 @@ fn map_transport_error(err: TransportError) -> S3Error {
         TransportError::ConnectTimeout(m) => S3Error::Timeout(m),
         TransportError::Connect(e) => S3Error::Connect(e.to_string()),
         TransportError::ProxyConfig(m) => S3Error::ProxyConfig(m),
-        TransportError::InvalidRequest(m)
-        | TransportError::Tls(m)
-        | TransportError::Proxy(m)
-        | TransportError::Http(m) => S3Error::Transport(m),
+        TransportError::TlsConfig(m) => S3Error::Tls(m),
+        TransportError::InvalidRequest(m) => S3Error::InvalidRequest(m),
+        TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
+            S3Error::Transport(m)
+        }
+    }
+}
+
+fn map_xml_parse_error(msg: String) -> S3Error {
+    if msg.starts_with("unexpected root element <") {
+        S3Error::UnsupportedResponse(msg)
+    } else {
+        S3Error::XmlParse(msg)
     }
 }
 
@@ -1125,7 +1196,7 @@ async fn stream_into_parser(
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|e| S3Error::Transport(format_body_error(&e)))?;
         if let Some(data) = frame.data_ref() {
-            feed(data).map_err(S3Error::XmlParse)?;
+            feed(data).map_err(map_xml_parse_error)?;
         }
         if body.is_end_stream() {
             break;

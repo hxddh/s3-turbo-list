@@ -123,6 +123,9 @@ pub enum TransportError {
     InvalidRequest(String),
     ConnectTimeout(String),
     Connect(std::io::Error),
+    /// Non-retryable TLS certificate verification, SNI, or protocol configuration error.
+    TlsConfig(String),
+    /// Transient TLS I/O closure error during handshake.
     Tls(String),
     /// Non-retryable proxy configuration or authentication error (e.g. 407, socks5).
     ProxyConfig(String),
@@ -137,6 +140,7 @@ impl std::fmt::Display for TransportError {
             TransportError::InvalidRequest(m) => write!(f, "invalid HTTP request: {m}"),
             TransportError::ConnectTimeout(m) => f.write_str(m),
             TransportError::Connect(e) => write!(f, "connection error: {e}"),
+            TransportError::TlsConfig(m) => write!(f, "TLS configuration/certificate error: {m}"),
             TransportError::Tls(m) => write!(f, "TLS error: {m}"),
             TransportError::ProxyConfig(m) => write!(f, "proxy error: {m}"),
             TransportError::Proxy(m) => write!(f, "proxy error: {m}"),
@@ -1506,13 +1510,13 @@ impl S3Transport {
     {
         let bare_host = strip_ipv6_brackets(host);
         let server_name = ServerName::try_from(bare_host.to_string())
-            .map_err(|_| TransportError::Tls(format!("invalid TLS server name '{host}'")))?;
+            .map_err(|_| TransportError::TlsConfig(format!("invalid TLS server name '{host}'")))?;
         tokio::time::timeout_at(deadline, connector.connect(server_name, stream))
             .await
             .map_err(|_| {
                 TransportError::ConnectTimeout(format!("TLS handshake to {host}:{port} timed out"))
             })?
-            .map_err(|e| TransportError::Tls(e.to_string()))
+            .map_err(|e| classify_tls_handshake_error(&e))
     }
 
     async fn connect_tcp(
@@ -2032,6 +2036,42 @@ fn should_keep_h1_alive(version: http::Version, headers: &HeaderMap) -> bool {
     version != http::Version::HTTP_10 || saw_keep_alive
 }
 
+fn classify_tls_handshake_error(e: &std::io::Error) -> TransportError {
+    use rustls::AlertDescription as Alert;
+    let is_permanent = e
+        .get_ref()
+        .and_then(|src| src.downcast_ref::<rustls::Error>())
+        .is_some_and(|re| match re {
+            rustls::Error::InvalidCertificate(_)
+            | rustls::Error::NoCertificatesPresented
+            | rustls::Error::UnsupportedNameType
+            | rustls::Error::InvalidMessage(_)
+            | rustls::Error::InappropriateMessage { .. }
+            | rustls::Error::InappropriateHandshakeMessage { .. } => true,
+            rustls::Error::AlertReceived(alert) => matches!(
+                alert,
+                Alert::BadCertificate
+                    | Alert::UnsupportedCertificate
+                    | Alert::CertificateRevoked
+                    | Alert::CertificateExpired
+                    | Alert::CertificateUnknown
+                    | Alert::UnknownCA
+                    | Alert::HandshakeFailure
+                    | Alert::ProtocolVersion
+                    | Alert::UnrecognisedName
+                    | Alert::AccessDenied
+                    | Alert::InsufficientSecurity
+                    | Alert::CertificateRequired
+            ),
+            _ => false,
+        });
+    if is_permanent {
+        TransportError::TlsConfig(e.to_string())
+    } else {
+        TransportError::Tls(e.to_string())
+    }
+}
+
 async fn send_on_h2(
     h2: &Arc<H2Conn>,
     pool: &Arc<OriginPool>,
@@ -2062,14 +2102,18 @@ async fn send_on_h2(
         let unsent = try_err.message().is_some();
         let e = try_err.into_error();
         let msg = format_hyper_error(&e);
-        // `hyper::Error::Display` prints only `"http2 error"` without `source()`;
-        // inspect the underlying `h2::Error` Debug representation for GOAWAY,
-        // REFUSED_STREAM, Reset, and I/O errors.
-        let src_debug = e.source().map(|s| format!("{s:?}")).unwrap_or_default();
-        let is_goaway = src_debug.contains("GoAway");
-        let is_refused_stream = src_debug.contains("REFUSED_STREAM");
-        let is_reset = src_debug.contains("Reset(");
-        let is_io = src_debug.contains("Io(");
+        // Typed error inspection: `hyper` unwraps I/O errors directly into
+        // `std::io::Error` in `source()`, and keeps protocol errors as `h2::Error`.
+        let h2_err = e.source().and_then(|s| s.downcast_ref::<h2::Error>());
+        let is_io = e
+            .source()
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .is_some()
+            || h2_err.is_some_and(h2::Error::is_io);
+        let is_goaway = h2_err.is_some_and(h2::Error::is_go_away);
+        let is_reset = h2_err.is_some_and(h2::Error::is_reset);
+        let is_refused_stream =
+            is_reset && h2_err.and_then(h2::Error::reason) == Some(h2::Reason::REFUSED_STREAM);
         if e.is_closed() || is_goaway || is_io {
             h2.mark_draining();
         }
@@ -2146,7 +2190,10 @@ async fn send_on_h1(
         Err(try_err) => {
             let unsent = try_err.message().is_some();
             let e = try_err.into_error();
-            let is_io = format!("{e:?}").contains("Io(");
+            let is_io = e
+                .source()
+                .and_then(|s| s.downcast_ref::<std::io::Error>())
+                .is_some();
             let retry = if unsent {
                 StaleRetry::PreSend
             } else if e.is_incomplete_message() || e.is_closed() || e.is_canceled() || is_io {
@@ -2437,5 +2484,142 @@ mod tests {
             HeaderValue::from_static("keep-alive"),
         );
         assert!(should_keep_h1_alive(http::Version::HTTP_10, &h));
+    }
+
+    #[tokio::test]
+    async fn pick_h2_balanced_prefers_least_loaded_skips_closed_and_excluded() {
+        let pool = Arc::new(OriginPool::new());
+        // Empty pool returns None and does not request scale.
+        let (picked, scale) = pool.pick_h2_excluding(&[]);
+        assert!(picked.is_none());
+        assert!(!scale);
+
+        // Build 3 live loopback H2 connections via duplex streams.
+        let mut servers = Vec::new();
+        let mut conns = Vec::new();
+        for _ in 0..3 {
+            let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+            servers.push(tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut preface = [0u8; 24];
+                if server_io.read_exact(&mut preface).await.is_err() {
+                    return;
+                }
+                let _ = server_io.write_all(&[0, 0, 0, 0x04, 0, 0, 0, 0, 0]).await;
+                let _ = server_io.flush().await;
+                let mut buf = [0u8; 256];
+                while let Ok(n) = server_io.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }));
+            let c = handshake_h2(client_io).await.unwrap();
+            pool.add_h2(Arc::clone(&c));
+            conns.push(c);
+        }
+
+        // Load conn 0 heavily (above H2_MAX_STREAMS_PER_CONN), conn 1 lightly, mark conn 2 draining.
+        conns[0]
+            .in_flight
+            .store(H2_MAX_STREAMS_PER_CONN + 5, Ordering::Relaxed);
+        conns[1].in_flight.store(1, Ordering::Relaxed);
+        conns[2].mark_draining();
+
+        // Excluding conn 0 must select live conn 1 and prune closed conn 2.
+        let (picked, scale) = pool.pick_h2_excluding(&[&conns[0]]);
+        let picked = picked.expect("must pick live non-excluded connection");
+        assert!(Arc::ptr_eq(&picked, &conns[1]));
+        assert!(!scale, "load=1 must not request scaling");
+
+        // When only heavily loaded conn 0 remains live (conn 1 excluded), scale is requested.
+        let (picked, scale) = pool.pick_h2_excluding(&[&conns[1]]);
+        let picked = picked.expect("must pick live conn 0");
+        assert!(Arc::ptr_eq(&picked, &conns[0]));
+        assert!(
+            scale,
+            "load >= H2_TARGET_STREAMS_PER_CONN must request scaling"
+        );
+
+        // Exercise S3Transport::pick_h2_balanced: when all live connections are
+        // saturated (`>= H2_MAX_STREAMS_PER_CONN`) and `h2_dialing > 0`, it waits
+        // on `h2_conn_ready` and picks a freshly added idle connection.
+        conns[1]
+            .in_flight
+            .store(H2_MAX_STREAMS_PER_CONN + 2, Ordering::Relaxed);
+        pool.h2_dialing.store(1, Ordering::Release);
+        let transport = S3Transport::new(Duration::from_secs(2));
+        let (fresh_io, mut fresh_srv) = tokio::io::duplex(16 * 1024);
+        servers.push(tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut preface = [0u8; 24];
+            if fresh_srv.read_exact(&mut preface).await.is_err() {
+                return;
+            }
+            let _ = fresh_srv.write_all(&[0, 0, 0, 0x04, 0, 0, 0, 0, 0]).await;
+            let _ = fresh_srv.flush().await;
+            let mut buf = [0u8; 256];
+            while let Ok(n) = fresh_srv.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        }));
+        let fresh_conn = handshake_h2(fresh_io).await.unwrap();
+        let pool_bg = Arc::clone(&pool);
+        let fresh_bg = Arc::clone(&fresh_conn);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            pool_bg.add_h2(fresh_bg);
+            pool_bg.h2_dialing.store(0, Ordering::Release);
+        });
+        let balanced = transport
+            .pick_h2_balanced(&pool, "127.0.0.1", 443, None)
+            .await
+            .expect("pick_h2_balanced must return a connection");
+        assert!(
+            Arc::ptr_eq(&balanced, &fresh_conn),
+            "pick_h2_balanced should switch to newly added idle H2 connection"
+        );
+
+        // Excluding all remaining live conns returns None.
+        conns[1].mark_draining();
+        fresh_conn.mark_draining();
+        let (picked, _) = pool.pick_h2_excluding(&[&conns[0]]);
+        assert!(picked.is_none());
+
+        drop(pool);
+        drop(conns);
+        drop(fresh_conn);
+        for s in servers {
+            let _ = s.await;
+        }
+    }
+
+    #[test]
+    fn classify_tls_handshake_error_separates_config_from_transient_io() {
+        let cert_err = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert!(matches!(
+            classify_tls_handshake_error(&cert_err),
+            TransportError::TlsConfig(_)
+        ));
+
+        let alert_err = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+        );
+        assert!(matches!(
+            classify_tls_handshake_error(&alert_err),
+            TransportError::TlsConfig(_)
+        ));
+
+        let eof_err = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof");
+        assert!(matches!(
+            classify_tls_handshake_error(&eof_err),
+            TransportError::Tls(_)
+        ));
     }
 }

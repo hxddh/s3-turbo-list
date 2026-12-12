@@ -36,90 +36,183 @@ struct PrefixAggregate {
     bytes: u64,
 }
 
+impl PrefixAggregate {
+    #[inline]
+    fn evict_key(self) -> (usize, usize, u64) {
+        (self.est_objects, self.objects, self.bytes)
+    }
+}
+
 /// Hard cap on tracked prefixes per worker (Space-Saving heavy-hitter sketch).
-/// Exact for buckets with <= 256 unique prefixes; caps RAM at ~16 KiB/worker on
+/// Exact for buckets with <= 256 unique prefixes; caps RAM at ~24 KiB/worker on
 /// buckets with millions of unique directories (e.g. UUID/date-per-object).
 const PREFIX_SKETCH_CAPACITY: usize = 256;
 
-/// Bounded heavy-hitter prefix tracker plus exact total object & byte counters.
+#[derive(Debug, Clone)]
+struct PrefixSlot {
+    prefix: String,
+    agg: PrefixAggregate,
+    heap_pos: u16,
+}
+
+/// Bounded heavy-hitter prefix tracker backed by a 256-slot indexed binary
+/// min-heap (O(1) victim lookup, O(log 256) <= 8 comparisons on hit/evict)
+/// plus exact total object & byte counters.
 #[derive(Debug, Default)]
 struct PrefixStats {
-    entries: HashMap<String, PrefixAggregate, foldhash::fast::RandomState>,
+    slots: Vec<PrefixSlot>,
+    /// Binary min-heap of slot indices ordered by `PrefixAggregate::evict_key()`.
+    heap: Vec<u16>,
+    /// Maps tracked prefix -> slot index in `slots`.
+    index: HashMap<String, u16, foldhash::fast::RandomState>,
     total_objects: usize,
     total_bytes: u64,
-    evict_scratch: String,
 }
 
 impl PrefixStats {
     #[inline]
     fn len(&self) -> usize {
-        self.entries.len()
+        self.slots.len()
     }
 
     #[inline]
     fn min_est(&self) -> usize {
-        if self.entries.len() < PREFIX_SKETCH_CAPACITY {
+        if self.slots.len() < PREFIX_SKETCH_CAPACITY {
             return 0;
         }
-        self.entries
-            .values()
-            .map(|a| a.est_objects)
-            .min()
-            .unwrap_or(0)
+        self.heap
+            .first()
+            .map_or(0, |&slot_idx| self.slots[slot_idx as usize].agg.est_objects)
+    }
+
+    #[inline]
+    fn sift_up(&mut self, mut pos: usize) {
+        let slot_idx = self.heap[pos];
+        let key = self.slots[slot_idx as usize].agg.evict_key();
+        while pos > 0 {
+            let parent = (pos - 1) >> 1;
+            let parent_slot = self.heap[parent];
+            if self.slots[parent_slot as usize].agg.evict_key() <= key {
+                break;
+            }
+            self.heap[pos] = parent_slot;
+            self.slots[parent_slot as usize].heap_pos = pos as u16;
+            pos = parent;
+        }
+        self.heap[pos] = slot_idx;
+        self.slots[slot_idx as usize].heap_pos = pos as u16;
+    }
+
+    #[inline]
+    fn sift_down(&mut self, mut pos: usize) {
+        let len = self.heap.len();
+        let slot_idx = self.heap[pos];
+        let key = self.slots[slot_idx as usize].agg.evict_key();
+        loop {
+            let left = (pos << 1) + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut best = left;
+            let mut best_slot = self.heap[left];
+            let mut best_key = self.slots[best_slot as usize].agg.evict_key();
+            if right < len {
+                let right_slot = self.heap[right];
+                let right_key = self.slots[right_slot as usize].agg.evict_key();
+                if right_key < best_key {
+                    best = right;
+                    best_slot = right_slot;
+                    best_key = right_key;
+                }
+            }
+            if key <= best_key {
+                break;
+            }
+            self.heap[pos] = best_slot;
+            self.slots[best_slot as usize].heap_pos = pos as u16;
+            pos = best;
+        }
+        self.heap[pos] = slot_idx;
+        self.slots[slot_idx as usize].heap_pos = pos as u16;
     }
 
     #[inline]
     fn add_run(&mut self, prefix: &str, objects: usize, bytes: u64) {
         self.total_objects += objects;
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        if let Some(entry) = self.entries.get_mut(prefix) {
-            entry.est_objects = entry.est_objects.saturating_add(objects);
-            entry.objects += objects;
-            entry.bytes = entry.bytes.saturating_add(bytes);
+        if let Some(&slot_idx) = self.index.get(prefix) {
+            let slot = &mut self.slots[slot_idx as usize];
+            slot.agg.est_objects = slot.agg.est_objects.saturating_add(objects);
+            slot.agg.objects += objects;
+            slot.agg.bytes = slot.agg.bytes.saturating_add(bytes);
+            let hp = slot.heap_pos as usize;
+            self.sift_down(hp);
             return;
         }
-        if self.entries.len() < PREFIX_SKETCH_CAPACITY {
-            self.entries.insert(
-                prefix.to_owned(),
-                PrefixAggregate {
+        if self.slots.len() < PREFIX_SKETCH_CAPACITY {
+            let slot_idx = self.slots.len() as u16;
+            let hp = self.heap.len();
+            self.slots.push(PrefixSlot {
+                prefix: prefix.to_owned(),
+                agg: PrefixAggregate {
                     est_objects: objects,
                     objects,
                     bytes,
                 },
-            );
+                heap_pos: hp as u16,
+            });
+            self.heap.push(slot_idx);
+            self.index.insert(prefix.to_owned(), slot_idx);
+            self.sift_up(hp);
             return;
         }
-        // Classic Space-Saving (Metwally et al.): evict the minimum-estimate
-        // slot and reuse its String allocation for the incoming prefix.
-        let min_est = if let Some((k, a)) = self
-            .entries
-            .iter()
-            .min_by_key(|(_, a)| (a.est_objects, a.objects, a.bytes))
-        {
-            self.evict_scratch.clear();
-            self.evict_scratch.push_str(k);
-            Some(a.est_objects)
-        } else {
-            None
+        // Classic Space-Saving (Metwally et al.): O(1) victim lookup at heap[0],
+        // reuse both String allocations in place, then O(log 256) sift_down.
+        let victim_idx = self.heap[0];
+        let victim = &mut self.slots[victim_idx as usize];
+        let min_est = victim.agg.est_objects;
+        let mut key_buf = match self.index.remove_entry(victim.prefix.as_str()) {
+            Some((mut k, _)) => {
+                k.clear();
+                k.push_str(prefix);
+                k
+            }
+            None => prefix.to_owned(),
         };
-        if let Some(min_est) = min_est {
-            let mut key_buf = match self.entries.remove_entry(self.evict_scratch.as_str()) {
-                Some((mut k, _)) => {
-                    k.clear();
-                    k.push_str(prefix);
-                    k
-                }
-                None => prefix.to_owned(),
-            };
-            key_buf.shrink_to(key_buf.len().max(64));
-            self.entries.insert(
-                key_buf,
-                PrefixAggregate {
-                    est_objects: min_est.saturating_add(objects),
-                    objects,
-                    bytes,
-                },
-            );
+        key_buf.shrink_to(key_buf.len().max(64));
+        victim.prefix.clear();
+        victim.prefix.push_str(prefix);
+        victim.prefix.shrink_to(victim.prefix.len().max(64));
+        victim.agg = PrefixAggregate {
+            est_objects: min_est.saturating_add(objects),
+            objects,
+            bytes,
+        };
+        self.index.insert(key_buf, victim_idx);
+        self.sift_down(0);
+    }
+
+    fn rebuild_from_entries(
+        &mut self,
+        entries: impl IntoIterator<Item = (String, PrefixAggregate)>,
+    ) {
+        self.slots.clear();
+        self.heap.clear();
+        self.index.clear();
+        for (prefix, agg) in entries {
+            let slot_idx = self.slots.len() as u16;
+            self.index.insert(prefix.clone(), slot_idx);
+            self.slots.push(PrefixSlot {
+                prefix,
+                agg,
+                heap_pos: slot_idx,
+            });
+            self.heap.push(slot_idx);
+        }
+        // Floyd bottom-up heapify in O(K).
+        for pos in (0..self.heap.len() / 2).rev() {
+            self.sift_down(pos);
         }
     }
 
@@ -128,11 +221,13 @@ impl PrefixStats {
     fn merge(&mut self, other: PrefixStats) {
         self.total_objects += other.total_objects;
         self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
-        if self.entries.is_empty() {
-            self.entries = other.entries;
+        if self.slots.is_empty() {
+            self.slots = other.slots;
+            self.heap = other.heap;
+            self.index = other.index;
             return;
         }
-        if other.entries.is_empty() {
+        if other.slots.is_empty() {
             return;
         }
         let min_self = self.min_est();
@@ -142,29 +237,30 @@ impl PrefixStats {
         // bound from `other`; keys present in both sum both estimates and exact counts.
         let mut merged: HashMap<String, PrefixAggregate, foldhash::fast::RandomState> =
             HashMap::with_capacity_and_hasher(
-                self.entries.len() + other.entries.len(),
+                self.slots.len() + other.slots.len(),
                 foldhash::fast::RandomState::default(),
             );
-        for (prefix, mut agg) in self.entries.drain() {
+        for slot in self.slots.drain(..) {
+            let mut agg = slot.agg;
             agg.est_objects = agg.est_objects.saturating_add(min_other);
-            merged.insert(prefix, agg);
+            merged.insert(slot.prefix, agg);
         }
-        for (prefix, agg) in other.entries {
-            if let Some(entry) = merged.get_mut(&prefix) {
+        for slot in other.slots {
+            if let Some(entry) = merged.get_mut(&slot.prefix) {
                 // Subtract the placeholder `min_other` before adding the exact `agg.est_objects`.
                 entry.est_objects = entry
                     .est_objects
                     .saturating_sub(min_other)
-                    .saturating_add(agg.est_objects);
-                entry.objects += agg.objects;
-                entry.bytes = entry.bytes.saturating_add(agg.bytes);
+                    .saturating_add(slot.agg.est_objects);
+                entry.objects += slot.agg.objects;
+                entry.bytes = entry.bytes.saturating_add(slot.agg.bytes);
             } else {
                 merged.insert(
-                    prefix,
+                    slot.prefix,
                     PrefixAggregate {
-                        est_objects: agg.est_objects.saturating_add(min_self),
-                        objects: agg.objects,
-                        bytes: agg.bytes,
+                        est_objects: slot.agg.est_objects.saturating_add(min_self),
+                        objects: slot.agg.objects,
+                        bytes: slot.agg.bytes,
                     },
                 );
             }
@@ -180,9 +276,9 @@ impl PrefixStats {
             };
             ranked.select_nth_unstable_by(PREFIX_SKETCH_CAPACITY, cmp);
             ranked.truncate(PREFIX_SKETCH_CAPACITY);
-            self.entries = ranked.into_iter().collect();
+            self.rebuild_from_entries(ranked);
         } else {
-            self.entries = merged;
+            self.rebuild_from_entries(merged);
         }
     }
 }
@@ -264,6 +360,7 @@ pub async fn data_map_task_list_streaming_with_wal(
     let mut total_parquet_rows: usize = 0;
     let mut output_ok = true;
     let is_s3_sink = matches!(sink, PartSink::S3(_));
+    let s3_rotate_rows = crate::s3_output::s3_part_rows_from_env();
 
     let mut current_index = wal.as_ref().map_or(first_index, |w| w.alloc_part_index());
     let mut part_path = sink.describe(current_index);
@@ -356,8 +453,18 @@ pub async fn data_map_task_list_streaming_with_wal(
                 let wal_clone = Arc::clone(wal_ref);
                 let flushed_cursors = std::mem::take(seg_max_keys);
                 let finished_idx = *current_index;
+                let run_totals = crate::checkpoint::WalTotals {
+                    objects: stats.received_objects,
+                    folders: stats.streamed_rows.saturating_sub(stats.received_objects),
+                    bytes: stats.bytes_total,
+                    ..Default::default()
+                };
                 let commit_res = tokio::task::spawn_blocking(move || {
-                    wal_clone.publish_list_part_and_commit(finished_idx, &flushed_cursors)
+                    wal_clone.publish_list_part_and_commit_with_totals(
+                        finished_idx,
+                        &flushed_cursors,
+                        run_totals,
+                    )
                 })
                 .await
                 .map_err(|e| format!("WAL commit task failed: {}", e))
@@ -375,6 +482,38 @@ pub async fn data_map_task_list_streaming_with_wal(
                 *total_parquet_rows += open_rows;
 
                 *current_index = wal_ref.alloc_part_index();
+                *part_path = sink.describe(*current_index);
+                match sink.open(*current_index).await {
+                    Ok(w) => {
+                        *parquet = Some(open_list_parquet(w, &output_config));
+                    }
+                    Err(e) => {
+                        ctx.g_state.note_output_error(e);
+                        ctx.g_state.inc_output_error();
+                        return false;
+                    }
+                }
+            }
+        } else if is_s3_sink {
+            let open_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
+            if open_rows >= s3_rotate_rows {
+                let closing = parquet.take().expect("open S3 parquet writer");
+                if let Err(e) = closing.close().await {
+                    if !ctx.g_state.is_quit() {
+                        ctx.g_state
+                            .note_output_error(format!("{}: {}", part_path, e));
+                        ctx.g_state.inc_output_error();
+                    }
+                    ctx.g_state.quit();
+                    sink.discard(*current_index).await;
+                    return false;
+                }
+                parts.push(core::OutputPart {
+                    index: *current_index,
+                    rows: open_rows,
+                });
+                *total_parquet_rows += open_rows;
+                *current_index += 1;
                 *part_path = sink.describe(*current_index);
                 match sink.open(*current_index).await {
                     Ok(w) => {
@@ -1548,9 +1687,9 @@ fn finalize_list_summary_only(
 
 fn top_prefixes(prefix_stats: &PrefixStats, limit: usize) -> Vec<core::PrefixMetric> {
     let mut entries: Vec<(&str, usize, u64)> = prefix_stats
-        .entries
+        .slots
         .iter()
-        .map(|(prefix, stats)| (prefix.as_str(), stats.objects, stats.bytes))
+        .map(|slot| (slot.prefix.as_str(), slot.agg.objects, slot.agg.bytes))
         .collect();
     let rank = |a: &(&str, usize, u64), b: &(&str, usize, u64)| {
         b.1.cmp(&a.1)
@@ -1631,6 +1770,10 @@ struct DiffSideStream {
     source: SideRx,
     buf: ObjectPage,
     cursor: usize,
+    /// Next already-validated batch peeked when `cursor` reaches the final row
+    /// of `buf`, ensuring cross-batch duplicate keys consistently keep the
+    /// latest entry without holding extra pages during normal iteration.
+    staged: Option<ObjectPage>,
     closed: bool,
     last_key: Option<String>,
     name: &'static str,
@@ -1676,6 +1819,7 @@ impl DiffSideStream {
             source,
             buf: ObjectPage::new(),
             cursor: 0,
+            staged: None,
             closed: false,
             last_key: None,
             name,
@@ -1692,6 +1836,7 @@ impl DiffSideStream {
             source: SideRx::Range(rx),
             buf: ObjectPage::new(),
             cursor: 0,
+            staged: None,
             closed: false,
             last_key: None,
             name,
@@ -1705,6 +1850,17 @@ impl DiffSideStream {
     #[inline]
     fn has_buffered(&self) -> bool {
         self.cursor < self.buf.len()
+    }
+
+    /// Number of rows in `self.buf` whose keys are guaranteed not to be
+    /// superseded by the first row of the next batch.
+    #[inline]
+    fn safe_len(&self) -> usize {
+        if self.closed || self.staged.is_some() {
+            self.buf.len()
+        } else {
+            self.buf.len().saturating_sub(1)
+        }
     }
 
     /// Receive the next batch, moving to the next segment in key order as
@@ -1758,84 +1914,133 @@ impl DiffSideStream {
         }
     }
 
-    /// Fill the buffer until it has an item or the side is exhausted.
-    /// Enforces ascending key order (the merge's correctness contract,
-    /// including across segment transitions) and keeps the latest entry for
-    /// same-key duplicates.
-    async fn ensure_filled(&mut self) -> Result<bool, String> {
-        while !self.has_buffered() && !self.closed {
-            match self.recv_next().await {
-                Some(mut batch) => {
-                    self.received_batches += 1;
-                    self.received_objects += batch.len();
-                    if batch.is_empty() {
+    /// Receive and validate/deduplicate the next non-empty batch against
+    /// `self.last_key`. Returns `(batch, replaced_previous_tail)` where
+    /// `replaced_previous_tail == true` means `batch.key(0)` repeated the
+    /// previous batch's final key (so the caller should drop that older final
+    /// row and keep the newer one in `batch`).
+    async fn recv_validated_batch(&mut self) -> Result<Option<(ObjectPage, bool)>, String> {
+        loop {
+            let Some(mut batch) = self.recv_next().await else {
+                self.closed = true;
+                return Ok(None);
+            };
+            self.received_batches += 1;
+            self.received_objects += batch.len();
+            if batch.is_empty() {
+                continue;
+            }
+            let boundary_ok = self
+                .last_key
+                .as_deref()
+                .is_none_or(|prev| batch.key(0) > prev);
+            let strictly_ascending = boundary_ok
+                && (batch.page_hints & core::PAGE_HINT_SORTED != 0
+                    || (1..batch.len()).all(|i| batch.key(i) > batch.key(i - 1)));
+            if strictly_ascending {
+                let tail = batch.last_key().expect("non-empty batch");
+                match self.last_key.as_mut() {
+                    Some(prev) => {
+                        prev.clear();
+                        prev.push_str(tail);
+                    }
+                    None => self.last_key = Some(tail.to_string()),
+                }
+                return Ok(Some((batch, false)));
+            }
+            let n = batch.len();
+            let mut keep = vec![true; n];
+            let mut last_kept: Option<usize> = None;
+            let mut replaced_prev_tail = false;
+            for i in 0..n {
+                let key = batch.key(i);
+                match self.last_key.as_mut() {
+                    Some(prev) if key < prev.as_str() => {
+                        return Err(format!(
+                            "{} listing returned keys {} ('{}' after '{}')",
+                            self.name, DIFF_ORDER_VIOLATION, key, prev
+                        ));
+                    }
+                    Some(prev) if key == prev.as_str() => {
+                        log::warn!(
+                            "{} listing repeated key '{}'; keeping the latest entry",
+                            self.name,
+                            key
+                        );
+                        if let Some(prev_idx) = last_kept {
+                            keep[prev_idx] = false;
+                            last_kept = Some(i);
+                        } else {
+                            // Cross-batch duplicate: keep the newer entry in this batch
+                            // and tell the caller to discard the older tail of `self.buf`.
+                            replaced_prev_tail = true;
+                            last_kept = Some(i);
+                        }
                         continue;
                     }
-                    let boundary_ok = self
-                        .last_key
-                        .as_deref()
-                        .is_none_or(|prev| batch.key(0) > prev);
-                    let strictly_ascending = boundary_ok
-                        && (batch.page_hints & core::PAGE_HINT_SORTED != 0
-                            || (1..batch.len()).all(|i| batch.key(i) > batch.key(i - 1)));
-                    if strictly_ascending {
-                        let tail = batch.last_key().expect("non-empty batch");
-                        match self.last_key.as_mut() {
-                            Some(prev) => {
-                                prev.clear();
-                                prev.push_str(tail);
-                            }
-                            None => self.last_key = Some(tail.to_string()),
-                        }
+                    Some(prev) => {
+                        prev.clear();
+                        prev.push_str(key);
+                        last_kept = Some(i);
+                    }
+                    None => {
+                        self.last_key = Some(key.to_string());
+                        last_kept = Some(i);
+                    }
+                }
+            }
+            batch.retain_indices(|i| keep[i]);
+            if batch.is_empty() {
+                continue;
+            }
+            return Ok(Some((batch, replaced_prev_tail)));
+        }
+    }
+
+    /// Fill the buffer until `self.cursor < self.safe_len()` (at least one
+    /// verified row ready) or the side is exhausted. Enforces ascending key
+    /// order and keeps the latest entry for same-key duplicates both within
+    /// and across batch boundaries.
+    async fn ensure_filled(&mut self) -> Result<bool, String> {
+        loop {
+            if self.cursor < self.safe_len() {
+                return Ok(true);
+            }
+            if !self.has_buffered() {
+                if let Some(next) = self.staged.take() {
+                    self.buf = next;
+                    self.cursor = 0;
+                    continue;
+                }
+                if self.closed {
+                    return Ok(false);
+                }
+                match self.recv_validated_batch().await? {
+                    Some((batch, _)) => {
                         self.buf = batch;
                         self.cursor = 0;
                         continue;
                     }
-                    let n = batch.len();
-                    let mut keep = vec![true; n];
-                    let mut last_kept: Option<usize> = None;
-                    for i in 0..n {
-                        let key = batch.key(i);
-                        match self.last_key.as_mut() {
-                            Some(prev) if key < prev.as_str() => {
-                                return Err(format!(
-                                    "{} listing returned keys {} ('{}' after '{}')",
-                                    self.name, DIFF_ORDER_VIOLATION, key, prev
-                                ));
-                            }
-                            Some(prev) if key == prev.as_str() => {
-                                log::warn!(
-                                    "{} listing repeated key '{}'; keeping the latest entry",
-                                    self.name,
-                                    key
-                                );
-                                if let Some(prev_idx) = last_kept {
-                                    keep[prev_idx] = false;
-                                    last_kept = Some(i);
-                                } else {
-                                    keep[i] = false;
-                                }
-                                continue;
-                            }
-                            Some(prev) => {
-                                prev.clear();
-                                prev.push_str(key);
-                                last_kept = Some(i);
-                            }
-                            None => {
-                                self.last_key = Some(key.to_string());
-                                last_kept = Some(i);
-                            }
-                        }
-                    }
-                    batch.retain_indices(|i| keep[i]);
-                    self.buf = batch;
+                    None => return Ok(false),
+                }
+            }
+            // Positioned on the single last row of `self.buf` with `staged == None`
+            // and `!self.closed`: peek the next batch to see if it repeats this key.
+            debug_assert_eq!(self.cursor + 1, self.buf.len());
+            match self.recv_validated_batch().await? {
+                Some((next, true)) => {
+                    // The next batch starts with the exact same key as `buf`'s
+                    // last row: drop the stale last row and keep the newer one.
+                    self.buf = next;
                     self.cursor = 0;
                 }
-                None => self.closed = true,
+                Some((next, false)) => {
+                    self.staged = Some(next);
+                    return Ok(true);
+                }
+                None => return Ok(true),
             }
         }
-        Ok(self.has_buffered())
     }
 }
 
@@ -1978,7 +2183,10 @@ async fn merge_diff_streams(
     sink: &mut DiffRowSink,
     aborted: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
+    const EQUAL_PROGRESS_INTERVAL: usize = 4_096;
     let no_strip = strip == (0, 0);
+    let mut equal_since_progress = 0usize;
+    let mut last_equal_rel: Option<String> = None;
     loop {
         if aborted() {
             return Err(
@@ -1997,7 +2205,7 @@ async fn merge_diff_streams(
             (false, false) => break,
             (true, false) => {
                 let mut li = left.cursor;
-                let l_len = left.buf.len();
+                let l_len = left.safe_len();
                 if li < l_len {
                     sink.ensure_reserved();
                 }
@@ -2012,11 +2220,15 @@ async fn merge_diff_streams(
                     li += 1;
                 }
                 left.cursor = li;
+                if sink.buf.len() >= sink.flush_rows {
+                    equal_since_progress = 0;
+                    last_equal_rel = None;
+                }
                 sink.maybe_flush(writer_tx).await?;
             }
             (false, true) => {
                 let mut ri = right.cursor;
-                let r_len = right.buf.len();
+                let r_len = right.safe_len();
                 if ri < r_len {
                     sink.ensure_reserved();
                 }
@@ -2031,13 +2243,17 @@ async fn merge_diff_streams(
                     ri += 1;
                 }
                 right.cursor = ri;
+                if sink.buf.len() >= sink.flush_rows {
+                    equal_since_progress = 0;
+                    last_equal_rel = None;
+                }
                 sink.maybe_flush(writer_tx).await?;
             }
             (true, true) => {
                 let mut li = left.cursor;
                 let mut ri = right.cursor;
-                let l_len = left.buf.len();
-                let r_len = right.buf.len();
+                let l_len = left.safe_len();
+                let r_len = right.safe_len();
                 let flush_at = sink.flush_rows;
                 let fast_md5 = compare != core::CompareMode::Size
                     && left.buf.has_fast_md5()
@@ -2048,24 +2264,54 @@ async fn merge_diff_streams(
                 if no_strip
                     && li == 0
                     && ri == 0
+                    && l_len > 0
                     && l_len == r_len
+                    && left.buf.len() == right.buf.len()
                     && left.buf.key_data == right.buf.key_data
                     && left.buf.key_offsets == right.buf.key_offsets
                 {
-                    if compare == core::CompareMode::Size && left.buf.sizes == right.buf.sizes {
+                    if compare == core::CompareMode::Size
+                        && left.buf.sizes[..l_len] == right.buf.sizes[..l_len]
+                    {
                         sink.tally.equal += l_len;
+                        equal_since_progress += l_len;
+                        let tail_k = left.buf.key(l_len - 1);
                         left.cursor = l_len;
                         right.cursor = r_len;
+                        if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
+                            if !sink.buf.is_empty() {
+                                sink.flush_all(writer_tx).await?;
+                            } else {
+                                writer_tx
+                                    .send(DiffColumnBatch::progress_marker(tail_k.to_string()))
+                                    .await?;
+                            }
+                            equal_since_progress = 0;
+                            last_equal_rel = None;
+                        }
                         continue;
                     }
                     if fast_md5
-                        && left.buf.sizes == right.buf.sizes
-                        && left.buf.etag_parts == right.buf.etag_parts
-                        && left.buf.etag_md5 == right.buf.etag_md5
+                        && left.buf.sizes[..l_len] == right.buf.sizes[..l_len]
+                        && left.buf.etag_parts[..l_len] == right.buf.etag_parts[..l_len]
+                        && left.buf.etag_md5[..l_len * 16] == right.buf.etag_md5[..l_len * 16]
                     {
                         sink.tally.equal += l_len;
+                        equal_since_progress += l_len;
+                        let tail_k = left.buf.key(l_len - 1);
                         left.cursor = l_len;
                         right.cursor = r_len;
+                        if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
+                            if !sink.buf.is_empty() {
+                                sink.flush_all(writer_tx).await?;
+                            } else {
+                                writer_tx
+                                    .send(DiffColumnBatch::progress_marker(tail_k.to_string()))
+                                    .await?;
+                            }
+                            equal_since_progress = 0;
+                            last_equal_rel = None;
+                        }
                         continue;
                     }
                     // Identical keys, some differing metadata: tight SoA scan touching
@@ -2075,12 +2321,16 @@ async fn merge_diff_streams(
                         let rs = &right.buf.sizes;
                         let lp = &left.buf.etag_parts;
                         let rp = &right.buf.etag_parts;
+                        let mut iter_equal = 0usize;
+                        let mut iter_last_eq_idx: Option<usize> = None;
                         while li < l_len {
                             if ls[li] == rs[li]
                                 && lp[li] == rp[li]
                                 && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(li)
                             {
                                 sink.tally.equal += 1;
+                                iter_equal += 1;
+                                iter_last_eq_idx = Some(li);
                             } else {
                                 sink.ensure_reserved();
                                 sink.tally.astrisk += 1;
@@ -2095,11 +2345,30 @@ async fn merge_diff_streams(
                         }
                         left.cursor = li;
                         right.cursor = li;
-                        sink.maybe_flush(writer_tx).await?;
+                        equal_since_progress += iter_equal;
+                        if sink.buf.len() >= flush_at {
+                            equal_since_progress = 0;
+                            last_equal_rel = None;
+                            sink.maybe_flush(writer_tx).await?;
+                        } else if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
+                            if !sink.buf.is_empty() {
+                                sink.flush_all(writer_tx).await?;
+                            } else if let Some(idx) = iter_last_eq_idx {
+                                writer_tx
+                                    .send(DiffColumnBatch::progress_marker(
+                                        left.buf.key(idx).to_string(),
+                                    ))
+                                    .await?;
+                            }
+                            equal_since_progress = 0;
+                            last_equal_rel = None;
+                        }
                         continue;
                     }
                 }
 
+                let mut iter_equal = 0usize;
+                let mut iter_last_eq_idx: Option<usize> = None;
                 if no_strip && fast_md5 {
                     while li < l_len && ri < r_len && sink.buf.len() < flush_at {
                         let lk = left.buf.key(li);
@@ -2123,6 +2392,8 @@ async fn merge_diff_streams(
                                     && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(ri)
                                 {
                                     sink.push_equal();
+                                    iter_equal += 1;
+                                    iter_last_eq_idx = Some(li);
                                 } else {
                                     sink.ensure_reserved();
                                     sink.tally.astrisk += 1;
@@ -2170,6 +2441,8 @@ async fn merge_diff_streams(
                                 };
                                 if equal {
                                     sink.push_equal();
+                                    iter_equal += 1;
+                                    iter_last_eq_idx = Some(li);
                                 } else {
                                     sink.ensure_reserved();
                                     sink.tally.astrisk += 1;
@@ -2183,7 +2456,34 @@ async fn merge_diff_streams(
                 }
                 left.cursor = li;
                 right.cursor = ri;
-                sink.maybe_flush(writer_tx).await?;
+                equal_since_progress += iter_equal;
+                if let Some(idx) = iter_last_eq_idx {
+                    let k = if no_strip {
+                        left.buf.key(idx)
+                    } else {
+                        relative(left.buf.key(idx), strip.0)
+                    };
+                    match last_equal_rel.as_mut() {
+                        Some(buf) => {
+                            buf.clear();
+                            buf.push_str(k);
+                        }
+                        None => last_equal_rel = Some(k.to_string()),
+                    }
+                }
+                if sink.buf.len() >= flush_at {
+                    equal_since_progress = 0;
+                    last_equal_rel = None;
+                    sink.maybe_flush(writer_tx).await?;
+                } else if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
+                    if !sink.buf.is_empty() {
+                        sink.flush_all(writer_tx).await?;
+                    } else if let Some(k) = last_equal_rel.take() {
+                        writer_tx.send(DiffColumnBatch::progress_marker(k)).await?;
+                    }
+                    equal_since_progress = 0;
+                    last_equal_rel = None;
+                }
             }
         }
     }
@@ -2496,7 +2796,8 @@ fn open_diff_parquet(
 
 struct DiffWalRotator<'a> {
     writer: &'a mut Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
-    wal: Arc<crate::checkpoint::WalCommitter>,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+    rotate_rows: usize,
     sink: PartSink,
     output_config: OutputConfig,
     current_part: &'a mut usize,
@@ -2526,7 +2827,7 @@ impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
         };
         r.writer
             .as_ref()
-            .is_some_and(|p| p.total_rows() >= r.wal.rotate_rows())
+            .is_some_and(|p| p.total_rows() >= r.rotate_rows)
     }
 
     async fn write_diff_batch(&mut self, batch: DiffColumnBatch) -> Result<(), String> {
@@ -2540,33 +2841,48 @@ impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
         }
     }
 
-    async fn maybe_rotate(&mut self, after: &str) -> Result<(), String> {
+    async fn maybe_rotate(
+        &mut self,
+        after: &str,
+        run_totals: crate::checkpoint::WalTotals,
+    ) -> Result<(), String> {
         let Self::Rotating(r) = self else {
             return Ok(());
         };
         let Some(rows) = r.writer.as_ref().map(|p| p.total_rows()) else {
             return Ok(());
         };
-        if rows < r.wal.rotate_rows() || after <= r.last_wal_after.as_str() {
+        if rows < r.rotate_rows {
+            return Ok(());
+        }
+        if r.wal.is_some() && after <= r.last_wal_after.as_str() {
             return Ok(());
         }
         let finished_part = *r.current_part;
         let closing = r.writer.take().expect("open diff parquet writer");
         closing.close().await?;
-        let wal = Arc::clone(&r.wal);
-        let after_owned = after.to_string();
-        tokio::task::spawn_blocking(move || {
-            wal.publish_diff_part_and_commit(finished_part, &after_owned)
-        })
-        .await
-        .map_err(|e| format!("WAL commit task failed: {}", e))??;
+        let next_part = if let Some(wal) = &r.wal {
+            let wal = Arc::clone(wal);
+            let after_owned = after.to_string();
+            tokio::task::spawn_blocking(move || {
+                wal.publish_diff_part_and_commit_with_totals(
+                    finished_part,
+                    &after_owned,
+                    run_totals,
+                )
+            })
+            .await
+            .map_err(|e| format!("WAL commit task failed: {}", e))??;
+            r.last_wal_after.clear();
+            r.last_wal_after.push_str(after);
+            r.wal.as_ref().unwrap().alloc_part_index()
+        } else {
+            finished_part + 1
+        };
         r.committed_parts.push(core::OutputPart {
             index: finished_part,
             rows,
         });
-        r.last_wal_after.clear();
-        r.last_wal_after.push_str(after);
-        let next_part = r.wal.alloc_part_index();
         *r.current_part = next_part;
         let writer = r.sink.open(next_part).await?;
         *r.writer = Some(open_diff_parquet(writer, &r.output_config));
@@ -2700,6 +3016,9 @@ async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
             verified_equal += proven;
             unverified += unsettled;
             let n = batch.len();
+            if n == 0 {
+                continue;
+            }
             for i in 0..n {
                 let size = batch.row_size_at(i);
                 prefix_run.add(&mut prefix_stats, core::key_prefix(batch.key(i)), size);
@@ -2727,12 +3046,26 @@ async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
             }
             if let Some(progress) = &progress {
                 progress.finished_batch();
-                if parquet.needs_rotate() {
-                    let after = progress.resume_after();
-                    if let Err(e) = parquet.maybe_rotate(&after).await {
-                        write_error = Some(e);
-                        break;
-                    }
+            }
+            if parquet.needs_rotate() {
+                let after = progress
+                    .as_ref()
+                    .map(|p| p.resume_after())
+                    .unwrap_or_default();
+                let run_totals = crate::checkpoint::WalTotals {
+                    objects: written.plus + written.minus + written.astrisk,
+                    folders: 0,
+                    bytes: prefix_stats.total_bytes,
+                    left_only: written.plus,
+                    right_only: written.minus,
+                    changed: written.astrisk,
+                    equal: 0,
+                    verified_equal,
+                    unverified,
+                };
+                if let Err(e) = parquet.maybe_rotate(&after, run_totals).await {
+                    write_error = Some(e);
+                    break;
                 }
             }
         }
@@ -2858,7 +3191,8 @@ pub async fn data_map_task_diff_streaming_with_wal(
         let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted_arc)));
         let rotator = DiffWalRotator {
             writer: &mut parquet,
-            wal: Arc::clone(wal_ref),
+            wal: Some(Arc::clone(wal_ref)),
+            rotate_rows: wal_ref.rotate_rows(),
             sink: sink_ref.clone(),
             output_config: output_config.clone(),
             current_part: &mut current_part,
@@ -2873,6 +3207,32 @@ pub async fn data_map_task_diff_streaming_with_wal(
             aborted_arc,
             Some(quit_notify),
             Some(Arc::clone(prog_ref)),
+        )
+        .await
+    } else if is_s3_sink && let Some(sink_ref) = &sink {
+        let (writer_tx, writer_rx) =
+            tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
+        let aborted_arc: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
+        let progress_clone = progress.clone();
+        let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted_arc)));
+        let rotator = DiffWalRotator {
+            writer: &mut parquet,
+            wal: None,
+            rotate_rows: crate::s3_output::s3_part_rows_from_env(),
+            sink: sink_ref.clone(),
+            output_config: output_config.clone(),
+            current_part: &mut current_part,
+            committed_parts: &mut committed_parts,
+            last_wal_after: String::new(),
+        };
+        run_diff_pipeline(
+            writer_rx,
+            emitter,
+            DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(rotator),
+            options,
+            aborted_arc,
+            Some(quit_notify),
+            progress_clone,
         )
         .await
     } else {
@@ -2944,6 +3304,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
             Err(e) => {
                 g_state.note_output_error(format!("diff output: {}", e));
                 g_state.inc_output_error();
+                g_state.quit();
                 if let Some(sink) = &sink {
                     sink.discard(current_part).await;
                 }
@@ -3005,6 +3366,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
     }
     if !output_ok {
         g_state.inc_output_error();
+        g_state.quit();
     } else if outcome.is_some() {
         g_state.set_diff_merge_complete();
     }
@@ -3054,9 +3416,6 @@ pub async fn data_map_task_diff_streaming_with_wal(
         );
     }
 
-    if !output_ok {
-        g_state.quit();
-    }
     g_state.data_map_task_complete();
 }
 
@@ -3257,11 +3616,13 @@ impl RangeOut {
 impl RowOut for RangeOut {
     async fn send(&mut self, batch: DiffWriteBatch) -> Result<(), String> {
         let waiting = Arc::clone(&self.waiting);
+        let key_hint = batch
+            .first_key()
+            .or(batch.progress_key.as_deref())
+            .unwrap_or("");
         let permit = self
             .order
-            .acquire(self.id, batch.first_key().unwrap_or(""), move |w| {
-                waiting(w)
-            })
+            .acquire(self.id, key_hint, move |w| waiting(w))
             .await;
         self.tx
             .send(batch)
@@ -3400,6 +3761,10 @@ async fn emit_ranges(
         // `row_group_size` without copying, so re-chunking here only wasted CPU/RAM.
         if !batch.is_empty() {
             send(&mut writer_tx, progress, batch).await?;
+        } else if let Some(key) = batch.progress_key
+            && let Some(progress) = progress
+        {
+            progress.moved_to(key, false);
         }
     }
     if aborted() {

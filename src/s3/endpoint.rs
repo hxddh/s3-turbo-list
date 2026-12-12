@@ -162,20 +162,20 @@ impl BucketEndpoint {
         let default_port = if scheme == "https" { 443 } else { 80 };
         let port = authority.port_u16().unwrap_or(default_port);
 
-        let ep_path = uri.path().trim_end_matches('/');
+        let ep_path = normalize_sigv4_base_path(uri.path().trim_end_matches('/'));
         let is_ip = host_unbracketed.parse::<std::net::IpAddr>().is_ok();
         let use_path_style =
             force_path_style || is_ip || !is_virtual_host_compatible_custom(bucket);
 
         let (host, base_path) = if use_path_style {
             let mut bp = String::with_capacity(ep_path.len() + 1 + bucket.len());
-            bp.push_str(ep_path);
+            bp.push_str(&ep_path);
             bp.push('/');
             bp.push_str(&encode_path_segment(bucket));
             (host_unbracketed, bp)
         } else {
             let vhost = format!("{bucket}.{host_unbracketed}");
-            (vhost, ep_path.to_string())
+            (vhost, ep_path)
         };
 
         let host_for_header = if host.contains(':') {
@@ -311,6 +311,39 @@ fn is_virtual_host_compatible_custom(bucket: &str) -> bool {
     is_virtual_host_compatible(bucket)
 }
 
+/// Normalize a custom endpoint's base path into SigV4-canonical form:
+/// preserves `/` and valid `%XX` escapes (uppercasing hex digits), and
+/// percent-encodes any non-SigV4-unreserved bytes (`:`, `+`, `@`, `=`, etc.)
+/// so wire URI and `CanonicalURI` agree with SigV4-compliant S3 gateways.
+fn normalize_sigv4_base_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+            i += 1;
+        } else if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push((bytes[i + 1] as char).to_ascii_uppercase());
+            out.push((bytes[i + 2] as char).to_ascii_uppercase());
+            i += 3;
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// AWS SigV4 URI-encoding for a single segment (encodes `/`).
 pub(crate) fn encode_path_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -431,5 +464,23 @@ mod tests {
             assert_eq!(ep.host, "s3.example.com");
             assert_eq!(ep.base_path, format!("/{bad_bucket}"));
         }
+    }
+
+    #[test]
+    fn custom_endpoint_base_path_normalizes_sigv4_special_chars() {
+        let ep = BucketEndpoint::resolve(
+            "my-bucket",
+            "us-east-1",
+            Some("https://gw.example.com:8443/v1:prod/tenant@org/a+b/%2a/"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(ep.base_path, "/v1%3Aprod/tenant%40org/a%2Bb/%2A/my-bucket");
+        assert_eq!(
+            ep.object_path("dir/file+1.txt"),
+            "/v1%3Aprod/tenant%40org/a%2Bb/%2A/my-bucket/dir/file%2B1.txt"
+        );
+        // Unreserved characters and slashes remain untouched.
+        assert_eq!(normalize_sigv4_base_path("/a-b_c.d~e/1"), "/a-b_c.d~e/1");
     }
 }

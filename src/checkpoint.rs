@@ -24,6 +24,59 @@ pub const CHECKPOINT_WAL_SCHEMA: &str = "s3tl.wal/3";
 const WAL_MAGIC: &[u8; 8] = b"S3TLWAL3";
 const FRAME_HEADER_LEN: usize = 8; // u32 len + u32 crc32
 
+/// Cumulative dataset totals carried across `--resume` runs so final
+/// `_result.json` `stats.objects`/`folders`/`bytes` and `diff.*` reflect the
+/// entire committed dataset rather than only the final resumed slice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalTotals {
+    #[serde(default)]
+    pub objects: usize,
+    #[serde(default)]
+    pub folders: usize,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub left_only: usize,
+    #[serde(default)]
+    pub right_only: usize,
+    #[serde(default)]
+    pub changed: usize,
+    #[serde(default)]
+    pub equal: usize,
+    #[serde(default)]
+    pub verified_equal: usize,
+    #[serde(default)]
+    pub unverified: usize,
+}
+
+impl WalTotals {
+    pub fn is_zero(&self) -> bool {
+        self.objects == 0
+            && self.folders == 0
+            && self.bytes == 0
+            && self.left_only == 0
+            && self.right_only == 0
+            && self.changed == 0
+            && self.equal == 0
+            && self.verified_equal == 0
+            && self.unverified == 0
+    }
+
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        Self {
+            objects: self.objects.saturating_add(rhs.objects),
+            folders: self.folders.saturating_add(rhs.folders),
+            bytes: self.bytes.saturating_add(rhs.bytes),
+            left_only: self.left_only.saturating_add(rhs.left_only),
+            right_only: self.right_only.saturating_add(rhs.right_only),
+            changed: self.changed.saturating_add(rhs.changed),
+            equal: self.equal.saturating_add(rhs.equal),
+            verified_equal: self.verified_equal.saturating_add(rhs.verified_equal),
+            unverified: self.unverified.saturating_add(rhs.unverified),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WalRecord {
@@ -38,6 +91,8 @@ enum WalRecord {
         parts: Option<Vec<String>>,
         remaining: Vec<ResumeRange>,
         committed_at: String,
+        #[serde(default, skip_serializing_if = "WalTotals::is_zero")]
+        totals: WalTotals,
     },
 }
 
@@ -201,10 +256,11 @@ impl CheckpointIdentity {
     }
 }
 
-/// Normalize an endpoint URL for resume identity comparison: redact credentials,
-/// strip query/fragment and trailing slash, lowercase scheme/host, and drop default ports.
+/// Normalize an endpoint URL for resume identity comparison: strip RFC 3986
+/// authority userinfo (consistent with `http::Uri`), drop query/fragment and
+/// trailing slash, lowercase scheme/host, and drop default ports.
 pub fn normalized_endpoint(endpoint: &Option<String>) -> Option<String> {
-    let redacted = crate::redact::redact_url(endpoint.as_deref()?.trim());
+    let redacted = crate::redact::redact_uri_strict(endpoint.as_deref()?.trim());
     let url = redacted
         .replacen("<redacted>@", "", 1)
         .trim_end_matches('/')
@@ -260,6 +316,8 @@ pub struct Checkpoint {
     pub parts: Option<Vec<String>>,
     #[serde(default)]
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "WalTotals::is_zero")]
+    pub totals: WalTotals,
 }
 
 /// Why a checkpoint cannot be resumed.
@@ -293,6 +351,7 @@ impl Checkpoint {
             updated_at: chrono::Utc::now().to_rfc3339(),
             parts: None,
             seq: 0,
+            totals: WalTotals::default(),
         }
     }
 
@@ -305,6 +364,12 @@ impl Checkpoint {
     /// Set the monotonic generation sequence number.
     pub fn with_seq(mut self, seq: u64) -> Self {
         self.seq = seq;
+        self
+    }
+
+    /// Persist cumulative dataset totals across resumed runs.
+    pub fn with_totals(mut self, totals: WalTotals) -> Self {
+        self.totals = totals;
         self
     }
 
@@ -363,7 +428,13 @@ impl Checkpoint {
 
         let mut pos = WAL_MAGIC.len();
         let mut header_identity: Option<CheckpointIdentity> = None;
-        let mut latest_commit: Option<(u64, Option<Vec<String>>, Vec<ResumeRange>, String)> = None;
+        let mut latest_commit: Option<(
+            u64,
+            Option<Vec<String>>,
+            Vec<ResumeRange>,
+            String,
+            WalTotals,
+        )> = None;
 
         while pos < bytes.len() {
             if pos + FRAME_HEADER_LEN > bytes.len() {
@@ -444,13 +515,14 @@ impl Checkpoint {
                     parts,
                     remaining,
                     committed_at,
+                    totals,
                 } => {
                     if header_identity.is_none() {
                         return Err(CheckpointError::Unreadable(
                             "WAL commit record appeared before header".to_string(),
                         ));
                     }
-                    latest_commit = Some((seq, parts, remaining, committed_at));
+                    latest_commit = Some((seq, parts, remaining, committed_at, totals));
                 }
             }
             pos = end;
@@ -461,11 +533,21 @@ impl Checkpoint {
                 "checkpoint WAL missing header record".to_string(),
             ));
         };
-        let Some((seq, parts, remaining, updated_at)) = latest_commit else {
+        let Some((seq, parts, remaining, updated_at, totals)) = latest_commit else {
             return Err(CheckpointError::Unreadable(
                 "checkpoint WAL has no commit records".to_string(),
             ));
         };
+        if let Some(ref listed) = parts {
+            for name in listed {
+                if !dir.join(name).is_file() {
+                    return Err(CheckpointError::Unreadable(format!(
+                        "checkpoint references missing part file '{}'",
+                        name
+                    )));
+                }
+            }
+        }
         Ok(Checkpoint {
             schema: CHECKPOINT_WAL_SCHEMA.to_string(),
             identity,
@@ -473,13 +555,15 @@ impl Checkpoint {
             updated_at,
             parts,
             seq,
+            totals,
         })
     }
 
     /// Append this checkpoint as a CRC32-framed commit into `DIR/_checkpoint.wal`
     /// and sync to disk (truncating any torn/corrupt tail left by a prior crash).
-    /// If an existing WAL belongs to a different identity, replace it atomically
-    /// so the persisted header always matches `self.identity`.
+    /// Initial creation and replacement of a corrupt/foreign WAL use atomic
+    /// temp-file + `sync_all` + `rename` so a crash during the first write
+    /// never leaves an unreadable 0-byte `_checkpoint.wal`.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let path = Self::path(dir);
         let existed = path.exists();
@@ -522,10 +606,11 @@ impl Checkpoint {
             parts: self.parts.clone(),
             remaining: self.remaining.clone(),
             committed_at: self.updated_at.clone(),
+            totals: self.totals,
         };
         buf.extend_from_slice(&encode_frame(&commit).map_err(|e| e.to_string())?);
 
-        if valid_len == 0 && existed {
+        if valid_len == 0 {
             let tmp_path = dir.join(format!(".{}.tmp", CHECKPOINT_FILE));
             let write_res = (|| -> std::io::Result<()> {
                 let mut file = std::fs::OpenOptions::new()
@@ -558,16 +643,11 @@ impl Checkpoint {
             file.seek(SeekFrom::Start(valid_len))?;
             file.write_all(&buf)?;
             file.sync_data()?;
-            if !existed {
-                crate::utils::sync_dir(dir)?;
-            }
             Ok(())
         })();
 
         write_res.map_err(|e| {
-            if !existed {
-                let _ = std::fs::remove_file(&path);
-            } else if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
                 let _ = file.set_len(valid_len);
                 let _ = file.sync_data();
             }
@@ -841,6 +921,8 @@ pub struct WalCommitter {
     identity: CheckpointIdentity,
     rotate_rows: usize,
     next_part_index: std::sync::atomic::AtomicUsize,
+    /// Cumulative totals inherited from a resumed checkpoint.
+    base_totals: WalTotals,
     /// Valid byte length of `_checkpoint.wal` before this run started (`None` if absent
     /// or corrupt/foreign).
     initial_wal_len: Option<u64>,
@@ -883,6 +965,7 @@ impl WalCommitter {
             identity,
             rotate_rows: rotate_rows.max(1),
             next_part_index: std::sync::atomic::AtomicUsize::new(first_part),
+            base_totals: WalTotals::default(),
             initial_wal_len,
             state: std::sync::Mutex::new(WalState {
                 seq: initial_seq,
@@ -893,6 +976,11 @@ impl WalCommitter {
                 wal_len: start_len,
             }),
         }
+    }
+
+    pub fn with_base_totals(mut self, totals: WalTotals) -> Self {
+        self.base_totals = totals;
+        self
     }
 
     #[inline]
@@ -967,6 +1055,21 @@ impl WalCommitter {
         part_index: usize,
         seg_max_keys: &std::collections::HashMap<u32, String>,
     ) -> Result<(), String> {
+        self.publish_list_part_and_commit_with_totals(
+            part_index,
+            seg_max_keys,
+            WalTotals::default(),
+        )
+    }
+
+    /// Like [`Self::publish_list_part_and_commit`], also persisting the run's
+    /// cumulative dataset totals (`base_totals + run_totals`).
+    pub fn publish_list_part_and_commit_with_totals(
+        &self,
+        part_index: usize,
+        seg_max_keys: &std::collections::HashMap<u32, String>,
+        run_totals: WalTotals,
+    ) -> Result<(), String> {
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
         std::fs::File::open(&tmp)
             .and_then(|f| f.sync_all())
@@ -974,7 +1077,8 @@ impl WalCommitter {
         let mut state = self.lock_state();
         let mut next_tracker = state.list_tracker.clone();
         let remaining = next_tracker.advance_durable_and_remaining(seg_max_keys);
-        self.publish_renamed_and_append_locked(part_index, &mut state, remaining)?;
+        let totals = self.base_totals.saturating_add(run_totals);
+        self.publish_renamed_and_append_locked(part_index, &mut state, remaining, totals)?;
         state.list_tracker = next_tracker;
         Ok(())
     }
@@ -984,6 +1088,21 @@ impl WalCommitter {
         &self,
         part_index: usize,
         resume_after: &str,
+    ) -> Result<(), String> {
+        self.publish_diff_part_and_commit_with_totals(
+            part_index,
+            resume_after,
+            WalTotals::default(),
+        )
+    }
+
+    /// Like [`Self::publish_diff_part_and_commit`], also persisting cumulative
+    /// diff totals (`base_totals + run_totals`).
+    pub fn publish_diff_part_and_commit_with_totals(
+        &self,
+        part_index: usize,
+        resume_after: &str,
+        run_totals: WalTotals,
     ) -> Result<(), String> {
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
         std::fs::File::open(&tmp)
@@ -996,7 +1115,8 @@ impl WalCommitter {
             prefix: None,
             end_exclusive: false,
         }];
-        self.publish_renamed_and_append_locked(part_index, &mut state, remaining)
+        let totals = self.base_totals.saturating_add(run_totals);
+        self.publish_renamed_and_append_locked(part_index, &mut state, remaining, totals)
     }
 
     fn append_commit_locked(
@@ -1005,24 +1125,9 @@ impl WalCommitter {
         seq: u64,
         parts: &[String],
         remaining: &[ResumeRange],
+        totals: WalTotals,
     ) -> std::io::Result<()> {
         let wal_path = Checkpoint::path(&self.dir);
-        let mut newly_created = false;
-        if state.wal_file.is_none() {
-            newly_created = !wal_path.exists();
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&wal_path)?;
-            if file.metadata()?.len() != state.wal_len {
-                file.set_len(state.wal_len)?;
-            }
-            file.seek(SeekFrom::Start(state.wal_len))?;
-            state.wal_file = Some(file);
-        }
-
         let mut buf = Vec::new();
         if state.wal_len == 0 {
             buf.extend_from_slice(WAL_MAGIC);
@@ -1038,8 +1143,56 @@ impl WalCommitter {
             parts: Some(parts.to_vec()),
             remaining: remaining.to_vec(),
             committed_at: chrono::Utc::now().to_rfc3339(),
+            totals,
         };
         buf.extend_from_slice(&encode_frame(&commit)?);
+
+        if state.wal_len == 0 {
+            // Initial creation: write atomically via hidden temp file + sync_all +
+            // rename so a crash mid-write never leaves a 0-byte `_checkpoint.wal`.
+            state.wal_file.take();
+            let tmp_path = self.dir.join(format!(".{}.tmp", CHECKPOINT_FILE));
+            let write_res = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp_path)?;
+                file.write_all(&buf)?;
+                file.sync_all()?;
+                std::fs::rename(&tmp_path, &wal_path)?;
+                crate::utils::sync_dir(&self.dir)?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            state.wal_len = buf.len() as u64;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&wal_path)
+                && f.seek(SeekFrom::Start(state.wal_len)).is_ok()
+            {
+                state.wal_file = Some(f);
+            }
+            return Ok(());
+        }
+
+        if state.wal_file.is_none() {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&wal_path)?;
+            if file.metadata()?.len() != state.wal_len {
+                file.set_len(state.wal_len)?;
+            }
+            file.seek(SeekFrom::Start(state.wal_len))?;
+            state.wal_file = Some(file);
+        }
 
         let prior_len = state.wal_len;
         let file = state.wal_file.as_mut().unwrap();
@@ -1047,9 +1200,6 @@ impl WalCommitter {
             file.seek(SeekFrom::Start(prior_len))?;
             file.write_all(&buf)?;
             file.sync_data()?;
-            if newly_created {
-                crate::utils::sync_dir(&self.dir)?;
-            }
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -1066,6 +1216,7 @@ impl WalCommitter {
         part_index: usize,
         state: &mut WalState,
         remaining: Vec<ResumeRange>,
+        totals: WalTotals,
     ) -> Result<(), String> {
         let name = crate::data_map::part_file_name(part_index);
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
@@ -1079,7 +1230,8 @@ impl WalCommitter {
         if !next_parts.contains(&name) {
             next_parts.push(name);
         }
-        if let Err(e) = self.append_commit_locked(state, next_seq, &next_parts, &remaining) {
+        if let Err(e) = self.append_commit_locked(state, next_seq, &next_parts, &remaining, totals)
+        {
             let _ = std::fs::remove_file(&target);
             let _ = crate::utils::sync_dir(&self.dir);
             return Err(format!(
@@ -1094,14 +1246,15 @@ impl WalCommitter {
         Ok(())
     }
 
-    /// Undo all parts and WAL records published mid-run by this run.
+    /// Undo all WAL records and parts published mid-run by this run.
+    /// Always truncates/removes and fsyncs `_checkpoint.wal` BEFORE removing
+    /// any part files so a crash between the two steps can never leave a WAL
+    /// claiming keys from deleted parts (orphan parts are safely pruned on
+    /// the next `--resume`).
     pub fn rollback(&self) {
         let mut state = self.lock_state();
         // Drop open file handle before truncating/removing.
         state.wal_file.take();
-        for path in state.published_this_run.drain(..) {
-            let _ = std::fs::remove_file(path);
-        }
         let wal_path = Checkpoint::path(&self.dir);
         let mut touched_wal = false;
         match self.initial_wal_len {
@@ -1124,6 +1277,15 @@ impl WalCommitter {
             }
         }
         if touched_wal {
+            let _ = crate::utils::sync_dir(&self.dir);
+        }
+        let mut removed_any = false;
+        for path in state.published_this_run.drain(..) {
+            if std::fs::remove_file(path).is_ok() {
+                removed_any = true;
+            }
+        }
+        if removed_any {
             let _ = crate::utils::sync_dir(&self.dir);
         }
     }
@@ -1242,6 +1404,8 @@ mod tests {
     #[test]
     fn torn_multibyte_utf8_tail_and_corrupt_crc_tail_recover_and_self_heal() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("part-00000.parquet"), b"p0").unwrap();
+        std::fs::write(dir.path().join("part-00001.parquet"), b"p1").unwrap();
         let mut cp1 = Checkpoint::new(identity(), vec![range("中文/a", None)]).with_seq(1);
         cp1.parts = Some(vec!["part-00000.parquet".into()]);
         cp1.save(dir.path()).unwrap();
@@ -1257,10 +1421,16 @@ mod tests {
             parts: cp2.parts.clone(),
             remaining: cp2.remaining.clone(),
             committed_at: cp2.updated_at.clone(),
+            totals: WalTotals::default(),
         })
         .unwrap();
         // Cut right inside a UTF-8 byte sequence of `测试`!
-        let cut = raw_commit.len() - 45;
+        let needle = "测试".as_bytes();
+        let pos = raw_commit
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("UTF-8 marker present in frame");
+        let cut = pos + 1;
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(Checkpoint::path(dir.path()))
@@ -1375,6 +1545,45 @@ mod tests {
                     end_exclusive: true,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn checkpoint_load_rejects_missing_part_file_and_atomic_save_leaves_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("part-00000.parquet");
+        std::fs::write(&part_path, b"parquet-bytes").unwrap();
+        let mut cp = Checkpoint::new(identity(), vec![range("a", None)]).with_seq(1);
+        cp.parts = Some(vec!["part-00000.parquet".into()]);
+        cp.save(dir.path()).unwrap();
+
+        // Atomic initial creation must not leave temporary WAL file behind.
+        assert!(!dir.path().join("._checkpoint.wal.tmp").exists());
+        assert!(Checkpoint::load(dir.path(), &identity()).is_ok());
+
+        // Deleting a referenced part file must cause Checkpoint::load to fail
+        // instead of silently resuming with missing keys.
+        std::fs::remove_file(&part_path).unwrap();
+        let err = Checkpoint::load(dir.path(), &identity()).unwrap_err();
+        assert!(
+            matches!(err, CheckpointError::Unreadable(ref msg) if msg.contains("missing part file")),
+            "unexpected error: {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn normalized_endpoint_distinguishes_at_sign_in_base_path() {
+        let a = normalized_endpoint(&Some("http://gw:9000/tenant@org.example/s3/".to_string()));
+        let b = normalized_endpoint(&Some("http://org.example/s3/".to_string()));
+        assert_ne!(a, b);
+        assert_eq!(a.as_deref(), Some("http://gw:9000/tenant@org.example/s3"));
+        assert_eq!(
+            normalized_endpoint(&Some(
+                "http://u:p@gw:9000/tenant@org.example/s3".to_string()
+            ))
+            .as_deref(),
+            Some("http://gw:9000/tenant@org.example/s3")
         );
     }
 }

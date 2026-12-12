@@ -23,7 +23,11 @@ pub enum ErrorKind {
     ExpiredToken,
     InvalidAccessKey,
     InconsistentListing,
+    PaginationBroken,
     EndpointUnreachable,
+    TlsError,
+    CredentialsProvider,
+    CredentialsTransient,
     NotImplemented,
     BadRequest,
     ClockSkew,
@@ -40,18 +44,22 @@ impl ErrorKind {
             | Self::SlowDown
             | Self::TooManyRequests
             | Self::InternalError
-            | Self::ServiceUnavailable => true,
+            | Self::ServiceUnavailable
+            | Self::CredentialsTransient => true,
             Self::MissingRegion
             | Self::MissingCredentials
             | Self::NoSuchBucket
             | Self::AccessDenied
+            | Self::CredentialsProvider
             | Self::PermanentRedirect
             | Self::SignatureDoesNotMatch
             | Self::AuthHeaderMalformed
             | Self::ExpiredToken
             | Self::InvalidAccessKey
             | Self::InconsistentListing
+            | Self::PaginationBroken
             | Self::EndpointUnreachable
+            | Self::TlsError
             | Self::NotImplemented
             | Self::BadRequest
             | Self::ClockSkew
@@ -67,13 +75,16 @@ impl ErrorKind {
             | Self::MissingCredentials
             | Self::NoSuchBucket
             | Self::AccessDenied
+            | Self::CredentialsProvider
             | Self::PermanentRedirect
             | Self::SignatureDoesNotMatch
             | Self::AuthHeaderMalformed
             | Self::ExpiredToken
             | Self::InvalidAccessKey
             | Self::InconsistentListing
+            | Self::PaginationBroken
             | Self::EndpointUnreachable
+            | Self::TlsError
             | Self::NotImplemented
             | Self::BadRequest
             | Self::ClockSkew => true,
@@ -84,6 +95,7 @@ impl ErrorKind {
             | Self::TooManyRequests
             | Self::InternalError
             | Self::ServiceUnavailable
+            | Self::CredentialsTransient
             | Self::Unknown => false,
         }
     }
@@ -103,6 +115,8 @@ impl ErrorKind {
             Self::MissingCredentials => "MissingCredentials",
             Self::NoSuchBucket => "NoSuchBucket",
             Self::AccessDenied => "AccessDenied",
+            Self::CredentialsProvider => "CredentialsProviderError",
+            Self::CredentialsTransient => "CredentialsRefreshTransient",
             Self::PermanentRedirect => "PermanentRedirect",
             Self::SignatureDoesNotMatch => "SignatureDoesNotMatch",
             Self::AuthHeaderMalformed => "AuthorizationHeaderMalformed",
@@ -113,7 +127,9 @@ impl ErrorKind {
             Self::ExpiredToken => "ExpiredToken",
             Self::InvalidAccessKey => "InvalidAccessKeyId",
             Self::InconsistentListing => "InconsistentListing",
+            Self::PaginationBroken => "PaginationBroken",
             Self::EndpointUnreachable => "EndpointUnreachable",
+            Self::TlsError => "TlsError",
             Self::NotImplemented => "NotImplemented",
             Self::BadRequest => "BadRequest",
             Self::ClockSkew => "RequestTimeTooSkewed",

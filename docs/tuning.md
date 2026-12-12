@@ -20,17 +20,23 @@ concurrently and hands cuts to running and queued segments as they arrive.
      `prefix = boundary` with `start_after = None` and the parent stops
      exclusively before `cuts[0]`. Each leaf finishes with `IsTruncated=false`
      at **zero boundary overshoot** while preserving 0-byte directory markers.
-   - Truncated tails are bisected concurrently with flat leaf directories.
+   - Truncated tails are bisected concurrently with flat leaf directories; wide
+     numeric/hex top-level prefix series (`>= 500` CommonPrefixes on Page 1
+     matching `RunScale`, e.g. `0000/`..`ffff/`) stop root pagination at Page 1
+     and fan out across the entire key space in 1–2 RTTs via `RunScale`.
 2. **Flat key-space partitioning (`src/flat_cut.rs`, `src/auto_hints.rs`)**:
    - **Zero-RTT Integer-Page Synthetic Scale Cuts**: a single sizing RTT probes
-     ~1.3× geometric multiples of page-1's key span (up to ~1B keys). When the
+     ~1.3× geometric multiples of page-1's key span (up to ~1B keys) for single
+     flat runs (multi-directory buckets use the leaner 14-probe grid). When the
      run is proven contiguous and linear, integer-page-aligned synthetic cuts
      over `(0, reached]` are emitted immediately at RTT 2 with zero extra
-     probes (eliminating fractional-page overshoot), followed by a single
-     52-probe tail-refinement RTT over `(reached, next)` and integer-aligned
+     probes (eliminating fractional-page overshoot), followed by a bounded
+     tail-refinement RTT over `(reached, next)` (scaled to `min(52, span - 1)`
+     probes and skipped when no tail budget remains) and whole-page-aligned
      CPU midpoint fill up to the latency-sized target (up to 1,023 segments).
-   - Non-linear or gapped runs fall back cleanly to wave bisection (with
-     prefix-aware UUID/hex alphabet detection).
+   - Non-linear or gapped runs fall back cleanly to wave bisection (512
+     in-flight probes, incremental per-wave emission, hex-aware `discover_high_key`
+     resolving hex characters in 1 RTT/position).
 3. **Runtime work-stealing & splitting (`src/tasks_s3/split.rs`, `reactor.rs`)**:
    - Triggered immediately on segment completion and discovery completion (plus
      periodic fallback). Uses latency-adaptive split thresholds (2 pages on WAN
@@ -49,7 +55,9 @@ concurrently and hands cuts to running and queued segments as they arrive.
   `max(left_target, right_target)`, halving probes, eliminating cross-side
   slivers, and finishing in 2 LAN RTTs on asymmetric LAN-vs-WAN diffs.
 - Each key range is listed on both sides simultaneously and merged on its own
-  (`merge_range`) using vectorized contiguous `memcmp` fast paths.
+  (`merge_range`) using vectorized contiguous `memcmp` fast paths with a 1-row
+  boundary lookahead so cross-batch duplicate keys deterministically keep the
+  latest entry.
 - Both left-heavy and right-heavy ranges split dynamically at runtime (and
   right-heavy discovery cuts delegate after the left twin finishes).
 - Only differing rows enter `SegmentOrder` (`DIFF_RANGE_SIDE_CAP = 1`,
@@ -62,13 +70,14 @@ concurrently and hands cuts to running and queued segments as they arrive.
 ## 3. Direct S3 Transport, Congestion Window & Hedging
 
 - **Direct HTTP/2 + HTTP/1.1 engine (`src/s3/`)**: built directly on `hyper`,
-  `rustls`, `aws-lc-rs`, and `socket2` (and bridged into `aws-config` via
-  `S3TransportHttpClient` with link-local IMDS/ECS/EKS proxy bypass) with
-  RFC 8305 Happy Eyeballs (and bad-VIP quarantine), RAII single-flight DNS
-  cache, 64 KiB H1 socket buffers, TCP keep-alive, lock-free `ArcSwap` H2 pool
-  with balanced load distribution, parallel dialing (up to 16), and full
-  `GOAWAY`/`REFUSED_STREAM` recovery, hardware-accelerated `aws-lc-rs` SigV4
-  and multipart payload SHA-256, single-flight STS credential refresh, and full
+  `h2`, `rustls`, `aws-lc-rs`, and `socket2` (and bridged into `aws-config` via
+  `S3TransportHttpClient` with link-local IMDS/ECS/EKS proxy bypass and
+  IMDS-free local region resolution) with RFC 8305 Happy Eyeballs (and bad-VIP
+  quarantine), RAII single-flight DNS cache, 64 KiB H1 socket buffers, TCP
+  keep-alive, lock-free `ArcSwap` H2 pool with balanced load distribution,
+  parallel dialing (up to 16), typed `h2::Error`/`io::Error` `GOAWAY` &
+  `REFUSED_STREAM` recovery, hardware-accelerated `aws-lc-rs` SigV4 and
+  multipart payload SHA-256, single-flight STS credential refresh, and full
   `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` support (IPv6-safe).
 - **Streaming SWAR XML parser (`src/s3/xml.rs`)**: single-pass 8-byte SWAR leaf
   scanner with inline fast paths for both `ListObjectsV2` and
@@ -108,5 +117,8 @@ concurrently and hands cuts to running and queued segments as they arrive.
   `MAX_ROW_GROUPS_IN_FLIGHT = 6` and cooperative `Drop` cancellation; NDJSON
   (`-o -`) parallelizes formatting across cores with bounded in-flight memory
   and a dedicated blocking stdout writer.
-- **Memory**: uses `mimalloc` globally and incremental WAL part rotation every
-  2M rows (`S3TL_WAL_PART_ROWS`).
+- **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally, a 256-slot
+  indexed binary min-heap for `PrefixStats` (O(1) victim lookup, O(log 256)
+  eviction on sparse-leaf buckets), incremental WAL part rotation every 2M rows
+  (`S3TL_WAL_PART_ROWS`), and S3 output part rotation every 10M rows
+  (`S3TL_S3_PART_ROWS`).

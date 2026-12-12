@@ -666,6 +666,7 @@ async fn finish_side_discovery(
                     effective_flat,
                     timeout_secs,
                     versions,
+                    emit,
                 ),
             );
             boundaries.extend(tail_cuts);
@@ -733,6 +734,7 @@ async fn finish_flat_discovery(
                 first.or_else(|| start_after.map(str::to_string)),
                 timeout_secs,
                 versions,
+                emit,
             )
             .await
         }
@@ -801,7 +803,10 @@ const MAX_TAIL_RUNS: usize = 16;
 /// large (a bucket with 100,000 top-level prefixes listed as 1,000 segments
 /// and one segment for the other 99%).  Each tail is bisected like a flat
 /// namespace, anchored on its last seen entry, with an even share of
-/// `flat_target`; the tails run concurrently.
+/// `flat_target`; the tails run concurrently and emit cuts incrementally.
+/// Wide numeric/hex prefix series (`TailRun::scale_sample`) reuse
+/// `partition_flat_runs_emitting` to partition the whole range in 1-2 RTTs.
+#[allow(clippy::too_many_arguments)]
 pub async fn bisect_tails(
     client: &crate::s3::S3Client,
     bucket: &str,
@@ -811,6 +816,7 @@ pub async fn bisect_tails(
     flat_target: usize,
     timeout_secs: u64,
     versions: bool,
+    emit: &(dyn Fn(&[String]) + Sync),
 ) -> Vec<String> {
     if tails.is_empty() {
         return boundaries;
@@ -822,8 +828,26 @@ pub async fn bisect_tails(
         "Startup discovery: {} truncated prefix listing(s) — bisecting their tails",
         tails.len()
     );
-    let found = futures_util::future::join_all(tails.iter().map(|tail| {
-        auto_hints::discover_flat_boundaries(
+    let found = futures_util::future::join_all(tails.iter().map(|tail| async move {
+        if let Some((first_key, last_key, keys)) = &tail.scale_sample {
+            let run = auto_hints::FlatRun {
+                prefix: tail.prefix.clone(),
+                first_key: first_key.clone(),
+                last_key: last_key.clone(),
+                keys: *keys,
+            };
+            let cuts = auto_hints::partition_flat_runs_emitting(
+                &[run],
+                share,
+                |p, sa| single_key_probe(client, bucket, window, p, sa, timeout_secs, versions),
+                emit,
+            )
+            .await;
+            if !cuts.is_empty() {
+                return cuts;
+            }
+        }
+        auto_hints::discover_flat_boundaries_emitting(
             &tail.prefix,
             share,
             Some(tail.after.clone()),
@@ -838,7 +862,9 @@ pub async fn bisect_tails(
                     versions,
                 )
             },
+            emit,
         )
+        .await
     }))
     .await;
     boundaries.extend(found.into_iter().flatten());
@@ -850,6 +876,7 @@ pub async fn bisect_tails(
 /// Bisect a flat key range into boundaries via single-key ListObjectsV2
 /// probes on the given client. Shared by list-mode startup discovery and the
 /// per-side diff hints resolver.
+#[allow(clippy::too_many_arguments)]
 pub async fn discover_flat_boundaries_via_client(
     client: &crate::s3::S3Client,
     bucket: &str,
@@ -859,18 +886,25 @@ pub async fn discover_flat_boundaries_via_client(
     first_key: Option<String>,
     timeout_secs: u64,
     versions: bool,
+    emit: &(dyn Fn(&[String]) + Sync),
 ) -> Vec<String> {
-    auto_hints::discover_flat_boundaries(prefix, target, first_key, |start_after| {
-        single_key_probe(
-            client,
-            bucket,
-            window,
-            prefix.to_string(),
-            start_after,
-            timeout_secs,
-            versions,
-        )
-    })
+    auto_hints::discover_flat_boundaries_emitting(
+        prefix,
+        target,
+        first_key,
+        |start_after| {
+            single_key_probe(
+                client,
+                bucket,
+                window,
+                prefix.to_string(),
+                start_after,
+                timeout_secs,
+                versions,
+            )
+        },
+        emit,
+    )
     .await
 }
 

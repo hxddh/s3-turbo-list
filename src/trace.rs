@@ -247,8 +247,10 @@ pub struct StderrTraceWriter;
 
 impl S3TraceWriter for StderrTraceWriter {
     fn write_event(&self, event: S3CompatEvent) {
+        use std::io::Write;
         if let Ok(json) = serde_json::to_string(&event) {
-            eprintln!("{}", json);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{}", json);
         }
     }
 }

@@ -97,7 +97,9 @@ pub(super) async fn flat_list_run_to_complete(
                 } else {
                     retry_attempt.saturating_add(1)
                 };
-                if err.continue_on_error() && next_retry_attempt < ctx.max_attempts {
+                let can_retry =
+                    err.continue_on_error() || err.kind() == ErrorKind::PaginationBroken;
+                if can_retry && next_retry_attempt < ctx.max_attempts {
                     start_after = err.next_start_owned();
                     if versions.next_start != start_after {
                         versions = VersionsCursor::at(&start_after);
@@ -478,7 +480,7 @@ async fn flat_list(
                         segment_index, reason, next_start
                     );
                     return Err(FlatRuntimeError::new(
-                        ErrorKind::ClientGeneric,
+                        ErrorKind::PaginationBroken,
                         format!("truncated ListObjectsV2 page: endpoint {}", reason),
                         next_start,
                     ));
@@ -998,7 +1000,7 @@ async fn versions_list(
             let restart = next_start.clone();
             *cursor = VersionsCursor::at(&restart);
             return Err(FlatRuntimeError::new(
-                ErrorKind::ClientGeneric,
+                ErrorKind::PaginationBroken,
                 format!("truncated ListObjectVersions page: endpoint {}", reason),
                 restart,
             ));

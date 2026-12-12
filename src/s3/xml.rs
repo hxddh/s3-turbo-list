@@ -967,9 +967,15 @@ fn append_unescaped_bytes(s: &str, out: &mut Vec<u8>) -> Result<(), String> {
             "apos" => out.push(b'\''),
             _ => {
                 let code = if let Some(hex) = entity.strip_prefix("#x") {
+                    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(format!("invalid hex XML char ref '&{entity};'"));
+                    }
                     u32::from_str_radix(hex, 16)
                         .map_err(|_| format!("invalid hex XML char ref '&{entity};'"))?
                 } else if let Some(dec) = entity.strip_prefix('#') {
+                    if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(format!("invalid decimal XML char ref '&{entity};'"));
+                    }
                     dec.parse::<u32>()
                         .map_err(|_| format!("invalid decimal XML char ref '&{entity};'"))?
                 } else {
@@ -1721,8 +1727,7 @@ impl XmlSink for ListV2Sink {
                     }
                     b"Size" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        let n = parse_i64_trimmed(s)?;
-                        self.active.size = n.max(0) as u64;
+                        self.active.size = parse_i64_trimmed(s)?.max(0) as u64;
                     }
                     b"LastModified" if !self.summary_only => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
@@ -2225,8 +2230,7 @@ impl XmlSink for ListVersionsSink {
                     }
                     b"Size" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        let n = parse_i64_trimmed(s)?;
-                        self.active.size = n.max(0) as u64;
+                        self.active.size = parse_i64_trimmed(s)?.max(0) as u64;
                     }
                     b"ETag" => {
                         let (md5, parts, has_md5, other) =
@@ -3423,5 +3427,30 @@ mod tests {
                 .and_then(|_| v2.finish().map(|_| ()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn xml_char_refs_reject_plus_and_minus_signs() {
+        for bad in [
+            b"<ListBucketResult><Contents><Key>&#+65;</Key></Contents></ListBucketResult>"
+                .as_slice(),
+            b"<ListBucketResult><Contents><Key>&#x+41;</Key></Contents></ListBucketResult>",
+            b"<ListBucketResult><Contents><Key>&#-65;</Key></Contents></ListBucketResult>",
+            b"<ListBucketResult><Contents><Key>&#x-41;</Key></Contents></ListBucketResult>",
+        ] {
+            let mut p = ListV2StreamParser::new(false, Some(10));
+            assert!(
+                p.feed(bad).and_then(|_| p.finish().map(|_| ())).is_err(),
+                "signed char ref must fail: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let mut ok = ListV2StreamParser::new(false, Some(10));
+        ok.feed(
+            b"<ListBucketResult><Contents><Key>&#65;&#x42;</Key></Contents></ListBucketResult>",
+        )
+        .unwrap();
+        let page = ok.finish().unwrap();
+        assert_eq!(page.objects.key(0), "AB");
     }
 }

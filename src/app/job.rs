@@ -173,9 +173,12 @@ fn identity_of(
     CheckpointIdentity {
         bucket: side.url.bucket.clone(),
         prefix: side.url.prefix.clone(),
-        // Redacted: the checkpoint is a file in the dataset, and an endpoint
-        // URL may carry credentials (`http://user:secret@host`).
-        endpoint_url: side.endpoint.as_deref().map(s3tl::redact::redact_url),
+        // Authority-scoped redaction matching `http::Uri`: strips userinfo
+        // without rewriting `@` inside a custom endpoint's base path.
+        endpoint_url: side
+            .endpoint
+            .as_deref()
+            .map(s3tl::redact::redact_uri_strict),
         delimiter: delimiter.to_string(),
         max_keys,
         versions,
@@ -452,6 +455,66 @@ fn check_fresh_dir(dir: &Path) -> Result<bool, Failure> {
     }
 }
 
+/// Normalize lexical path separators (`.` and `..` without touching the filesystem).
+fn lexically_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_stdout_trace_target(path: &str) -> bool {
+    let norm = lexically_normalize(Path::new(path));
+    if let Some(s) = norm.to_str() {
+        if matches!(
+            s,
+            "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" | "/proc/thread-self/fd/1"
+        ) {
+            return true;
+        }
+        let pid_fd1 = format!("/proc/{}/fd/1", std::process::id());
+        if s == pid_fd1 {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Resolve symlinks to `/dev/stdout` / `/dev/fd/1` and detect when the
+        // trace path points to the exact same open file/pipe/TTY as fd 1
+        // (e.g. `/dev//stdout`, symlinks, or `s3tl ... --trace out.jsonl > out.jsonl`).
+        if let Ok(canon) = std::fs::canonicalize(path)
+            && let Some(s) = canon.to_str()
+            && matches!(
+                s,
+                "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" | "/proc/thread-self/fd/1"
+            )
+        {
+            return true;
+        }
+        let stdout_meta = std::fs::metadata("/dev/fd/1")
+            .or_else(|_| std::fs::metadata("/proc/self/fd/1"))
+            .or_else(|_| std::fs::metadata("/dev/stdout"));
+        if let (Ok(sm), Ok(tm)) = (stdout_meta, std::fs::metadata(path))
+            && sm.dev() == tm.dev()
+            && sm.ino() == tm.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A `--trace` path that cannot work, refused before anything runs (and in
 /// `--dry-run`): stdout carries the result document, and a file needs an
 /// existing directory.
@@ -459,7 +522,7 @@ pub(super) fn check_trace_path(path: &str) -> Result<(), Failure> {
     if path == "-" {
         return Ok(());
     }
-    if matches!(path, "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1") {
+    if is_stdout_trace_target(path) {
         return Err(Failure::usage(
             "usage.invalid_trace",
             "--trace cannot write to stdout, which carries the result document",

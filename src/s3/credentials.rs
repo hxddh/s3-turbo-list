@@ -27,14 +27,18 @@ const REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 pub enum CredsError {
     /// No credentials found in any configured provider (setup error, exit 3).
     Missing(String),
-    /// Provider failed while refreshing credentials (e.g. IMDS/STS error).
+    /// Transient failure while refreshing credentials (e.g. IMDS/STS timeout or 5xx).
+    Transient(String),
+    /// Permanent provider/configuration failure (e.g. invalid profile or STS refusal).
     Provider(String),
 }
 
 impl std::fmt::Display for CredsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            CredsError::Missing(m) | CredsError::Provider(m) => f.write_str(m),
+            CredsError::Missing(m) | CredsError::Transient(m) | CredsError::Provider(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
@@ -297,15 +301,28 @@ impl CredentialsCache {
                     return Ok(existing);
                 }
                 let msg = err.to_string();
-                let is_missing =
-                    matches!(
-                    err,
-                    aws_credential_types::provider::error::CredentialsError::CredentialsNotLoaded(_)
-                ) || msg.to_ascii_lowercase().contains("no credentials");
+                let lower = msg.to_ascii_lowercase();
+                use aws_credential_types::provider::error::CredentialsError as AwsCredsErr;
+                let is_missing = matches!(err, AwsCredsErr::CredentialsNotLoaded(_))
+                    || lower.contains("no credentials");
                 if is_missing {
                     Err(CredsError::Missing(
                         crate::error::MISSING_CREDENTIALS_MESSAGE.to_string(),
                     ))
+                } else if matches!(err, AwsCredsErr::ProviderTimedOut(_))
+                    || (matches!(err, AwsCredsErr::ProviderError(_))
+                        && (lower.contains("timed out")
+                            || lower.contains("timeout")
+                            || lower.contains("temporarily unavailable")
+                            || lower.contains("service unavailable")
+                            || lower.contains("throttl")
+                            || lower.contains("503")
+                            || lower.contains("502")
+                            || lower.contains("500")
+                            || lower.contains("connection reset")
+                            || lower.contains("broken pipe")))
+                {
+                    Err(CredsError::Transient(msg))
                 } else {
                     Err(CredsError::Provider(msg))
                 }
@@ -381,7 +398,8 @@ impl CredentialsCache {
                 self.cached.store(Some(fresh));
                 Ok(true)
             }
-            Err(_) => {
+            Err(err) => {
+                log::warn!("credential refresh after rejection failed: {err}");
                 if !speculative_head {
                     self.arm_expiry_cooldown();
                 }

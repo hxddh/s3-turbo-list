@@ -75,6 +75,24 @@ pub struct StartupDiscovery {
 pub struct TailRun {
     pub prefix: String,
     pub after: String,
+    /// When a full truncated prefix page (`>= 500` CommonPrefixes) follows a
+    /// numeric/hex `RunScale`, retain `(first_prefix, last_prefix, count)` so
+    /// tail partitioning can use O(1)-RTT `partition_flat_runs_emitting`
+    /// instead of multi-RTT open-ended bisection.
+    pub scale_sample: Option<(String, String, usize)>,
+}
+
+/// Detect a full truncated page of numeric/hex CommonPrefixes (`>= 500`
+/// entries whose first and last prefixes share a [`crate::flat_cut::RunScale`],
+/// such as `0000/`..`03e7/` of a 65,536-prefix hex bucket).
+fn wide_prefix_scale_sample(parent: &str, prefixes: &[String]) -> Option<(String, String, usize)> {
+    if prefixes.len() < 500 {
+        return None;
+    }
+    let first = prefixes.first()?;
+    let last = prefixes.last()?;
+    crate::flat_cut::RunScale::new(first, last, parent)?;
+    Some((first.clone(), last.clone(), prefixes.len()))
 }
 
 /// One page of a flat run of keys, as startup discovery saw it.
@@ -236,7 +254,15 @@ pub async fn discover_startup_boundaries_sized(
                     let truncated = page.is_truncated;
                     let more = !page_prefixes.is_empty();
                     token = page.next_continuation_token;
-                    let will_continue = truncated && more && pages < max_pages && token.is_some();
+                    let wide_scale_page1 = pages == 1
+                        && truncated
+                        && total_keys == 0
+                        && wide_prefix_scale_sample(&p, &page_prefixes).is_some();
+                    let will_continue = truncated
+                        && more
+                        && pages < max_pages
+                        && token.is_some()
+                        && !wide_scale_page1;
                     if will_continue && pages == 1 {
                         let mut early_bounds = page_prefixes.clone();
                         early_bounds.sort();
@@ -315,7 +341,12 @@ async fn versions_probe_page(
         let more = !got.prefixes.is_empty();
         let advanced = got.next_key_marker.is_some()
             && (got.next_key_marker != key_marker || got.next_version_marker != version_marker);
-        let will_continue = got.truncated && more && pages < max_pages && advanced;
+        let wide_scale_page1 = pages == 1
+            && got.truncated
+            && page.keys == 0
+            && wide_prefix_scale_sample(prefix, &got.prefixes).is_some();
+        let will_continue =
+            got.truncated && more && pages < max_pages && advanced && !wide_scale_page1;
         if will_continue && pages == 1 {
             early_emit(&got.prefixes);
         }
@@ -518,7 +549,11 @@ where
                     flat_runs.extend(flat_run(parent, depth, &page));
                     // A truncated page with structure: what follows its last
                     // entry was never seen.
+                    let mut wide_scale_root = false;
                     if page.truncated && !page.prefixes.is_empty() {
+                        let scale_sample = (page.keys == 0)
+                            .then(|| wide_prefix_scale_sample(parent, &page.prefixes))
+                            .flatten();
                         let last_prefix = page.prefixes.iter().max();
                         let after = match (last_prefix, page.last_key.as_ref()) {
                             (Some(p), Some(k)) => p.max(k).clone(),
@@ -527,18 +562,34 @@ where
                             (None, None) => String::new(),
                         };
                         if !after.is_empty() {
+                            if depth == 0 && scale_sample.is_some() {
+                                wide_scale_root = true;
+                            }
                             tails.push(TailRun {
                                 prefix: parent.clone(),
                                 after,
+                                scale_sample,
                             });
                         }
                     }
-                    for child in &page.prefixes {
-                        boundaries.insert(child.clone());
-                    }
-                    for child in page.prefixes {
-                        if !probed.contains(&child) {
-                            frontier.push(child);
+                    if wide_scale_root {
+                        // Wide numeric/hex top-level prefix series (e.g.
+                        // `0000/`..`ffff/`): emit a light spread of Page-1
+                        // prefixes so listing starts immediately on the head
+                        // while `bisect_tails` partitions the entire space via
+                        // `RunScale` in 1-2 RTTs instead of hogging all
+                        // boundary slots in the first 1.5% of the bucket.
+                        for child in spread(page.prefixes, 16) {
+                            boundaries.insert(child);
+                        }
+                    } else {
+                        for child in &page.prefixes {
+                            boundaries.insert(child.clone());
+                        }
+                        for child in page.prefixes {
+                            if !probed.contains(&child) {
+                                frontier.push(child);
+                            }
                         }
                     }
                 }
@@ -701,7 +752,7 @@ fn cap_boundaries(boundaries: Vec<String>, target: usize) -> Vec<String> {
 /// Probes in flight at once across a bisection wave.  Each range's cut is
 /// usually a single probe, but an estimate of a range's high key fans out
 /// several per round.
-const FLAT_BISECT_MAX_IN_FLIGHT: usize = 64;
+const FLAT_BISECT_MAX_IN_FLIGHT: usize = 512;
 /// Probes in flight at once while sizing flat runs: the whole sizing is one
 /// round of eight probes per run, and the runs number fewer than the flat
 /// target (at most 64), so this lets twenty runs size in one round-trip
@@ -737,6 +788,24 @@ pub async fn discover_flat_boundaries<F, Fut>(
 where
     F: Fn(Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    discover_flat_boundaries_emitting(prefix, target_boundaries, first_key, probe, |_| {}).await
+}
+
+/// Like [`discover_flat_boundaries`], handing each wave's newly discovered
+/// boundaries to `emit` as soon as the wave finishes so workers fan out
+/// immediately instead of waiting for the final wave.
+pub async fn discover_flat_boundaries_emitting<F, Fut, E>(
+    prefix: &str,
+    target_boundaries: usize,
+    first_key: Option<String>,
+    probe: F,
+    emit: E,
+) -> Vec<String>
+where
+    F: Fn(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+    E: Fn(&[String]),
 {
     if target_boundaries == 0 {
         return Vec::new();
@@ -801,6 +870,7 @@ where
             }))
             .await;
         let mut next: Vec<(String, Option<String>)> = Vec::new();
+        let mut wave_added: Vec<String> = Vec::new();
         for ((start, end), found) in frontier.drain(..).zip(cuts) {
             let (found, high) = match found {
                 Ok(found) => found,
@@ -817,7 +887,9 @@ where
             let mut lo = start.clone();
             for cut in found {
                 if cut > lo && end.as_ref().is_none_or(|e| cut < *e) {
-                    boundaries.insert(cut.clone());
+                    if boundaries.insert(cut.clone()) {
+                        wave_added.push(cut.clone());
+                    }
                     next.push((lo, Some(cut.clone())));
                     lo = cut;
                 }
@@ -825,6 +897,11 @@ where
             if lo != start {
                 next.push((lo, end));
             }
+        }
+        if !wave_added.is_empty() && boundaries.len() < target_boundaries && !next.is_empty() {
+            wave_added.sort();
+            wave_added.dedup();
+            emit(&wave_added);
         }
         frontier = next;
     }
@@ -877,10 +954,12 @@ where
         }
     };
     // One concurrent round sizes every run: how far along its number it
-    // reaches. Runs (up to 4) use 1.5x dense points (covering up to 1B keys
-    // in one RTT) and prove contiguity/linearity so contiguous runs synthesize
-    // cuts directly in CPU memory (0 scale-round probes).
-    let use_dense = runs.len() <= 4;
+    // reaches. A single flat run uses ~1.3x dense points (covering up to 1B
+    // keys in one RTT) and proves contiguity/linearity so contiguous runs
+    // synthesize cuts directly in CPU memory (0 scale-round probes). Multiple
+    // flat directories use the 14-probe coarse grid instead so small multi-dir
+    // buckets do not multiply dense + tail probe counts.
+    let use_dense = runs.len() == 1;
     enum RunSpan {
         Dense(crate::flat_cut::DenseRunSizing),
         Coarse(u64, u64),
@@ -1011,16 +1090,22 @@ where
                                 emit(&main_cuts);
                             }
                             let mut all = main_cuts;
-                            let tail = crate::flat_cut::refine_contiguous_tail(
-                                &run.first_key,
-                                &run.last_key,
-                                &run.prefix,
-                                dense.reached,
-                                dense.next,
-                                &scoped,
-                            )
-                            .await;
                             let tail_added_budget = share.saturating_sub(all.len());
+                            let tail = if tail_added_budget > 0
+                                && dense.next.saturating_sub(dense.reached) > 2
+                            {
+                                crate::flat_cut::refine_contiguous_tail(
+                                    &run.first_key,
+                                    &run.last_key,
+                                    &run.prefix,
+                                    dense.reached,
+                                    dense.next,
+                                    &scoped,
+                                )
+                                .await
+                            } else {
+                                None
+                            };
                             let mut tail_used = 0usize;
                             if let Some((tail_pos, tail_key)) = tail
                                 && tail_key.as_str() > last_hit.as_str()
@@ -1052,98 +1137,57 @@ where
                                 }
                             }
                             // If the true end sat close to `reached`, fill any
-                            // remaining budget across true interval spans (supporting
-                            // multiple cuts per interval when `extra_need > main_end`).
+                            // remaining budget across true interval spans while
+                            // keeping every extra cut aligned to whole pages so
+                            // subdivided segments never spill onto an extra RTT.
                             let extra_need = share.saturating_sub(all.len());
                             if extra_need > 0 && !all.is_empty() && main_step >= 2.0 {
                                 let main_end = all.len().saturating_sub(tail_used).max(1);
                                 let mut extras = Vec::with_capacity(extra_need);
-                                if extra_need <= main_end {
-                                    for j in 0..extra_need {
-                                        let idx = j * main_end / extra_need;
-                                        let lo = if idx == 0 {
-                                            run.first_key.as_str()
-                                        } else {
-                                            all[idx - 1].as_str()
-                                        };
-                                        let hi = all[idx].as_str();
-                                        let mid = scale
-                                            .as_ref()
-                                            .and_then(|s| {
-                                                let lo_p = if idx == 0 {
-                                                    0.0
-                                                } else {
-                                                    s.spans_to(lo)
-                                                        .unwrap_or((idx as f64) * main_step)
-                                                };
-                                                let hi_p =
-                                                    s.spans_to(hi).unwrap_or(lo_p + main_step);
-                                                let pos =
-                                                    lo_p + ((hi_p - lo_p) / 2.0).floor().max(1.0);
-                                                let scaled = (pos * 1000.0).round() as u128;
-                                                s.at_fraction(scaled, 1000)
-                                            })
-                                            .filter(|c| c.as_str() > lo && c.as_str() < hi)
-                                            .or_else(|| {
-                                                crate::flat_cut::flat_cut_candidate(
-                                                    lo,
-                                                    &run.prefix,
-                                                    hi,
-                                                )
-                                            });
-                                        if let Some(mid) = mid {
-                                            extras.push(mid);
-                                        }
-                                    }
-                                } else {
-                                    let base = extra_need / main_end;
-                                    let rem = extra_need % main_end;
-                                    for idx in 0..main_end {
-                                        let count = base + usize::from(idx < rem);
-                                        let lo = if idx == 0 {
-                                            run.first_key.as_str()
-                                        } else {
-                                            all[idx - 1].as_str()
-                                        };
-                                        let hi = all[idx].as_str();
+                                let intervals_and_counts: Vec<(usize, usize)> =
+                                    if extra_need <= main_end {
+                                        (0..extra_need)
+                                            .map(|j| (j * main_end / extra_need, 1))
+                                            .collect()
+                                    } else {
+                                        let base = extra_need / main_end;
+                                        let rem = extra_need % main_end;
+                                        (0..main_end)
+                                            .map(|idx| (idx, base + usize::from(idx < rem)))
+                                            .collect()
+                                    };
+                                for (idx, count) in intervals_and_counts {
+                                    let lo = if idx == 0 {
+                                        run.first_key.as_str()
+                                    } else {
+                                        all[idx - 1].as_str()
+                                    };
+                                    let hi = all[idx].as_str();
+                                    if let Some(s) = scale.as_ref() {
                                         let lo_p = if idx == 0 {
                                             0.0
                                         } else {
-                                            scale
-                                                .as_ref()
-                                                .and_then(|s| s.spans_to(lo))
-                                                .unwrap_or((idx as f64) * main_step)
+                                            s.spans_to(lo).unwrap_or((idx as f64) * main_step)
                                         };
-                                        let hi_p = scale
-                                            .as_ref()
-                                            .and_then(|s| s.spans_to(hi))
-                                            .unwrap_or(lo_p + main_step);
-                                        let span_p = (hi_p - lo_p).max(1.0);
+                                        let hi_p = s.spans_to(hi).unwrap_or(lo_p + main_step);
+                                        let span_pages = (hi_p - lo_p).round().max(0.0) as usize;
                                         let mut prev = lo.to_string();
-                                        for k in 1..=count {
-                                            let pos =
-                                                lo_p + span_p * (k as f64) / ((count + 1) as f64);
-                                            let cand = scale
-                                                .as_ref()
-                                                .and_then(|s| {
-                                                    let scaled = (pos * 1000.0).round() as u128;
-                                                    s.at_fraction(scaled, 1000)
-                                                })
-                                                .filter(|c| {
+                                        for page_off in align_extra_cut_pages(span_pages, count) {
+                                            let pos = lo_p + page_off as f64;
+                                            let scaled = (pos * 1000.0).round() as u128;
+                                            if let Some(c) =
+                                                s.at_fraction(scaled, 1000).filter(|c| {
                                                     c.as_str() > prev.as_str() && c.as_str() < hi
                                                 })
-                                                .or_else(|| {
-                                                    crate::flat_cut::flat_cut_candidate(
-                                                        &prev,
-                                                        &run.prefix,
-                                                        hi,
-                                                    )
-                                                });
-                                            if let Some(c) = cand {
+                                            {
                                                 prev = c.clone();
                                                 extras.push(c);
                                             }
                                         }
+                                    } else if let Some(mid) =
+                                        crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi)
+                                    {
+                                        extras.push(mid);
                                     }
                                 }
                                 all.extend(extras);
@@ -1294,11 +1338,12 @@ where
                             return cuts;
                         }
                     }
-                    discover_flat_boundaries(
+                    discover_flat_boundaries_emitting(
                         &run.prefix,
                         share,
                         Some(run.first_key.clone()),
                         move |start_after| probe(run.prefix.clone(), start_after),
+                        emit,
                     )
                     .await
                 }
@@ -1309,6 +1354,23 @@ where
     boundaries.sort();
     boundaries.dedup();
     boundaries
+}
+
+/// Whole-page offsets strictly inside `(0, span_pages)` for `count` extra cuts,
+/// capped at `span_pages - 1` so an interval is never subdivided below 1 page.
+fn align_extra_cut_pages(span_pages: usize, count: usize) -> Vec<usize> {
+    if span_pages < 2 || count == 0 {
+        return Vec::new();
+    }
+    let effective = count.min(span_pages - 1);
+    let mut out = Vec::with_capacity(effective);
+    for k in 1..=effective {
+        let off = (span_pages * k) / (effective + 1);
+        if off > 0 && off < span_pages && out.last().copied() != Some(off) {
+            out.push(off);
+        }
+    }
+    out
 }
 
 /// Split `budget` cuts between runs in proportion to their estimated sizes
@@ -1722,7 +1784,8 @@ mod tests {
             discovery.tails,
             vec![TailRun {
                 prefix: String::new(),
-                after: "b/".into()
+                after: "b/".into(),
+                scale_sample: None,
             }]
         );
     }
@@ -2497,6 +2560,55 @@ mod tests {
             disc.boundaries
                 .iter()
                 .any(|b| b.starts_with("a/b/c/d/e/f/g/p"))
+        );
+    }
+
+    #[test]
+    fn test_align_extra_cut_pages_stays_whole_page_and_capped() {
+        assert_eq!(align_extra_cut_pages(1, 1), Vec::<usize>::new());
+        assert_eq!(align_extra_cut_pages(2, 1), vec![1]);
+        assert_eq!(align_extra_cut_pages(2, 5), vec![1]);
+        assert_eq!(align_extra_cut_pages(4, 1), vec![2]);
+        assert_eq!(align_extra_cut_pages(4, 3), vec![1, 2, 3]);
+        assert_eq!(align_extra_cut_pages(4, 10), vec![1, 2, 3]);
+        let cuts = align_extra_cut_pages(10, 3);
+        assert_eq!(cuts.len(), 3);
+        assert!(cuts.windows(2).all(|w| w[0] < w[1]));
+        assert!(cuts.iter().all(|c| (1..10).contains(c)));
+    }
+
+    #[tokio::test]
+    async fn test_wide_hex_root_prefixes_produce_scale_sample_and_lean_page1() {
+        let hex_prefixes: Vec<String> = (0..1000u32).map(|i| format!("{i:04x}/")).collect();
+        let no_first_key = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+        let disc = discover_with_paged_probe(
+            "",
+            &|| 256,
+            &|_| {},
+            |p: String, _pages| {
+                let prefixes = if p.is_empty() {
+                    hex_prefixes.clone()
+                } else {
+                    Vec::new()
+                };
+                async move {
+                    Ok(ProbePage {
+                        prefixes,
+                        truncated: p.is_empty(),
+                        keys: 0,
+                        first_key: None,
+                        last_key: None,
+                    })
+                }
+            },
+            Some(&no_first_key),
+        )
+        .await;
+        assert_eq!(disc.boundaries.len(), 16);
+        assert_eq!(disc.tails.len(), 1);
+        assert_eq!(
+            disc.tails[0].scale_sample,
+            Some(("0000/".to_string(), "03e7/".to_string(), 1000))
         );
     }
 }

@@ -3,6 +3,36 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-12
+
+Security, reliability, WAL/S3-output durability, and startup/CPU performance release: IMDS-free local region resolution, O(log K) min-heap `PrefixStats`, wide hex-prefix Page-1 `RunScale` fast path, leaner small-bucket probing, typed HTTP/2 error handling, multi-part S3 output rotation, cumulative `--resume` totals, and 25+ audited bug fixes.
+
+### Performance
+- **Zero IMDS Region Startup Stall (`src/s3/client.rs`, `src/core.rs`, `src/app/`)**: Resolved local regions from `--region`, non-blank `AWS_REGION`/`AWS_DEFAULT_REGION`, and `~/.aws/config` before loading `aws-config` with an explicit `Region`, eliminating unconditional ~3–6s IMDS region probes on non-EC2 hosts while keeping AWS `HeadBucket` auto-region discovery intact.
+- **O(log K) Min-Heap `PrefixStats` (`src/data_map.rs`)**: Replaced the O(256) linear eviction scan with a 256-slot indexed binary min-heap, eliminating CPU hotspots on buckets with millions of sparse leaf directories.
+- **Wide Hex/Numeric Prefix Fast Startup (`src/auto_hints.rs`, `src/flat_cut.rs`, `src/startup.rs`)**: Short-circuited root pagination at Page 1 when `>= 500` CommonPrefixes match a `RunScale` (such as `0000/`..`ffff/`) and handed them to O(1)-RTT `partition_flat_runs_emitting`, added hex alphabet boundary probes to `discover_high_key` (resolving hex characters in 1 RTT/position), raised `FLAT_BISECT_MAX_IN_FLIGHT` from `64` to `512`, and emitted bisection waves incrementally.
+- **Leaner Small-Bucket & Multi-Dir Probing (`src/auto_hints.rs`, `src/flat_cut.rs`)**: Restricted dense 43-point sizing to single flat runs (`runs.len() == 1`), skipped `refine_contiguous_tail` when tail budget is 0 or the gap is `<= 2` pages, and capped tail refinement probes at `min(52, span_pages - 1)`.
+
+### Fixed
+- **Security & CLI Contract (`src/core.rs`, `src/redact.rs`, `src/tasks_s3/sdk_error.rs`, `src/app/`, `src/trace.rs`, `src/error.rs`)**:
+  - Redacted endpoint URL userinfo in `S3TaskContext::new` and connect error messages (`cannot connect to ...`) so passwords never appear in errors, result JSON, stderr, logs, or traces.
+  - Added strict RFC 3986 authority-scoped `redact_uri_strict` for checkpoint/resume endpoint identity so endpoints with `@` in base paths never collide with distinct hosts.
+  - Replaced panicking `println!`/`eprintln!` in CLI result emission and `StderrTraceWriter` with fallible writes exiting cleanly with code `5` (`output.write_failed`) on `/dev/full` or broken pipes.
+  - Hardened `--trace` stdout conflict checks with lexical normalization, `/proc/<pid>/fd/1` inspection, symlink canonicalization, and Unix `(st_dev, st_ino)` comparison against fd 1.
+  - Classified TLS certificate/alert handshake errors as non-retryable `endpoint.tls_error` (exit 3) and unexpected XML roots (e.g. `?versions` returning `<ListBucketResult>`) as non-retryable `endpoint.unsupported` (exit 3).
+  - Separated credential provider configuration failures (`auth.credentials_error`, exit 3) from transient mid-run credential refresh timeouts/5xx (`net.error`, retryable) and logged mid-run refresh errors.
+  - Fixed blank/whitespace `AWS_REGION` from shadowing `AWS_DEFAULT_REGION` / `~/.aws/config`, mapped `InvalidBucketName` in `compat_probe::diagnostic_for`, reported `pagination: "skipped"` in `s3tl check` when exact 3 objects never exercise page 2 (and `"error"` / `compat.pagination_broken` when `max-keys=3` is ignored), and aligned `list` / `list --versions` stuck pagination to `compat.pagination_broken` (exit 3).
+- **WAL, Cumulative Stats, Diff Resume & S3 Output (`src/checkpoint.rs`, `src/data_map.rs`, `src/app/run.rs`, `src/s3_output.rs`)**:
+  - Tracked cumulative `WalTotals` across WAL commits and `--resume` runs so final `stats.{objects,folders,bytes}` and `diff.*` reflect the complete dataset (while `output.rows` stays per-run).
+  - Reversed WAL rollback order to truncate/remove and sync `_checkpoint.wal` *before* deleting part files, verified all WAL-referenced parts exist in `Checkpoint::load`, and made initial WAL creation atomic via `._checkpoint.wal.tmp` + `sync_all` + `rename` + `sync_dir`.
+  - Added periodic equal-key progress markers (`EQUAL_PROGRESS_INTERVAL = 4_096`) in range-aligned diff so interrupted sparse/zero-diff `-o DIR` runs persist resumable checkpoints.
+  - Disarmed 2nd-Ctrl-C immediate `process::exit` during S3 output commit/abort cleanup, added multi-part S3 output rotation (`DEFAULT_S3_ROTATE_ROWS = 10_000_000`, `S3TL_S3_PART_ROWS`) to avoid the 10,000-part per-object cap, and drained active `UploadPart` tasks before issuing `AbortMultipartUpload` (plus signaling `quit()` before discarding failed diff parts).
+- **Parsing, Signing, Partitioning & Maintainability (`src/core.rs`, `src/data_map.rs`, `src/s3/xml.rs`, `src/s3/endpoint.rs`, `src/s3/pool.rs`, `src/auto_hints.rs`, `.github/workflows/release-assets.yml`)**:
+  - Rejected leading zeros in multipart ETags (`"-01"` != `"-1"`) and consistently kept part counts `> u16::MAX` raw in `etag_other`.
+  - Added 1-row boundary lookahead in `DiffSideStream` so duplicate keys spanning batch boundaries deterministically keep the latest entry.
+  - Rejected leading `+` in XML character references (`&#+65;`, `&#x+41;`), normalized custom endpoint base paths for SigV4 (`:`, `+`, `@`, `%xx`), and documented the pre-1970 `last_modified` `NULL` sentinel.
+  - Replaced `Debug`-string matching in `send_on_h2`/`send_on_h1` with direct typed `h2::Error` / `std::io::Error` downcasts (fixing the dead `is_io` branch), aligned `extra_need` synthetic cuts to whole pages (`align_extra_cut_pages`), added Rosetta 2 `arch -x86_64` smoke tests to `release-assets.yml`, and expanded unit/integration test coverage for `pick_h2_balanced`, `parquet_v2.rs`, and all fixed edge cases.
+
 ## [3.2.0] - 2026-12-07
 
 Transport & auth reliability hardening, CLI UX restoration (`clap` suggestions/color + `-v` millisecond timestamps), hardware-accelerated `aws-lc-rs` crypto consolidation, Parquet v2 & H2/WAN scheduling refinements, and comprehensive edge-case bug fixes across S3, diff, WAL, CLI, and release automation.

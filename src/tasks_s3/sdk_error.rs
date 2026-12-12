@@ -171,7 +171,11 @@ pub(super) fn handle_sdk_error(
             let (code, msg) = if kind == ErrorKind::EndpointUnreachable {
                 (
                     "EndpointUnreachable",
-                    format!("cannot connect to {}: {}", ctx.endpoint_url, cause),
+                    format!(
+                        "cannot connect to {}: {}",
+                        crate::redact::redact_url(&ctx.endpoint_url),
+                        cause
+                    ),
                 )
             } else {
                 ("ConnectFailure", cause)
@@ -200,6 +204,54 @@ pub(super) fn handle_sdk_error(
                 next_start.into(),
             ))
         }
+        S3Error::Tls(msg) => {
+            debug!("TLS configuration/certificate error: {msg}");
+            write_trace(
+                ctx,
+                traced.failure(ctx, 0, Some("TlsError".into()), Some(msg.clone()), false),
+            );
+            Err(FlatRuntimeError::new(
+                ErrorKind::TlsError,
+                msg,
+                next_start.into(),
+            ))
+        }
+        S3Error::InvalidRequest(msg) => {
+            debug!("Invalid HTTP request error: {msg}");
+            write_trace(
+                ctx,
+                traced.failure(
+                    ctx,
+                    0,
+                    Some("InvalidRequest".into()),
+                    Some(msg.clone()),
+                    false,
+                ),
+            );
+            Err(FlatRuntimeError::new(
+                ErrorKind::BadRequest,
+                msg,
+                next_start.into(),
+            ))
+        }
+        S3Error::UnsupportedResponse(msg) => {
+            debug!("Unsupported response root element: {msg}");
+            write_trace(
+                ctx,
+                traced.failure(
+                    ctx,
+                    0,
+                    Some("UnsupportedResponse".into()),
+                    Some(msg.clone()),
+                    false,
+                ),
+            );
+            Err(FlatRuntimeError::new(
+                ErrorKind::NotImplemented,
+                msg,
+                next_start.into(),
+            ))
+        }
         S3Error::Credentials(msg) => {
             debug!("Credential provider error: {msg}");
             write_trace(
@@ -213,7 +265,26 @@ pub(super) fn handle_sdk_error(
                 ),
             );
             Err(FlatRuntimeError::new(
-                ErrorKind::AccessDenied,
+                ErrorKind::CredentialsProvider,
+                msg,
+                next_start.into(),
+            ))
+        }
+        S3Error::CredentialsTransient(msg) => {
+            debug!("Transient credential refresh error: {msg}");
+            ctx.g_state.inc_s3_client_generic_error();
+            write_trace(
+                ctx,
+                traced.failure(
+                    ctx,
+                    0,
+                    Some("CredentialsRefreshTransient".into()),
+                    Some(msg.clone()),
+                    true,
+                ),
+            );
+            Err(FlatRuntimeError::new(
+                ErrorKind::CredentialsTransient,
                 msg,
                 next_start.into(),
             ))

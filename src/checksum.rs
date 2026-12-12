@@ -100,8 +100,14 @@ fn classify(err: &S3Error) -> HeadError {
             ErrorKind::MissingCredentials,
             MISSING_CREDENTIALS_MESSAGE.to_string(),
         ),
-        S3Error::Credentials(m) => HeadError::Setup(ErrorKind::AccessDenied, m.clone()),
+        S3Error::Credentials(m) => HeadError::Setup(ErrorKind::CredentialsProvider, m.clone()),
+        S3Error::CredentialsTransient(m) => {
+            HeadError::Transient(ErrorKind::CredentialsTransient, m.clone())
+        }
         S3Error::ProxyConfig(m) => HeadError::Setup(ErrorKind::EndpointUnreachable, m.clone()),
+        S3Error::Tls(m) => HeadError::Setup(ErrorKind::TlsError, m.clone()),
+        S3Error::InvalidRequest(m) => HeadError::Setup(ErrorKind::BadRequest, m.clone()),
+        S3Error::UnsupportedResponse(m) => HeadError::Setup(ErrorKind::NotImplemented, m.clone()),
         S3Error::Timeout(_) => HeadError::Transient(
             ErrorKind::ClientConnectionTimeout,
             "connection timed out".to_string(),
