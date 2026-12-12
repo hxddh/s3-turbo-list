@@ -3707,6 +3707,17 @@ async fn emit_ranges(
     let mut last: Option<String> = None;
     while let Some(id) = current {
         if aborted() {
+            if let (Some(rx), Some(progress)) = (rx.as_mut(), progress) {
+                while let Ok(batch) = rx.try_recv() {
+                    order.release();
+                    if !batch.is_empty() {
+                        break;
+                    }
+                    if let Some(key) = batch.progress_key {
+                        progress.moved_to(key, false);
+                    }
+                }
+            }
             return Err("run aborted before every range of the diff was merged".to_string());
         }
         if writer_tx.is_closed() {

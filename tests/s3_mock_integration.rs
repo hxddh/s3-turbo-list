@@ -9466,10 +9466,11 @@ fn local_mock_resume_reports_cumulative_stats_and_diff_counts() {
 
 #[test]
 fn local_mock_sparse_diff_interrupted_saves_progress_checkpoint() {
-    // 5,000 identical keys across left and right (0 diffs), with right failing
-    // after 4,500 keys so the run fails mid-way with 0 differing rows written.
-    // Equal-key progress markers must still advance and persist a checkpoint.
-    let all_keys = sorted((0..5000).map(|i| format!("eq-{i:06}")).collect());
+    // 10,000 identical keys across left and right (0 diffs), with right failing
+    // after 9,000 keys (well past the 4,096 equal-key progress marker interval)
+    // so the run fails mid-way with 0 differing rows written while still
+    // persisting a resumable checkpoint.
+    let all_keys = sorted((0..10_000).map(|i| format!("eq-{i:06}")).collect());
     let left_keys = all_keys.clone();
     let right_keys = all_keys.clone();
     let server = MockS3Server::start(move |request, _| {
@@ -9486,7 +9487,7 @@ fn local_mock_sparse_diff_interrupted_saves_progress_checkpoint() {
                 .or_else(|| request.query.get("continuation-token"))
                 .map(String::as_str)
                 .unwrap_or("");
-            if sa >= "eq-004400" {
+            if sa >= "eq-008900" {
                 return MockResponse::error(500, "InternalError", "injected late failure");
             }
             return MockResponse::ok_xml(emulated_list(&right_keys, &request.query));
