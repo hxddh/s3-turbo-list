@@ -431,26 +431,28 @@ async fn flat_reactor_task(
         flat_concurrency.max(1)
     };
 
+    let diff_combined_limit = |left: &crate::window::Window, right: &crate::window::Window| {
+        let l_lim = left.limit();
+        let r_lim = right.limit();
+        let left_bo = left.is_throttled() || left.is_backing_off();
+        let right_bo = right.is_throttled() || right.is_backing_off();
+        match (left_bo, right_bo) {
+            (true, true) => l_lim.min(r_lim),
+            (true, false) => l_lim,
+            (false, true) => r_lim,
+            (false, false) => l_lim.max(r_lim),
+        }
+    };
+
     let mut completed_normally = false;
     loop {
         // Fill up to the active concurrency cap (bounded by both the adaptive
         // window limit and explicit `flat_concurrency`): split children first,
         // then hints. Nothing new starts once the run is asked to stop.
         let spawn_cap = match pairs.as_ref() {
-            Some(p) => {
-                let l_lim = window.limit();
-                let r_lim = p.right.window.limit();
-                let throttled_or_recovering = window.is_throttled()
-                    || window.is_backing_off()
-                    || p.right.window.is_throttled()
-                    || p.right.window.is_backing_off();
-                let combined = if throttled_or_recovering {
-                    l_lim.min(r_lim)
-                } else {
-                    l_lim.max(r_lim)
-                };
-                combined.min(flat_concurrency).clamp(1, DIFF_RANGES_AHEAD)
-            }
+            Some(p) => diff_combined_limit(window, &p.right.window)
+                .min(flat_concurrency)
+                .clamp(1, DIFF_RANGES_AHEAD),
             None => window.limit().min(flat_concurrency).max(1),
         };
         while busy(set.len(), &controls) < spawn_cap && set.len() < max_spawned && !ctx.is_quit() {
@@ -619,20 +621,9 @@ async fn flat_reactor_task(
             // if either side throttles or is still recovering below its cap,
             // both respect the throttled floor.
             let cap = match pairs.as_ref() {
-                Some(p) => {
-                    let l_lim = window.limit();
-                    let r_lim = p.right.window.limit();
-                    let throttled_or_recovering = window.is_throttled()
-                        || window.is_backing_off()
-                        || p.right.window.is_throttled()
-                        || p.right.window.is_backing_off();
-                    let combined = if throttled_or_recovering {
-                        l_lim.min(r_lim)
-                    } else {
-                        l_lim.max(r_lim)
-                    };
-                    combined.min(flat_concurrency).min(DIFF_RANGES_AHEAD)
-                }
+                Some(p) => diff_combined_limit(window, &p.right.window)
+                    .min(flat_concurrency)
+                    .min(DIFF_RANGES_AHEAD),
                 None => window.limit().min(flat_concurrency),
             };
             let discovering = late_active && tokio::time::Instant::now() < discovery_gate;
@@ -700,20 +691,9 @@ async fn flat_reactor_task(
         let has_queued = !pending_children.is_empty() || !hints.is_empty() || held.is_some();
         if has_queued && !ctx.is_quit() && set.len() < max_spawned {
             let cur_cap = match pairs.as_ref() {
-                Some(p) => {
-                    let l_lim = window.limit();
-                    let r_lim = p.right.window.limit();
-                    let throttled_or_recovering = window.is_throttled()
-                        || window.is_backing_off()
-                        || p.right.window.is_throttled()
-                        || p.right.window.is_backing_off();
-                    let combined = if throttled_or_recovering {
-                        l_lim.min(r_lim)
-                    } else {
-                        l_lim.max(r_lim)
-                    };
-                    combined.min(flat_concurrency).clamp(1, DIFF_RANGES_AHEAD)
-                }
+                Some(p) => diff_combined_limit(window, &p.right.window)
+                    .min(flat_concurrency)
+                    .clamp(1, DIFF_RANGES_AHEAD),
                 None => window.limit().min(flat_concurrency).max(1),
             };
             if cur_cap > spawn_cap {

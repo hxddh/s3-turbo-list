@@ -271,7 +271,7 @@ pub async fn discover_startup_boundaries_sized(
                     token = page.next_continuation_token;
                     let wide_scale_page1 = pages == 1
                         && truncated
-                        && total_keys == 0
+                        && total_keys <= 4
                         && wide_prefix_scale_sample(&p, &page_prefixes).is_some();
                     let will_continue = truncated
                         && more
@@ -358,7 +358,7 @@ async fn versions_probe_page(
             && (got.next_key_marker != key_marker || got.next_version_marker != version_marker);
         let wide_scale_page1 = pages == 1
             && got.truncated
-            && page.keys == 0
+            && page.keys <= 4
             && wide_prefix_scale_sample(prefix, &got.prefixes).is_some();
         let will_continue =
             got.truncated && more && pages < max_pages && advanced && !wide_scale_page1;
@@ -566,7 +566,7 @@ where
                     // entry was never seen.
                     let mut wide_scale_root = false;
                     if page.truncated && !page.prefixes.is_empty() {
-                        let scale_sample = (level_len == 1 && page.keys == 0)
+                        let scale_sample = (level_len == 1 && page.keys <= 4)
                             .then(|| wide_prefix_scale_sample(parent, &page.prefixes))
                             .flatten();
                         let last_prefix = page.prefixes.iter().max();
@@ -1093,13 +1093,22 @@ where
                         let reached_f = dense.reached as f64;
                         let next_f = dense.next as f64;
                         let total_segs = share.saturating_add(1).max(2);
+                        let has_post_family = dense.post_scope_key.is_some() && share >= 2;
+                        let post_share = if has_post_family {
+                            (share / 2).max(1)
+                        } else {
+                            0
+                        };
+                        let main_budget = share.saturating_sub(post_share).max(1);
                         // Estimate upper-bound pages/segment and snap to an integer
                         // page step so main segments never spill onto an extra RTT.
-                        let est_main_segs = ((share as f64) * reached_f / next_f).floor().max(1.0);
+                        let est_main_segs =
+                            ((main_budget as f64) * reached_f / next_f).floor().max(1.0);
                         let mut main_step = (reached_f / est_main_segs).floor().max(1.0);
-                        let max_main_cuts =
-                            ((share * 4) / 5).max(1).min(share.saturating_sub(1).max(1));
-                        while (reached_f / main_step).ceil() as usize > max_main_cuts + 1 {
+                        let max_main_cuts = ((main_budget * 4) / 5)
+                            .max(1)
+                            .min(main_budget.saturating_sub(1).max(1));
+                        while (reached_f / main_step).ceil() as usize > max_main_cuts {
                             main_step += 1.0;
                         }
                         let scale = crate::flat_cut::RunScale::new(
@@ -1131,7 +1140,7 @@ where
                                 emit(&main_cuts);
                             }
                             let mut all = main_cuts;
-                            let tail_added_budget = share.saturating_sub(all.len());
+                            let tail_added_budget = main_budget.saturating_sub(all.len());
                             let tail = if tail_added_budget > 0
                                 && dense.next.saturating_sub(dense.reached) > 2
                             {
@@ -1181,7 +1190,7 @@ where
                             // remaining budget across true interval spans while
                             // keeping every extra cut aligned to whole pages so
                             // subdivided segments never spill onto an extra RTT.
-                            let extra_need = share.saturating_sub(all.len());
+                            let extra_need = main_budget.saturating_sub(all.len());
                             if extra_need > 0 && !all.is_empty() && main_step >= 2.0 {
                                 let main_end = all.len().saturating_sub(tail_used).max(1);
                                 let mut extras = Vec::with_capacity(extra_need);
@@ -1232,6 +1241,24 @@ where
                                     }
                                 }
                                 all.extend(extras);
+                            }
+                            if let Some(post_first) = dense.post_scope_key.as_ref()
+                                && post_share > 0
+                                && all.last().is_none_or(|c| c.as_str() < post_first.as_str())
+                            {
+                                all.push(post_first.clone());
+                                emit(std::slice::from_ref(post_first));
+                                if post_share > 1 {
+                                    let post_cuts = discover_flat_boundaries_emitting(
+                                        &run.prefix,
+                                        post_share.saturating_sub(1),
+                                        Some(post_first.clone()),
+                                        |sa| probe(run.prefix.clone(), sa),
+                                        emit,
+                                    )
+                                    .await;
+                                    all.extend(post_cuts);
+                                }
                             }
                             all.sort();
                             all.dedup();
@@ -1432,16 +1459,19 @@ where
             Ok(Some(d)) => d,
             _ => return Vec::new(),
         };
-    let Some(last_hit) = dense.last_hit_key else {
-        return Vec::new();
+    let last_hit = match dense.last_hit_key {
+        Some(k) => k,
+        None if dense.reached == 1 => last_prefix.to_string(),
+        None => return Vec::new(),
     };
     // Accept both full-linearity (`dense.contiguous`, reached >= 4) and short
-    // dense prefix series (2,000–4,000 prefixes, reached >= 2) whose last hit
-    // lands linearly on the scale.
+    // dense prefix series (1,001–4,000 prefixes, reached >= 1) whose last hit
+    // lands linearly on the scale so `refine_contiguous_tail_fractional` can
+    // resolve spans inside `(1, 2)` page multiples as well.
     let last_hit_pos = match scale.spans_to(&last_hit) {
         Some(pos)
             if dense.contiguous
-                || (dense.reached >= 2
+                || (dense.reached >= 1
                     && pos >= (dense.reached as f64) * 0.85
                     && pos <= (dense.reached as f64) * 1.15 + 1.5) =>
         {
@@ -1454,8 +1484,8 @@ where
     // ceiling in the SAME parallel RTT (0 extra RTT for post-alphabet check).
     let past_ceiling = scale.past_ceiling_key();
     let refine_fut = async {
-        if dense.next.saturating_sub(dense.reached) > 1 {
-            crate::flat_cut::refine_contiguous_tail(
+        if dense.next > dense.reached {
+            crate::flat_cut::refine_contiguous_tail_fractional(
                 first_prefix,
                 last_prefix,
                 prefix,
@@ -1492,7 +1522,7 @@ where
     };
     let scale_share = budget.saturating_sub(post_share).max(1);
     let min_step = 1.0 / (page_prefixes.max(1) as f64);
-    let step = (end_pos / (scale_share.saturating_add(1) as f64)).max(min_step);
+    let step = (end_pos / (scale_share as f64)).max(min_step);
 
     let mut cuts = crate::flat_cut::synthesize_scale_cuts_step(
         first_prefix,
@@ -2854,6 +2884,98 @@ mod tests {
             short_cuts.len() >= 48,
             "3K hex prefixes with budget=64 must use full budget instead of 1 cut (got {})",
             short_cuts.len()
+        );
+
+        // Case 3: 1,600 hex prefixes (fits within next - reached == 1, i.e. 1..2 page multiples)
+        // must still refine fractionally instead of collapsing into a 1-cut tail.
+        let frac_keys: Vec<String> = (0..1_600u32).map(|i| format!("{i:04x}/obj")).collect();
+        let frac_ref = &frac_keys;
+        let frac_probe = |sa: Option<String>| async move {
+            let found = match sa.as_deref() {
+                Some(s) => {
+                    let idx = frac_ref.partition_point(|k| k.as_str() <= s);
+                    frac_ref.get(idx).cloned()
+                }
+                None => frac_ref.first().cloned(),
+            };
+            Ok::<Option<String>, String>(found)
+        };
+        let frac_cuts =
+            partition_wide_prefix_tail_emitting("", "0000/", "03e7/", 1000, 32, frac_probe, |_| {})
+                .await;
+        assert!(
+            frac_cuts.len() >= 20,
+            "1.6K hex prefixes with budget=32 must refine fractionally (got {})",
+            frac_cuts.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wide_prefix_root_marker_and_multi_family_flat_post_scope() {
+        // 1) Root with `_SUCCESS` marker + 1,000 hex CommonPrefixes must still hit wide_scale_root.
+        let cps: Vec<String> = (0..1000u32).map(|i| format!("{i:04x}/")).collect();
+        let no_first_key = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+        let disc = discover_with_paged_probe(
+            "",
+            &|| 256,
+            &|_| {},
+            |p: String, _pages| {
+                let prefixes = if p.is_empty() {
+                    cps.clone()
+                } else {
+                    Vec::new()
+                };
+                async move {
+                    Ok(ProbePage {
+                        prefixes,
+                        truncated: p.is_empty(),
+                        keys: usize::from(p.is_empty()),
+                        first_key: p.is_empty().then(|| "_SUCCESS".into()),
+                        last_key: p.is_empty().then(|| "_SUCCESS".into()),
+                    })
+                }
+            },
+            Some(&no_first_key),
+        )
+        .await;
+        assert_eq!(disc.tails.len(), 1);
+        assert_eq!(
+            disc.tails[0].scale_sample,
+            Some(("0000/".to_string(), "03e7/".to_string(), 1000))
+        );
+
+        // 2) Multi-family flat bucket (`2025-000000..2025-039999` + `2026-000000..2026-039999`):
+        //    dense sizing on `2025-*` must capture `2026-*` as `post_scope_key` and partition it.
+        let mut keys: Vec<String> = (0..40_000u32).map(|i| format!("2025-{i:06}")).collect();
+        keys.extend((0..40_000u32).map(|i| format!("2026-{i:06}")));
+        let keys_ref = &keys;
+        let run = FlatRun {
+            prefix: String::new(),
+            keys: 1000,
+            first_key: keys[0].clone(),
+            last_key: keys[999].clone(),
+        };
+        let cuts = partition_flat_runs_emitting(
+            &[run],
+            32,
+            |_pfx: String, sa: Option<String>| async move {
+                let found = match sa.as_deref() {
+                    Some(s) => {
+                        let idx = keys_ref.partition_point(|k| k.as_str() <= s);
+                        keys_ref.get(idx).cloned()
+                    }
+                    None => keys_ref.first().cloned(),
+                };
+                Ok::<Option<String>, String>(found)
+            },
+            |_| {},
+        )
+        .await;
+        let c2025 = cuts.iter().filter(|c| c.starts_with("2025-")).count();
+        let c2026 = cuts.iter().filter(|c| c.starts_with("2026-")).count();
+        assert!(
+            c2025 >= 4 && c2026 >= 4,
+            "multi-family flat bucket must partition both 2025-* ({c2025}) and 2026-* ({c2026})"
         );
     }
 }

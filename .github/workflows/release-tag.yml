@@ -31,6 +31,10 @@ permissions:
   contents: write
   actions: write
 
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
 env:
   INPUT_TAG: ${{ inputs.tag }}
   INPUT_SHA: ${{ inputs.sha }}

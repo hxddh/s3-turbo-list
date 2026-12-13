@@ -878,12 +878,38 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         };
         if !cli.global.dry_run {
             remove_stale_temp_parts(&dir);
-            checkpoint.remove_unaccounted_parts(&dir);
+            if let Err(e) = checkpoint.remove_unaccounted_parts(&dir) {
+                if let Some(lock) = job.dir_lock.take() {
+                    lock.release_and_remove();
+                }
+                return Err(Failure::output(format!(
+                    "cannot clean unaccounted output files in '{}': {}",
+                    dir.display(),
+                    e
+                )));
+            }
         }
         job.first_part = next_part_index(&dir);
         job.resume_from = Some(checkpoint);
-    } else if let Some(dir) = job.output.dir() {
-        job.creates_dir = check_fresh_dir(dir)?;
+    } else if let Some(dir) = job.output.dir().map(Path::to_path_buf) {
+        let probed_lock =
+            if !cli.global.dry_run && dir.join(s3tl::checkpoint::DIR_LOCK_FILE).exists() {
+                Some(acquire_dir_lock(&dir)?)
+            } else {
+                None
+            };
+        match check_fresh_dir(&dir) {
+            Ok(creates_dir) => {
+                job.creates_dir = creates_dir;
+                job.dir_lock = probed_lock;
+            }
+            Err(f) => {
+                if let Some(lock) = probed_lock {
+                    lock.release_and_remove();
+                }
+                return Err(f);
+            }
+        }
     }
     Ok(job)
 }

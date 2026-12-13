@@ -2097,11 +2097,13 @@ fn classify_tls_handshake_error(e: &std::io::Error) -> TransportError {
         .and_then(|src| src.downcast_ref::<rustls::Error>())
         .is_some_and(|re| match re {
             rustls::Error::InvalidCertificate(_)
+            | rustls::Error::InvalidCertRevocationList(_)
             | rustls::Error::NoCertificatesPresented
             | rustls::Error::UnsupportedNameType
             | rustls::Error::InvalidMessage(_)
             | rustls::Error::InappropriateMessage { .. }
-            | rustls::Error::InappropriateHandshakeMessage { .. } => true,
+            | rustls::Error::InappropriateHandshakeMessage { .. }
+            | rustls::Error::PeerIncompatible(_) => true,
             rustls::Error::AlertReceived(alert) => matches!(
                 alert,
                 Alert::BadCertificate
@@ -2667,6 +2669,15 @@ mod tests {
         );
         assert!(matches!(
             classify_tls_handshake_error(&alert_err),
+            TransportError::TlsConfig(_)
+        ));
+
+        let incompat_err = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::PeerIncompatible(rustls::PeerIncompatible::Tls12NotOffered),
+        );
+        assert!(matches!(
+            classify_tls_handshake_error(&incompat_err),
             TransportError::TlsConfig(_)
         ));
 

@@ -52,21 +52,31 @@ impl CompatProbeReport {
         let mut errors = self.tests.iter().filter(|t| t.status == "error").peekable();
         errors.peek().is_some()
             && errors.all(|t| match (t.s3_error_code.as_deref(), t.http_status) {
-                // Local setup failures: missing/broken credentials or proxy config.
-                _ if matches!(
-                    t.diagnostic_code.as_deref(),
-                    Some(
-                        "credentials_missing"
-                            | "credentials_provider"
-                            | "proxy_config"
-                            | "tls_error"
-                            | "operation_not_supported"
-                            | "bad_request"
-                            | "endpoint_unreachable"
-                            | "pagination_token_missing"
-                            | "max_keys_ignored"
-                    )
-                ) =>
+                // When the endpoint returned an explicit S3 error code, let the
+                // canonical S3 error classifier decide (e.g. HTTP 400
+                // `RequestTimeout` is retryable, not a setup error).
+                (Some(code), status) => {
+                    crate::error::ErrorKind::from_service_response(Some(code), status.unwrap_or(0))
+                        .is_setup_error()
+                }
+                // Local setup failures or protocol-level probe failures without
+                // an S3 error code (e.g. broken credentials, TLS, proxy, or
+                // missing pagination token).
+                (None, _)
+                    if matches!(
+                        t.diagnostic_code.as_deref(),
+                        Some(
+                            "credentials_missing"
+                                | "credentials_provider"
+                                | "proxy_config"
+                                | "tls_error"
+                                | "operation_not_supported"
+                                | "bad_request"
+                                | "endpoint_unreachable"
+                                | "pagination_token_missing"
+                                | "max_keys_ignored"
+                        )
+                    ) =>
                 {
                     true
                 }
@@ -74,8 +84,8 @@ impl CompatProbeReport {
                 // status and no code: 301/307/308 is region, 400 is auth/region
                 // header setup, 401/403 is access, 404 is bucket.
                 (None, Some(301 | 307 | 308 | 400 | 401 | 403 | 404)) => true,
-                (code, status) => {
-                    crate::error::ErrorKind::from_service_response(code, status.unwrap_or(0))
+                (None, status) => {
+                    crate::error::ErrorKind::from_service_response(None, status.unwrap_or(0))
                         .is_setup_error()
                 }
             })
@@ -269,7 +279,7 @@ pub async fn run_compat_probe_with_timeout(
 
     let overall = CompatProbeReport::overall_status_for(&results);
     CompatProbeReport {
-        endpoint_url: crate::redact::redact_url(endpoint_url),
+        endpoint_url: crate::redact::redact_uri_strict(endpoint_url),
         region: region.to_string(),
         bucket: bucket.to_string(),
         addressing_style: addressing_style.to_string(),
@@ -880,13 +890,43 @@ fn diagnostic_for(
                 "Endpoint rate-limited the probe request; retry later or reduce concurrency",
             );
         }
-        Some("InvalidAccessKeyId") | Some("AccessDenied") => {
+        Some("RequestTimeout") => {
+            return (
+                "timeout",
+                "Endpoint timed out processing the probe request; retry or check endpoint health",
+            );
+        }
+        Some("ServiceUnavailable") => {
+            return (
+                "server_error",
+                "Endpoint is temporarily unavailable; retry later or check provider status",
+            );
+        }
+        Some("InternalError") | Some("InternalFailure") => {
+            return (
+                "server_error",
+                "Endpoint returned an internal server error; retry later or check provider status",
+            );
+        }
+        Some("InvalidAccessKeyId")
+        | Some("AccessDenied")
+        | Some("AllAccessDisabled")
+        | Some("AccountProblem") => {
             return ("access_denied", "Check credentials, bucket permissions");
         }
         Some("NoSuchBucket") | Some("InvalidBucketName") => {
             return (
                 "bucket_not_found",
                 "Check bucket name, account/project scope, region, and addressing style",
+            );
+        }
+        Some("InvalidArgument")
+        | Some("InvalidRequest")
+        | Some("BadRequest")
+        | Some("MalformedXML") => {
+            return (
+                "bad_request",
+                "Check endpoint URL, region, bucket name, and addressing style",
             );
         }
         Some("NotImplemented") | Some("NotSupported") | Some("MethodNotAllowed") => {
@@ -1115,6 +1155,46 @@ mod tests {
         assert_eq!(
             diagnostic_for(Some("service"), Some(408), None).0,
             "timeout"
+        );
+        assert_eq!(
+            diagnostic_for(Some("service"), Some(400), Some("RequestTimeout")).0,
+            "timeout"
+        );
+        assert_eq!(
+            diagnostic_for(Some("service"), Some(500), Some("InternalError")).0,
+            "server_error"
+        );
+        assert_eq!(
+            diagnostic_for(Some("service"), Some(403), Some("AllAccessDisabled")).0,
+            "access_denied"
+        );
+
+        let mut timeout_res = result("error");
+        timeout_res.http_status = Some(400);
+        timeout_res.s3_error_code = Some("RequestTimeout".into());
+        timeout_res.diagnostic_code = Some("timeout".into());
+        let skipped = super::CapabilityCheck {
+            status: "skipped".into(),
+            latency_ms: 0,
+            http_status: None,
+            s3_error_code: None,
+            detail: None,
+        };
+        let report = CompatProbeReport {
+            endpoint_url: "https://example.invalid".into(),
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            addressing_style: "path".into(),
+            overall_status: "incompatible".into(),
+            tests: vec![timeout_res],
+            capabilities: super::ProbeCapabilities {
+                start_after: skipped.clone(),
+                versions: skipped,
+            },
+        };
+        assert!(
+            !report.failures_are_setup_errors(),
+            "HTTP 400 RequestTimeout is retryable, not a setup error"
         );
     }
 }

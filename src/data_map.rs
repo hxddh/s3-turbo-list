@@ -765,7 +765,7 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
     }
 }
 
-const NDJSON_POOL_MAX_BUF_BYTES: usize = 2 * 1024 * 1024;
+const NDJSON_POOL_MAX_BUF_BYTES: usize = 4 * 1024 * 1024;
 type NdjsonBufPool = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 
 fn recycle_ndjson_buf(pool: &NdjsonBufPool, mut buf: Vec<u8>, max_bufs: usize) {
@@ -953,6 +953,11 @@ where
             while let Some((seq, pages)) = w_rx.blocking_recv() {
                 let mut buf = take_buf();
                 buf.clear();
+                let est_bytes: usize = pages
+                    .iter()
+                    .map(|p| p.key_data.len().saturating_add(p.len().saturating_mul(176)))
+                    .sum();
+                buf.reserve(est_bytes.min(NDJSON_POOL_MAX_BUF_BYTES));
                 let mut chunk_stats = ListStreamingStats::default();
                 for page in pages {
                     if !format_list_stdout_batch(
@@ -1047,15 +1052,26 @@ where
 
         let mut rr = 0usize;
         let mut seq = 0u64;
+        let mut overflow: Option<ObjectPage> = None;
 
         loop {
-            match rx_in.recv().await {
+            let first = match overflow.take() {
+                Some(p) => Some(p),
+                None => rx_in.recv().await,
+            };
+            match first {
                 Some(first) => {
                     let mut rows = first.len();
                     let mut pages = vec![first];
                     while rows < NDJSON_DISPATCH_ROWS {
                         match rx_in.try_recv() {
                             Ok(next) => {
+                                if rows > 0
+                                    && rows.saturating_add(next.len()) > NDJSON_DISPATCH_ROWS
+                                {
+                                    overflow = Some(next);
+                                    break;
+                                }
                                 rows += next.len();
                                 pages.push(next);
                             }
@@ -1070,12 +1086,23 @@ where
             }
             if disp_g.is_quit() || !disp_g.all_list_tasks_is_running() {
                 close_and_drain_start(&mut rx_in);
-                while let Some(first) = rx_in.recv().await {
+                loop {
+                    let first = match overflow.take() {
+                        Some(p) => Some(p),
+                        None => rx_in.recv().await,
+                    };
+                    let Some(first) = first else { break };
                     let mut rows = first.len();
                     let mut pages = vec![first];
                     while rows < NDJSON_DISPATCH_ROWS {
                         match rx_in.try_recv() {
                             Ok(next) => {
+                                if rows > 0
+                                    && rows.saturating_add(next.len()) > NDJSON_DISPATCH_ROWS
+                                {
+                                    overflow = Some(next);
+                                    break;
+                                }
                                 rows += next.len();
                                 pages.push(next);
                             }
@@ -1311,7 +1338,11 @@ fn format_list_stdout_batch(
     stats.received_batches += 1;
     stats.received_objects += n;
 
-    let expected = n.saturating_mul(160).min(2 * 1024 * 1024);
+    let expected = batch
+        .key_data
+        .len()
+        .saturating_add(n.saturating_mul(176))
+        .min(NDJSON_POOL_MAX_BUF_BYTES);
     out.reserve(expected);
     let mut bytes = 0u64;
 
@@ -1332,7 +1363,6 @@ fn format_list_stdout_batch(
             folder.add(prefix_stats, core::key_prefix(key), size);
             bytes = bytes.saturating_add(size);
 
-            out.reserve(key.len() + 176);
             out.extend_from_slice(b"{\"key\":");
             if let Err(e) = push_json_str(out, key) {
                 log::error!("NDJSON serialization error for '{}': {}", key, e);
@@ -2475,18 +2505,23 @@ async fn merge_diff_streams(
                     }
                     // Identical keys, some differing metadata: tight SoA scan touching
                     // key strings ONLY on differing rows.
-                    if fast_md5 {
+                    if compare == core::CompareMode::Size || fast_md5 {
                         let ls = &left.buf.sizes;
                         let rs = &right.buf.sizes;
                         let lp = &left.buf.etag_parts;
                         let rp = &right.buf.etag_parts;
+                        let size_only = compare == core::CompareMode::Size;
                         let mut iter_equal = 0usize;
                         let mut iter_last_eq_idx: Option<usize> = None;
                         while li < l_len {
-                            if ls[li] == rs[li]
-                                && lp[li] == rp[li]
-                                && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(li)
-                            {
+                            let same = if size_only {
+                                ls[li] == rs[li]
+                            } else {
+                                ls[li] == rs[li]
+                                    && lp[li] == rp[li]
+                                    && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(li)
+                            };
+                            if same {
                                 sink.push_equal();
                                 iter_equal += 1;
                                 iter_last_eq_idx = Some(li);
@@ -2857,6 +2892,8 @@ impl VerifyingBatch {
         let mut verdicts = Vec::new();
         let stop = stop;
         tokio::pin!(stop);
+        let abort_fut = aborted_signal(aborted, notify);
+        tokio::pin!(abort_fut);
         let mut stopped = false;
         for i in 0..batch.len() {
             if batch.status_at(i) != DIFF_STATUS_CHANGED
@@ -2881,7 +2918,7 @@ impl VerifyingBatch {
                     verdicts.push((i, None));
                     continue;
                 }
-                _ = aborted_signal(aborted, notify) => {
+                _ = &mut abort_fut => {
                     stopped = true;
                     verdicts.push((i, None));
                     continue;
@@ -4567,5 +4604,77 @@ mod tests {
             summary.top_prefixes.is_empty(),
             "un-written worker prefix stats must not leak into broken-pipe summary"
         );
+    }
+
+    #[tokio::test]
+    async fn merge_diff_streams_size_mode_identical_keys_fast_path() {
+        use crate::core::{CompareMode, ObjectPage, ObjectProps};
+
+        let mut left = ObjectPage::new();
+        let mut right = ObjectPage::new();
+        for i in 0..16usize {
+            let key = format!("obj-{i:04}");
+            // Different ETags everywhere, sizes match except at i == 5 and i == 12.
+            let mut lp = ObjectProps::new_open(0, 100 + i as u64, [1; 16]);
+            lp.set_etag("\"11111111111111111111111111111111\"");
+            let rsize = if i == 5 || i == 12 {
+                999
+            } else {
+                100 + i as u64
+            };
+            let mut rp = ObjectProps::new_open(0, rsize, [2; 16]);
+            rp.set_etag("\"22222222222222222222222222222222\"");
+            left.push(&key, lp);
+            right.push(&key, rp);
+        }
+
+        let (l_tx, l_rx) = tokio::sync::mpsc::channel(4);
+        let (r_tx, r_rx) = tokio::sync::mpsc::channel(4);
+        l_tx.send(left).await.unwrap();
+        r_tx.send(right).await.unwrap();
+        drop(l_tx);
+        drop(r_tx);
+
+        struct Collect(Vec<String>);
+        impl super::RowOut for Collect {
+            async fn send(&mut self, batch: crate::core::DiffColumnBatch) -> Result<(), String> {
+                for i in 0..batch.len() {
+                    self.0.push(batch.key(i).to_string());
+                }
+                Ok(())
+            }
+            fn is_closed(&self) -> bool {
+                false
+            }
+        }
+        let mut l_stream = super::DiffSideStream::new(
+            super::DiffSideSource::Receivers(std::collections::VecDeque::from([l_rx])),
+            "left",
+        );
+        let mut r_stream = super::DiffSideStream::new(
+            super::DiffSideSource::Receivers(std::collections::VecDeque::from([r_rx])),
+            "right",
+        );
+        let mut out = Collect(Vec::new());
+        let mut sink = super::DiffRowSink::for_compare(CompareMode::Size);
+        let aborted = || false;
+        super::merge_diff_streams(
+            &mut l_stream,
+            &mut r_stream,
+            (0, 0),
+            true,
+            CompareMode::Size,
+            &mut out,
+            &mut sink,
+            &aborted,
+        )
+        .await
+        .unwrap();
+        sink.flush_all(&mut out).await.unwrap();
+        assert_eq!(sink.tally.equal, 14);
+        assert_eq!(sink.tally.astrisk, 2);
+        assert_eq!(sink.tally.plus, 0);
+        assert_eq!(sink.tally.minus, 0);
+        assert_eq!(out.0, vec!["obj-0005".to_string(), "obj-0012".to_string()]);
     }
 }

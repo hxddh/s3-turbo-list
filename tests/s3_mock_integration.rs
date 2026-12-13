@@ -10041,3 +10041,78 @@ fn local_mock_completed_resume_at_sign_in_base_path_does_not_collide() {
     let (c3, out3, err3) = run_cli(&other_args, dir.path());
     failed_result(c3, &out3, &err3, 2, "usage.no_checkpoint");
 }
+
+#[test]
+fn local_mock_fresh_dir_reports_output_locked_even_with_temp_part_present() {
+    let server = MockS3Server::start(|_req, _seq| {
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["a"], &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("busy_out");
+    std::fs::create_dir_all(&out).unwrap();
+
+    // Hold the advisory directory lock AND drop a `.part-00000.parquet.tmp` file
+    // like an active in-progress run: a concurrent fresh `list -o DIR` must report
+    // `usage.output_locked` (NOT `usage.output_not_empty` with "delete this one").
+    let lock = s3tl::checkpoint::DirLock::acquire(&out).expect("acquire test lock");
+    std::fs::write(out.join(".part-00000.parquet.tmp"), b"in-flight").unwrap();
+
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket/", "-o", out.to_str().unwrap()],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = failed_result(code, &stdout, &stderr, 2, "usage.output_locked");
+    assert!(
+        !res["error"]["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("delete"),
+        "locked dir must never suggest deleting the directory: {res}"
+    );
+    assert!(
+        out.join(".part-00000.parquet.tmp").exists(),
+        "concurrent locked check must not touch active temp files"
+    );
+    lock.release_and_remove();
+}
+
+#[test]
+fn local_mock_check_and_trace_preserve_at_sign_in_endpoint_base_path() {
+    let server = MockS3Server::start(|req, _seq| {
+        if req.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        MockResponse::ok_xml(list_bucket_xml("", 1, &["a"], &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let trace_path = dir.path().join("check.trace.jsonl");
+    let base_with_at = format!("{}/tenant@org.example/s3", server.endpoint());
+
+    let args = vec![
+        "check".to_string(),
+        "s3://mock-bucket/".to_string(),
+        "--endpoint-url".to_string(),
+        base_with_at.clone(),
+        "--region".to_string(),
+        "us-east-1".to_string(),
+        "--path-style".to_string(),
+        "--trace".to_string(),
+        trace_path.to_str().unwrap().to_string(),
+    ];
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["check"]["endpoint_url"], base_with_at);
+    assert_eq!(res["check"]["probe"]["endpoint_url"], base_with_at);
+
+    let trace_text = std::fs::read_to_string(&trace_path).unwrap();
+    assert!(!trace_text.trim().is_empty());
+    for line in trace_text.lines() {
+        let evt: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            evt["endpoint_url"], base_with_at,
+            "trace endpoint_url must not falsely redact @ in base path: {evt}"
+        );
+    }
+}

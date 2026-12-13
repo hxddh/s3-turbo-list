@@ -1194,6 +1194,10 @@ pub(crate) struct DenseRunSizing {
     /// Earliest probed checkpoint `> reached` that returned empty (`Ok(None)`),
     /// proving the run has no keys past this point.
     pub(crate) proven_miss_key: Option<String>,
+    /// Earliest out-of-scope key (`> first`, `!k.starts_with(&scale.scope)`)
+    /// observed while sizing (e.g., `2026-000000` after a `2025-*` run in a
+    /// multi-family flat bucket).
+    pub(crate) post_scope_key: Option<String>,
 }
 
 /// Single-RTT ~1.5x sizing for a flat run (covers 2..=1,048,576 pages in one
@@ -1221,6 +1225,7 @@ where
 
     let mut reached = 1u64;
     let mut last_hit_key: Option<String> = None;
+    let mut post_scope_key: Option<String> = None;
     let mut outcomes: Vec<(u64, Option<Option<String>>)> = Vec::with_capacity(points.len());
     for ((m, _), res) in points.iter().zip(found) {
         match res {
@@ -1230,6 +1235,15 @@ where
                     last_hit_key = Some(k.clone());
                 }
                 outcomes.push((*m, Some(Some(k))));
+            }
+            Ok(Some(k)) if k.as_str() > first => {
+                if post_scope_key
+                    .as_deref()
+                    .is_none_or(|prev| k.as_str() < prev)
+                {
+                    post_scope_key = Some(k);
+                }
+                outcomes.push((*m, Some(None)));
             }
             Ok(_) => {
                 outcomes.push((*m, Some(None)));
@@ -1297,6 +1311,7 @@ where
         contiguous: linear_ok,
         last_hit_key,
         proven_miss_key,
+        post_scope_key,
     }))
 }
 
@@ -1355,9 +1370,43 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
+    refine_contiguous_tail_inner(first, last, floor, reached, next, false, probe).await
+}
+
+/// Like [`refine_contiguous_tail`], but also probes fractionally across a
+/// 1-span gap (`next - reached == 1`, used for wide-prefix series where a
+/// single span covers ~1,000 prefixes).
+pub(crate) async fn refine_contiguous_tail_fractional<F, Fut>(
+    first: &str,
+    last: &str,
+    floor: &str,
+    reached: u64,
+    next: u64,
+    probe: &F,
+) -> Option<(f64, String)>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+{
+    refine_contiguous_tail_inner(first, last, floor, reached, next, true, probe).await
+}
+
+async fn refine_contiguous_tail_inner<F, Fut>(
+    first: &str,
+    last: &str,
+    floor: &str,
+    reached: u64,
+    next: u64,
+    allow_fractional_unit_span: bool,
+    probe: &F,
+) -> Option<(f64, String)>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+{
     let scale = RunScale::new(first, last, floor)?;
     let span_pages = next.saturating_sub(reached) as usize;
-    if span_pages <= 1 {
+    if span_pages == 0 || (!allow_fractional_unit_span && span_pages <= 1) {
         return None;
     }
     // Up to 52 evenly spaced probes across a <=1.5x interval guarantee step size
@@ -1365,7 +1414,11 @@ where
     // while capping probes to `span_pages - 1` avoids firing 52 requests on
     // small buckets whose `(reached, next)` gap is only a handful of pages.
     const TAIL_PROBES: usize = 52;
-    let probe_count = TAIL_PROBES.min(span_pages.saturating_sub(1));
+    let probe_count = if allow_fractional_unit_span && span_pages == 1 {
+        16
+    } else {
+        TAIL_PROBES.min(span_pages.saturating_sub(1))
+    };
     let span = span_pages as f64;
     let mut points: Vec<(f64, String)> = Vec::with_capacity(probe_count);
     for j in 1..=probe_count {

@@ -66,11 +66,12 @@ capabilities: {start_after, versions}}`. `check --dry-run` is strictly offline
 | `usage.invalid_output` | 2 | Disallowed `-o` value (e.g. `diff -o -`). |
 | `usage.output_not_a_directory` | 2 | `-o` path exists and is a file. |
 | `usage.output_not_empty` | 2 | `-o DIR` is non-empty or `-o s3://` prefix has objects. |
+| `usage.output_locked` | 2 | `-o DIR` is actively locked by another running `s3tl` process (`._s3tl.lock`). |
 | `usage.resume_needs_output` | 2 | `--resume` requires a local `-o DIR`. |
 | `usage.no_checkpoint` | 2 | No resumable WAL and no matching completed dataset. |
 | `usage.checkpoint_mismatch` | 2 | Checkpoint belongs to a different source/target/options. |
 | `usage.checkpoint_unreadable` | 2 | Corrupt or non-WAL `_checkpoint.wal`, or missing referenced part file. |
-| `usage.invalid_trace` | 2 | `--trace` conflicts with stdout result stream (including aliases/symlinks). |
+| `usage.invalid_trace` | 2 | `--trace` is empty or conflicts with stdout result stream (including aliases/symlinks). |
 | `auth.missing_credentials` | 3 | No credentials found in AWS chain. |
 | `auth.credentials_error` | 3 | Credential provider failed (SSO/process/profile/IMDS configuration error). |
 | `auth.expired_token` | 3 | Session token expired or invalid. |
@@ -104,6 +105,7 @@ Local `-o DIR` datasets contain:
 | `part-NNNNN.parquet` | Committed Parquet v2 parts (atomic rename from `.part-NNNNN.parquet.tmp`). |
 | `_result.json` | Copy of the result JSON written on commit. |
 | `_checkpoint.wal` | Single-file CRC32-framed binary WAL (`s3tl.wal/3`, magic `S3TLWAL3`), created atomically and deleted on completion. |
+| `._s3tl.lock` | Advisory exclusive lockfile held while a run writes to `DIR` and removed on exit. |
 
 - Long runs rotate parts incrementally and append synced WAL commits (with
   cumulative totals), so even `SIGKILL` or OOM preserves durable progress for

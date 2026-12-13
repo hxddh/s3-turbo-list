@@ -283,9 +283,13 @@ struct State {
     /// The automatic ceiling, until the side's first HeadObject opens the
     /// window to it (see `Kind::Head`).
     head_ceiling: Option<usize>,
-    /// Latencies of quiet pages, and of all pages, until it is set, ms.
+    /// Latencies of quiet `Kind::List` pages, and of all `Kind::List` pages, until it is set, ms.
     quiet_ms: Vec<f64>,
     pages_ms: Vec<f64>,
+    /// Whether at least one quiet `Kind::Probe` answered while `auto_ceiling` is open,
+    /// allowing `open_auto` to size on the first quiet `Kind::List` page (RTT 1)
+    /// without letting fast `max-keys=1` probes close or under-size the window.
+    quiet_probe_seen: bool,
     /// O(1) log-linear latency histograms for pages and HEADs.
     page_hist: LatencyHist,
     head_hist: LatencyHist,
@@ -310,6 +314,7 @@ impl State {
             head_ceiling: None,
             quiet_ms: Vec::new(),
             pages_ms: Vec::new(),
+            quiet_probe_seen: false,
             page_hist: LatencyHist::default(),
             head_hist: LatencyHist::default(),
             page_hist_updates: 0,
@@ -345,6 +350,13 @@ impl State {
         None
     }
 
+    /// A quiet startup probe answered while the automatic cap is still open.
+    fn record_quiet_probe(&mut self) {
+        if self.auto_ceiling.is_some() {
+            self.quiet_probe_seen = true;
+        }
+    }
+
     /// A listing page's latency, while the automatic cap is still to set.
     fn record_page(&mut self, ms: f64, quiet: bool) {
         let Some(ceiling) = self.auto_ceiling else {
@@ -354,7 +366,9 @@ impl State {
             self.quiet_ms.push(ms);
         }
         self.pages_ms.push(ms);
-        let samples = if self.quiet_ms.len() >= AUTO_SAMPLES {
+        let ready_quiet = self.quiet_ms.len() >= AUTO_SAMPLES
+            || (self.quiet_probe_seen && !self.quiet_ms.is_empty());
+        let samples = if ready_quiet {
             std::mem::take(&mut self.quiet_ms)
         } else if self.pages_ms.len() >= AUTO_FALLBACK_PAGES {
             std::mem::take(&mut self.pages_ms)
@@ -364,9 +378,10 @@ impl State {
         self.auto_ceiling = None;
         self.quiet_ms = Vec::new();
         self.pages_ms = Vec::new();
+        self.quiet_probe_seen = false;
         let mut samples = samples;
         samples.sort_by(f64::total_cmp);
-        let latency_ms = if samples.len() == 2 {
+        let latency_ms = if samples.len() <= 2 {
             samples[0]
         } else {
             samples[samples.len() / 2]
@@ -821,6 +836,7 @@ impl Window {
             if s.limit > before {
                 drop(s);
                 self.notify_all_waiters();
+                self.limit_grew.notify_waiters();
             }
         } else {
             self.has_head_ceiling.store(false, Ordering::Release);
@@ -873,10 +889,12 @@ impl Window {
             match outcome {
                 Outcome::Answered(latency) => {
                     let ms = latency.as_secs_f64() * 1000.0;
-                    // Count both quiet `List` pages and quiet startup `Probe`s
-                    // so `open_auto` opens at RTT 1 (when root probe + page 1
-                    // answer) instead of waiting until RTT 2.
-                    if kind == Kind::List || (kind == Kind::Probe && quiet) {
+                    // A quiet startup `Probe` lets `open_auto` close on the
+                    // first quiet `List` page (RTT 1) without letting tiny
+                    // `max-keys=1` probes close or under-size the cap alone.
+                    if kind == Kind::Probe && quiet {
+                        s.record_quiet_probe();
+                    } else if kind == Kind::List {
                         let prev_max = s.max;
                         s.record_page(ms, quiet);
                         if s.max != prev_max {
@@ -1148,12 +1166,13 @@ pub fn open_auto_with_trace(
     ceiling: usize,
     trace: Option<Arc<dyn crate::trace::S3TraceWriter>>,
 ) -> Arc<Window> {
+    let ceiling = ceiling.max(1);
     let window = Window::new(AUTO_START.min(ceiling)).with_trace(trace);
     {
         let mut s = window.state.lock().unwrap();
-        s.auto_ceiling = Some(ceiling.max(AUTO_START));
-        s.auto_max = Some(ceiling.max(AUTO_START));
-        s.head_ceiling = Some(ceiling.max(AUTO_START));
+        s.auto_ceiling = Some(ceiling);
+        s.auto_max = Some(ceiling);
+        s.head_ceiling = Some(ceiling);
     }
     window.has_head_ceiling.store(true, Ordering::Release);
     Arc::new(window)
@@ -1686,5 +1705,45 @@ mod tests {
             "open_for_heads must not inflate w_max after pushback"
         );
         assert!(auto.is_backing_off());
+    }
+
+    #[tokio::test]
+    async fn auto_window_sizes_from_full_page_list_latency_not_probe_latency() {
+        let w = open_auto(AUTO_CEILING);
+        // Multiple fast max-keys=1 probes must NOT prematurely lock auto_ceiling
+        // at a low LAN cap.
+        for _ in 0..4 {
+            w.acquire(Kind::Probe)
+                .await
+                .finish(Outcome::Answered(Duration::from_millis(15)));
+        }
+        assert_eq!(
+            w.limit(),
+            AUTO_START,
+            "probes alone must not close auto_ceiling"
+        );
+        assert!(
+            w.state.lock().unwrap().auto_ceiling.is_some(),
+            "auto_ceiling must remain open until a full-page List response arrives"
+        );
+
+        // First full-page List response at 200ms WAN latency sizes the window
+        // from the 200ms List latency (not diluted by 15ms probes).
+        w.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(200)));
+        assert_eq!(
+            w.limit(),
+            latency_cap(200.0).clamp(AUTO_START, AUTO_CEILING)
+        );
+        assert!(w.limit() > latency_cap(15.0).clamp(AUTO_START, AUTO_CEILING));
+        assert!(w.state.lock().unwrap().auto_ceiling.is_none());
+    }
+
+    #[test]
+    fn open_auto_respects_ceiling_below_auto_start() {
+        let w = open_auto(10);
+        assert_eq!(w.limit(), 10);
+        assert_eq!(w.state.lock().unwrap().max, 10);
     }
 }

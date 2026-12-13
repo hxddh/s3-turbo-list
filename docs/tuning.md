@@ -22,8 +22,10 @@ concurrently and hands cuts to running and queued segments as they arrive.
      at **zero boundary overshoot** while preserving 0-byte directory markers.
    - Truncated tails are bisected concurrently with flat leaf directories; wide
      numeric/hex top-level prefix series (`>= 500` CommonPrefixes on Page 1
-     matching `RunScale`, e.g. `0000/`..`ffff/`) stop root pagination at Page 1
-     and fan out across the entire key space in 1–2 RTTs via `RunScale`.
+     matching `RunScale`, e.g. `0000/`..`ffff/`, tolerating up to 4 root marker
+     objects such as `_SUCCESS`) stop root pagination at Page 1 and fan out
+     across the entire key space in 1–2 RTTs via `RunScale` (including
+     fractional tail refinement when the span fits within one page multiple).
 2. **Flat key-space partitioning (`src/flat_cut.rs`, `src/auto_hints.rs`)**:
    - **Zero-RTT Integer-Page Synthetic Scale Cuts**: a single sizing RTT probes
      ~1.3× geometric multiples of page-1's key span (up to ~1B keys) for single
@@ -34,6 +36,9 @@ concurrently and hands cuts to running and queued segments as they arrive.
      tail-refinement RTT over `(reached, next)` (scaled to `min(52, span - 1)`
      probes and skipped when no tail budget remains) and whole-page-aligned
      CPU midpoint fill up to the latency-sized target (up to 1,023 segments).
+     When sizing encounters a second disjoint key family past the dense run,
+     remaining cut budget is automatically partitioned across the post-scope
+     tail as well.
    - Non-linear or gapped runs fall back cleanly to wave bisection (512
      in-flight probes, incremental per-wave emission, hex-aware `discover_high_key`
      resolving hex characters in 1 RTT/position).
@@ -55,9 +60,9 @@ concurrently and hands cuts to running and queued segments as they arrive.
   `max(left_target, right_target)`, halving probes, eliminating cross-side
   slivers, and finishing in 2 LAN RTTs on asymmetric LAN-vs-WAN diffs.
 - Each key range is listed on both sides simultaneously and merged on its own
-  (`merge_range`) using vectorized contiguous `memcmp` fast paths with a 1-row
-  boundary lookahead so cross-batch duplicate keys deterministically keep the
-  latest entry.
+  (`merge_range`) using vectorized contiguous `memcmp` fast paths (for both
+  `--compare etag` and `--compare size`) with a 1-row boundary lookahead so
+  cross-batch duplicate keys deterministically keep the latest entry.
 - Both left-heavy and right-heavy ranges split dynamically at runtime (and
   right-heavy discovery cuts delegate after the left twin finishes).
 - Only differing rows enter `SegmentOrder` (`DIFF_RANGE_SIDE_CAP = 1`,
@@ -85,10 +90,11 @@ concurrently and hands cuts to running and queued segments as they arrive.
   skipping in summary-only mode, strict root-element validation, and streaming
   keep-alive parsing for `CompleteMultipartUpload`.
 - **Adaptive request window (`src/window.rs`)**: one per side. Without `-c`,
-  starts at 100 and auto-sizes from the first quiet responses (`1,200`
-  pages/core/s × RTT, up to `1,024`), waking the reactor immediately on limit
-  growth. Shrinks to 70% on 429/503/`SlowDown` or timeout (at most once per
-  RTT) and recovers concavely via CUBIC/AIMD.
+  starts at 100 and auto-sizes from full-page `List` latency (`1,200`
+  pages/core/s × RTT, up to `1,024`, unaffected by lightweight `max-keys=1`
+  probe latencies), waking the reactor immediately on limit growth. Shrinks to
+  70% on 429/503/`SlowDown` or timeout (at most once per RTT) and recovers
+  concavely via CUBIC/AIMD.
 - **Tail-latency hedging (`src/hedge.rs`)**: re-sends outlier requests past
   `max(4×p50, 2×p90, 100ms)` (up to 2 hedges, suppressed during throttling)
   with independent budgets for pages, probes, and `HeadObject` checks.
@@ -99,8 +105,9 @@ concurrently and hands cuts to running and queued segments as they arrive.
   Parquet v2 pages and Thrift Compact Protocol headers/footers directly from
   SoA `ObjectPage` / `DiffColumnBatch` buffers using `zstd` (level 1,
   thread-local reusable `ZSTD_CCtx` + reusable compression scratch buffer per
-  worker) and streams split `prefix + body` chunks zero-copy (eliminating
-  multi-MiB `memcpy` and `mmap`/`munmap` churn):
+  worker, skipping Zstd on tiny `<= 64 B` dictionary chunks) and streams split
+  `prefix + body` chunks zero-copy (eliminating multi-MiB `memcpy` and
+  `mmap`/`munmap` churn):
   - `DELTA_BYTE_ARRAY` with word-wise common-prefix scan, fast native `u32`
     bit-packing (`pack_32_u32`), and streaming multi-slice Zstd compression for `key`
   - `DELTA_BINARY_PACKED` for `size` / `last_modified` (O(n/128) fast path for
@@ -116,7 +123,8 @@ concurrently and hands cuts to running and queued segments as they arrive.
   `available_parallelism().clamp(2, 6)` bounded in-flight workers
   (`MAX_ROW_GROUPS_IN_FLIGHT = 6`) with single-hop vectored file writes and
   cooperative `Drop` cancellation; NDJSON (`-o -`) parallelizes formatting
-  across cores with bounded buffer pooling and a dedicated blocking stdout writer.
+  across cores with 4 MiB upfront-reserved buffer pooling, bounded 4,000-row
+  chunk coalescing, and a dedicated blocking stdout writer.
 - **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally, a 256-slot
   indexed binary min-heap for `PrefixStats` (O(1) victim lookup, O(log 256)
   eviction on sparse-leaf buckets), incremental WAL part rotation every 2M rows

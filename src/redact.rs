@@ -37,33 +37,80 @@ pub fn redact_url(url: &str) -> String {
     let first_slash = rest.find('/').unwrap_or(rest.len());
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
 
+    let scheme = &url[..scheme_end - 3];
+    let http_like = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    let has_port = |clean: &str| {
+        clean
+            .split('/')
+            .next()
+            .and_then(|h| h.rsplit_once(':'))
+            .is_some_and(|(_, p)| !p.is_empty() && p.parse::<u16>().is_ok())
+    };
+    let looks_like_authority_host = |host: &str| {
+        !host.is_empty()
+            && (has_port(host)
+                || host.starts_with('[')
+                || host.contains('.')
+                || host.eq_ignore_ascii_case("localhost"))
+    };
+
     // Standard RFC 3986 userinfo (`user:pass@host`) before any `/`, `?`, `#`.
-    if let Some(at) = rest[..auth_end].rfind('@') {
-        let after_at = &rest[at + 1..];
+    // When `rest[..auth_end]` already contains `@`, the URL unambiguously has
+    // userinfo; if the password itself contained `@` followed by `/`, `?`, or `#`
+    // (e.g. `http://user:p@ss/word@host:9000/b` or `http://user:p@ss?sec@host:9000/b`),
+    // advance past the embedded `@` to the actual host-introducing `@` without
+    // swallowing `@`s in a real trailing path/query/fragment.
+    if let Some(auth_at) = rest[..auth_end].rfind('@') {
+        let mut chosen_at = auth_at;
+        if http_like {
+            let mut search_end = rest.len();
+            while let Some(at) = rest[..search_end].rfind('@') {
+                if at <= auth_end {
+                    break;
+                }
+                let prev_at = rest[..at].rfind('@').unwrap_or(auth_at);
+                let between = &rest[prev_at + 1..at];
+                let after_at = &rest[at + 1..];
+                let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
+                let host_after = clean.split('/').next().unwrap_or("");
+                let after_real_host_path = between
+                    .find('/')
+                    .is_some_and(|sl| looks_like_authority_host(&between[..sl]));
+                let after_real_host_qf = between.find(['?', '#']).is_some_and(|qf| {
+                    let host_before = &between[..qf];
+                    looks_like_authority_host(host_before)
+                        || (!host_before.is_empty()
+                            && between[qf..].contains('=')
+                            && !has_port(clean)
+                            && !host_after.starts_with('[')
+                            && !clean.contains('/'))
+                });
+                if !after_real_host_path
+                    && !after_real_host_qf
+                    && looks_like_authority_host(host_after)
+                {
+                    chosen_at = at;
+                    break;
+                }
+                search_end = at;
+            }
+        }
+        let after_at = &rest[chosen_at + 1..];
         let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
         return format!("{}<redacted>@{}", &url[..scheme_end], clean);
     }
 
     // Raw, unencoded passwords or token-only userinfo containing `/`, `?`, or `#`:
     //   - `http://alice:p/w@host:9000/x` or `https://alice:1234/secret@s3.amazonaws.com/b`
-    //   - `https://tok/secret@s3.example.com/b`
+    //   - `https://tok/secret@s3.example.com/b` or `https://tok?foo@s3.example.com:9000/b`
     //   - `http://alice:pw?a=b/c@host:9000/x` or `http://alice:123?a=b@host:9000/x`
     // while preserving legitimate URLs whose path/query contains `@`, such as
     // `s3://bucket/users/alice@example.com`, `https://h.example/a@b`,
     // `http://host:9000/users/alice@example.com`, `http://host:9000?email=a@b.com`,
     // and `http://host:9000?cb=user@evil.com/path`.
-    let scheme = &url[..scheme_end - 3];
-    let http_like = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
     let qf_end = rest.find(['?', '#']).unwrap_or(rest.len());
     let pre = &rest[..auth_end];
     if http_like && !pre.starts_with('[') {
-        let has_port = |clean: &str| {
-            clean
-                .split('/')
-                .next()
-                .and_then(|h| h.rsplit_once(':'))
-                .is_some_and(|(_, p)| !p.is_empty() && p.parse::<u16>().is_ok())
-        };
         let looks_like_host_after_at = |clean: &str, before_at: &str| {
             let host = clean.split('/').next().unwrap_or("");
             if host.is_empty() {
@@ -114,11 +161,10 @@ pub fn redact_url(url: &str) -> String {
             }
             let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
             let before_at = &rest[auth_end..at];
+            let host_after = clean.split('/').next().unwrap_or("");
             if let Some(valid_port) = colon_info {
                 if first_slash < qf_end && at < qf_end {
-                    let host_after = clean.split('/').next().unwrap_or("");
                     let dotted_host_with_path = host_after.contains('.')
-                        && clean.contains('/')
                         && !before_at.contains('=')
                         && before_at.matches('/').count() <= 1;
                     if !valid_port
@@ -137,6 +183,18 @@ pub fn redact_url(url: &str) -> String {
                 // Token-only userinfo containing `/` (and optionally `?`/`#`, e.g.
                 // `https://tok/secret@s3.example.com/b` or
                 // `https://tok/secret?a=b@s3.example.com/b`).
+                return format!("{}<redacted>@{}", &url[..scheme_end], clean);
+            } else if first_slash >= qf_end
+                && !pre.contains('.')
+                && !pre.eq_ignore_ascii_case("localhost")
+                && (has_port(clean)
+                    || host_after.starts_with('[')
+                    || (!before_at.contains('=') && host_after.contains('.')))
+            {
+                // Token-only userinfo containing `?` or `#` (e.g.
+                // `https://mysecrettoken?foo@s3.example.com:9000/b` or
+                // `https://mysecrettoken#foo@s3.example.com/b`), while preserving
+                // `http://host?email=a@b.com`.
                 return format!("{}<redacted>@{}", &url[..scheme_end], clean);
             }
             search_end = at;
@@ -245,6 +303,33 @@ mod tests {
         assert_eq!(
             r("https://tok/secret@s3.example.com/bucket"),
             "https://<redacted>@s3.example.com/bucket"
+        );
+        // Multi-`@` passwords containing `/`, `?`, or `#`: must redact entire userinfo.
+        assert_eq!(
+            r("http://user:p@ss/word@host:9000/bucket"),
+            "http://<redacted>@host:9000/bucket"
+        );
+        assert_eq!(
+            r("http://user:p@ss?secret@host:9000/bucket"),
+            "http://<redacted>@host:9000/bucket"
+        );
+        assert_eq!(
+            r("http://user:p@ss#secret@host:9000/bucket"),
+            "http://<redacted>@host:9000/bucket"
+        );
+        // Token-only userinfo containing `?` or `#` (no `:` and no `/`).
+        assert_eq!(
+            r("https://mysecrettoken?foo@s3.example.com:9000/bucket"),
+            "https://<redacted>@s3.example.com:9000/bucket"
+        );
+        assert_eq!(
+            r("https://mysecrettoken#foo@s3.example.com:9000/bucket"),
+            "https://<redacted>@s3.example.com:9000/bucket"
+        );
+        // Dotted username + numeric password prefix with `/` and NO trailing path after host.
+        assert_eq!(
+            r("https://alice.smith:9000/secret@s3.example.com"),
+            "https://<redacted>@s3.example.com"
         );
         // S3 URLs containing email addresses in object keys must NOT be redacted.
         assert_eq!(

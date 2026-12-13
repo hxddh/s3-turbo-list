@@ -3,6 +3,37 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.3] - 2026-12-13
+
+Patch release addressing 30 deep-audit findings across credential cooldown & error classification, Unix `DirLock` inode safety & WAL/rollback consistency, S3 output multipart commit/creation safety, full-page auto-window sizing & asymmetric diff throttling, multi-family flat & wide-prefix partitioning, `CompareMode::Size` SIMD diff fast path, Parquet v2/NDJSON throughput, and `s3tl check` / tooling polish.
+
+### Performance
+- **Full-Page Auto-Window Sizing & Reactor Wakeups (`src/window.rs`)**: Prevented lightweight `max-keys=1` `Kind::Probe` responses from diluting or prematurely locking `open_auto` latency sizing (sizing now waits for full-page `Kind::List` latency), and notified `limit_grew` waiters immediately when `maybe_open_head_ceiling` widens the window.
+- **Eliminated 2× Stragglers & Expanded Wide-Prefix / Multi-Family Flat Partitioning (`src/auto_hints.rs`, `src/flat_cut.rs`)**:
+  - Fixed off-by-one cut-budget checks in `partition_flat_runs_emitting_with_bound` and `partition_wide_prefix_tail_emitting` that could leave a 2×-sized penultimate straggler segment.
+  - Tolerated up to 4 root marker objects (e.g. `_SUCCESS`, `README.md`) on Page 1 of wide hex/numeric prefix buckets (`wide_scale_page1` / `wide_scale_root`) so they keep the 1–2 RTT `RunScale` fast path, added `refine_contiguous_tail_fractional` for `next - reached == 1` wide-prefix spans, and captured `DenseRunSizing::post_scope_key` so multi-family flat buckets (e.g. `2025-*` + `2026-*`) partition their second key family automatically.
+- **SIMD `--compare size` Fast Path, Linear `filter_mask`, NDJSON & Parquet v2 (`src/data_map.rs`, `src/core.rs`, `src/parquet_v2.rs`, `src/s3_output.rs`)**:
+  - Added the identical-key SoA fast path for `CompareMode::Size` in `merge_diff_streams` and pinned `abort_fut` once per `VerifyingBatch`.
+  - Replaced O(N log M) binary searches with O(N + M) linear cursors in `DiffColumnBatch::filter_mask` and omitted dead checksum mask allocations.
+  - Raised the NDJSON buffer pool cap to 4 MiB with upfront buffer reservation, bounded dispatcher chunk coalescing to `NDJSON_DISPATCH_ROWS`, skipped Zstd compression on tiny `<= 64 B` Parquet dictionary + values chunks (emitting `CompressionCodec::Uncompressed`), and implemented `S3PartWriter::write_chunks` to eliminate 14–24 `BoxFuture` allocations per row group.
+
+### Fixed
+- **Credentials, Transport, TLS & URL Redaction (`src/s3/credentials.rs`, `src/s3/client.rs`, `src/s3/pool.rs`, `src/redact.rs`)**:
+  - Separated `expired_cred_cooldown_until_ms` from soft pre-expiry `cooldown_until_ms` so locally expired cached credentials are never returned during soft cooldown; propagated `CredsError::Transient` on explicit `ExpiredToken` refreshes as retryable `S3Error::CredentialsTransient` without arming `expiry_cooldown_until_ms`.
+  - Required non-alphanumeric / non-hyphen word boundaries for HTTP status code matching in `CredentialsCache` so 12-digit AWS account IDs in ARNs (e.g. `arn:aws:iam::500123456789:...`) no longer misclassify permanent `AccessDenied` errors as transient.
+  - Routed `create_multipart_upload` and `complete_multipart_upload` XML parse errors through `map_xml_parse_error` (failing fast on non-S3 HTTP 200 HTML/XML), classified `rustls::Error::PeerIncompatible` and `InvalidCertRevocationList` as non-retryable `TransportError::TlsConfig`, and hardened `redact_url` against multi-`@` passwords with `/`/`?`/`#`, token-only `?`/`#` userinfo, and bare dotted-user numeric passwords.
+- **Diff Scheduling, Split Starvation, Core Hints & Checksum Race (`src/tasks_s3/reactor.rs`, `src/tasks_s3/split.rs`, `src/window.rs`, `src/core.rs`, `src/checksum.rs`)**:
+  - Fixed asymmetric WAN-vs-LAN diff pacing (`diff_combined_limit`): when only one side is backing off, cap by that throttled side's window rather than collapsing to `min(left, right)` (which pinned WAN runs to healthy LAN `100`).
+  - Marked `unsplittable = true` when a diff split probe finds `cursor >= end`, preventing finished sides from starving later ranges of runtime splits, and fixed `open_auto_with_trace` ceiling clamping for `ceiling < AUTO_START`.
+  - Masked `PAGE_HINT_SUMMARY` in `ObjectPage::has_fast_md5()`, initialized `page_hints` on `ObjectPage::append` into an empty page, preserved `CFLAG_MASK` bits in `ObjectProps::set_version`, and added a monotonic `bucket_refused: AtomicBool` in `src/checksum.rs` to eliminate the race with concurrent `refused` increments.
+- **DirLock Inode Safety, WAL/Rollback Consistency, S3 Output & Parquet Bounds (`src/checkpoint.rs`, `src/s3_output.rs`, `src/parquet_v2.rs`, `src/app/job.rs`, `src/app/run.rs`)**:
+  - Verified `(dev, ino)` identity across `DirLock::acquire` and `DirLock::release_and_remove` on Unix to prevent `flock` + `unlink` races, probed `acquire_dir_lock` before `check_fresh_dir` on fresh `-o DIR` when `._s3tl.lock` exists (returning `usage.output_locked` instead of `usage.output_not_empty`), propagated `remove_unaccounted_parts` I/O errors on `--resume`, and checked post-unlink `sync_dir` in `WalCommitter::rollback`.
+  - Fixed fresh-run `Checkpoint::remove` failure rollback when `Checkpoint::load` fails (unlinking stale `_result.json` and reporting non-resumable guidance instead of claiming `--resume`), filtered `output.files` against `surviving.parts` with per-run `output.rows`, included `surviving_wal` in `emit_diff`, gated/retracted `refused_heads` warnings on discarded/access-denied runs, and synced `_result.json` on `RemovedSyncFailed`.
+  - Stopped `S3Output` `commit_abort` from cancelling in-flight `CompleteMultipartUpload` / `PutObject` requests mid-flight, restricted `start_multipart` retries to errors proving no upload ID was created, handled empty slices in `zstd_compress_slices_into`, and validated `i32` Parquet page bounds before compression in `encode_keys_column` and `finalize_column_chunk`.
+- **Diagnostics, Trace & Tooling (`src/compat_probe.rs`, `src/trace.rs`, `scripts/build-release.sh`, `scripts/mock-s3.py`, `.github/workflows/release-tag.yml`, `docs/`)**:
+  - Used `redact_uri_strict` in `CompatProbeReport::endpoint_url` and `S3CompatEvent::new`, added explicit S3 error code mappings (`RequestTimeout`, `ServiceUnavailable`, `InternalError`, `AllAccessDisabled`, `InvalidArgument`, etc.) in `diagnostic_for`, and prioritized canonical S3 error code classification in `failures_are_setup_errors` (so HTTP 400 `RequestTimeout` is retryable).
+  - Guarded cross-compiled binary execution in `scripts/build-release.sh`, fixed `--delimiter /` + `max-keys=1` pagination looping in `scripts/mock-s3.py`, added a `concurrency` group to `.github/workflows/release-tag.yml`, and updated `docs/agent-usage.md` and `docs/tuning.md`.
+
 ## [3.3.2] - 2026-12-13
 
 Patch release addressing 34 deep-audit findings across exclusive output-directory locking, WAL/rollback durability & result reconciliation, `SegmentOrder` starvation prevention, streaming Zstd Parquet v2 encoding & vectored writes, same-prefix SIMD diff merging, asymmetric diff backoff/skewed-tail handling, H2 load balancing & setup-error fast-fail, and `s3tl check` diagnostic parity.
