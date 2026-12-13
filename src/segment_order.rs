@@ -157,16 +157,43 @@ impl<T> Inner<T> {
             || (self.pages < budget && self.is_near(id))
     }
 
-    /// Wake the lowest waiting segment only if it is actually eligible to take
-    /// a page right now. Avoids a live-wakeup mutex thrash storm when `pages`
-    /// sits between `budget / 2` and `budget` and only far segments are queued.
+    /// Wake the lowest waiting segment eligible to take a page right now.
+    /// When `pages < budget / 2` (or unbounded/closed), the minimum waiter is
+    /// always eligible; when `pages` sits in `[budget / 2, budget)`, scan for
+    /// the lowest eligible (`reached` / `is_near`) waiter so a far segment with
+    /// a low/empty key hint can never starve near segments behind it.
     fn wake_lowest(&mut self, budget: usize) {
-        let lowest = self
-            .waiters
-            .iter()
-            .next()
-            .map(|((_, id), n)| (*id, Arc::clone(n)));
-        if let Some((id, n)) = lowest
+        let eligible = if budget == 0 || self.closed || self.pages < budget / 2 {
+            self.waiters
+                .iter()
+                .next()
+                .map(|((_, id), n)| (*id, Arc::clone(n)))
+        } else if self.pages < budget {
+            if self.near_dirty {
+                self.refresh_near_cache();
+            }
+            let reached_or_first = self.reached.or(self.first);
+            let mut first_near = None;
+            let mut found = None;
+            for ((_, id), n) in &self.waiters {
+                if reached_or_first == Some(*id) {
+                    found = Some((*id, Arc::clone(n)));
+                    break;
+                }
+                if first_near.is_none() && self.near_cache.contains(id) {
+                    first_near = Some((*id, Arc::clone(n)));
+                }
+            }
+            found.or(first_near)
+        } else {
+            self.reached.or(self.first).and_then(|target| {
+                self.waiters
+                    .iter()
+                    .find(|((_, id), _)| *id == target)
+                    .map(|((_, id), n)| (*id, Arc::clone(n)))
+            })
+        };
+        if let Some((id, n)) = eligible
             && self.can_grant_lowest(id, budget)
         {
             n.notify_one();
@@ -721,5 +748,47 @@ mod tests {
             assert!(take(&order, 150, &format!("k{i:03}")).await);
         }
         assert_eq!(order.pages(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wake_lowest_does_not_starve_near_segment_behind_far_waiter() {
+        // budget = 2 -> far half-budget = 1.
+        // Fill 2 pages so both a far segment (key "a", id = NEAR_SEGMENTS + 5)
+        // and a near segment (key "z", id = 1) must wait. Because the far
+        // segment has a lexicographically lower key ("a" < "z"), it sits at
+        // waiters.iter().next()! Releasing 1 page brings pages from 2 -> 1
+        // (in [budget/2, budget)): the far waiter is ineligible, so wake_lowest
+        // MUST scan past it and wake the near segment instead of starving it.
+        let order = budgeted(NEAR_SEGMENTS + 10, 2);
+        let far = NEAR_SEGMENTS + 5;
+        assert!(take(&order, 1, "b1").await);
+        assert!(take(&order, 2, "b2").await);
+        assert_eq!(order.pages(), 2);
+
+        let far_task = {
+            let order = Arc::clone(&order);
+            tokio::spawn(async move { order.acquire(far, "a", |_| {}).await.sent() })
+        };
+        let near_task = {
+            let order = Arc::clone(&order);
+            tokio::spawn(async move { order.acquire(1, "z", |_| {}).await.sent() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!far_task.is_finished());
+        assert!(!near_task.is_finished());
+
+        // Release 1 page -> pages drops to 1 (== budget / 2).
+        order.release();
+        tokio::time::timeout(std::time::Duration::from_secs(1), near_task)
+            .await
+            .expect("near segment must wake even when a far waiter has a lower key")
+            .unwrap();
+        assert!(
+            !far_task.is_finished(),
+            "far waiter must stay paused at half budget"
+        );
+
+        order.close();
+        let _ = far_task.await;
     }
 }

@@ -3,6 +3,31 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.2] - 2026-12-13
+
+Patch release addressing 34 deep-audit findings across exclusive output-directory locking, WAL/rollback durability & result reconciliation, `SegmentOrder` starvation prevention, streaming Zstd Parquet v2 encoding & vectored writes, same-prefix SIMD diff merging, asymmetric diff backoff/skewed-tail handling, H2 load balancing & setup-error fast-fail, and `s3tl check` diagnostic parity.
+
+### Performance
+- **Streaming Multi-Slice Zstd & Vectored Parquet Output (`src/parquet_v2.rs`, `src/utils.rs`, `src/s3_output.rs`)**: Streamed `encode_keys_column` slices (`[pfx_lens, sfx_lens, suffixes]`) directly into Zstd without a 3–6 MiB concatenation copy, pre-sized dictionary compression scratch and `etag_md5` `present_slices`, batched each row group's column chunks into a single `write_chunks` vectored write (`write_vectored`), dropped the no-op `file.flush()` blocking task on local close, and pre-sized `S3PartWriter` buffers to `part_bytes`.
+- **Same-Prefix SIMD Diff Fast Path & Batch Coalescing (`src/data_map.rs`, `src/core.rs`, `src/utils.rs`, `src/tasks_s3/reactor.rs`)**: Enabled the whole-page contiguous `memcmp` & `fast_md5` diff fast paths whenever `left_prefix == right_prefix` (including non-empty identical prefixes), computed exact `kept_key_bytes` in `DiffColumnBatch::filter_mask` (eliminating 64×–1000× over-allocation), coalesced `< 1,024`-row batches in `AsyncParquetOutput::write_diff_batch`, and replaced dual channels + `tokio::sync::Mutex` in the NDJSON pipeline with a single bounded buffer pool.
+- **Faster Flat/Wide Discovery, Skewed Diff Tails & Setup Fast-Fail (`src/flat_cut.rs`, `src/auto_hints.rs`, `src/startup.rs`, `src/s3/xml.rs`, `src/s3/pool.rs`, `src/s3/client.rs`, `src/hedge.rs`)**:
+  - Added single-probe (`max-keys=1`) secondary tail detection in `diff_boundaries_pair_inner` using `DenseRunSizing::proven_miss_key` (catching skewed secondary tails on ≥1M primaries while saving two 1,000-key pages on equal buckets), enabled `wide_prefix_scale_sample` for single-prefix drill-downs at any depth, and propagated `root_start_after` into `depth >= 1` probes.
+  - Added an inline SWAR fast path for `<ChecksumAlgorithm>` and accepted literal-quoted `<ETag>"..."</ETag>` in `src/s3/xml.rs`.
+  - Generalized `pick_h2_balanced_excluding` when an H2 connection hits `H2_MAX_STREAMS_PER_CONN`, guarded speculative cross-region `HeadBucket` against same-region 400s, and short-circuited `hedge::send_page` immediately on setup errors (`S3Error::is_setup_error()`).
+
+### Fixed
+- **Exclusive Output Locking & WAL/Resume Consistency (`src/checkpoint.rs`, `src/app/job.rs`, `src/app/run.rs`, `src/app/mod.rs`)**:
+  - Added non-blocking OS advisory directory locking (`DIR/._s3tl.lock`, `DirLock`) acquired before fresh-dir writes and before `--resume` checkpoint/temp cleanup, rejecting concurrent runs on the same `-o DIR` with exit 2 (`usage.output_locked`) and releasing/unlinking after `_result.json` is written.
+  - Fixed WAL-to-part durability in `WalCommitter`: opened temp files with write access before `sync_all()`, preserved renamed parts when WAL append/sync is uncertain, and unlinked parts if post-rename `sync_dir` fails before WAL write; cleaned stale `_result.json` in `remove_unaccounted_parts`.
+  - Reconciled `result.output`, `result.resume`, `result.stats`, and `result.diff` from the surviving WAL whenever `commit_parts`, `Checkpoint::save`, `write_result_file`, or `Checkpoint::remove` fails or rollback cannot complete; emitted `result.diff` on resumed zero-new-diff runs and suppressed contradictory `refused_heads` warnings when `diff.unverified == 0`.
+  - Used `redact_uri_strict` consistently in `SideSpec::describe`, `finished_dataset`, `CheckpointIdentity::differences`, and `s3tl check` so `@` inside an endpoint base path never collides across hosts.
+- **Scheduler, Window, Transport, Auth, Checksum & Diagnostics (`src/segment_order.rs`, `src/window.rs`, `src/tasks_s3/reactor.rs`, `src/s3/credentials.rs`, `src/s3/pool.rs`, `src/redact.rs`, `src/checksum.rs`, `src/s3_output.rs`, `src/parquet_v2.rs`, `src/compat_probe.rs`, `src/app/check.rs`)**:
+  - Fixed `SegmentOrder::wake_lowest` starvation when a far waiter with a lower key sat ahead of eligible near waiters at `pages ∈ [budget / 2, budget)`.
+  - Preserved `Window::w_max` across post-pushback `record_page`/`open_for_heads`, added lock-free `Window::is_backing_off()` to gate asymmetric diff pacing, required empty `pending_children`/`held`/`hints` on reactor completion, and replaced wall-clock `epoch_secs()` heartbeats with monotonic `Instant`.
+  - Trimmed leading whitespace before raw-password redaction in `redact_url`, walked `ConnectorError::is_io() | is_timeout()` and avoided arming cooldown on failed expired-credential refreshes in `CredentialsCache`, and fixed `no_proxy_matches` for uppercase `HTTPS://` and `domain:port` suffixes.
+  - Confirmed `BlockingStdout` / `NdjsonSink` stats strictly after `write_all` (omitting `top_prefixes` on `finish()` failure), wired explicit `-c` to `DiffOptions::verify_concurrency`, passed `RangeOut::fallback_key` for `equal_only` batches, aligned `checksum.rs` `Kind::Probe` & HTTP status tracking, cancelled sibling `S3Output::commit` retries immediately on first failure, and fixed `Encoding::Rle` / `Uncompressed` metadata in `parquet_v2.rs`.
+  - Validated page-2 truncation token presence/progress in `compat_probe`, aligned `diagnostic_for`/`failures_are_setup_errors`/`classify_probe_test` for bare HTTP `408`/`503`/`505` and `MethodNotAllowed`, and fixed env-var typos and sleep-based flake in `tests/s3_mock_integration.rs`.
+
 ## [3.3.1] - 2026-12-13
 
 Patch release fixing 25 deep-review findings across checksum-diff resume correctness, Parquet v2 ZSTD memory safety (zero `unsafe`), wide hex-prefix full-budget partitioning and post-alphabet tail discovery, ambient region isolation, credential error source-chain propagation, WAL rollback/totals consistency, and time-bounded throttle recovery.

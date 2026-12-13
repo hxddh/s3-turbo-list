@@ -85,6 +85,8 @@ const MAX_LOCAL_COMPRESS_SCRATCH_CAP: usize = 32 * 1024 * 1024;
 
 thread_local! {
     static LOCAL_ZSTD: RefCell<Option<CachedZstd>> = const { RefCell::new(None) };
+    static LOCAL_ZSTD_CCTX: RefCell<Option<(i32, zstd::zstd_safe::CCtx<'static>)>> =
+        const { RefCell::new(None) };
     static LOCAL_PROBE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static LOCAL_COMPRESS_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
@@ -110,6 +112,65 @@ fn zstd_compress_into(level: i32, src: &[u8], dst: &mut Vec<u8>) -> Result<(), S
             .compressor
             .compress_to_buffer(src, dst)
             .map_err(|e| format!("ZSTD compress failed: {e}"))?;
+        Ok(())
+    })
+}
+
+/// Compress multiple contiguous slices into one standard Zstd frame without
+/// concatenating them into a temporary buffer first (zero `unsafe`).
+fn zstd_compress_slices_into(
+    level: i32,
+    slices: &[&[u8]],
+    total_len: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), String> {
+    use zstd::zstd_safe::zstd_sys::ZSTD_EndDirective;
+    use zstd::zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, ResetDirective};
+    LOCAL_ZSTD_CCTX.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let cctx = match guard.as_mut() {
+            Some((cached_level, ctx)) if *cached_level == level => {
+                ctx.reset(ResetDirective::SessionOnly)
+                    .map_err(|code| format!("ZSTD stream reset failed: {code}"))?;
+                ctx
+            }
+            _ => {
+                let mut ctx = CCtx::create();
+                ctx.set_parameter(CParameter::CompressionLevel(level))
+                    .map_err(|code| format!("ZSTD stream level failed: {code}"))?;
+                *guard = Some((level, ctx));
+                &mut guard.as_mut().expect("just initialized").1
+            }
+        };
+        cctx.set_pledged_src_size(Some(total_len as u64))
+            .map_err(|code| format!("ZSTD pledged size failed: {code}"))?;
+
+        dst.clear();
+        dst.reserve(zstd::zstd_safe::compress_bound(total_len));
+        let mut out = OutBuffer::around_pos(dst, 0);
+        for (idx, slice) in slices.iter().enumerate() {
+            let is_last = idx + 1 == slices.len();
+            let mut input = InBuffer::around(slice);
+            let mode = if is_last {
+                ZSTD_EndDirective::ZSTD_e_end
+            } else {
+                ZSTD_EndDirective::ZSTD_e_continue
+            };
+            loop {
+                let rem = cctx
+                    .compress_stream2(&mut out, &mut input, mode)
+                    .map_err(|code| format!("ZSTD stream compress failed: {code}"))?;
+                if input.pos() >= slice.len() && (!is_last || rem == 0) {
+                    break;
+                }
+                if out.pos() == out.capacity() {
+                    let pos = out.pos();
+                    let _ = out;
+                    dst.reserve(64 * 1024);
+                    out = OutBuffer::around_pos(dst, pos);
+                }
+            }
+        }
         Ok(())
     })
 }
@@ -654,7 +715,7 @@ fn finalize_column_chunk(
     {
         let uncomp_len = dict_bytes.len();
         let payload = if let Some(lvl) = compression.zstd_level {
-            let mut comp = Vec::with_capacity(uncomp_len);
+            let mut comp = Vec::with_capacity(zstd::zstd_safe::compress_bound(uncomp_len));
             zstd_compress_into(lvl, &dict_bytes, &mut comp)?;
             drop(dict_bytes);
             comp
@@ -747,6 +808,7 @@ fn finalize_column_chunk(
             })?;
     }
 
+    let data_compressed = compressed_out.is_some();
     let (prefix, body, val_len) = match compressed_out {
         Some((combined, val_len)) => (combined, Bytes::new(), val_len),
         None => {
@@ -779,6 +841,9 @@ fn finalize_column_chunk(
     };
     total_uncompressed_size += data_hdr.len() + uncomp_size;
     total_compressed_size += data_hdr.len() + def_len + val_len;
+    if def_len > 0 && !encodings.contains(&Encoding::Rle) && encoding != Encoding::Rle {
+        encodings.push(Encoding::Rle);
+    }
     encodings.push(encoding);
     encoding_stats.push(PageEncodingStat {
         page_type: PageType::DataPageV2,
@@ -790,6 +855,11 @@ fn finalize_column_chunk(
         Some((dh, dp)) => (Some(0i64), (dh.len() + dp.len()) as i64),
         None => (None, 0i64),
     };
+    let codec = if dict_encoded.is_none() && !data_compressed {
+        CompressionCodec::Uncompressed
+    } else {
+        compression.codec
+    };
     debug_assert_eq!(prefix.len() + body.len(), total_compressed_size);
 
     Ok(EncodedColumnChunk {
@@ -797,7 +867,7 @@ fn finalize_column_chunk(
         body,
         meta: ColumnChunkMeta {
             col,
-            codec: compression.codec,
+            codec,
             encodings,
             encoding_stats,
             num_values: num_rows as i64,
@@ -889,20 +959,89 @@ where
         }
     }
 
-    let mut values_raw = prefix_enc.finish();
+    let mut pfx_lens = prefix_enc.finish();
     let sfx_lens = suffix_enc.finish();
-    values_raw.reserve(sfx_lens.len() + suffixes.len());
-    values_raw.extend_from_slice(&sfx_lens);
-    values_raw.extend_from_slice(&suffixes);
-
+    let uncomp_len = pfx_lens.len() + sfx_lens.len() + suffixes.len();
     let stats = ColumnStats::bytes(min_key, max_key, None, 0);
+
+    // Stream the three delta segments directly into Zstd without concatenating
+    // the 3-6 MiB `suffixes` buffer into a temporary `values_raw` allocation.
+    if let Some(lvl) = compression.zstd_level
+        && uncomp_len > 0
+    {
+        let compressed =
+            LOCAL_COMPRESS_SCRATCH.with(|slot| -> Result<Option<(Vec<u8>, usize)>, String> {
+                let mut scratch = slot.borrow_mut();
+                let slices: [&[u8]; 3] = [&pfx_lens, &sfx_lens, &suffixes];
+                zstd_compress_slices_into(lvl, &slices, uncomp_len, &mut scratch)?;
+                let out = if scratch.len() < uncomp_len {
+                    let mut hdr = Vec::with_capacity(40);
+                    write_data_page_v2_header(
+                        &mut hdr,
+                        i32::try_from(uncomp_len)
+                            .map_err(|_| "Parquet data page exceeds i32::MAX")?,
+                        i32::try_from(scratch.len())
+                            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
+                        i32::try_from(total_rows)
+                            .map_err(|_| "Parquet row group exceeds i32::MAX rows")?,
+                        0,
+                        i32::try_from(total_rows)
+                            .map_err(|_| "Parquet row count exceeds i32::MAX")?,
+                        Encoding::DeltaByteArray,
+                        0,
+                        true,
+                    );
+                    let hdr_len = hdr.len();
+                    let mut combined = Vec::with_capacity(hdr_len + scratch.len());
+                    combined.extend_from_slice(&hdr);
+                    combined.extend_from_slice(&scratch);
+                    Some((combined, hdr_len))
+                } else {
+                    None
+                };
+                if scratch.capacity() > MAX_LOCAL_COMPRESS_SCRATCH_CAP {
+                    scratch.clear();
+                    scratch.shrink_to(4 * 1024 * 1024);
+                }
+                Ok(out)
+            })?;
+        if let Some((combined, hdr_len)) = compressed {
+            let total_compressed_size = combined.len();
+            let total_uncompressed_size = hdr_len + uncomp_len;
+            return Ok(EncodedColumnChunk {
+                prefix: combined,
+                body: Bytes::new(),
+                meta: ColumnChunkMeta {
+                    col,
+                    codec: compression.codec,
+                    encodings: vec![Encoding::DeltaByteArray],
+                    encoding_stats: vec![PageEncodingStat {
+                        page_type: PageType::DataPageV2,
+                        encoding: Encoding::DeltaByteArray,
+                        count: 1,
+                    }],
+                    num_values: total_rows as i64,
+                    total_uncompressed_size: total_uncompressed_size as i64,
+                    total_compressed_size: total_compressed_size as i64,
+                    rel_data_page_offset: 0,
+                    rel_dict_page_offset: None,
+                    statistics: Some(stats),
+                    unencoded_byte_array_data_bytes: Some(total_key_bytes as i64),
+                },
+            });
+        }
+    }
+
+    pfx_lens.reserve(sfx_lens.len() + suffixes.len());
+    pfx_lens.extend_from_slice(&sfx_lens);
+    pfx_lens.extend_from_slice(&suffixes);
 
     finalize_column_chunk(
         col,
-        compression,
+        CompressionConfig::UNCOMPRESSED,
         None,
         Vec::new(),
-        values_raw,
+        pfx_lens,
         Encoding::DeltaByteArray,
         total_rows,
         0,
@@ -1355,7 +1494,7 @@ fn encode_list_etag_md5(
 
     let mut def = RleU8Encoder::new(1, 32);
     let mut num_nulls = 0usize;
-    let mut present_slices: Vec<&[u8; 16]> = Vec::new();
+    let mut present_slices: Vec<&[u8; 16]> = Vec::with_capacity(total_rows);
     for p in pages {
         let n = p.row_flags.len();
         let md5_chunks = p.etag_md5.as_chunks::<16>().0;
@@ -2023,7 +2162,7 @@ fn encode_diff_side_md5(
 
     let mut def = RleU8Encoder::new(1, 64);
     let mut num_nulls = 0usize;
-    let mut present_slices: Vec<&[u8; 16]> = Vec::new();
+    let mut present_slices: Vec<&[u8; 16]> = Vec::with_capacity(total_rows);
     for b in batches {
         let md5s = if is_left {
             &b.left_etag_md5
@@ -2783,5 +2922,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chunk.meta.num_values, 6);
+        assert!(
+            chunk.meta.encodings.contains(&Encoding::Rle),
+            "nullable column with definition levels must list Encoding::Rle in chunk metadata"
+        );
+
+        // Multi-slice streaming Zstd must decode identically to concatenated slices.
+        let s1 = b"first-slice-prefix-lens-".repeat(128);
+        let s2 = b"second-slice-suffix-lens-".repeat(128);
+        let s3 = b"third-slice-suffix-bytes-".repeat(256);
+        let total = s1.len() + s2.len() + s3.len();
+        let mut streamed = Vec::new();
+        zstd_compress_slices_into(1, &[&s1, &s2, &s3], total, &mut streamed).unwrap();
+        let decoded = zstd::bulk::decompress(&streamed, total * 2).unwrap();
+        let mut expected = Vec::with_capacity(total);
+        expected.extend_from_slice(&s1);
+        expected.extend_from_slice(&s2);
+        expected.extend_from_slice(&s3);
+        assert_eq!(decoded, expected);
+
+        // When data page is incompressible and there is no dictionary page, chunk codec must be Uncompressed.
+        let mut incompressible = Vec::with_capacity(64);
+        let mut x: u64 = 0x1234_5678_9abc_def0;
+        for _ in 0..8 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            incompressible.extend_from_slice(&x.to_le_bytes());
+        }
+        let raw_chunk = finalize_column_chunk(
+            &columns_for(Layout::List)[0],
+            CompressionConfig::zstd(1),
+            None,
+            Vec::new(),
+            incompressible,
+            Encoding::Plain,
+            1,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            raw_chunk.meta.codec,
+            CompressionCodec::Uncompressed,
+            "incompressible fallback chunk must report Uncompressed in column metadata"
+        );
     }
 }

@@ -374,9 +374,12 @@ impl State {
         let target = latency_cap(latency_ms).clamp(self.max, ceiling);
         if target > self.max {
             self.max = target;
-            self.w_max = self.w_max.max(target as f64);
-            // Unless the endpoint already pushed back, open to it at once.
+            // Unless the endpoint already pushed back, open to it at once and
+            // lift the concave recovery knee (`w_max`). Keeping `w_max` intact
+            // after pushback prevents concave recovery from leaping 3x past a
+            // throttled endpoint's ceiling on the first AIMD tick.
             if self.last_decrease.is_none() {
+                self.w_max = self.w_max.max(target as f64);
                 self.limit = target as f64;
             }
             log::info!(
@@ -404,9 +407,9 @@ impl State {
             return;
         }
         self.max = ceiling;
-        self.w_max = self.w_max.max(ceiling as f64);
         self.auto_ceiling = None;
         if self.last_decrease.is_none() {
+            self.w_max = self.w_max.max(ceiling as f64);
             self.limit = ceiling as f64;
         }
         log::info!(
@@ -435,6 +438,8 @@ pub struct Window {
     units: AtomicUsize,
     /// Current window capacity in slot units (`floor(limit).max(1) * PAGE_UNITS`).
     cap_units: AtomicUsize,
+    /// Current maximum window capacity in slot units (`state.max * PAGE_UNITS`).
+    max_units: AtomicUsize,
     /// Total requests in flight.
     in_flight: AtomicUsize,
     /// Listing pages in flight (for `QUIET_PAGES` check).
@@ -568,6 +573,7 @@ impl Window {
         Self {
             units: AtomicUsize::new(0),
             cap_units: AtomicUsize::new(m * PAGE_UNITS),
+            max_units: AtomicUsize::new(m * PAGE_UNITS),
             in_flight: AtomicUsize::new(0),
             pages_in_flight: AtomicUsize::new(0),
             peak_units: AtomicUsize::new(0),
@@ -809,6 +815,8 @@ impl Window {
             self.has_head_ceiling.store(false, Ordering::Release);
             let before = s.limit;
             s.open_for_heads(ceiling);
+            self.max_units
+                .store(s.max.max(1) * PAGE_UNITS, Ordering::Release);
             self.sync_cap_units(s.limit);
             if s.limit > before {
                 drop(s);
@@ -869,7 +877,12 @@ impl Window {
                     // so `open_auto` opens at RTT 1 (when root probe + page 1
                     // answer) instead of waiting until RTT 2.
                     if kind == Kind::List || (kind == Kind::Probe && quiet) {
+                        let prev_max = s.max;
                         s.record_page(ms, quiet);
+                        if s.max != prev_max {
+                            self.max_units
+                                .store(s.max.max(1) * PAGE_UNITS, Ordering::Release);
+                        }
                     }
                     if kind != Kind::Probe
                         && let Some((p50, p90)) = s.record_recent(kind, ms)
@@ -979,6 +992,14 @@ impl Window {
     #[inline]
     pub fn is_throttled(&self) -> bool {
         self.pushed_back_recently_fast(Kind::List)
+    }
+
+    /// Whether this side's window has pushed back and is still recovering below
+    /// its maximum concurrency cap (`limit < max`) — lock-free.
+    #[inline]
+    pub fn is_backing_off(&self) -> bool {
+        self.last_decrease_rel_ns.load(Ordering::Acquire) != NO_DECREASE_SENTINEL
+            && self.cap_units.load(Ordering::Acquire) < self.max_units.load(Ordering::Acquire)
     }
 
     /// The window (requests the run may have in flight now) — lock-free.
@@ -1631,5 +1652,39 @@ mod tests {
                 "is_throttled() must decay after quiet recovery window instead of latching forever"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn w_max_preserved_during_backoff_and_is_backing_off_tracks_limit() {
+        let w = Window::new(100);
+        assert!(!w.is_backing_off());
+        w.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(20)));
+        assert!(!w.is_backing_off());
+
+        // Pushback shrinks limit 100 -> 70 (w_max = 100) and sets is_backing_off().
+        w.acquire(Kind::List).await.finish(Outcome::Throttled);
+        assert!(w.is_backing_off(), "limit < max must report is_backing_off");
+        let w_max_after_pushback = w.state.lock().unwrap().w_max;
+        assert!((w_max_after_pushback - 100.0).abs() < 1e-6);
+
+        // Even if HeadObject opens ceiling on an auto window after pushback,
+        // w_max must NOT jump to AUTO_CEILING while last_decrease is set.
+        let auto = open_auto(AUTO_CEILING);
+        auto.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(20)));
+        auto.acquire(Kind::List).await.finish(Outcome::Throttled);
+        let auto_w_max = auto.state.lock().unwrap().w_max;
+        auto.acquire(Kind::Head)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(10)));
+        assert_eq!(
+            auto.state.lock().unwrap().w_max,
+            auto_w_max,
+            "open_for_heads must not inflate w_max after pushback"
+        );
+        assert!(auto.is_backing_off());
     }
 }

@@ -212,6 +212,7 @@ fn main() {
                             lrx,
                             rrx,
                             (0, 0),
+                            true,
                             core::CompareMode::Etag,
                             &mut out,
                             &|| false,

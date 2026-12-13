@@ -638,19 +638,8 @@ async fn send_batch(
 fn page_rank<T>(res: &Result<T, S3Error>) -> u8 {
     match res {
         Ok(_) => 0,
-        Err(err) => {
-            if err.is_missing_credentials() {
-                return 2;
-            }
-            let status = err.http_status().unwrap_or(0);
-            if matches!(err, S3Error::Service { .. })
-                && ErrorKind::from_service_response(err.code(), status).is_setup_error()
-            {
-                2
-            } else {
-                1
-            }
-        }
+        Err(err) if err.is_setup_error() => 2,
+        Err(_) => 1,
     }
 }
 

@@ -1191,6 +1191,9 @@ pub(crate) struct DenseRunSizing {
     pub(crate) contiguous: bool,
     /// Real key observed at `reached` (strictly inside the run).
     pub(crate) last_hit_key: Option<String>,
+    /// Earliest probed checkpoint `> reached` that returned empty (`Ok(None)`),
+    /// proving the run has no keys past this point.
+    pub(crate) proven_miss_key: Option<String>,
 }
 
 /// Single-RTT ~1.5x sizing for a flat run (covers 2..=1,048,576 pages in one
@@ -1243,9 +1246,12 @@ where
         .find(|&m| m > reached)
         .unwrap_or(reached * 2);
 
-    let found_end = outcomes
+    let proven_miss_key = points
         .iter()
-        .any(|(m, o)| *m > reached && matches!(o, Some(None)));
+        .zip(&outcomes)
+        .find(|((m, _), (_, o))| *m > reached && matches!(o, Some(None)))
+        .map(|((_, c), _)| c.clone());
+    let found_end = proven_miss_key.is_some();
     let full_space =
         hit_space_ceiling && !found_end && points.last().is_some_and(|(m, _)| *m == reached);
 
@@ -1290,6 +1296,7 @@ where
         next,
         contiguous: linear_ok,
         last_hit_key,
+        proven_miss_key,
     }))
 }
 

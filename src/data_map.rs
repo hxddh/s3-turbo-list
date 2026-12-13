@@ -26,6 +26,16 @@ struct ListStreamingStats {
     bytes_total: u64,
 }
 
+impl ListStreamingStats {
+    fn add(&mut self, other: &Self) {
+        self.received_batches += other.received_batches;
+        self.received_objects += other.received_objects;
+        self.non_folder_objects += other.non_folder_objects;
+        self.streamed_rows += other.streamed_rows;
+        self.bytes_total = self.bytes_total.saturating_add(other.bytes_total);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct PrefixAggregate {
     /// Space-Saving upper bound used for eviction & parallel merge ordering
@@ -348,7 +358,7 @@ pub async fn data_map_task_list_streaming_with_wal(
 
     let started_at = Instant::now();
     let write_started_at = Instant::now();
-    let mut last_ts = core::epoch_secs();
+    let mut last_heartbeat = Instant::now();
     let mut stats = ListStreamingStats::default();
     let mut prefix_stats = PrefixStats::default();
     let mut prefix_folder = PrefixRunFolder::default();
@@ -618,8 +628,7 @@ pub async fn data_map_task_list_streaming_with_wal(
             break;
         }
 
-        let now = core::epoch_secs();
-        if now - last_ts > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
+        if last_heartbeat.elapsed().as_secs() > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
             let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
             info!(
                 "Data Map Task — list streaming received batches {}, received objects {}, {:.0} objects/sec",
@@ -627,7 +636,7 @@ pub async fn data_map_task_list_streaming_with_wal(
                 stats.received_objects,
                 stats.received_objects as f64 / elapsed
             );
-            last_ts = now;
+            last_heartbeat = Instant::now();
         }
     }
 
@@ -695,7 +704,7 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
 
     let mut prefix_stats = PrefixStats::default();
     let started_at = Instant::now();
-    let mut last_ts = core::epoch_secs();
+    let mut last_heartbeat = Instant::now();
     let mut stats = ListStreamingStats::default();
 
     let mut prefix_folder = PrefixRunFolder::default();
@@ -740,8 +749,7 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
             return;
         }
 
-        let now = core::epoch_secs();
-        if now - last_ts > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
+        if last_heartbeat.elapsed().as_secs() > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
             let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
             info!(
                 "Data Map Task — list summary-only prefixes {}, received batches {}, received objects {}, streamed rows {}, bytes {}, {:.0} objects/sec",
@@ -752,82 +760,113 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
                 stats.bytes_total,
                 stats.received_objects as f64 / elapsed
             );
-            last_ts = now;
+            last_heartbeat = Instant::now();
         }
     }
 }
 
+const NDJSON_POOL_MAX_BUF_BYTES: usize = 2 * 1024 * 1024;
+type NdjsonBufPool = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+fn recycle_ndjson_buf(pool: &NdjsonBufPool, mut buf: Vec<u8>, max_bufs: usize) {
+    buf.clear();
+    if buf.capacity() > NDJSON_POOL_MAX_BUF_BYTES {
+        buf.shrink_to(STDOUT_COALESCE_BYTES + 128 * 1024);
+    }
+    if let Ok(mut guard) = pool.lock()
+        && guard.len() < max_bufs
+    {
+        guard.push(buf);
+    }
+}
+
 trait NdjsonSink {
-    async fn write_buf(&mut self, buf: Vec<u8>) -> Result<Option<Vec<u8>>, ()>;
-    async fn finish(&mut self) -> Result<(), String>;
+    async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()>;
+    async fn finish(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)>;
 }
 
 /// Stream a list run as NDJSON rows on stdout via a dedicated blocking
 /// `StdoutLock` thread (avoids `tokio::io::stdout()` double buffering).
 pub async fn data_map_task_list_stdout(ctx: DataMapContext) {
     struct BlockingStdout {
-        tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
-        recycle_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-        handle: Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>,
+        tx: Option<tokio::sync::mpsc::Sender<(Vec<u8>, ListStreamingStats)>>,
+        handle: Option<tokio::task::JoinHandle<(ListStreamingStats, Result<(), std::io::Error>)>>,
+        confirmed: ListStreamingStats,
     }
     impl BlockingStdout {
-        fn new() -> Self {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
-            let (recycle_tx, recycle_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        fn new(pool: NdjsonBufPool, max_bufs: usize) -> Self {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, ListStreamingStats)>(8);
             let handle = tokio::task::spawn_blocking(move || {
                 use std::io::Write;
                 let stdout = std::io::stdout();
                 let mut lock = stdout.lock();
-                while let Some(mut buf) = rx.blocking_recv() {
-                    if !buf.is_empty() {
-                        lock.write_all(&buf)?;
+                let mut written = ListStreamingStats::default();
+                while let Some((buf, stats)) = rx.blocking_recv() {
+                    if !buf.is_empty()
+                        && let Err(e) = lock.write_all(&buf)
+                    {
+                        recycle_ndjson_buf(&pool, buf, max_bufs);
+                        return (written, Err(e));
                     }
-                    buf.clear();
-                    let _ = recycle_tx.try_send(buf);
+                    written.add(&stats);
+                    recycle_ndjson_buf(&pool, buf, max_bufs);
                 }
-                lock.flush()
+                match lock.flush() {
+                    Ok(()) => (written, Ok(())),
+                    Err(e) => (written, Err(e)),
+                }
             });
             Self {
                 tx: Some(tx),
-                recycle_rx,
                 handle: Some(handle),
+                confirmed: ListStreamingStats::default(),
             }
         }
-        async fn finish_handle(&mut self) -> Result<(), String> {
+        async fn finish_handle(
+            &mut self,
+        ) -> Result<ListStreamingStats, (String, ListStreamingStats)> {
             self.tx.take();
             if let Some(h) = self.handle.take() {
                 match h.await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(e) => Err(format!("stdout task failed: {e}")),
+                    Ok((written, Ok(()))) => {
+                        self.confirmed = written;
+                        Ok(written)
+                    }
+                    Ok((written, Err(e))) => {
+                        self.confirmed = written;
+                        Err((e.to_string(), written))
+                    }
+                    Err(e) => Err((format!("stdout task failed: {e}"), self.confirmed)),
                 }
             } else {
-                Ok(())
+                Ok(self.confirmed)
             }
         }
     }
     impl NdjsonSink for BlockingStdout {
-        async fn write_buf(&mut self, buf: Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+        async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()> {
             let Some(tx) = &self.tx else {
                 log::error!("Stdout write error: stdout writer closed");
                 return Err(());
             };
-            if tx.send(buf).await.is_err() {
+            if tx.send((buf, stats)).await.is_err() {
                 let err = self.finish_handle().await;
                 log::error!(
                     "Stdout write error: {}",
-                    err.err().unwrap_or_else(|| "stdout broken pipe".into())
+                    err.err()
+                        .map(|(m, _)| m)
+                        .unwrap_or_else(|| "stdout broken pipe".into())
                 );
                 return Err(());
             }
-            Ok(self.recycle_rx.try_recv().ok())
+            Ok(())
         }
-        async fn finish(&mut self) -> Result<(), String> {
+        async fn finish(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)> {
             self.finish_handle().await
         }
     }
 
-    run_ndjson_pipeline(ctx, BlockingStdout::new()).await;
+    run_ndjson_pipeline_with_pool(ctx, BlockingStdout::new).await;
 }
 
 /// Per-second `"YYYY-MM-DDTHH:MM:SS.` prefix cache (leading quote folded in)
@@ -858,11 +897,20 @@ struct FormattedNdjsonChunk {
     stats: ListStreamingStats,
 }
 
+#[cfg(test)]
+async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, sink: S) {
+    run_ndjson_pipeline_with_pool(ctx, move |_, _| sink).await;
+}
+
 /// Multi-core NDJSON formatting pipeline: `W` parallel workers format batches
 /// into recycled 512 KiB buffers with thread-local `DatePrefixCache` and
 /// `PrefixStats`, while `sink` writes formatted buffers sequentially in exact
 /// arrival order.
-async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
+async fn run_ndjson_pipeline_with_pool<S, F>(ctx: DataMapContext, make_sink: F)
+where
+    S: NdjsonSink,
+    F: FnOnce(NdjsonBufPool, usize) -> S,
+{
     ctx.start();
     info!("Data Map Task — list stdout started");
 
@@ -870,13 +918,14 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, 8);
+    let pool_cap = workers * 2 + 4;
+    let buf_pool: NdjsonBufPool = Arc::new(std::sync::Mutex::new(Vec::with_capacity(pool_cap)));
+    let mut sink = make_sink(Arc::clone(&buf_pool), pool_cap);
 
     // Channel of formatted 512 KiB buffers ready for sequential I/O write,
     // paired with a lazy buffer recycling pool (buffers are allocated on
     // demand rather than pre-allocating 16+ MiB up front on small buckets).
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<FormattedNdjsonChunk>(workers * 2 + 2);
-    let (pool_tx, pool_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(workers * 2 + 4);
-    let pool_rx = Arc::new(tokio::sync::Mutex::new(pool_rx));
     // Bound total in-flight batches across workers + reorder map to prevent
     // unbounded reorder buffering if one worker stalls on a slow batch.
     let inflight_budget = Arc::new(tokio::sync::Semaphore::new(workers * 2));
@@ -889,16 +938,17 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
     for _ in 0..workers {
         let (w_tx, mut w_rx) = tokio::sync::mpsc::channel::<(u64, Vec<ObjectPage>)>(2);
         let out_tx_w = out_tx.clone();
-        let pool_rx_w = Arc::clone(&pool_rx);
+        let pool_w = Arc::clone(&buf_pool);
         let handle = tokio::task::spawn_blocking(move || {
             let mut prefix_stats = PrefixStats::default();
             let mut prefix_folder = PrefixRunFolder::default();
             let mut date_cache = DatePrefixCache::default();
             let take_buf = || -> Vec<u8> {
-                pool_rx_w
-                    .blocking_lock()
-                    .try_recv()
-                    .unwrap_or_else(|_| Vec::with_capacity(STDOUT_COALESCE_BYTES + 128 * 1024))
+                pool_w
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.pop())
+                    .unwrap_or_else(|| Vec::with_capacity(STDOUT_COALESCE_BYTES + 128 * 1024))
             };
             while let Some((seq, pages)) = w_rx.blocking_recv() {
                 let mut buf = take_buf();
@@ -1043,9 +1093,9 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         seq
     });
 
-    let mut total_stats = ListStreamingStats::default();
+    let mut queued_stats = ListStreamingStats::default();
     let mut write_failed = false;
-    let mut last_ts = core::epoch_secs();
+    let mut last_heartbeat = Instant::now();
     let mut next_seq = 0u64;
     let mut reorder: std::collections::BTreeMap<u64, FormattedNdjsonChunk> =
         std::collections::BTreeMap::new();
@@ -1055,37 +1105,27 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         while let Some(ready) = reorder.remove(&next_seq) {
             next_seq += 1;
             inflight_budget.add_permits(1);
-            match sink.write_buf(ready.buf).await {
-                Ok(recycled) => {
-                    total_stats.received_batches += ready.stats.received_batches;
-                    total_stats.received_objects += ready.stats.received_objects;
-                    total_stats.non_folder_objects += ready.stats.non_folder_objects;
-                    total_stats.streamed_rows += ready.stats.streamed_rows;
-                    total_stats.bytes_total = total_stats
-                        .bytes_total
-                        .saturating_add(ready.stats.bytes_total);
-                    if let Some(mut b) = recycled {
-                        b.clear();
-                        let _ = pool_tx.try_send(b);
-                    }
+            let chunk_stats = ready.stats;
+            match sink.write_buf(ready.buf, chunk_stats).await {
+                Ok(()) => {
+                    queued_stats.add(&chunk_stats);
                 }
                 Err(()) => {
                     write_failed = true;
                     break 'outer;
                 }
             }
-            let now = core::epoch_secs();
-            if now - last_ts > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
+            if last_heartbeat.elapsed().as_secs() > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
                 let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
                 info!(
                     "Data Map Task — list stdout received batches {}, received objects {}, streamed rows {}, bytes {}, {:.0} objects/sec",
-                    total_stats.received_batches,
-                    total_stats.received_objects,
-                    total_stats.streamed_rows,
-                    total_stats.bytes_total,
-                    total_stats.received_objects as f64 / elapsed
+                    queued_stats.received_batches,
+                    queued_stats.received_objects,
+                    queued_stats.streamed_rows,
+                    queued_stats.bytes_total,
+                    queued_stats.received_objects as f64 / elapsed
                 );
-                last_ts = now;
+                last_heartbeat = Instant::now();
             }
         }
     }
@@ -1115,9 +1155,12 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         }
     }
     if write_failed {
-        // Workers may have formatted chunks beyond what stdout accepted; report
-        // counts strictly from written chunks and omit un-written prefix stats.
-        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &total_stats);
+        // Ensure the sink writer finishes draining and exposes strictly confirmed
+        // write counts (excluding any buffered chunks that never hit stdout).
+        let confirmed = match sink.finish().await {
+            Ok(s) | Err((_, s)) => s,
+        };
+        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
         g_state.note_output_error(
             "writing rows to stdout failed (a closed pipe, e.g. `| head`, or a \
              full disk); the rows streamed before it are complete"
@@ -1129,7 +1172,10 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
     }
     if let Some(err) = worker_error {
         g_state.quit();
-        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &total_stats);
+        let confirmed = match sink.finish().await {
+            Ok(s) | Err((_, s)) => s,
+        };
+        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
         g_state.note_output_error(err);
         g_state.inc_output_error();
         g_state.data_map_task_complete();
@@ -1137,7 +1183,10 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
     }
     if !reorder.is_empty() || dispatched_seqs.is_some_and(|sent| next_seq != sent) {
         g_state.quit();
-        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &total_stats);
+        let confirmed = match sink.finish().await {
+            Ok(s) | Err((_, s)) => s,
+        };
+        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
         g_state.note_output_error(format!(
             "NDJSON pipeline exited with missing or buffered chunks (written {next_seq}, dispatched {:?}, buffered {})",
             dispatched_seqs,
@@ -1147,14 +1196,21 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         g_state.data_map_task_complete();
         return;
     }
-    if let Err(e) = sink.finish().await {
-        g_state.note_output_error(format!("stdout flush failed: {}", e));
-        g_state.inc_output_error();
-    } else {
-        g_state.set_list_output_complete();
-    }
+    let total_stats = match sink.finish().await {
+        Ok(confirmed) => {
+            g_state.set_list_output_complete();
+            record_list_stdout_metrics(&g_state, &merged_prefix_stats, &confirmed);
+            confirmed
+        }
+        Err((e, confirmed)) => {
+            g_state.note_output_error(format!("stdout flush failed: {}", e));
+            g_state.inc_output_error();
+            // Do not leak worker-formatted prefix stats when stdout failed mid-drain.
+            record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
+            confirmed
+        }
+    };
     let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
-    record_list_stdout_metrics(&g_state, &merged_prefix_stats, &total_stats);
     info!(
         "Data Map Task — list stdout complete: streamed rows {}, received batches {}, received objects {}, unique prefixes {}, bytes {}, elapsed {:.3}s, {:.0} objects/sec",
         total_stats.streamed_rows,
@@ -1173,20 +1229,37 @@ pub async fn data_map_task_list_text_writer<W>(ctx: DataMapContext, writer: W)
 where
     W: tokio::io::AsyncWrite + Unpin + Send,
 {
-    struct AsyncWriteSink<W>(W);
+    struct AsyncWriteSink<W> {
+        writer: W,
+        pool: NdjsonBufPool,
+        max_bufs: usize,
+        written: ListStreamingStats,
+    }
     impl<W: tokio::io::AsyncWrite + Unpin + Send> NdjsonSink for AsyncWriteSink<W> {
-        async fn write_buf(&mut self, buf: Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
-            if flush_stdout_buf(&mut self.0, &buf).await {
-                Ok(Some(buf))
+        async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()> {
+            let ok = flush_stdout_buf(&mut self.writer, &buf).await;
+            recycle_ndjson_buf(&self.pool, buf, self.max_bufs);
+            if ok {
+                self.written.add(&stats);
+                Ok(())
             } else {
                 Err(())
             }
         }
-        async fn finish(&mut self) -> Result<(), String> {
-            self.0.flush().await.map_err(|e| e.to_string())
+        async fn finish(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)> {
+            match self.writer.flush().await {
+                Ok(()) => Ok(self.written),
+                Err(e) => Err((e.to_string(), self.written)),
+            }
         }
     }
-    run_ndjson_pipeline(ctx, AsyncWriteSink(writer)).await;
+    run_ndjson_pipeline_with_pool(ctx, move |pool, max_bufs| AsyncWriteSink {
+        writer,
+        pool,
+        max_bufs,
+        written: ListStreamingStats::default(),
+    })
+    .await;
 }
 
 async fn ingest_list_streaming_batch<W: crate::utils::AsyncByteSink>(
@@ -2223,10 +2296,12 @@ fn relative(key: &str, strip: usize) -> &str {
 
 /// Merge the two ordered diff streams into the columnar sink, handing flushed
 /// batches to the Parquet writer loop with zero per-row heap allocations.
+#[allow(clippy::too_many_arguments)]
 async fn merge_diff_streams(
     left: &mut DiffSideStream,
     right: &mut DiffSideStream,
     strip: (usize, usize),
+    same_prefix: bool,
     compare: core::CompareMode,
     writer_tx: &mut impl RowOut,
     sink: &mut DiffRowSink,
@@ -2310,9 +2385,10 @@ async fn merge_diff_streams(
                     && left.buf.has_fast_md5()
                     && right.buf.has_fast_md5();
 
-                // Vectorized SIMD `memcmp` fast path when both aligned pages carry
-                // identical key arenas: skips 100% of per-row key comparisons!
-                if no_strip
+                // Vectorized SIMD `memcmp` fast path when both aligned pages share
+                // identical prefixes (including `"" == ""` and `data/ == data/`)
+                // and carry identical key arenas: skips 100% of per-row key compares!
+                if same_prefix
                     && li == 0
                     && ri == 0
                     && l_len > 0
@@ -2326,7 +2402,11 @@ async fn merge_diff_streams(
                     {
                         sink.push_equal_n(l_len);
                         equal_since_progress += l_len;
-                        let tail_k = left.buf.key(l_len - 1);
+                        let tail_k = if no_strip {
+                            left.buf.key(l_len - 1)
+                        } else {
+                            relative(left.buf.key(l_len - 1), strip.0)
+                        };
                         left.cursor = l_len;
                         right.cursor = r_len;
                         if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
@@ -2361,7 +2441,11 @@ async fn merge_diff_streams(
                     {
                         sink.push_equal_n(l_len);
                         equal_since_progress += l_len;
-                        let tail_k = left.buf.key(l_len - 1);
+                        let tail_k = if no_strip {
+                            left.buf.key(l_len - 1)
+                        } else {
+                            relative(left.buf.key(l_len - 1), strip.0)
+                        };
                         left.cursor = l_len;
                         right.cursor = r_len;
                         if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
@@ -2410,7 +2494,11 @@ async fn merge_diff_streams(
                                 sink.ensure_reserved();
                                 sink.claim_equal_for_diff();
                                 sink.tally.astrisk += 1;
-                                let k = left.buf.key(li);
+                                let k = if no_strip {
+                                    left.buf.key(li)
+                                } else {
+                                    relative(left.buf.key(li), strip.0)
+                                };
                                 sink.buf.push_changed(&left.buf, li, &right.buf, li, k);
                                 if sink.buf.len() >= flush_at {
                                     li += 1;
@@ -2423,7 +2511,11 @@ async fn merge_diff_streams(
                         right.cursor = li;
                         equal_since_progress += iter_equal;
                         if let Some(idx) = iter_last_eq_idx {
-                            let k = left.buf.key(idx);
+                            let k = if no_strip {
+                                left.buf.key(idx)
+                            } else {
+                                relative(left.buf.key(idx), strip.0)
+                            };
                             match last_equal_rel.as_mut() {
                                 Some(buf) => {
                                     buf.clear();
@@ -2459,7 +2551,7 @@ async fn merge_diff_streams(
 
                 let mut iter_equal = 0usize;
                 let mut iter_last_eq_idx: Option<usize> = None;
-                if no_strip && fast_md5 {
+                if same_prefix && fast_md5 {
                     while li < l_len && ri < r_len && sink.buf.len() < flush_at {
                         let lk = left.buf.key(li);
                         let rk = right.buf.key(ri);
@@ -2468,14 +2560,16 @@ async fn merge_diff_streams(
                                 sink.ensure_reserved();
                                 sink.claim_equal_for_diff();
                                 sink.tally.plus += 1;
-                                sink.buf.push_left_only(&left.buf, li, lk);
+                                let rel = if no_strip { lk } else { relative(lk, strip.0) };
+                                sink.buf.push_left_only(&left.buf, li, rel);
                                 li += 1;
                             }
                             std::cmp::Ordering::Greater => {
                                 sink.ensure_reserved();
                                 sink.claim_equal_for_diff();
                                 sink.tally.minus += 1;
-                                sink.buf.push_right_only(&right.buf, ri, rk);
+                                let rel = if no_strip { rk } else { relative(rk, strip.1) };
+                                sink.buf.push_right_only(&right.buf, ri, rel);
                                 ri += 1;
                             }
                             std::cmp::Ordering::Equal => {
@@ -2490,7 +2584,8 @@ async fn merge_diff_streams(
                                     sink.ensure_reserved();
                                     sink.claim_equal_for_diff();
                                     sink.tally.astrisk += 1;
-                                    sink.buf.push_changed(&left.buf, li, &right.buf, ri, lk);
+                                    let rel = if no_strip { lk } else { relative(lk, strip.0) };
+                                    sink.buf.push_changed(&left.buf, li, &right.buf, ri, rel);
                                 }
                                 li += 1;
                                 ri += 1;
@@ -2655,6 +2750,8 @@ pub struct DiffOptions {
     pub compare: core::CompareMode,
     /// Required for `CompareMode::Checksum`.
     pub verifier: Option<ChecksumVerifier>,
+    /// Maximum concurrent checksum verification tasks (`0` uses default `AUTO_CEILING`).
+    pub verify_concurrency: usize,
 }
 
 /// Most checksum verifications in flight (a pair holds one HeadObject a
@@ -2841,6 +2938,7 @@ pub async fn run_diff_merge_with<W: crate::utils::AsyncByteSink>(
         tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
 
     let strip = (sides.left_prefix.len(), sides.right_prefix.len());
+    let same_prefix = sides.left_prefix == sides.right_prefix;
     let compare = options.compare;
     let aborted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
     let merge_aborted = Arc::clone(&aborted);
@@ -2853,6 +2951,7 @@ pub async fn run_diff_merge_with<W: crate::utils::AsyncByteSink>(
             &mut left,
             &mut right,
             strip,
+            same_prefix,
             compare,
             &mut writer_tx,
             &mut sink,
@@ -3021,11 +3120,16 @@ async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
     };
     let issuer_aborted = Arc::clone(&writer_aborted);
     let issuer_notify = quit_notify;
+    let verify_limit = if options.verify_concurrency == 0 {
+        CHECKSUM_VERIFY_CONCURRENCY
+    } else {
+        options.verify_concurrency.clamp(16, 4096)
+    };
     let issuer = async move {
         let Some((mut writer_rx, verifier)) = issuer_rx else {
             return;
         };
-        let slots = Arc::new(tokio::sync::Semaphore::new(CHECKSUM_VERIFY_CONCURRENCY));
+        let slots = Arc::new(tokio::sync::Semaphore::new(verify_limit));
         let abort_fut = aborted_signal(&*issuer_aborted, issuer_notify.as_ref());
         tokio::pin!(abort_fut);
         loop {
@@ -3731,6 +3835,10 @@ pub struct RangeOut {
     id: usize,
     tx: tokio::sync::mpsc::UnboundedSender<DiffWriteBatch>,
     waiting: Arc<dyn Fn(bool) + Send + Sync>,
+    /// Fallback key hint (range start or last seen key) used when an
+    /// `equal_only` batch carries no key so far ranges never jump ahead of
+    /// near ranges in `SegmentOrder::waiters` with `key_hint == ""`.
+    fallback_key: String,
 }
 
 impl RangeOut {
@@ -3745,17 +3853,27 @@ impl RangeOut {
             id,
             tx,
             waiting,
+            fallback_key: String::new(),
         }
+    }
+
+    pub fn with_fallback_key(mut self, key: String) -> Self {
+        self.fallback_key = key;
+        self
     }
 }
 
 impl RowOut for RangeOut {
     async fn send(&mut self, batch: DiffWriteBatch) -> Result<(), String> {
         let waiting = Arc::clone(&self.waiting);
-        let key_hint = batch
-            .first_key()
-            .or(batch.progress_key.as_deref())
-            .unwrap_or("");
+        let key_hint = match batch.first_key().or(batch.progress_key.as_deref()) {
+            Some(k) if !k.is_empty() => {
+                self.fallback_key.clear();
+                self.fallback_key.push_str(k);
+                k
+            }
+            _ => self.fallback_key.as_str(),
+        };
         let permit = self
             .order
             .acquire(self.id, key_hint, move |w| waiting(w))
@@ -3776,10 +3894,12 @@ impl RowOut for RangeOut {
 /// Merge one range of a diff: `left` and `right` are its two halves, each
 /// in key order; differing rows go to `out` in key order. `failed` is told
 /// a failure before the halves' receivers are dropped.
+#[allow(clippy::too_many_arguments)]
 pub async fn merge_range(
     left: tokio::sync::mpsc::Receiver<ObjectPage>,
     right: tokio::sync::mpsc::Receiver<ObjectPage>,
     strip: (usize, usize),
+    same_prefix: bool,
     compare: core::CompareMode,
     out: &mut RangeOut,
     aborted: &(dyn Fn() -> bool + Send + Sync),
@@ -3790,7 +3910,14 @@ pub async fn merge_range(
     let mut sink = DiffRowSink::for_compare(compare);
     sink.flush_rows = DIFF_RANGE_FLUSH_ROWS;
     let merged = match merge_diff_streams(
-        &mut left, &mut right, strip, compare, out, &mut sink, aborted,
+        &mut left,
+        &mut right,
+        strip,
+        same_prefix,
+        compare,
+        out,
+        &mut sink,
+        aborted,
     )
     .await
     {
@@ -4336,6 +4463,7 @@ mod tests {
             l_rx,
             r_rx,
             (0, 0),
+            true,
             CompareMode::Checksum,
             &mut out,
             &|| false,
@@ -4361,6 +4489,7 @@ mod tests {
             super::DiffOptions {
                 compare: CompareMode::Checksum,
                 verifier: Some(verifier),
+                verify_concurrency: 0,
             },
             || false,
         )
@@ -4379,14 +4508,26 @@ mod tests {
         use crate::core::{GlobalState, ObjectPage, ObjectProps};
         use std::sync::{Arc, atomic::AtomicBool};
 
-        struct FailAfterFirst(usize);
+        struct FailAfterFirst(usize, super::ListStreamingStats);
         impl super::NdjsonSink for FailAfterFirst {
-            async fn write_buf(&mut self, buf: Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+            async fn write_buf(
+                &mut self,
+                _buf: Vec<u8>,
+                stats: super::ListStreamingStats,
+            ) -> Result<(), ()> {
                 self.0 += 1;
-                if self.0 == 1 { Ok(Some(buf)) } else { Err(()) }
+                if self.0 == 1 {
+                    self.1.add(&stats);
+                    Ok(())
+                } else {
+                    Err(())
+                }
             }
-            async fn finish(&mut self) -> Result<(), String> {
-                Ok(())
+            async fn finish(
+                &mut self,
+            ) -> Result<super::ListStreamingStats, (String, super::ListStreamingStats)>
+            {
+                Ok(self.1)
             }
         }
 
@@ -4409,7 +4550,8 @@ mod tests {
         drop(tx);
 
         let ctx = super::DataMapContext::new(rx, g_state.clone());
-        super::run_ndjson_pipeline(ctx, FailAfterFirst(0)).await;
+        super::run_ndjson_pipeline(ctx, FailAfterFirst(0, super::ListStreamingStats::default()))
+            .await;
 
         let summary = g_state.metrics_snapshot().data;
         assert_eq!(

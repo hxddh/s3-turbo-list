@@ -142,9 +142,9 @@ pub fn run(cli: &Cli) -> Outcome {
             json!({
                 "credentials": credentials,
                 "region": region,
-                "endpoint_url": side.endpoint.as_deref().map(s3tl::redact::redact_url),
+                "endpoint_url": side.endpoint.as_deref().map(s3tl::redact::redact_uri_strict),
                 "path_style": side.path_style,
-                "request_url": target_url.as_deref().map(s3tl::redact::redact_url),
+                "request_url": target_url.as_deref().map(s3tl::redact::redact_uri_strict),
                 "proxy": proxy,
                 "probe": null,
             }),
@@ -363,9 +363,9 @@ pub fn run(cli: &Cli) -> Outcome {
                             .all(|t| t.diagnostic_code.as_deref() == Some("endpoint_unreachable"));
                     let classify_probe_test = |t: &s3tl::compat_probe::ProbeTestResult| {
                         use s3tl::error::ErrorKind;
-                        if let Some(code) = t.s3_error_code.as_deref() {
+                        if t.s3_error_code.is_some() || t.http_status.is_some() {
                             let k = ErrorKind::from_service_response(
-                                Some(code),
+                                t.s3_error_code.as_deref(),
                                 t.http_status.unwrap_or(0),
                             );
                             if k != ErrorKind::Unknown {
@@ -385,10 +385,7 @@ pub fn run(cli: &Cli) -> Outcome {
                             Some("timeout") => Some(ErrorKind::ClientConnectionTimeout),
                             Some("throttled") => Some(ErrorKind::TooManyRequests),
                             Some("server_error") => Some(ErrorKind::InternalError),
-                            _ => t
-                                .http_status
-                                .map(|s| ErrorKind::from_service_response(None, s))
-                                .filter(|k| *k != ErrorKind::Unknown),
+                            _ => None,
                         }
                     };
                     let primary_are_setup = !primary_errors.is_empty()

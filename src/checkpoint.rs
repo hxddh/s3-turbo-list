@@ -18,6 +18,70 @@ use std::path::{Path, PathBuf};
 /// File name of the single-file CRC32-framed checkpoint WAL inside the output directory.
 pub const CHECKPOINT_FILE: &str = "_checkpoint.wal";
 
+/// Hidden advisory lock file held for the lifetime of a local `-o DIR` run
+/// to prevent concurrent `s3tl` processes from corrupting parts or `_checkpoint.wal`.
+pub const DIR_LOCK_FILE: &str = "._s3tl.lock";
+
+/// Error returned when acquiring the advisory directory lock fails.
+#[derive(Debug)]
+pub enum DirLockError {
+    Busy(PathBuf),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for DirLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DirLockError::Busy(path) => write!(
+                f,
+                "output directory is locked by another running s3tl process ({})",
+                path.display()
+            ),
+            DirLockError::Io(e) => write!(f, "cannot lock output directory: {e}"),
+        }
+    }
+}
+
+/// Exclusive non-blocking OS advisory lock on `DIR/._s3tl.lock`.
+///
+/// Released automatically when dropped (or on process death). Call
+/// [`Self::release_and_remove`] only once all file writes/renames/cleanups in
+/// `DIR` are complete so the lockfile inode is never unlinked while work is
+/// still in progress.
+#[derive(Debug)]
+pub struct DirLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl DirLock {
+    pub fn acquire(dir: &Path) -> Result<Self, DirLockError> {
+        let path = dir.join(DIR_LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(DirLockError::Io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self {
+                file: Some(file),
+                path,
+            }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(DirLockError::Busy(path)),
+            Err(std::fs::TryLockError::Error(e)) => Err(DirLockError::Io(e)),
+        }
+    }
+
+    /// Remove the hidden lockfile once all directory work is finished, then
+    /// release the OS advisory lock.
+    pub fn release_and_remove(mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        drop(self.file.take());
+    }
+}
+
 /// Schema identifier inside the WAL header record.
 pub const CHECKPOINT_WAL_SCHEMA: &str = "s3tl.wal/3";
 
@@ -178,7 +242,7 @@ impl CheckpointIdentity {
         let show = |v: &dyn std::fmt::Debug| format!("{:?}", v);
         let endpoint = |e: &Option<String>| {
             e.as_deref()
-                .map_or("AWS S3".to_string(), crate::redact::redact_url)
+                .map_or("AWS S3".to_string(), crate::redact::redact_uri_strict)
         };
         let mut out = Vec::new();
         let mut differ = |field, same: bool, was: String, now: String| {
@@ -378,6 +442,7 @@ impl Checkpoint {
     }
 
     /// Remove committed part files of `dir` not accounted for by this checkpoint,
+    /// any stale `_result.json` left by a crash between result write and WAL removal,
     /// plus any orphaned `.part-*.parquet.tmp`, `._checkpoint.wal.tmp`, or
     /// `._result.json.tmp` files left by a hard crash.
     pub fn remove_unaccounted_parts(&self, dir: &Path) -> usize {
@@ -386,7 +451,8 @@ impl Checkpoint {
             if let Ok(name) = entry.file_name().into_string()
                 && ((name.starts_with(".part-") && name.ends_with(".parquet.tmp"))
                     || name == "._checkpoint.wal.tmp"
-                    || name == "._result.json.tmp")
+                    || name == "._result.json.tmp"
+                    || name == "_result.json")
                 && std::fs::remove_file(entry.path()).is_ok()
             {
                 touched = true;
@@ -398,9 +464,10 @@ impl Checkpoint {
             }
             return 0;
         };
+        let expected: std::collections::HashSet<&str> = parts.iter().map(String::as_str).collect();
         let mut removed = 0;
         for (path, name) in part_files(dir) {
-            if !parts.contains(&name) && std::fs::remove_file(&path).is_ok() {
+            if !expected.contains(name.as_str()) && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
                 touched = true;
             }
@@ -1073,7 +1140,9 @@ impl WalCommitter {
         run_totals: WalTotals,
     ) -> Result<(), String> {
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
-        std::fs::File::open(&tmp)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
         let mut state = self.lock_state();
@@ -1107,7 +1176,9 @@ impl WalCommitter {
         run_totals: WalTotals,
     ) -> Result<(), String> {
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
-        std::fs::File::open(&tmp)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
             .and_then(|f| f.sync_all())
             .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
         let mut state = self.lock_state();
@@ -1121,6 +1192,14 @@ impl WalCommitter {
         self.publish_renamed_and_append_locked(part_index, &mut state, remaining, totals)
     }
 
+    /// Append a commit frame to `_checkpoint.wal`.
+    ///
+    /// On error returns `(io_error, wal_clean)`: `wal_clean == true` guarantees
+    /// the on-disk WAL does NOT reference the new part (so the caller may safely
+    /// unlink it). `wal_clean == false` means the new commit frame may already
+    /// be live in `_checkpoint.wal` (e.g. initial rename succeeded before
+    /// `sync_dir` failed, or append truncation failed), so the caller MUST
+    /// preserve the part file and track it for `rollback()`.
     fn append_commit_locked(
         &self,
         state: &mut WalState,
@@ -1128,7 +1207,7 @@ impl WalCommitter {
         parts: &[String],
         remaining: &[ResumeRange],
         totals: WalTotals,
-    ) -> std::io::Result<()> {
+    ) -> Result<(), (std::io::Error, bool)> {
         let wal_path = Checkpoint::path(&self.dir);
         let mut buf = Vec::new();
         if state.wal_len == 0 {
@@ -1138,7 +1217,7 @@ impl WalCommitter {
                 identity: self.identity.clone(),
                 started_at: chrono::Utc::now().to_rfc3339(),
             };
-            buf.extend_from_slice(&encode_frame(&header)?);
+            buf.extend_from_slice(&encode_frame(&header).map_err(|e| (e, true))?);
         }
         let commit = WalRecord::Commit {
             seq,
@@ -1147,14 +1226,14 @@ impl WalCommitter {
             committed_at: chrono::Utc::now().to_rfc3339(),
             totals,
         };
-        buf.extend_from_slice(&encode_frame(&commit)?);
+        buf.extend_from_slice(&encode_frame(&commit).map_err(|e| (e, true))?);
 
         if state.wal_len == 0 {
             // Initial creation: write atomically via hidden temp file + sync_all +
             // rename so a crash mid-write never leaves a 0-byte `_checkpoint.wal`.
             state.wal_file.take();
             let tmp_path = self.dir.join(format!(".{}.tmp", CHECKPOINT_FILE));
-            let write_res = (|| -> std::io::Result<()> {
+            let renamed = (|| -> std::io::Result<()> {
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .create(true)
@@ -1163,14 +1242,17 @@ impl WalCommitter {
                 file.write_all(&buf)?;
                 file.sync_all()?;
                 std::fs::rename(&tmp_path, &wal_path)?;
-                crate::utils::sync_dir(&self.dir)?;
                 Ok(())
             })();
-            if let Err(e) = write_res {
+            if let Err(e) = renamed {
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
+                return Err((e, true));
             }
+            // `_checkpoint.wal` is now live on disk referencing `parts`.
             state.wal_len = buf.len() as u64;
+            if let Err(e) = crate::utils::sync_dir(&self.dir) {
+                return Err((e, false));
+            }
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1188,26 +1270,30 @@ impl WalCommitter {
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(&wal_path)?;
-            if file.metadata()?.len() != state.wal_len {
-                file.set_len(state.wal_len)?;
+                .open(&wal_path)
+                .map_err(|e| (e, true))?;
+            if file.metadata().map_err(|e| (e, true))?.len() != state.wal_len {
+                file.set_len(state.wal_len).map_err(|e| (e, true))?;
             }
-            file.seek(SeekFrom::Start(state.wal_len))?;
+            file.seek(SeekFrom::Start(state.wal_len))
+                .map_err(|e| (e, true))?;
             state.wal_file = Some(file);
         }
 
         let prior_len = state.wal_len;
         let file = state.wal_file.as_mut().unwrap();
-        let write_res = (|| -> std::io::Result<()> {
-            file.seek(SeekFrom::Start(prior_len))?;
-            file.write_all(&buf)?;
-            file.sync_data()?;
-            Ok(())
-        })();
+        file.seek(SeekFrom::Start(prior_len))
+            .map_err(|e| (e, true))?;
+        let write_res = file.write_all(&buf).and_then(|()| file.sync_data());
         if let Err(e) = write_res {
-            let _ = file.set_len(prior_len);
-            let _ = file.sync_data();
-            return Err(e);
+            let truncated = file
+                .set_len(prior_len)
+                .and_then(|()| file.sync_data())
+                .is_ok();
+            if !truncated {
+                state.wal_len = file.metadata().map(|m| m.len()).unwrap_or(prior_len);
+            }
+            return Err((e, truncated));
         }
         state.wal_len = prior_len + buf.len() as u64;
         Ok(())
@@ -1224,18 +1310,34 @@ impl WalCommitter {
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
         let target = self.dir.join(&name);
         std::fs::rename(&tmp, &target)
-            .and_then(|()| crate::utils::sync_dir(&self.dir))
             .map_err(|e| format!("cannot commit {}: {}", tmp.display(), e))?;
+        if let Err(e) = crate::utils::sync_dir(&self.dir) {
+            // No WAL frame references `target` yet; remove it so a failed fresh
+            // run does not leak an orphan part file.
+            let _ = std::fs::remove_file(&target);
+            return Err(format!("cannot commit {}: {}", tmp.display(), e));
+        }
 
         let next_seq = state.seq.saturating_add(1);
         let mut next_parts = state.committed_parts.clone();
         if !next_parts.contains(&name) {
             next_parts.push(name);
         }
-        if let Err(e) = self.append_commit_locked(state, next_seq, &next_parts, &remaining, totals)
+        if let Err((e, wal_clean)) =
+            self.append_commit_locked(state, next_seq, &next_parts, &remaining, totals)
         {
-            let _ = std::fs::remove_file(&target);
-            let _ = crate::utils::sync_dir(&self.dir);
+            if wal_clean {
+                let _ = std::fs::remove_file(&target);
+                let _ = crate::utils::sync_dir(&self.dir);
+            } else {
+                // `_checkpoint.wal` may already contain the new commit frame
+                // referencing `target`: preserve `target` and record it so
+                // `rollback()` truncates/removes the WAL before unlinking it
+                // (or preserves both if WAL rollback also fails).
+                state.seq = next_seq;
+                state.committed_parts = next_parts;
+                state.published_this_run.push(target);
+            }
             return Err(format!(
                 "cannot append WAL commit {}: {}",
                 Checkpoint::path(&self.dir).display(),
@@ -1697,5 +1799,29 @@ mod tests {
                 "surviving WAL must remain loadable after failed rollback"
             );
         }
+    }
+
+    #[test]
+    fn dir_lock_rejects_second_holder_and_remove_unaccounted_parts_cleans_stale_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock1 = DirLock::acquire(dir.path()).expect("first lock succeeds");
+        assert!(
+            matches!(DirLock::acquire(dir.path()), Err(DirLockError::Busy(_))),
+            "second concurrent DirLock::acquire must return Busy"
+        );
+        lock1.release_and_remove();
+        assert!(!dir.path().join(DIR_LOCK_FILE).exists());
+        let lock2 = DirLock::acquire(dir.path()).expect("re-acquire succeeds after release");
+        lock2.release_and_remove();
+
+        // Stale `_result.json` alongside a checkpoint must be cleaned by remove_unaccounted_parts.
+        std::fs::write(dir.path().join("_result.json"), b"{\"ok\":true}\n").unwrap();
+        let mut cp = Checkpoint::new(identity(), vec![range("a", None)]).with_seq(1);
+        cp.parts = Some(Vec::new());
+        cp.remove_unaccounted_parts(dir.path());
+        assert!(
+            !dir.path().join("_result.json").exists(),
+            "stale _result.json must be removed when resuming from checkpoint"
+        );
     }
 }

@@ -262,6 +262,9 @@ impl CredentialsCache {
                 }
                 return Ok(c);
             }
+            if self.in_cooldown() {
+                return Ok(c);
+            }
         }
         self.refresh().await
     }
@@ -270,7 +273,7 @@ impl CredentialsCache {
         let _guard = self.refresh_lock.lock().await;
         let now = SystemTime::now();
         if let Some(c) = self.cached.load_full()
-            && (c.is_fresh(now) || (c.is_valid(now) && self.in_cooldown()))
+            && (c.is_fresh(now) || self.in_cooldown())
         {
             return Ok(c);
         }
@@ -293,13 +296,14 @@ impl CredentialsCache {
                 Ok(cached)
             }
             Err(err) => {
-                self.arm_cooldown();
                 let after = SystemTime::now();
                 if let Some(existing) = self.cached.load_full()
                     && existing.is_valid(after)
                 {
+                    self.arm_cooldown();
                     return Ok(existing);
                 }
+                self.cooldown_until_ms.store(0, Ordering::Release);
                 let msg = format_error_chain(&err);
                 let lower = msg.to_ascii_lowercase();
                 use aws_credential_types::provider::error::CredentialsError as AwsCredsErr;
@@ -310,16 +314,26 @@ impl CredentialsCache {
                         crate::error::MISSING_CREDENTIALS_MESSAGE.to_string(),
                     ))
                 } else if matches!(err, AwsCredsErr::ProviderTimedOut(_))
+                    || has_transient_connector_error(&err)
                     || (matches!(err, AwsCredsErr::ProviderError(_))
                         && (lower.contains("timed out")
                             || lower.contains("timeout")
                             || lower.contains("temporarily unavailable")
                             || lower.contains("service unavailable")
                             || lower.contains("throttl")
+                            || lower.contains("too many requests")
+                            || lower.contains("toomanyrequests")
+                            || lower.contains("slowdown")
+                            || lower.contains("internalfailure")
+                            || lower.contains("internalerror")
+                            || lower.contains("429")
+                            || lower.contains("504")
                             || lower.contains("503")
                             || lower.contains("502")
                             || lower.contains("500")
                             || lower.contains("connection reset")
+                            || lower.contains("connection closed")
+                            || lower.contains("unexpected eof")
                             || lower.contains("broken pipe")))
                 {
                     Err(CredsError::Transient(msg))
@@ -429,6 +443,23 @@ fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
         source = src.source();
     }
     out
+}
+
+/// Return true if any link in `err`'s `Error::source()` chain is a transient
+/// `aws-smithy` `ConnectorError` (I/O or timeout), such as an STS/SSO/IMDS
+/// transport drop or HTTP/2 reset wrapped in `CredentialsError::ProviderError`.
+fn has_transient_connector_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    use aws_smithy_runtime_api::client::result::ConnectorError;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(ce) = e.downcast_ref::<ConnectorError>()
+            && (ce.is_io() || ce.is_timeout())
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -651,6 +682,41 @@ mod tests {
         assert!(
             matches!(err, CredsError::Provider(ref msg) if msg.contains("AccessDeniedException")),
             "expected Provider preserving source chain, got {err:?}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct ConnectorFailProvider;
+
+    impl ProvideCredentials for ConnectorFailProvider {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            let err = aws_smithy_runtime_api::client::result::ConnectorError::io(Box::new(
+                std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset"),
+            ));
+            future::ProvideCredentials::ready(Err(
+                aws_credential_types::provider::error::CredentialsError::provider_error(err),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_io_error_is_transient_and_failed_expired_refresh_does_not_arm_cooldown() {
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            ConnectorFailProvider,
+        ))));
+        let err = cache.get().await.unwrap_err();
+        assert!(
+            matches!(err, CredsError::Transient(_)),
+            "ConnectorError::io must classify as CredsError::Transient, got {err:?}"
+        );
+        // No valid creds exist, so failed refresh must NOT leave a cooldown armed.
+        assert_eq!(
+            cache.cooldown_until_ms.load(Ordering::Acquire),
+            0,
+            "failed refresh without valid fallback creds must not arm cooldown"
         );
     }
 }

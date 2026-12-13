@@ -4342,7 +4342,14 @@ fn local_mock_interrupt_during_startup_discovery_stops_promptly() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    thread::sleep(Duration::from_millis(700));
+    let wait_start = std::time::Instant::now();
+    while server.requests().is_empty() && wait_start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !server.requests().is_empty(),
+        "startup discovery did not issue its first probe within 5s"
+    );
     let started = std::time::Instant::now();
     kill(&child, "-INT");
     let code = wait_with_limit(&mut child, Duration::from_secs(20));
@@ -9706,7 +9713,7 @@ fn local_mock_list_delimiter_midrun_wal_preserves_folder_counts() {
     let env = [
         ("S3TL_WAL_PART_ROWS", "10"),
         ("S3TL_MAX_ATTEMPTS", "1"),
-        ("S3TL_INITIAL_BACKOFF_SECS", "0"),
+        ("S3TL_BACKOFF_SECS", "0"),
     ];
     let (code1, stdout1, stderr1) = run_cli_with_env(&args, dir.path(), &env);
     failed_result(code1, &stdout1, &stderr1, 4, "net.throttled");
@@ -9850,8 +9857,8 @@ fn local_mock_diff_checksum_resume_all_verified_equal_no_dupes_and_preserves_equ
     let env = [
         ("S3TL_WAL_PART_ROWS", "20"),
         ("S3TL_MAX_ATTEMPTS", "1"),
-        ("S3TL_INITIAL_BACKOFF_SECS", "0"),
-        ("S3TL_OPERATION_TIMEOUT_SECS", "15"),
+        ("S3TL_BACKOFF_SECS", "0"),
+        ("S3TL_TIMEOUT_SECS", "15"),
     ];
     let (code1, stdout1, stderr1) = run_cli_with_env(&args, dir.path(), &env);
     let res1 = failed_result(code1, &stdout1, &stderr1, 4, "net.throttled");
@@ -9879,4 +9886,158 @@ fn local_mock_diff_checksum_resume_all_verified_equal_no_dupes_and_preserves_equ
         res["diff"]["equal"], 1450,
         "cumulative equal must preserve pre-resume equal + verified_equal counts: {res}"
     );
+}
+
+#[test]
+fn local_mock_dir_lock_rejects_concurrent_run_and_resume() {
+    let keys: Vec<String> = (0..10).map(|i| format!("k{i:03}")).collect();
+    let server = MockS3Server::start(move |request, _seq| {
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &refs, &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("locked_out");
+    std::fs::create_dir_all(&out).unwrap();
+
+    // Hold the exclusive advisory lock on `out/._s3tl.lock` to simulate an active run.
+    let lock = s3tl::checkpoint::DirLock::acquire(&out).unwrap();
+
+    // Fresh run into the locked directory must fail fast with exit 2 (`usage.output_locked`).
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket/", "-o", out.to_str().unwrap()],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    failed_result(code, &stdout, &stderr, 2, "usage.output_locked");
+
+    // Seed an active WAL + temp part and verify `--resume` also fails with `usage.output_locked`
+    // without touching the active run's temp part.
+    let tmp_part = out.join(".part-00000.parquet.tmp");
+    std::fs::write(&tmp_part, b"in-flight-part").unwrap();
+    let mut resume_args = args.clone();
+    resume_args.push("--resume".to_string());
+    let (code_r, stdout_r, stderr_r) = run_cli(&resume_args, dir.path());
+    failed_result(code_r, &stdout_r, &stderr_r, 2, "usage.output_locked");
+    assert!(
+        tmp_part.exists(),
+        "rejected --resume must not delete the active process's temp part"
+    );
+
+    // Release lock and remove temp part; a fresh run now succeeds and cleans up `._s3tl.lock`.
+    std::fs::remove_file(&tmp_part).unwrap();
+    lock.release_and_remove();
+    let (code_ok, stdout_ok, stderr_ok) = run_cli(&args, dir.path());
+    let res = ok_result(code_ok, &stdout_ok, &stderr_ok);
+    assert_eq!(res["stats"]["objects"], 10);
+    assert!(
+        !out.join(s3tl::checkpoint::DIR_LOCK_FILE).exists(),
+        "completed run must clean up ._s3tl.lock"
+    );
+}
+
+#[test]
+fn local_mock_check_bare_http_505_503_and_page2_looping_token() {
+    // 1) Bare HTTP 505 (no S3 XML body) -> exit 3, endpoint.unsupported
+    let srv_505 = MockS3Server::start(|_req, _seq| MockResponse {
+        status: 505,
+        reason: "HTTP Version Not Supported",
+        body: "HTTP version not supported".to_string(),
+        drop_connection: false,
+        headers: Vec::new(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args_505 = cli(&srv_505, "check", &["s3://mock-bucket/"]);
+    let (c505, out505, err505) = run_cli(&args_505, dir.path());
+    failed_result(c505, &out505, &err505, 3, "endpoint.unsupported");
+
+    // 2) Bare HTTP 503 (no S3 XML body) -> exit 4, net.throttled (not net.server_error)
+    let srv_503 = MockS3Server::start(|_req, _seq| MockResponse {
+        status: 503,
+        reason: "Service Unavailable",
+        body: "slow down".to_string(),
+        drop_connection: false,
+        headers: Vec::new(),
+    });
+    let args_503 = cli(&srv_503, "check", &["s3://mock-bucket/"]);
+    let (c503, out503, err503) = run_cli(&args_503, dir.path());
+    failed_result(c503, &out503, &err503, 4, "net.throttled");
+
+    // 3) Page 2 returns IsTruncated=true with the SAME NextContinuationToken as page 1
+    //    -> exit 3, compat.pagination_broken
+    let srv_loop = MockS3Server::start(|req, _seq| {
+        if req.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        if req.query.get("continuation-token").map(String::as_str) == Some("tok-1") {
+            return MockResponse::ok_xml(list_bucket_xml(
+                "",
+                1,
+                &["k002"],
+                &[],
+                true,
+                Some("tok-1"),
+            ));
+        }
+        MockResponse::ok_xml(list_bucket_xml("", 1, &["k001"], &[], true, Some("tok-1")))
+    });
+    let args_loop = cli(&srv_loop, "check", &["s3://mock-bucket/"]);
+    let (cloop, outloop, errloop) = run_cli(&args_loop, dir.path());
+    failed_result(cloop, &outloop, &errloop, 3, "compat.pagination_broken");
+}
+
+#[test]
+fn local_mock_completed_resume_at_sign_in_base_path_does_not_collide() {
+    let server = MockS3Server::start(|req, _seq| {
+        if req.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["a", "b"], &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("at_path_out");
+    let base_with_at = format!("{}/tenant@other.example/s3", server.endpoint());
+
+    let args = vec![
+        "list".to_string(),
+        "s3://mock-bucket/".to_string(),
+        "--endpoint-url".to_string(),
+        base_with_at.clone(),
+        "--region".to_string(),
+        "us-east-1".to_string(),
+        "--path-style".to_string(),
+        "-o".to_string(),
+        out.to_str().unwrap().to_string(),
+    ];
+    let (c1, out1, err1) = run_cli(&args, dir.path());
+    let res1 = ok_result(c1, &out1, &err1);
+    assert_eq!(res1["source"]["endpoint_url"], base_with_at);
+    assert_eq!(res1["stats"]["objects"], 2);
+
+    // Resuming with the same base-path endpoint is idempotent (exit 0).
+    let mut same_resume = args.clone();
+    same_resume.push("--resume".to_string());
+    let (c2, out2, err2) = run_cli(&same_resume, dir.path());
+    let res2 = ok_result(c2, &out2, &err2);
+    assert_eq!(res2["stats"]["objects"], 2);
+
+    // Resuming with a different host (`http://other.example/s3`) that naive `@`
+    // redaction previously collapsed to the same string must be rejected!
+    let other_args = vec![
+        "list".to_string(),
+        "s3://mock-bucket/".to_string(),
+        "--endpoint-url".to_string(),
+        "http://other.example/s3".to_string(),
+        "--region".to_string(),
+        "us-east-1".to_string(),
+        "--path-style".to_string(),
+        "-o".to_string(),
+        out.to_str().unwrap().to_string(),
+        "--resume".to_string(),
+    ];
+    let (c3, out3, err3) = run_cli(&other_args, dir.path());
+    failed_result(c3, &out3, &err3, 2, "usage.no_checkpoint");
 }

@@ -16,12 +16,26 @@ use crate::parquet_v2::{
 /// multipart upload, or in-memory test buffer).
 pub trait AsyncByteSink: Send + Unpin {
     fn write(&mut self, bs: Bytes) -> BoxFuture<'_, Result<(), String>>;
+    fn write_chunks(&mut self, chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            for bs in chunks {
+                if !bs.is_empty() {
+                    self.write(bs).await?;
+                }
+            }
+            Ok(())
+        })
+    }
     fn complete(&mut self) -> BoxFuture<'_, Result<(), String>>;
 }
 
 impl AsyncByteSink for Box<dyn AsyncByteSink> {
     fn write(&mut self, bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
         (**self).write(bs)
+    }
+
+    fn write_chunks(&mut self, chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
+        (**self).write_chunks(chunks)
     }
 
     fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
@@ -32,6 +46,15 @@ impl AsyncByteSink for Box<dyn AsyncByteSink> {
 impl AsyncByteSink for Vec<u8> {
     fn write(&mut self, bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
         self.extend_from_slice(&bs);
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn write_chunks(&mut self, chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        self.reserve(total);
+        for bs in chunks {
+            self.extend_from_slice(&bs);
+        }
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -46,6 +69,15 @@ impl AsyncByteSink for &mut Vec<u8> {
         Box::pin(std::future::ready(Ok(())))
     }
 
+    fn write_chunks(&mut self, chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        self.reserve(total);
+        for bs in chunks {
+            self.extend_from_slice(&bs);
+        }
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(std::future::ready(Ok(())))
     }
@@ -53,6 +85,10 @@ impl AsyncByteSink for &mut Vec<u8> {
 
 impl AsyncByteSink for tokio::io::Sink {
     fn write(&mut self, _bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn write_chunks(&mut self, _chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -236,6 +272,7 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
         let mut total_byte_size = 0i64;
         let mut total_compressed_size = 0i64;
         let mut written_cols = Vec::with_capacity(rg.chunks.len());
+        let mut write_bufs: Vec<Bytes> = Vec::with_capacity(rg.chunks.len() * 2);
 
         for chunk in rg.chunks {
             let col_base = self.file_offset;
@@ -247,16 +284,10 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
             total_byte_size += chunk.meta.total_uncompressed_size;
             total_compressed_size += chunk.meta.total_compressed_size;
             if !chunk.prefix.is_empty() {
-                self.out
-                    .write(Bytes::from(chunk.prefix))
-                    .await
-                    .map_err(|e| format!("Parquet write error: {}", e))?;
+                write_bufs.push(Bytes::from(chunk.prefix));
             }
             if !chunk.body.is_empty() {
-                self.out
-                    .write(chunk.body)
-                    .await
-                    .map_err(|e| format!("Parquet write error: {}", e))?;
+                write_bufs.push(chunk.body);
             }
             self.file_offset += len;
             written_cols.push(WrittenColumnChunk {
@@ -265,6 +296,12 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
                 dict_page_offset,
                 meta: chunk.meta,
             });
+        }
+        if !write_bufs.is_empty() {
+            self.out
+                .write_chunks(write_bufs)
+                .await
+                .map_err(|e| format!("Parquet write error: {}", e))?;
         }
 
         let ordinal = self.row_groups.len();
@@ -383,26 +420,32 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
     /// async thread; once `row_group_size` rows accumulate, offloads native
     /// Parquet v2 encoding to `spawn_blocking`.
     pub async fn write_diff_batch(&mut self, mut batch: DiffColumnBatch) -> Result<(), String> {
+        const COALESCE_THRESHOLD: usize = 1024;
         if batch.is_empty() {
             return Ok(());
         }
         while !batch.is_empty() {
             let room = self.row_group_size.saturating_sub(self.pending_diff_rows);
-            if batch.len() <= room {
-                self.pending_diff_rows += batch.len();
-                self.pending_diff.push(batch);
-                if self.pending_diff_rows >= self.row_group_size {
-                    self.flush_diff().await?;
+            let chunk = if batch.len() <= room {
+                std::mem::take(&mut batch)
+            } else {
+                let tail = batch.split_off(room);
+                std::mem::replace(&mut batch, tail)
+            };
+            if !chunk.is_empty() {
+                self.pending_diff_rows += chunk.len();
+                if chunk.len() < COALESCE_THRESHOLD
+                    && let Some(last) = self.pending_diff.last_mut()
+                    && last.len() < COALESCE_THRESHOLD
+                {
+                    last.append(&chunk);
+                } else {
+                    self.pending_diff.push(chunk);
                 }
-                break;
             }
-            let tail = batch.split_off(room);
-            if !batch.is_empty() {
-                self.pending_diff_rows += batch.len();
-                self.pending_diff.push(batch);
+            if self.pending_diff_rows >= self.row_group_size {
+                self.flush_diff().await?;
             }
-            self.flush_diff().await?;
-            batch = tail;
         }
         Ok(())
     }

@@ -214,8 +214,9 @@ where
                         discarded,
                     };
                 }
+                let out_rank = rank(&out);
                 fallback = match fallback {
-                    Some(kept) if rank(&out) > rank(&kept) => {
+                    Some(kept) if out_rank > rank(&kept) => {
                         discarded.push(kept);
                         Some(out)
                     }
@@ -225,6 +226,14 @@ where
                     }
                     None => Some(out),
                 };
+                if out_rank >= 2 {
+                    return Sent {
+                        answer: fallback,
+                        latency: started.elapsed(),
+                        hedged: sent_count > 1,
+                        discarded,
+                    };
+                }
             }
             Err(_) if Instant::now() >= deadline => {
                 if let Some(permit) = first_permit.take() {

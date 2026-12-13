@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// The checksums HeadObject reported for one object.
+/// The checksums HeadObject reported for one object, stored inline in
+/// strength order: `[CRC64NVME, SHA256, SHA1, CRC32C, CRC32]`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Checksums {
-    /// `(algorithm, value)`, strongest first.
-    pub values: Vec<(&'static str, String)>,
+    /// Inline fixed slots in strength order (zero `Vec` allocation per object).
+    pub values: [Option<String>; 5],
     /// `FULL_OBJECT` or `COMPOSITE` (`None`: the store did not say).
     pub kind: Option<String>,
 }
@@ -32,8 +33,8 @@ impl Checksums {
 /// common, or two composite checksums, which differ with the part size even
 /// for the same bytes).
 pub fn settle(left: &Checksums, right: &Checksums) -> Option<bool> {
-    for (algorithm, value) in &left.values {
-        let Some((_, other)) = right.values.iter().find(|(a, _)| a == algorithm) else {
+    for (l, r) in left.values.iter().zip(right.values.iter()) {
+        let (Some(value), Some(other)) = (l.as_deref(), r.as_deref()) else {
             continue;
         };
         if value == other {
@@ -44,7 +45,6 @@ pub fn settle(left: &Checksums, right: &Checksums) -> Option<bool> {
         }
         // Two composite checksums can differ simply because of part sizes;
         // keep checking any remaining shared algorithms (e.g. FULL_OBJECT).
-        continue;
     }
     None
 }
@@ -242,7 +242,7 @@ impl SideState {
                 summary_only: true,
                 want_trace_headers: false,
             };
-            let permit = self.side.window.acquire(Kind::Head).await;
+            let permit = self.side.window.acquire(Kind::Probe).await;
             let sent = Instant::now();
             let (kind, message) =
                 match tokio::time::timeout(retry.timeout, self.side.client.list_objects_v2(&req))
@@ -273,6 +273,9 @@ impl SideState {
                             g_state.inc_s3_client_timeout();
                         } else {
                             permit.finish(Outcome::Abandoned);
+                            if kind == crate::error::ErrorKind::ClientGeneric {
+                                g_state.inc_s3_client_generic_error();
+                            }
                         }
                         (
                             kind,
@@ -285,6 +288,9 @@ impl SideState {
                     Ok(Err(err)) => {
                         let code = err.code().map(str::to_string);
                         let http = err.http_status().unwrap_or(0);
+                        if http > 0 {
+                            g_state.get_tracker().inc_sync(http);
+                        }
                         let kind =
                             crate::error::ErrorKind::from_service_response(code.as_deref(), http);
                         let message = format!(
@@ -384,7 +390,10 @@ async fn head_checksums(
             match side.client.head_object_checksums(key).await {
                 Ok(out) => Ok(checksums_of(out)),
                 Err(err) => {
-                    if matches!(err, S3Error::Service { .. }) {
+                    if let S3Error::Service { status, .. } = &err {
+                        if *status > 0 {
+                            g_state.get_tracker().inc_sync(*status);
+                        }
                         g_state.mark_answered();
                         side.window.mark_answered();
                     }
@@ -439,12 +448,12 @@ async fn head_checksums(
                     return Ok(None);
                 }
                 state.refusal(status, retry, g_state).await?;
-                refused.fetch_add(1, Ordering::Relaxed);
                 // HTTP 400 on HeadObject is typically SSE-C (per-object
                 // customer-provided encryption), not missing s3:GetObject.
                 if matches!(status, 401 | 403) {
                     let on_side = state.refused.fetch_add(1, Ordering::Relaxed) + 1;
                     if on_side >= BUCKET_REFUSALS && !state.allowed.load(Ordering::Relaxed) {
+                        refused.store(0, Ordering::Relaxed);
                         return Err(HeadFailure {
                             kind: crate::error::ErrorKind::AccessDenied,
                             message: format!(
@@ -456,6 +465,7 @@ async fn head_checksums(
                         });
                     }
                 }
+                refused.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
             HeadError::Transient(kind, message) => (kind, message),
@@ -489,8 +499,8 @@ async fn head_checksums(
     }
 }
 
-/// Counts a HEAD attempt that was throttled or timed out in the run's
-/// statistics.
+/// Counts a HEAD attempt that was throttled, timed out, or hit a transport error
+/// in the run's statistics.
 fn count_transient(kind: crate::error::ErrorKind, g_state: &GlobalState) {
     if kind.is_throttle() {
         g_state.inc_throttled();
@@ -499,24 +509,21 @@ fn count_transient(kind: crate::error::ErrorKind, g_state: &GlobalState) {
         crate::error::ErrorKind::ClientConnectionTimeout | crate::error::ErrorKind::StreamTimeout
     ) {
         g_state.inc_s3_client_timeout();
+    } else if kind == crate::error::ErrorKind::ClientGeneric {
+        g_state.inc_s3_client_generic_error();
     }
 }
 
 fn checksums_of(out: HeadChecksumsResponse) -> Checksums {
-    let mut values = Vec::new();
-    for (algorithm, value) in [
-        ("CRC64NVME", out.crc64nvme),
-        ("SHA256", out.sha256),
-        ("SHA1", out.sha1),
-        ("CRC32C", out.crc32c),
-        ("CRC32", out.crc32),
-    ] {
-        if let Some(value) = value.filter(|v| !v.is_empty()) {
-            values.push((algorithm, value));
-        }
-    }
+    let non_empty = |v: Option<String>| v.filter(|s| !s.is_empty());
     Checksums {
-        values,
+        values: [
+            non_empty(out.crc64nvme),
+            non_empty(out.sha256),
+            non_empty(out.sha1),
+            non_empty(out.crc32c),
+            non_empty(out.crc32),
+        ],
         kind: out.checksum_type,
     }
 }
@@ -606,8 +613,20 @@ mod tests {
     use super::*;
 
     fn sums(values: &[(&'static str, &str)], kind: Option<&str>) -> Checksums {
+        let mut slots: [Option<String>; 5] = Default::default();
+        for &(alg, val) in values {
+            let idx = match alg {
+                "CRC64NVME" => 0,
+                "SHA256" => 1,
+                "SHA1" => 2,
+                "CRC32C" => 3,
+                "CRC32" => 4,
+                other => panic!("unknown test checksum algorithm: {other}"),
+            };
+            slots[idx] = Some(val.to_string());
+        }
         Checksums {
-            values: values.iter().map(|(a, v)| (*a, v.to_string())).collect(),
+            values: slots,
             kind: kind.map(str::to_string),
         }
     }
