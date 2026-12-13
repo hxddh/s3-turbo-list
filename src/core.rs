@@ -1303,6 +1303,10 @@ pub struct DiffColumnBatch {
     /// scans many equal keys without differing rows, so `diff -o DIR` still
     /// saves resume progress if interrupted.
     pub(crate) progress_key: Option<String>,
+    /// Number of equal keys covered up to this batch's last key (or up to
+    /// `progress_key` on an empty marker batch, or trailing equal keys at the
+    /// end of a completed range).
+    pub(crate) equal_count: usize,
 }
 
 impl Default for DiffColumnBatch {
@@ -1317,8 +1321,19 @@ impl DiffColumnBatch {
     }
 
     pub fn progress_marker(rel_key: String) -> Self {
+        Self::progress_marker_with_equal(rel_key, 0)
+    }
+
+    pub fn progress_marker_with_equal(rel_key: String, equal_count: usize) -> Self {
         let mut b = Self::new_for(false);
         b.progress_key = Some(rel_key);
+        b.equal_count = equal_count;
+        b
+    }
+
+    pub fn equal_only(equal_count: usize) -> Self {
+        let mut b = Self::new_for(false);
+        b.equal_count = equal_count;
         b
     }
 
@@ -1344,6 +1359,7 @@ impl DiffColumnBatch {
             hints: 0,
             track_checksum,
             progress_key: None,
+            equal_count: 0,
         }
     }
 
@@ -1376,6 +1392,7 @@ impl DiffColumnBatch {
             hints: 0,
             track_checksum,
             progress_key: None,
+            equal_count: 0,
         }
     }
 
@@ -1821,6 +1838,7 @@ impl DiffColumnBatch {
             hints: self.hints,
             track_checksum: self.track_checksum,
             progress_key: None,
+            equal_count: 0,
         }
     }
 }

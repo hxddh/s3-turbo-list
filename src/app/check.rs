@@ -202,9 +202,13 @@ pub fn run(cli: &Cli) -> Outcome {
     let last_region = std::sync::Mutex::new(env_region());
     let report = rt.block_on(async {
         let check_fut = async {
+            let sdk_region_hint = if side.endpoint.is_none() {
+                side.region.as_deref()
+            } else {
+                None
+            };
             let shared =
-                core::S3TaskContext::load_s3_shared_with_region(&cfg.s3, side.region.as_deref())
-                    .await;
+                core::S3TaskContext::load_s3_shared_with_region(&cfg.s3, sdk_region_hint).await;
             let (credentials, creds_failure) = match tokio::time::timeout(
                 std::time::Duration::from_secs(cfg.s3.operation_timeout_secs.max(1)),
                 shared.credentials.get(),
@@ -400,43 +404,62 @@ pub fn run(cli: &Cli) -> Outcome {
                             ) || classify_probe_test(t)
                                 .is_some_and(s3tl::error::ErrorKind::is_setup_error)
                         });
-                    let failure = if let Some(t) = pagination_broken {
-                        Failure::setup(
-                            "compat.pagination_broken",
-                            t.error_message
-                                .clone()
-                                .unwrap_or_else(|| "endpoint pagination is broken".to_string()),
+                    let (failure, chosen_test) = if let Some(t) = pagination_broken {
+                        (
+                            Failure::setup(
+                                "compat.pagination_broken",
+                                t.error_message
+                                    .clone()
+                                    .unwrap_or_else(|| "endpoint pagination is broken".to_string()),
+                            ),
+                            Some(t),
                         )
                     } else if unreachable {
-                        Failure::from_error_kind(
-                            s3tl::error::ErrorKind::EndpointUnreachable,
-                            message,
+                        (
+                            Failure::from_error_kind(
+                                s3tl::error::ErrorKind::EndpointUnreachable,
+                                message,
+                            ),
+                            failed,
                         )
                     } else if primary_are_setup {
-                        let kind = primary_errors
+                        let picked = primary_errors
                             .iter()
-                            .find_map(|t| classify_probe_test(t))
-                            .unwrap_or(s3tl::error::ErrorKind::AccessDenied);
-                        let f = Failure::from_error_kind(kind, message.clone());
-                        if f.exit == ExitCode::Setup {
+                            .copied()
+                            .find_map(|t| classify_probe_test(t).map(|k| (t, k)));
+                        let (chosen, kind) = match picked {
+                            Some((t, k)) => (Some(t), k),
+                            None => (failed, s3tl::error::ErrorKind::AccessDenied),
+                        };
+                        let msg = chosen
+                            .and_then(|t| t.error_message.clone())
+                            .unwrap_or(message);
+                        let f = Failure::from_error_kind(kind, msg.clone());
+                        let f = if f.exit == ExitCode::Setup {
                             f
                         } else {
-                            Failure::setup("auth.access_denied", message)
-                        }
+                            Failure::setup("auth.access_denied", msg)
+                        };
+                        (f, chosen)
                     } else {
-                        let kind = primary_errors
-                            .iter()
-                            .find_map(|t| {
-                                classify_probe_test(t)
-                                    .filter(|k| !k.is_setup_error())
-                            })
-                            .unwrap_or(s3tl::error::ErrorKind::Unknown);
-                        Failure::from_error_kind(kind, message)
+                        let picked = primary_errors.iter().copied().find_map(|t| {
+                            classify_probe_test(t)
+                                .filter(|k| !k.is_setup_error())
+                                .map(|k| (t, k))
+                        });
+                        let (chosen, kind) = match picked {
+                            Some((t, k)) => (Some(t), k),
+                            None => (failed, s3tl::error::ErrorKind::Unknown),
+                        };
+                        let msg = chosen
+                            .and_then(|t| t.error_message.clone())
+                            .unwrap_or(message);
+                        (Failure::from_error_kind(kind, msg), chosen)
                     };
                     // The probe's own advice when the code has none.
                     let failure = match (
                         failure.error.hint.is_none(),
-                        failed.and_then(|t| t.recommendation.clone()),
+                        chosen_test.and_then(|t| t.recommendation.clone()),
                     ) {
                         (true, Some(advice)) => failure.hint(advice),
                         _ => failure,

@@ -93,7 +93,10 @@ impl Job {
             identity.target = Some(s3tl::checkpoint::CheckpointTarget {
                 bucket: target.url.bucket.clone(),
                 prefix: target.url.prefix.clone(),
-                endpoint_url: target.endpoint.as_deref().map(s3tl::redact::redact_url),
+                endpoint_url: target
+                    .endpoint
+                    .as_deref()
+                    .map(s3tl::redact::redact_uri_strict),
             });
             identity.compare = Some(
                 match self.compare {
@@ -402,12 +405,13 @@ fn next_part_index(dir: &Path) -> usize {
         .map_or(0, |max| max + 1)
 }
 
-/// Remove temp part files a crashed run left behind (never committed).
+/// Remove temp part/WAL/result files a crashed run left behind (never committed).
 fn remove_stale_temp_parts(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if let Ok(name) = entry.file_name().into_string()
-            && name.starts_with(".part-")
-            && name.ends_with(".tmp")
+            && ((name.starts_with(".part-") && name.ends_with(".tmp"))
+                || name == "._checkpoint.wal.tmp"
+                || name == "._result.json.tmp")
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -519,6 +523,13 @@ fn is_stdout_trace_target(path: &str) -> bool {
 /// `--dry-run`): stdout carries the result document, and a file needs an
 /// existing directory.
 pub(super) fn check_trace_path(path: &str) -> Result<(), Failure> {
+    if path.trim().is_empty() {
+        return Err(Failure::usage(
+            "usage.invalid_trace",
+            "--trace requires a non-empty file path or '-' for stderr",
+        )
+        .hint("use --trace - for stderr, or a file path"));
+    }
     if path == "-" {
         return Ok(());
     }
@@ -871,9 +882,34 @@ mod tests {
         std::fs::write(dir.path().join("part-00000.parquet"), "").unwrap();
         std::fs::write(dir.path().join("part-00003.parquet"), "").unwrap();
         std::fs::write(dir.path().join(".part-00009.parquet.tmp"), "").unwrap();
+        std::fs::write(dir.path().join("._checkpoint.wal.tmp"), "").unwrap();
+        std::fs::write(dir.path().join("._result.json.tmp"), "").unwrap();
         assert_eq!(next_part_index(dir.path()), 4);
         remove_stale_temp_parts(dir.path());
         assert!(!dir.path().join(".part-00009.parquet.tmp").exists());
+        assert!(!dir.path().join("._checkpoint.wal.tmp").exists());
+        assert!(!dir.path().join("._result.json.tmp").exists());
         assert_eq!(committed_parts(dir.path()).len(), 2);
+    }
+
+    #[test]
+    fn check_trace_path_rejects_empty_and_whitespace() {
+        for bad in ["", "   ", "\t"] {
+            let err = check_trace_path(bad).unwrap_err();
+            assert_eq!(err.error.code, "usage.invalid_trace");
+        }
+        assert!(check_trace_path("-").is_ok());
+    }
+
+    #[test]
+    fn target_endpoint_identity_uses_strict_redaction() {
+        assert_eq!(
+            s3tl::redact::redact_uri_strict("http://user:secret@gw:9000/tenant@org.example/s3"),
+            "http://<redacted>@gw:9000/tenant@org.example/s3"
+        );
+        assert_eq!(
+            s3tl::redact::redact_uri_strict("http://gw:9000/tenant@org.example/s3"),
+            "http://gw:9000/tenant@org.example/s3"
+        );
     }
 }

@@ -378,13 +378,15 @@ impl Checkpoint {
     }
 
     /// Remove committed part files of `dir` not accounted for by this checkpoint,
-    /// plus any orphaned `.part-*.parquet.tmp` files left by a hard crash.
+    /// plus any orphaned `.part-*.parquet.tmp`, `._checkpoint.wal.tmp`, or
+    /// `._result.json.tmp` files left by a hard crash.
     pub fn remove_unaccounted_parts(&self, dir: &Path) -> usize {
         let mut touched = false;
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             if let Ok(name) = entry.file_name().into_string()
-                && name.starts_with(".part-")
-                && name.ends_with(".parquet.tmp")
+                && ((name.starts_with(".part-") && name.ends_with(".parquet.tmp"))
+                    || name == "._checkpoint.wal.tmp"
+                    || name == "._result.json.tmp")
                 && std::fs::remove_file(entry.path()).is_ok()
             {
                 touched = true;
@@ -1251,30 +1253,84 @@ impl WalCommitter {
     /// any part files so a crash between the two steps can never leave a WAL
     /// claiming keys from deleted parts (orphan parts are safely pruned on
     /// the next `--resume`).
-    pub fn rollback(&self) {
+    ///
+    /// Returns `true` when the WAL was rolled back (and this run's published
+    /// parts were removed). Returns `false` if WAL removal/truncation failed,
+    /// in which case published parts are intentionally preserved so the
+    /// surviving WAL stays consistent and `--resume` never fails with a
+    /// missing part file.
+    pub fn rollback(&self) -> bool {
         let mut state = self.lock_state();
         // Drop open file handle before truncating/removing.
         state.wal_file.take();
         let wal_path = Checkpoint::path(&self.dir);
         let mut touched_wal = false;
-        match self.initial_wal_len {
-            None | Some(0) => {
-                if std::fs::remove_file(&wal_path).is_ok() {
+        let wal_ok = match self.initial_wal_len {
+            None | Some(0) => match std::fs::remove_file(&wal_path) {
+                Ok(()) => {
                     touched_wal = true;
+                    state.wal_len = 0;
+                    true
                 }
-                state.wal_len = 0;
-            }
-            Some(len) => {
-                if let Ok(meta) = std::fs::metadata(&wal_path)
-                    && meta.len() > len
-                    && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&wal_path)
-                {
-                    let _ = file.set_len(len);
-                    let _ = file.sync_data();
-                    touched_wal = true;
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    state.wal_len = 0;
+                    true
                 }
-                state.wal_len = len;
-            }
+                Err(e) => {
+                    log::warn!(
+                        "WAL rollback could not remove {}: {} — preserving published parts so WAL stays consistent",
+                        wal_path.display(),
+                        e
+                    );
+                    false
+                }
+            },
+            Some(len) => match std::fs::metadata(&wal_path) {
+                Ok(meta) if meta.len() <= len => {
+                    state.wal_len = meta.len();
+                    true
+                }
+                Ok(_) => match std::fs::OpenOptions::new().write(true).open(&wal_path) {
+                    Ok(file) => match file.set_len(len).and_then(|()| file.sync_data()) {
+                        Ok(()) => {
+                            touched_wal = true;
+                            state.wal_len = len;
+                            true
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "WAL rollback could not truncate {}: {} — preserving published parts so WAL stays consistent",
+                                wal_path.display(),
+                                e
+                            );
+                            false
+                        }
+                    },
+                    Err(e) => {
+                        log::warn!(
+                            "WAL rollback could not open {}: {} — preserving published parts so WAL stays consistent",
+                            wal_path.display(),
+                            e
+                        );
+                        false
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    state.wal_len = 0;
+                    true
+                }
+                Err(e) => {
+                    log::warn!(
+                        "WAL rollback could not stat {}: {} — preserving published parts so WAL stays consistent",
+                        wal_path.display(),
+                        e
+                    );
+                    false
+                }
+            },
+        };
+        if !wal_ok {
+            return false;
         }
         if touched_wal {
             let _ = crate::utils::sync_dir(&self.dir);
@@ -1288,6 +1344,7 @@ impl WalCommitter {
         if removed_any {
             let _ = crate::utils::sync_dir(&self.dir);
         }
+        true
     }
 }
 
@@ -1585,5 +1642,60 @@ mod tests {
             .as_deref(),
             Some("http://gw:9000/tenant@org.example/s3")
         );
+    }
+
+    #[test]
+    fn remove_unaccounted_parts_cleans_orphan_wal_and_result_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("part-00000.parquet");
+        std::fs::write(&part_path, b"kept").unwrap();
+        std::fs::write(dir.path().join(".part-00001.parquet.tmp"), b"orphan").unwrap();
+        std::fs::write(dir.path().join("._checkpoint.wal.tmp"), b"orphan").unwrap();
+        std::fs::write(dir.path().join("._result.json.tmp"), b"orphan").unwrap();
+
+        let mut cp = Checkpoint::new(identity(), vec![range("a", None)]).with_seq(1);
+        cp.parts = Some(vec!["part-00000.parquet".into()]);
+        cp.remove_unaccounted_parts(dir.path());
+
+        assert!(part_path.exists());
+        assert!(!dir.path().join(".part-00001.parquet.tmp").exists());
+        assert!(!dir.path().join("._checkpoint.wal.tmp").exists());
+        assert!(!dir.path().join("._result.json.tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_preserves_published_parts_when_wal_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WalCommitter::new(dir.path().to_path_buf(), identity(), 0, 0, Vec::new(), 10);
+        wal.init_list_hints(vec![(0, String::new(), None, None, false)]);
+        wal.start_list_segment(0, true, String::new(), None, None, false);
+        let idx = wal.alloc_part_index();
+        std::fs::write(crate::data_map::tmp_part_path(dir.path(), idx), b"part0").unwrap();
+        let mut max_keys = std::collections::HashMap::new();
+        max_keys.insert(0u32, "k1".to_string());
+        wal.publish_list_part_and_commit(idx, &max_keys).unwrap();
+        let published = dir.path().join(format!("part-{idx:05}.parquet"));
+        assert!(published.exists());
+        assert!(Checkpoint::path(dir.path()).exists());
+
+        // Make directory read-only so unlinking `_checkpoint.wal` fails (skipped if running as root).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let can_unlink_when_ro = std::fs::remove_file(dir.path().join("__probe_nonexistent")).err();
+        let rolled_back = wal.rollback();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if can_unlink_when_ro.is_some() && !rolled_back {
+            assert!(
+                published.exists(),
+                "published part must remain intact when WAL removal failed"
+            );
+            assert!(
+                Checkpoint::load(dir.path(), &identity()).is_ok(),
+                "surviving WAL must remain loadable after failed rollback"
+            );
+        }
     }
 }

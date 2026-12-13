@@ -55,7 +55,14 @@ impl CompatProbeReport {
                 // Local setup failures: missing/broken credentials or proxy config.
                 _ if matches!(
                     t.diagnostic_code.as_deref(),
-                    Some("credentials_missing" | "credentials_provider" | "proxy_config")
+                    Some(
+                        "credentials_missing"
+                            | "credentials_provider"
+                            | "proxy_config"
+                            | "tls_error"
+                            | "operation_not_supported"
+                            | "bad_request"
+                    )
                 ) =>
                 {
                     true
@@ -992,5 +999,36 @@ mod tests {
 
         assert_eq!(code, "server_error");
         assert!(recommendation.contains("server-side"));
+    }
+
+    #[test]
+    fn failures_are_setup_errors_recognizes_tls_unsupported_and_bad_request() {
+        for diag in ["tls_error", "operation_not_supported", "bad_request"] {
+            let mut r = result("error");
+            r.diagnostic_code = Some(diag.to_string());
+            let skipped = super::CapabilityCheck {
+                status: "skipped".into(),
+                latency_ms: 0,
+                http_status: None,
+                s3_error_code: None,
+                detail: None,
+            };
+            let report = CompatProbeReport {
+                endpoint_url: "https://example.invalid".into(),
+                bucket: "b".into(),
+                region: "us-east-1".into(),
+                addressing_style: "path".into(),
+                overall_status: "incompatible".into(),
+                tests: vec![r],
+                capabilities: super::ProbeCapabilities {
+                    start_after: skipped.clone(),
+                    versions: skipped,
+                },
+            };
+            assert!(
+                report.failures_are_setup_errors(),
+                "expected {diag} to classify as setup error"
+            );
+        }
     }
 }

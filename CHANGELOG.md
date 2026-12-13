@@ -3,6 +3,29 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.1] - 2026-12-13
+
+Patch release fixing 25 deep-review findings across checksum-diff resume correctness, Parquet v2 ZSTD memory safety (zero `unsafe`), wide hex-prefix full-budget partitioning and post-alphabet tail discovery, ambient region isolation, credential error source-chain propagation, WAL rollback/totals consistency, and time-bounded throttle recovery.
+
+### Performance
+- **Wide Hex/Numeric Prefix Full-Budget Partitioning (`src/auto_hints.rs`, `src/startup.rs`, `src/flat_cut.rs`)**: Added dedicated `partition_wide_prefix_tail_emitting` so wide top-level prefix series (e.g. 65K or 3K hex prefixes) use the full segment budget with fractional span steps instead of being capped at 16/1 cuts by `MIN_SEGMENT_PAGES`, while probing past the scale alphabet ceiling (`RunScale::past_ceiling_key`) in the same parallel RTT to catch post-alphabet tails like `zzz/`, and restricting `scale_sample` to depth 0.
+- **Time-Bounded `Window::is_throttled()` (`src/window.rs`)**: Replaced the permanent decrease latch with the adaptive quiet recovery window (`pushed_back_recently_fast(Kind::List)`), preventing asymmetric LAN-vs-WAN diffs from staying permanently pinned to the slow side's window after a transient slowdown.
+- **Zero-Probe Guards, Prompt S3 Quit & Sparse Column Pre-Sizing (`src/flat_cut.rs`, `src/tasks_s3/split.rs`, `src/data_map.rs`, `src/parquet_v2.rs`, `src/startup.rs`)**: Short-circuited `discover_high_key` and split probes when `cursor >= end`, skipped encoding buffered pages on `list -o s3://` quit, pre-sized `values` in `encode_sparse_string_column`, and tagged right-primary diff bounds with `!use_right` so `absorb_filtered` never self-filters them.
+
+### Fixed
+- **Correctness, Memory Safety & WAL/Resume Durability (`src/data_map.rs`, `src/parquet_v2.rs`, `src/checkpoint.rs`, `src/app/run.rs`, `src/app/job.rs`)**:
+  - Called `DiffProgress::finished_batch()` when `diff --compare checksum` settles an entire batch to `verified_equal` (`n == 0`), preventing `resume_after()` lag and duplicate rows on `--resume`.
+  - Eliminated undefined behavior in `zstd_compress_into` by compressing directly into `Vec<u8>` via `zstd`'s safe `WriteBuf` implementation (removing all `unsafe` from `src/parquet_v2.rs`).
+  - Carried exact `equal_count` lockstep with `DiffProgress::resume_snapshot()` across batches, progress markers, and range transitions, and included buffered `prefix_run.bytes` on mid-run diff WAL rotations so resumed `diff.equal` and `bytes` stay exact.
+  - Fixed `list -o DIR --delimiter` mid-run WAL rotations counting folders as `objects` (`folders: 0`), and aligned broken-pipe NDJSON stdout metrics strictly to chunks written.
+  - Preserved WAL-referenced part files if `WalCommitter::rollback()` fails to remove/truncate `_checkpoint.wal`, and cleaned up orphaned `._checkpoint.wal.tmp` and `._result.json.tmp` temp files.
+  - Kept 2nd-signal force-exit armed during S3 network commits (disarming only during local atomic commits and the 15 s-bounded `abort_all()` cleanup).
+- **Auth, Transport, Regions, XML, Checksum & CLI (`src/s3/client.rs`, `src/s3/credentials.rs`, `src/s3/pool.rs`, `src/tasks_s3/sdk_error.rs`, `src/tasks_s3/chain.rs`, `src/checksum.rs`, `src/compat_probe.rs`, `src/app/check.rs`, `src/app/job.rs`)**:
+  - Isolated `S3Shared::default_region` to ambient local env/profile config and restricted `aws_config` CLI region hints to AWS-only sides so one side's `--region` (e.g. R2 `auto` or BOS `bj`) never poisons another side or STS endpoints.
+  - Walked the full `std::error::Error::source()` chain in `CredentialsCache::refresh` and `refresh_after_rejection` so wrapped `ProviderError`s preserve root causes and transient 5xx/timeout/throttle classification.
+  - Tracked per-side `window.mark_answered()` so an unreachable diff side fails fast as `endpoint.unreachable` (exit 3) even after the other side answers.
+  - Rejected out-of-alphabet bytes in `RunScale::spans_to`, classified self-closing unexpected XML roots (`<ListBucketResult/>` on `--versions`) as `endpoint.unsupported` (exit 3), mapped malformed local credential/request headers to non-retryable `Credentials`/`InvalidRequest` (exit 3), bypassed HTTP proxy for IPv6 EKS Pod Identity (`fd00:ec2::23`), updated `CompatProbeReport::failures_are_setup_errors`, used `tokio::try_join!` + quit checks in `checksum.rs`, paired `s3tl check` error code/message/recommendation from the same failed test, used `redact_uri_strict` for diff target identity, and rejected empty `--trace ""`.
+
 ## [3.3.0] - 2026-12-12
 
 Security, reliability, WAL/S3-output durability, and startup/CPU performance release: IMDS-free local region resolution, O(log K) min-heap `PrefixStats`, wide hex-prefix Page-1 `RunScale` fast path, leaner small-bucket probing, typed HTTP/2 error handling, multi-part S3 output rotation, cumulative `--resume` totals, and 25+ audited bug fixes.

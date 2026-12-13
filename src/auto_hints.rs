@@ -551,7 +551,7 @@ where
                     // entry was never seen.
                     let mut wide_scale_root = false;
                     if page.truncated && !page.prefixes.is_empty() {
-                        let scale_sample = (page.keys == 0)
+                        let scale_sample = (depth == 0 && page.keys == 0)
                             .then(|| wide_prefix_scale_sample(parent, &page.prefixes))
                             .flatten();
                         let last_prefix = page.prefixes.iter().max();
@@ -562,7 +562,7 @@ where
                             (None, None) => String::new(),
                         };
                         if !after.is_empty() {
-                            if depth == 0 && scale_sample.is_some() {
+                            if scale_sample.is_some() {
                                 wide_scale_root = true;
                             }
                             tails.push(TailRun {
@@ -1354,6 +1354,148 @@ where
     boundaries.sort();
     boundaries.dedup();
     boundaries
+}
+
+/// Partition a wide top-level numeric/hex prefix series (e.g. `0000/`..`ffff/`,
+/// where 1 span = ~1,000 CommonPrefixes rather than 1,000 objects) using the
+/// full `budget` with fractional span steps and 1 parallel probe past the
+/// scale alphabet ceiling to catch post-alphabet tails like `zzz/`.
+///
+/// Returns an empty `Vec` if the prefix series is not a linear `RunScale`
+/// (caller falls back to open-ended `discover_flat_boundaries_emitting`).
+pub async fn partition_wide_prefix_tail_emitting<F, Fut, E>(
+    prefix: &str,
+    first_prefix: &str,
+    last_prefix: &str,
+    page_prefixes: usize,
+    budget: usize,
+    probe: F,
+    emit: E,
+) -> Vec<String>
+where
+    F: Fn(Option<String>) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+    E: Fn(&[String]),
+{
+    if budget == 0 {
+        return Vec::new();
+    }
+    let Some(scale) = crate::flat_cut::RunScale::new(first_prefix, last_prefix, prefix) else {
+        return Vec::new();
+    };
+    let scoped = |sa: String| probe(Some(sa));
+    let dense =
+        match crate::flat_cut::size_run_pages_dense(first_prefix, last_prefix, prefix, &scoped)
+            .await
+        {
+            Ok(Some(d)) => d,
+            _ => return Vec::new(),
+        };
+    let Some(last_hit) = dense.last_hit_key else {
+        return Vec::new();
+    };
+    // Accept both full-linearity (`dense.contiguous`, reached >= 4) and short
+    // dense prefix series (2,000–4,000 prefixes, reached >= 2) whose last hit
+    // lands linearly on the scale.
+    let last_hit_pos = match scale.spans_to(&last_hit) {
+        Some(pos)
+            if dense.contiguous
+                || (dense.reached >= 2
+                    && pos >= (dense.reached as f64) * 0.85
+                    && pos <= (dense.reached as f64) * 1.15 + 1.5) =>
+        {
+            pos.max(dense.reached as f64)
+        }
+        _ => return Vec::new(),
+    };
+
+    // Refine the upper edge of the scale AND check past the scale alphabet
+    // ceiling in the SAME parallel RTT (0 extra RTT for post-alphabet check).
+    let past_ceiling = scale.past_ceiling_key();
+    let refine_fut = async {
+        if dense.next.saturating_sub(dense.reached) > 1 {
+            crate::flat_cut::refine_contiguous_tail(
+                first_prefix,
+                last_prefix,
+                prefix,
+                dense.reached,
+                dense.next,
+                &scoped,
+            )
+            .await
+        } else {
+            None
+        }
+    };
+    let post_fut = async {
+        match past_ceiling {
+            Some(c) => scoped(c)
+                .await
+                .ok()
+                .flatten()
+                .filter(|k| k.starts_with(prefix)),
+            None => None,
+        }
+    };
+    let (tail, post_key) = tokio::join!(refine_fut, post_fut);
+
+    let (end_pos, end_key) = match tail {
+        Some((pos, key)) if key.as_str() > last_hit.as_str() => (pos.max(last_hit_pos), key),
+        _ => (last_hit_pos, last_hit),
+    };
+
+    let post_share = if post_key.is_some() && budget >= 2 {
+        (budget / 4).clamp(1, 32).min(budget / 2)
+    } else {
+        0
+    };
+    let scale_share = budget.saturating_sub(post_share).max(1);
+    let min_step = 1.0 / (page_prefixes.max(1) as f64);
+    let step = (end_pos / (scale_share.saturating_add(1) as f64)).max(min_step);
+
+    let mut cuts = crate::flat_cut::synthesize_scale_cuts_step(
+        first_prefix,
+        last_prefix,
+        prefix,
+        0.0,
+        end_pos,
+        step,
+        scale_share.saturating_sub(1),
+        Some(end_key.as_str()),
+    )
+    .unwrap_or_default();
+    if cuts.last().is_none_or(|c| c.as_str() < end_key.as_str()) {
+        cuts.push(end_key);
+    }
+    if !cuts.is_empty() {
+        emit(&cuts);
+    }
+
+    if let Some(post_first) = post_key {
+        let mut post_added = false;
+        if cuts.last().is_none_or(|c| c.as_str() < post_first.as_str()) {
+            cuts.push(post_first.clone());
+            post_added = true;
+        }
+        if post_added {
+            emit(std::slice::from_ref(&post_first));
+        }
+        if post_share > 1 {
+            let post_cuts = discover_flat_boundaries_emitting(
+                prefix,
+                post_share.saturating_sub(1),
+                Some(post_first),
+                &probe,
+                &emit,
+            )
+            .await;
+            cuts.extend(post_cuts);
+        }
+    }
+
+    cuts.sort();
+    cuts.dedup();
+    cuts
 }
 
 /// Whole-page offsets strictly inside `(0, span_pages)` for `count` extra cuts,
@@ -2609,6 +2751,68 @@ mod tests {
         assert_eq!(
             disc.tails[0].scale_sample,
             Some(("0000/".to_string(), "03e7/".to_string(), 1000))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wide_prefix_tail_uses_full_budget_and_catches_post_alphabet_tail() {
+        // Case 1: 65,536 hex prefixes (`0000/`..`ffff/`) + post-alphabet `zzz/` tail.
+        let mut keys: Vec<String> = (0..65_536u32).map(|i| format!("{i:04x}/obj")).collect();
+        for i in 0..500u32 {
+            keys.push(format!("zzz/file-{i:04}"));
+        }
+        let keys_ref = &keys;
+        let probe = |sa: Option<String>| async move {
+            let found = match sa.as_deref() {
+                Some(s) => {
+                    let idx = keys_ref.partition_point(|k| k.as_str() <= s);
+                    keys_ref.get(idx).cloned()
+                }
+                None => keys_ref.first().cloned(),
+            };
+            Ok::<Option<String>, String>(found)
+        };
+        let cuts =
+            partition_wide_prefix_tail_emitting("", "0000/", "03e7/", 1000, 128, probe, |_| {})
+                .await;
+        assert!(
+            cuts.len() >= 90,
+            "65K hex bucket with budget=128 must not be capped at 16 cuts (got {})",
+            cuts.len()
+        );
+        assert!(
+            cuts.iter().any(|c| c.starts_with("zzz/")),
+            "post-alphabet zzz/ tail must be discovered and partitioned: last={:?}",
+            cuts.last()
+        );
+
+        // Case 2: 3,000 hex prefixes (`0000/`..`0bb7/`) with budget=64 (previously capped at 1 cut).
+        let short_keys: Vec<String> = (0..3_000u32).map(|i| format!("{i:04x}/obj")).collect();
+        let short_ref = &short_keys;
+        let short_probe = |sa: Option<String>| async move {
+            let found = match sa.as_deref() {
+                Some(s) => {
+                    let idx = short_ref.partition_point(|k| k.as_str() <= s);
+                    short_ref.get(idx).cloned()
+                }
+                None => short_ref.first().cloned(),
+            };
+            Ok::<Option<String>, String>(found)
+        };
+        let short_cuts = partition_wide_prefix_tail_emitting(
+            "",
+            "0000/",
+            "03e7/",
+            1000,
+            64,
+            short_probe,
+            |_| {},
+        )
+        .await;
+        assert!(
+            short_cuts.len() >= 48,
+            "3K hex prefixes with budget=64 must use full budget instead of 1 cut (got {})",
+            short_cuts.len()
         );
     }
 }
