@@ -803,7 +803,7 @@ impl S3Client {
             return Err(read_service_error(resp).await);
         }
         let bytes = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES).await?;
-        parse_upload_id_xml(&bytes).map_err(S3Error::XmlParse)
+        parse_upload_id_xml(&bytes).map_err(map_xml_parse_error)
     }
 
     /// Execute `UploadPart` with a precomputed `payload_sha256`.
@@ -965,7 +965,7 @@ impl S3Client {
                     body_excerpt: excerpt_of(&excerpt_buf),
                 })
             }
-            Err(e) => Err(S3Error::XmlParse(format!(
+            Err(e) => Err(map_xml_parse_error(format!(
                 "invalid CompleteMultipartUpload response: {e}"
             ))),
         }
@@ -1166,12 +1166,19 @@ impl S3Client {
                         .bucket_region()
                         .is_none_or(|r| r.eq_ignore_ascii_case(&ep.region));
                 let refreshed = if explicit_expired {
-                    self.inner
+                    match self
+                        .inner
                         .shared
                         .credentials
                         .refresh_after_expiry(&creds)
                         .await
-                        .unwrap_or(false)
+                    {
+                        Ok(r) => r,
+                        Err(CredsError::Transient(msg)) => {
+                            return Err(S3Error::CredentialsTransient(msg));
+                        }
+                        Err(_) => false,
+                    }
                 } else if speculative_head {
                     self.inner
                         .shared

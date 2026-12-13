@@ -57,27 +57,89 @@ pub struct DirLock {
 impl DirLock {
     pub fn acquire(dir: &Path) -> Result<Self, DirLockError> {
         let path = dir.join(DIR_LOCK_FILE);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(DirLockError::Io)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self {
-                file: Some(file),
-                path,
-            }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(DirLockError::Busy(path)),
-            Err(std::fs::TryLockError::Error(e)) => Err(DirLockError::Io(e)),
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            for _ in 0..64 {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+                    .map_err(DirLockError::Io)?;
+                match file.try_lock() {
+                    Ok(()) => {
+                        let fd_meta = file.metadata().map_err(DirLockError::Io)?;
+                        match std::fs::symlink_metadata(&path) {
+                            Ok(path_meta)
+                                if fd_meta.dev() == path_meta.dev()
+                                    && fd_meta.ino() == path_meta.ino() =>
+                            {
+                                return Ok(Self {
+                                    file: Some(file),
+                                    path,
+                                });
+                            }
+                            Ok(_) => {
+                                // Lockfile was replaced by another process between open and flock.
+                                drop(file);
+                                continue;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                // Previous holder unlinked this inode right before we locked it.
+                                drop(file);
+                                continue;
+                            }
+                            Err(e) => return Err(DirLockError::Io(e)),
+                        }
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => return Err(DirLockError::Busy(path)),
+                    Err(std::fs::TryLockError::Error(e)) => return Err(DirLockError::Io(e)),
+                }
+            }
+            Err(DirLockError::Busy(path))
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(DirLockError::Io)?;
+            match file.try_lock() {
+                Ok(()) => Ok(Self {
+                    file: Some(file),
+                    path,
+                }),
+                Err(std::fs::TryLockError::WouldBlock) => Err(DirLockError::Busy(path)),
+                Err(std::fs::TryLockError::Error(e)) => Err(DirLockError::Io(e)),
+            }
         }
     }
 
     /// Remove the hidden lockfile once all directory work is finished, then
     /// release the OS advisory lock.
     pub fn release_and_remove(mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let same_inode = self.file.as_ref().is_some_and(|file| {
+                matches!(
+                    (file.metadata(), std::fs::symlink_metadata(&self.path)),
+                    (Ok(fd_m), Ok(p_m)) if fd_m.dev() == p_m.dev() && fd_m.ino() == p_m.ino()
+                )
+            });
+            if same_inode {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
         drop(self.file.take());
     }
 }
@@ -445,37 +507,50 @@ impl Checkpoint {
     /// any stale `_result.json` left by a crash between result write and WAL removal,
     /// plus any orphaned `.part-*.parquet.tmp`, `._checkpoint.wal.tmp`, or
     /// `._result.json.tmp` files left by a hard crash.
-    pub fn remove_unaccounted_parts(&self, dir: &Path) -> usize {
+    pub fn remove_unaccounted_parts(&self, dir: &Path) -> std::io::Result<usize> {
         let mut touched = false;
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if let Ok(name) = entry.file_name().into_string()
-                && ((name.starts_with(".part-") && name.ends_with(".parquet.tmp"))
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().into_string() {
+                if name == "_result.json" {
+                    match std::fs::remove_file(entry.path()) {
+                        Ok(()) => touched = true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                } else if ((name.starts_with(".part-") && name.ends_with(".parquet.tmp"))
                     || name == "._checkpoint.wal.tmp"
-                    || name == "._result.json.tmp"
-                    || name == "_result.json")
-                && std::fs::remove_file(entry.path()).is_ok()
-            {
-                touched = true;
+                    || name == "._result.json.tmp")
+                    && std::fs::remove_file(entry.path()).is_ok()
+                {
+                    touched = true;
+                }
             }
         }
         let Some(parts) = &self.parts else {
             if touched {
                 let _ = crate::utils::sync_dir(dir);
             }
-            return 0;
+            return Ok(0);
         };
         let expected: std::collections::HashSet<&str> = parts.iter().map(String::as_str).collect();
         let mut removed = 0;
         for (path, name) in part_files(dir) {
-            if !expected.contains(name.as_str()) && std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-                touched = true;
+            if !expected.contains(name.as_str()) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        removed += 1;
+                        touched = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         if touched {
             let _ = crate::utils::sync_dir(dir);
         }
-        removed
+        Ok(removed)
     }
 
     /// Load and validate `DIR/_checkpoint.wal`, verifying CRC32 checksums and
@@ -1367,10 +1442,12 @@ impl WalCommitter {
         state.wal_file.take();
         let wal_path = Checkpoint::path(&self.dir);
         let mut touched_wal = false;
+        let mut removed_wal = false;
         let wal_ok = match self.initial_wal_len {
             None | Some(0) => match std::fs::remove_file(&wal_path) {
                 Ok(()) => {
                     touched_wal = true;
+                    removed_wal = true;
                     state.wal_len = 0;
                     true
                 }
@@ -1435,7 +1512,17 @@ impl WalCommitter {
             return false;
         }
         if touched_wal {
-            let _ = crate::utils::sync_dir(&self.dir);
+            if let Err(e) = crate::utils::sync_dir(&self.dir)
+                && removed_wal
+            {
+                log::warn!(
+                    "WAL rollback could not sync {} after removing {}: {} — preserving published parts so WAL stays consistent",
+                    self.dir.display(),
+                    wal_path.display(),
+                    e
+                );
+                return false;
+            }
         }
         let mut removed_any = false;
         for path in state.published_this_run.drain(..) {
@@ -1554,7 +1641,7 @@ mod tests {
         std::fs::write(dir.path().join(".part-00002.parquet.tmp"), b"torn").unwrap();
 
         let loaded = Checkpoint::load(dir.path(), &identity()).unwrap();
-        assert_eq!(loaded.remove_unaccounted_parts(dir.path()), 1);
+        assert_eq!(loaded.remove_unaccounted_parts(dir.path()).unwrap(), 1);
         assert!(dir.path().join("part-00000.parquet").exists());
         assert!(!dir.path().join("part-00001.parquet").exists());
         assert!(!dir.path().join(".part-00002.parquet.tmp").exists());
@@ -1757,7 +1844,7 @@ mod tests {
 
         let mut cp = Checkpoint::new(identity(), vec![range("a", None)]).with_seq(1);
         cp.parts = Some(vec!["part-00000.parquet".into()]);
-        cp.remove_unaccounted_parts(dir.path());
+        cp.remove_unaccounted_parts(dir.path()).unwrap();
 
         assert!(part_path.exists());
         assert!(!dir.path().join(".part-00001.parquet.tmp").exists());
@@ -1818,10 +1905,41 @@ mod tests {
         std::fs::write(dir.path().join("_result.json"), b"{\"ok\":true}\n").unwrap();
         let mut cp = Checkpoint::new(identity(), vec![range("a", None)]).with_seq(1);
         cp.parts = Some(Vec::new());
-        cp.remove_unaccounted_parts(dir.path());
+        cp.remove_unaccounted_parts(dir.path()).unwrap();
         assert!(
             !dir.path().join("_result.json").exists(),
             "stale _result.json must be removed when resuming from checkpoint"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_lock_release_never_unlinks_replaced_inode() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(DIR_LOCK_FILE);
+        let lock1 = DirLock::acquire(dir.path()).expect("first lock succeeds");
+        let ino1 = std::fs::symlink_metadata(&lock_path).unwrap().ino();
+
+        // Simulate an external unlink + replacement lockfile while lock1 is still held.
+        std::fs::remove_file(&lock_path).unwrap();
+        let lock2 = DirLock::acquire(dir.path()).expect("new inode lock succeeds");
+        let ino2 = std::fs::symlink_metadata(&lock_path).unwrap().ino();
+        assert_ne!(ino1, ino2);
+
+        // Releasing lock1 must NOT unlink lock2's newer inode!
+        lock1.release_and_remove();
+        assert!(
+            lock_path.exists(),
+            "release_and_remove of stale inode must not unlink replacement lockfile"
+        );
+        assert_eq!(std::fs::symlink_metadata(&lock_path).unwrap().ino(), ino2);
+        assert!(
+            matches!(DirLock::acquire(dir.path()), Err(DirLockError::Busy(_))),
+            "replacement lock2 must still guard the directory"
+        );
+        lock2.release_and_remove();
+        assert!(!lock_path.exists());
     }
 }

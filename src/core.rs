@@ -914,7 +914,8 @@ impl ObjectPage {
     /// to hoist per-row metadata checks out of the inner comparison loop.
     #[inline]
     pub fn has_fast_md5(&self) -> bool {
-        (self.page_hints & PAGE_HINT_NULL_ETAG) == 0 && self.etag_other.is_none()
+        (self.page_hints & (PAGE_HINT_NULL_ETAG | PAGE_HINT_SUMMARY)) == 0
+            && self.etag_other.is_none()
     }
 
     /// Compare two rows across two pages under `mode` with zero heap allocations.
@@ -999,7 +1000,11 @@ impl ObjectPage {
                     .is_some_and(|(a, b)| a < b)
         };
         self.versioned |= other.versioned;
-        self.page_hints = (self.page_hints | other.page_hints) & !PAGE_HINT_SORTED;
+        self.page_hints = if was_empty {
+            other.page_hints & !PAGE_HINT_SORTED
+        } else {
+            (self.page_hints | other.page_hints) & !PAGE_HINT_SORTED
+        };
         if sorted_preserved {
             self.page_hints |= PAGE_HINT_SORTED;
         }
@@ -1689,10 +1694,53 @@ impl DiffColumnBatch {
             }
         }
         if kept == 0 {
-            return DiffColumnBatch::new_for(self.track_checksum);
+            return DiffColumnBatch::new_for(false);
         }
-        let mut out = DiffColumnBatch::with_capacity_for(kept, kept_key_bytes, self.track_checksum);
+        // `filter_mask` only runs post-verification right before Parquet
+        // encoding, so checksum masks are no longer needed.
+        let mut out = DiffColumnBatch::with_capacity_for(kept, kept_key_bytes, false);
         out.hints = self.hints;
+        let mut l_other_pos = 0usize;
+        let mut r_other_pos = 0usize;
+        let mut l_zero_pos = 0usize;
+        let mut r_zero_pos = 0usize;
+        #[inline]
+        fn next_sparse_str<'a>(
+            arena: Option<&'a SparseStringArena>,
+            pos: &mut usize,
+            row: usize,
+        ) -> Option<&'a str> {
+            let arena = arena?;
+            let entries = &arena.entries;
+            let row_u32 = row as u32;
+            while *pos < entries.len() && entries[*pos].0 < row_u32 {
+                *pos += 1;
+            }
+            if *pos < entries.len() && entries[*pos].0 == row_u32 {
+                let (_, s, e) = entries[*pos];
+                *pos += 1;
+                Some(arena.slice(s, e))
+            } else {
+                None
+            }
+        }
+        #[inline]
+        fn next_sparse_flag(set: Option<&SparseRowSet>, pos: &mut usize, row: usize) -> bool {
+            let Some(set) = set else {
+                return false;
+            };
+            let rows = &set.rows;
+            let row_u32 = row as u32;
+            while *pos < rows.len() && rows[*pos] < row_u32 {
+                *pos += 1;
+            }
+            if *pos < rows.len() && rows[*pos] == row_u32 {
+                *pos += 1;
+                true
+            } else {
+                false
+            }
+        }
         for (i, &k) in keep.iter().enumerate() {
             if !k {
                 continue;
@@ -1709,16 +1757,13 @@ impl DiffColumnBatch {
             out.left_etag_md5
                 .extend_from_slice(&self.left_etag_md5[i * 16..(i + 1) * 16]);
             out.left_etag_parts.push(self.left_etag_parts[i]);
-            if let Some(other) = self.left_etag_other.as_ref().and_then(|a| a.get(i)) {
+            if let Some(other) = next_sparse_str(self.left_etag_other.as_ref(), &mut l_other_pos, i)
+            {
                 out.left_etag_other
                     .get_or_insert_with(SparseStringArena::default)
                     .push(dst_idx, other);
             }
-            if self
-                .left_zero_md5_rows
-                .as_ref()
-                .is_some_and(|r| r.contains(i))
-            {
+            if next_sparse_flag(self.left_zero_md5_rows.as_ref(), &mut l_zero_pos, i) {
                 out.left_zero_md5_rows
                     .get_or_insert_with(SparseRowSet::default)
                     .push(dst_idx);
@@ -1728,23 +1773,17 @@ impl DiffColumnBatch {
             out.right_etag_md5
                 .extend_from_slice(&self.right_etag_md5[i * 16..(i + 1) * 16]);
             out.right_etag_parts.push(self.right_etag_parts[i]);
-            if let Some(other) = self.right_etag_other.as_ref().and_then(|a| a.get(i)) {
+            if let Some(other) =
+                next_sparse_str(self.right_etag_other.as_ref(), &mut r_other_pos, i)
+            {
                 out.right_etag_other
                     .get_or_insert_with(SparseStringArena::default)
                     .push(dst_idx, other);
             }
-            if self
-                .right_zero_md5_rows
-                .as_ref()
-                .is_some_and(|r| r.contains(i))
-            {
+            if next_sparse_flag(self.right_zero_md5_rows.as_ref(), &mut r_zero_pos, i) {
                 out.right_zero_md5_rows
                     .get_or_insert_with(SparseRowSet::default)
                     .push(dst_idx);
-            }
-            if self.track_checksum {
-                out.left_checksum_mask.push(self.left_checksum_mask[i]);
-                out.right_checksum_mask.push(self.right_checksum_mask[i]);
             }
         }
         out
@@ -2024,7 +2063,8 @@ impl ObjectProps {
 
     /// Mark the row as one version of its key.
     pub fn set_version(&mut self, id: Option<String>, latest: bool, delete_marker: bool) {
-        self.vflags = VFLAG_VERSIONED
+        self.vflags = (self.vflags & CFLAG_MASK)
+            | VFLAG_VERSIONED
             | (if latest { VFLAG_LATEST } else { 0 })
             | (if delete_marker {
                 VFLAG_DELETE_MARKER
@@ -3763,5 +3803,82 @@ mod tests {
             kept_key.len(),
             "filter_mask must size key_data to exact kept bytes, not full pre-filter size"
         );
+    }
+
+    #[test]
+    fn summary_page_hints_set_version_cflags_and_sparse_filter_mask() {
+        // 1) Summary page must not advertise fast MD5; appending a real page onto an empty
+        //    summary page must adopt the real page's page_hints.
+        let mut summary = ObjectPage::with_summary_capacity(4, 64);
+        assert!(!summary.has_fast_md5());
+        let mut real = ObjectPage::new();
+        let mut p = ObjectProps::new_open(0, 42, [7u8; 16]);
+        p.set_etag("\"0123456789abcdef0123456789abcdef\"");
+        real.push("k1", p);
+        assert!(real.has_fast_md5());
+        summary.append(&mut real);
+        assert!(
+            summary.has_fast_md5(),
+            "appending into empty summary page must initialize page_hints from source"
+        );
+
+        // 2) ObjectProps::set_version must preserve CFLAG_MASK bits (checksum algorithm flags).
+        let mut vp = ObjectProps::new_open(0, 0, [0u8; 16]);
+        vp.set_checksum_alg_mask(CFLAG_MASK);
+        let cflags_before = vp.checksum_alg_mask();
+        assert_eq!(cflags_before, CFLAG_MASK);
+        vp.set_version(Some("v1".into()), true, false);
+        assert_eq!(
+            vp.checksum_alg_mask(),
+            cflags_before,
+            "set_version must preserve CFLAG_MASK bits"
+        );
+        assert!(vp.is_latest());
+        assert!(!vp.is_delete_marker());
+
+        // 3) DiffColumnBatch::filter_mask must linearly preserve sparse etag_other & zero_md5_rows.
+        let mut left = ObjectPage::new();
+        let mut right = ObjectPage::new();
+        let mut batch = DiffColumnBatch::new_for(true);
+        for i in 0..8usize {
+            let key = format!("k{i}");
+            let mut lp = ObjectProps::new_open(0, 10, [0; 16]);
+            let mut rp = ObjectProps::new_open(0, 10, [0; 16]);
+            match i {
+                1 | 5 => {
+                    lp.set_etag("\"00000000000000000000000000000000\"");
+                    rp.set_etag(&format!("\"custom-r-{i}\""));
+                }
+                2 | 6 => {
+                    lp.set_etag(&format!("\"custom-l-{i}\""));
+                    rp.set_etag("\"00000000000000000000000000000000\"");
+                }
+                _ => {
+                    lp.set_etag("\"11111111111111111111111111111111\"");
+                    rp.set_etag("\"22222222222222222222222222222222\"");
+                }
+            }
+            left.push(&key, lp);
+            right.push(&key, rp);
+            batch.push_changed(&left, i, &right, i, &key);
+        }
+        let mask = [false, true, false, false, false, true, true, false];
+        let filtered = batch.filter_mask(&mask);
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(filtered.key(0), "k1");
+        assert_eq!(filtered.key(1), "k5");
+        assert_eq!(filtered.key(2), "k6");
+        let l_zero = filtered.left_zero_md5_rows.as_ref().unwrap();
+        assert!(l_zero.contains(0));
+        assert!(l_zero.contains(1));
+        assert!(!l_zero.contains(2));
+        let r_other = filtered.right_etag_other.as_ref().unwrap();
+        assert_eq!(r_other.get(0), Some("custom-r-1"));
+        assert_eq!(r_other.get(1), Some("custom-r-5"));
+        let l_other = filtered.left_etag_other.as_ref().unwrap();
+        assert_eq!(l_other.get(2), Some("custom-l-6"));
+        let r_zero = filtered.right_zero_md5_rows.as_ref().unwrap();
+        assert!(r_zero.contains(2));
+        assert!(!filtered.track_checksum);
     }
 }

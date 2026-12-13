@@ -574,11 +574,15 @@ impl S3Output {
                 return Err(OutputCallError::Interrupted);
             }
             attempt += 1;
-            let call_res = if cancellable || abort.is_some() {
+            // Only upload calls (`cancellable == true`) cancel in-flight I/O on
+            // quit. Commit calls (`cancellable == false`, `abort.is_some()`)
+            // check `is_aborted()` before each attempt and during backoff sleeps
+            // so an already-transmitted `CompleteMultipartUpload` / `PutObject`
+            // finishes before rollback issues `DeleteObject`.
+            let call_res = if cancellable {
                 tokio::select! {
                     biased;
-                    _ = self.wait_quit(), if cancellable => return Err(OutputCallError::Interrupted),
-                    _ = &mut wait_abort, if abort.is_some() => return Err(OutputCallError::Interrupted),
+                    _ = self.wait_quit() => return Err(OutputCallError::Interrupted),
                     res = tokio::time::timeout(timeout, make()) => res,
                 }
             } else {
@@ -709,23 +713,79 @@ impl S3Output {
     }
 
     async fn start_multipart(&self, index: usize, key: &str) -> Result<String, String> {
-        let upload_id = self
-            .retry_call(self.timeout, || {
-                self.client
-                    .create_multipart_upload(key, "application/vnd.apache.parquet")
-            })
-            .await
-            .map_err(|e| match e {
-                OutputCallError::Interrupted => {
-                    format!("starting the upload of {} interrupted", self.url(key))
+        // `CreateMultipartUpload` is non-idempotent: only retry errors that
+        // prove S3 did not create an upload ID (TCP connect, explicit 429/5xx
+        // service rejections, or transient credential fetch failures) so
+        // timeouts/disconnects never leak untracked multipart uploads.
+        let mut attempt = 0u32;
+        let upload_id = loop {
+            if self.is_quit() {
+                return Err(format!(
+                    "starting the upload of {} interrupted",
+                    self.url(key)
+                ));
+            }
+            attempt += 1;
+            let res = tokio::select! {
+                biased;
+                _ = self.wait_quit() => {
+                    return Err(format!(
+                        "starting the upload of {} interrupted",
+                        self.url(key)
+                    ));
                 }
-                OutputCallError::TimedOut => {
-                    format!("starting the upload of {} timed out", self.url(key))
+                r = tokio::time::timeout(
+                    self.timeout,
+                    self.client
+                        .create_multipart_upload(key, "application/vnd.apache.parquet"),
+                ) => r,
+            };
+            let (retryable, throttled, msg) = match res {
+                Ok(Ok(id)) => break id,
+                Ok(Err(e)) => {
+                    let safe_to_retry = matches!(
+                        e,
+                        S3Error::Connect(_)
+                            | S3Error::CredentialsTransient(_)
+                            | S3Error::Service {
+                                status: 408 | 429 | 500 | 502 | 503 | 504,
+                                ..
+                            }
+                    );
+                    let (r, t) = output_error_retryable(&e);
+                    (
+                        r && safe_to_retry,
+                        t,
+                        format!("cannot upload {}: {}", self.url(key), e),
+                    )
                 }
-                OutputCallError::S3 { err, .. } => {
-                    format!("cannot upload {}: {}", self.url(key), err)
+                Err(_) => (
+                    false,
+                    false,
+                    format!("starting the upload of {} timed out", self.url(key)),
+                ),
+            };
+            if !retryable || attempt >= self.max_attempts || self.is_quit() {
+                return Err(msg);
+            }
+            let delay = if throttled {
+                crate::tasks_s3::throttle_backoff(self.initial_backoff_secs, attempt)
+            } else {
+                crate::tasks_s3::retry_backoff(self.initial_backoff_secs, attempt)
+            };
+            if !delay.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = self.wait_quit() => {
+                        return Err(format!(
+                            "starting the upload of {} interrupted",
+                            self.url(key)
+                        ));
+                    }
+                    _ = tokio::time::sleep(delay) => {}
                 }
-            })?;
+            }
+        };
         if let Some(Upload::Small { body, .. }) = self.uploads.lock().unwrap().insert(
             index,
             Upload::Multipart {
@@ -1250,45 +1310,57 @@ impl S3PartWriter {
             None => Ok(()),
         }
     }
+    async fn write_one(&mut self, mut bs: Bytes) -> Result<(), String> {
+        let part_bytes = self.out.part_bytes;
+        // Fast path: when buffer is empty, slice whole parts directly out of
+        // `bs` with zero copy and zero slab pinning.
+        while self.buf.is_empty() && bs.len() >= part_bytes {
+            let body = bs.split_to(part_bytes);
+            self.upload(body).await?;
+        }
+        while !bs.is_empty() {
+            let need = part_bytes.saturating_sub(self.buf.len());
+            if bs.len() >= need {
+                if self.buf.capacity() < part_bytes {
+                    let mut exact = BytesMut::with_capacity(part_bytes);
+                    exact.extend_from_slice(&self.buf);
+                    self.buf = exact;
+                }
+                self.buf.extend_from_slice(&bs.split_to(need));
+                // Freeze an exact-sized owned buffer and start a fresh empty
+                // `BytesMut` so the uploaded part never pins future chunks.
+                let body = std::mem::take(&mut self.buf).freeze();
+                self.upload(body).await?;
+                while bs.len() >= part_bytes {
+                    let body = bs.split_to(part_bytes);
+                    self.upload(body).await?;
+                }
+            } else {
+                if self.buf.capacity() < part_bytes
+                    && (self.upload_id.is_some() || self.buf.len() + bs.len() >= part_bytes / 2)
+                {
+                    let mut exact = BytesMut::with_capacity(part_bytes);
+                    exact.extend_from_slice(&self.buf);
+                    self.buf = exact;
+                }
+                self.buf.extend_from_slice(&bs);
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl AsyncByteSink for S3PartWriter {
-    fn write(&mut self, mut bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
+    fn write(&mut self, bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.write_one(bs).await })
+    }
+
+    fn write_chunks(&mut self, chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let part_bytes = self.out.part_bytes;
-            // Fast path: when buffer is empty, slice whole parts directly out of
-            // `bs` with zero copy and zero slab pinning.
-            while self.buf.is_empty() && bs.len() >= part_bytes {
-                let body = bs.split_to(part_bytes);
-                self.upload(body).await?;
-            }
-            while !bs.is_empty() {
-                let need = part_bytes.saturating_sub(self.buf.len());
-                if bs.len() >= need {
-                    if self.buf.capacity() < part_bytes {
-                        let mut exact = BytesMut::with_capacity(part_bytes);
-                        exact.extend_from_slice(&self.buf);
-                        self.buf = exact;
-                    }
-                    self.buf.extend_from_slice(&bs.split_to(need));
-                    // Freeze an exact-sized owned buffer and start a fresh empty
-                    // `BytesMut` so the uploaded part never pins future chunks.
-                    let body = std::mem::take(&mut self.buf).freeze();
-                    self.upload(body).await?;
-                    while bs.len() >= part_bytes {
-                        let body = bs.split_to(part_bytes);
-                        self.upload(body).await?;
-                    }
-                } else {
-                    if self.buf.capacity() < part_bytes
-                        && (self.upload_id.is_some() || self.buf.len() + bs.len() >= part_bytes / 2)
-                    {
-                        let mut exact = BytesMut::with_capacity(part_bytes);
-                        exact.extend_from_slice(&self.buf);
-                        self.buf = exact;
-                    }
-                    self.buf.extend_from_slice(&bs);
-                    break;
+            for bs in chunks {
+                if !bs.is_empty() {
+                    self.write_one(bs).await?;
                 }
             }
             Ok(())

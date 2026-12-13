@@ -110,9 +110,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if pos >= 0:
                     cp = prefix + rest[: pos + len(delim)]
                     prefixes.append(cp)
-                    last = cp
-                    # skip all keys under cp
+                    # skip all keys under cp and advance continuation token past them
                     i = bisect_right(keys, cp + "\U0010ffff")
+                    last = keys[i - 1] if i > 0 else cp
                     continue
             contents.append(k)
             last = k

@@ -8,7 +8,7 @@ use crate::data_map::ChecksumVerifier;
 use crate::s3::{HeadChecksumsResponse, ListObjectsV2Request, S3Client, S3Error};
 use crate::window::{Kind, Outcome, Window};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The checksums HeadObject reported for one object, stored inline in
@@ -375,6 +375,7 @@ async fn head_checksums(
     retry: &Retry,
     g_state: &GlobalState,
     refused: &AtomicUsize,
+    bucket_refused: &AtomicBool,
 ) -> Result<Option<Checksums>, HeadFailure> {
     let side = &state.side;
     let mut attempt: u32 = 0;
@@ -453,7 +454,8 @@ async fn head_checksums(
                 if matches!(status, 401 | 403) {
                     let on_side = state.refused.fetch_add(1, Ordering::Relaxed) + 1;
                     if on_side >= BUCKET_REFUSALS && !state.allowed.load(Ordering::Relaxed) {
-                        refused.store(0, Ordering::Relaxed);
+                        bucket_refused.store(true, Ordering::Release);
+                        refused.store(0, Ordering::Release);
                         return Err(HeadFailure {
                             kind: crate::error::ErrorKind::AccessDenied,
                             message: format!(
@@ -465,7 +467,12 @@ async fn head_checksums(
                         });
                     }
                 }
-                refused.fetch_add(1, Ordering::Relaxed);
+                if !bucket_refused.load(Ordering::Acquire) {
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    if bucket_refused.load(Ordering::Acquire) {
+                        refused.store(0, Ordering::Release);
+                    }
+                }
                 return Ok(None);
             }
             HeadError::Transient(kind, message) => (kind, message),
@@ -550,10 +557,12 @@ pub fn verifier(
     let (left, right) = (state(left), state(right));
     let refused = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&refused);
+    let bucket_refused = Arc::new(AtomicBool::new(false));
     let verify: ChecksumVerifier = Arc::new(move |key: String| {
         let (left, right) = (Arc::clone(&left), Arc::clone(&right));
         let (retry, g_state) = (Arc::clone(&retry), g_state.clone());
         let refused = Arc::clone(&counted);
+        let bucket_refused = Arc::clone(&bucket_refused);
         Box::pin(async move {
             if g_state.is_quit() {
                 return None;
@@ -573,14 +582,21 @@ pub fn verifier(
                 right_owned.as_str()
             };
             let left_fut = async {
-                head_checksums(&left, left_key, &retry, &g_state, &refused)
+                head_checksums(&left, left_key, &retry, &g_state, &refused, &bucket_refused)
                     .await
                     .map_err(|f| (true, f))
             };
             let right_fut = async {
-                head_checksums(&right, right_key, &retry, &g_state, &refused)
-                    .await
-                    .map_err(|f| (false, f))
+                head_checksums(
+                    &right,
+                    right_key,
+                    &retry,
+                    &g_state,
+                    &refused,
+                    &bucket_refused,
+                )
+                .await
+                .map_err(|f| (false, f))
             };
             match tokio::try_join!(left_fut, right_fut) {
                 Ok((l, r)) => settle(&l?, &r?),

@@ -1107,13 +1107,52 @@ fn apply_wal_totals(result: &mut RunResult, totals: s3tl::checkpoint::WalTotals,
     }
 }
 
+fn part_index_from_path(path: &str) -> Option<usize> {
+    Path::new(path)
+        .file_name()?
+        .to_str()?
+        .strip_prefix("part-")?
+        .strip_suffix(".parquet")?
+        .parse::<usize>()
+        .ok()
+}
+
+fn filter_surviving_wal_files(
+    files: Vec<FileInfo>,
+    surviving: &Checkpoint,
+    first_part: usize,
+) -> (Vec<FileInfo>, usize) {
+    let files: Vec<FileInfo> = if let Some(saved) = surviving.parts.as_deref() {
+        let saved_names: std::collections::HashSet<&str> =
+            saved.iter().map(String::as_str).collect();
+        files
+            .into_iter()
+            .filter(|f| {
+                Path::new(&f.path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| saved_names.contains(name))
+            })
+            .collect()
+    } else {
+        files
+    };
+    let rows = files
+        .iter()
+        .filter(|f| part_index_from_path(&f.path).is_some_and(|idx| idx >= first_part))
+        .map(|f| f.rows)
+        .sum();
+    (files, rows)
+}
+
 fn reconcile_surviving_wal(dir: &Path, job: &Job, result: &mut RunResult, emit_diff: bool) -> bool {
     let Ok(surviving) = Checkpoint::load(dir, &job.identity()) else {
         return false;
     };
     if let Some(output) = result.output.as_mut() {
-        let files = job.output_info().files;
-        output.rows = files.iter().map(|f| f.rows).sum();
+        let (files, rows) =
+            filter_surviving_wal_files(job.output_info().files, &surviving, job.first_part);
+        output.rows = rows;
         output.files = files;
     }
     apply_wal_totals(result, surviving.totals, emit_diff);
@@ -1372,13 +1411,15 @@ fn finish(
     }
 
     let mut output = job.output_info();
-    output.rows = if surviving_wal.is_some() {
-        output.files.iter().map(|f| f.rows).sum()
+    if let Some(surviving) = &surviving_wal {
+        let (files, rows) = filter_surviving_wal_files(output.files, surviving, job.first_part);
+        output.files = files;
+        output.rows = rows;
     } else if output_kept {
-        data.rows_written
+        output.rows = data.rows_written;
     } else {
-        0
-    };
+        output.rows = 0;
+    }
     if let Some(objects) = &s3_committed {
         output.files = objects
             .iter()
@@ -1414,8 +1455,8 @@ fn finish(
         avg_concurrency: (window.avg_concurrency * 10.0).round() / 10.0,
         peak_concurrency: window.peak_concurrency,
     });
-    let emit_diff =
-        data.diff.is_some() || (job.mode == RunMode::BiDir && job.resume_from.is_some());
+    let emit_diff = data.diff.is_some()
+        || (job.mode == RunMode::BiDir && (job.resume_from.is_some() || surviving_wal.is_some()));
     result.diff = emit_diff.then_some(s3tl::core::DiffCounts {
         left_only: reported_totals.left_only,
         right_only: reported_totals.right_only,
@@ -1428,13 +1469,22 @@ fn finish(
         .refused_heads
         .as_ref()
         .map_or(0, |n| n.load(Ordering::Relaxed));
-    if refused > 0 && reported_totals.unverified > 0 {
-        result.warnings.push(format!(
+    let refused_warning = (refused > 0
+        && output_kept
+        && run_totals.unverified > 0
+        && failure
+            .as_ref()
+            .is_none_or(|f| f.error.code != "auth.access_denied"))
+    .then(|| {
+        format!(
             "--compare checksum: HeadObject was refused for {} object(s) whose bucket the \
              credentials can list (an object ACL, a policy on its prefix, SSE-C); \
              their pairs are counted in diff.unverified",
             refused
-        ));
+        )
+    });
+    if let Some(ref w) = refused_warning {
+        result.warnings.push(w.clone());
     }
     if job.output.dir().is_some() {
         let resumed = job.resume_from.is_some();
@@ -1502,6 +1552,9 @@ fn finish(
                     if !had_resume {
                         cleanup_failed_output(&mut job, &[]);
                     }
+                    if let Some(ref w) = refused_warning {
+                        result.warnings.retain(|x| x != w);
+                    }
                     if let Some(output) = result.output.as_mut() {
                         output
                             .files
@@ -1556,6 +1609,7 @@ fn finish(
                         result.warnings.push(format!(
                             "checkpoint removed but syncing output directory failed ({e})"
                         ));
+                        let _ = super::write_result_file(&dir, &result);
                     }
                     Err(e) => {
                         if let Some(cp) = job.resume_from.as_ref() {
@@ -1566,6 +1620,9 @@ fn finish(
                                 &published,
                             );
                             if rolled_back {
+                                if let Some(ref w) = refused_warning {
+                                    result.warnings.retain(|x| x != w);
+                                }
                                 if let Some(output) = result.output.as_mut() {
                                     output.files.retain(|f| {
                                         !published.iter().any(|p| p.ends_with(&f.path))
@@ -1585,6 +1642,15 @@ fn finish(
                                     remaining_ranges: cp.remaining.len(),
                                 });
                             }
+                            result.fail(
+                                Failure::output(format!(
+                                    "the listing finished but its checkpoint could not be removed \
+                                     ({}); the dataset was left in a resumable state",
+                                    e
+                                ))
+                                .hint("--resume continues from the checkpoint"),
+                            );
+                            result_dir = Some(dir);
                         } else if let Ok(surviving) = Checkpoint::load(&dir, &job.identity()) {
                             // Fresh run whose mid-run WAL could not be removed:
                             // preserve only WAL-committed parts so `--resume` stays valid
@@ -1621,6 +1687,15 @@ fn finish(
                                 checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
                                 remaining_ranges: surviving.remaining.len(),
                             });
+                            result.fail(
+                                Failure::output(format!(
+                                    "the listing finished but its checkpoint could not be removed \
+                                     ({}); the dataset was left in a resumable state",
+                                    e
+                                ))
+                                .hint("--resume continues from the checkpoint"),
+                            );
+                            result_dir = Some(dir);
                         } else {
                             let rolled_back = rollback_and_unpublish(
                                 &dir,
@@ -1628,22 +1703,39 @@ fn finish(
                                 listing.wal.as_deref(),
                                 &published,
                             );
-                            if rolled_back && let Some(output) = result.output.as_mut() {
-                                output
-                                    .files
-                                    .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
-                                output.rows = 0;
+                            let _ = std::fs::remove_file(dir.join(super::RESULT_FILE));
+                            if rolled_back {
+                                cleanup_failed_output(&mut job, &[]);
+                                if let Some(ref w) = refused_warning {
+                                    result.warnings.retain(|x| x != w);
+                                }
+                                if let Some(output) = result.output.as_mut() {
+                                    output.files.retain(|f| {
+                                        !published.iter().any(|p| p.ends_with(&f.path))
+                                    });
+                                    output.rows = 0;
+                                }
+                                result.fail(
+                                    Failure::output(format!(
+                                        "the listing finished but its checkpoint could not be \
+                                         removed ({}); this run's parts were rolled back so the \
+                                         dataset is not left inconsistent",
+                                        e
+                                    ))
+                                    .hint("rerun into an empty directory"),
+                                );
+                            } else {
+                                result.fail(
+                                    Failure::output(format!(
+                                        "the listing finished but its checkpoint could not be \
+                                         removed ({}) and is unreadable; the dataset could not be \
+                                         rolled back",
+                                        e
+                                    ))
+                                    .hint("list again into a new directory"),
+                                );
                             }
                         }
-                        result.fail(
-                            Failure::output(format!(
-                                "the listing finished but its checkpoint could not be removed \
-                                 ({}); the dataset was left in a resumable state",
-                                e
-                            ))
-                            .hint("--resume continues from the checkpoint"),
-                        );
-                        result_dir = Some(dir);
                     }
                 }
             }
@@ -1663,6 +1755,9 @@ fn finish(
         if let Err(e) = stored {
             rt.block_on(out.remove_result());
             rt.block_on(out.unpublish(objects));
+            if let Some(ref w) = refused_warning {
+                result.warnings.retain(|x| x != w);
+            }
             if let Some(output) = result.output.as_mut() {
                 output.files.clear();
                 output.rows = 0;

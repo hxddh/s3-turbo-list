@@ -152,11 +152,16 @@ echo "    SHA256: ${OUTPUT_NAME}.sha256"
 echo ""
 
 # ── Verify binary ──────────────────────────────────────────
-echo "==> Verifying binary: --help"
-"$DIST_DIR/$OUTPUT_NAME" --help 2>&1 | head -5
-echo ""
-echo "==> Verifying binary: --version"
-"$DIST_DIR/$OUTPUT_NAME" --version 2>&1
+HOST_SUFFIX="${OS}-${ARCH}"
+if [ -z "$TARGET" ] || [ "$SUFFIX" = "$HOST_SUFFIX" ]; then
+  echo "==> Verifying binary: --help"
+  "$DIST_DIR/$OUTPUT_NAME" --help 2>&1 | head -5
+  echo ""
+  echo "==> Verifying binary: --version"
+  "$DIST_DIR/$OUTPUT_NAME" --version 2>&1
+else
+  echo "==> Cross-compiled for $TARGET (host: $HOST_SUFFIX) — skipping local execution smoke test"
+fi
 
 echo ""
 echo "=== Release build complete ==="

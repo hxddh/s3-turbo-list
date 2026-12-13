@@ -126,6 +126,10 @@ pub struct CredentialsCache {
     /// Monotonic millis since `epoch` until which soft background refreshes are suppressed.
     epoch: Instant,
     cooldown_until_ms: AtomicU64,
+    /// Separate cooldown armed ONLY when the provider itself returns already-expired
+    /// credentials, preventing tight refresh loops without ever returning expired
+    /// creds during a normal pre-expiry cooldown.
+    expired_cred_cooldown_until_ms: AtomicU64,
     /// Separate cooldown for explicit `refresh_after_expiry` calls so a failed
     /// soft background refresh never blocks a real `ExpiredToken` recovery.
     expiry_cooldown_until_ms: AtomicU64,
@@ -160,6 +164,7 @@ impl CredentialsCache {
             bg_refreshing: AtomicBool::new(false),
             epoch: Instant::now(),
             cooldown_until_ms: AtomicU64::new(0),
+            expired_cred_cooldown_until_ms: AtomicU64::new(0),
             expiry_cooldown_until_ms: AtomicU64::new(0),
             head_expiry_cooldown_until_ms: AtomicU64::new(0),
         }
@@ -186,6 +191,7 @@ impl CredentialsCache {
             bg_refreshing: AtomicBool::new(false),
             epoch: Instant::now(),
             cooldown_until_ms: AtomicU64::new(0),
+            expired_cred_cooldown_until_ms: AtomicU64::new(0),
             expiry_cooldown_until_ms: AtomicU64::new(0),
             head_expiry_cooldown_until_ms: AtomicU64::new(0),
         }
@@ -207,6 +213,20 @@ impl CredentialsCache {
             .now_ms()
             .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
         self.cooldown_until_ms.store(until, Ordering::Release);
+    }
+
+    #[inline]
+    fn in_expired_cred_cooldown(&self) -> bool {
+        self.now_ms() < self.expired_cred_cooldown_until_ms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn arm_expired_cred_cooldown(&self) {
+        let until = self
+            .now_ms()
+            .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
+        self.expired_cred_cooldown_until_ms
+            .store(until, Ordering::Release);
     }
 
     #[inline]
@@ -262,7 +282,7 @@ impl CredentialsCache {
                 }
                 return Ok(c);
             }
-            if self.in_cooldown() {
+            if self.in_expired_cred_cooldown() {
                 return Ok(c);
             }
         }
@@ -273,7 +293,9 @@ impl CredentialsCache {
         let _guard = self.refresh_lock.lock().await;
         let now = SystemTime::now();
         if let Some(c) = self.cached.load_full()
-            && (c.is_fresh(now) || self.in_cooldown())
+            && (c.is_fresh(now)
+                || (c.is_valid(now) && self.in_cooldown())
+                || (!c.is_valid(now) && self.in_expired_cred_cooldown()))
         {
             return Ok(c);
         }
@@ -286,10 +308,17 @@ impl CredentialsCache {
             Ok(creds) => {
                 let cached = Arc::new(CachedCredentials::from_aws(creds));
                 let after = SystemTime::now();
-                if !cached.is_fresh(after) {
+                if !cached.is_valid(after) {
+                    self.arm_expired_cred_cooldown();
+                    self.cooldown_until_ms.store(0, Ordering::Release);
+                } else if !cached.is_fresh(after) {
                     self.arm_cooldown();
+                    self.expired_cred_cooldown_until_ms
+                        .store(0, Ordering::Release);
                 } else {
                     self.cooldown_until_ms.store(0, Ordering::Release);
+                    self.expired_cred_cooldown_until_ms
+                        .store(0, Ordering::Release);
                 }
                 self.expiry_cooldown_until_ms.store(0, Ordering::Release);
                 self.cached.store(Some(Arc::clone(&cached)));
@@ -304,42 +333,9 @@ impl CredentialsCache {
                     return Ok(existing);
                 }
                 self.cooldown_until_ms.store(0, Ordering::Release);
-                let msg = format_error_chain(&err);
-                let lower = msg.to_ascii_lowercase();
-                use aws_credential_types::provider::error::CredentialsError as AwsCredsErr;
-                let is_missing = matches!(err, AwsCredsErr::CredentialsNotLoaded(_))
-                    || lower.contains("no credentials");
-                if is_missing {
-                    Err(CredsError::Missing(
-                        crate::error::MISSING_CREDENTIALS_MESSAGE.to_string(),
-                    ))
-                } else if matches!(err, AwsCredsErr::ProviderTimedOut(_))
-                    || has_transient_connector_error(&err)
-                    || (matches!(err, AwsCredsErr::ProviderError(_))
-                        && (lower.contains("timed out")
-                            || lower.contains("timeout")
-                            || lower.contains("temporarily unavailable")
-                            || lower.contains("service unavailable")
-                            || lower.contains("throttl")
-                            || lower.contains("too many requests")
-                            || lower.contains("toomanyrequests")
-                            || lower.contains("slowdown")
-                            || lower.contains("internalfailure")
-                            || lower.contains("internalerror")
-                            || lower.contains("429")
-                            || lower.contains("504")
-                            || lower.contains("503")
-                            || lower.contains("502")
-                            || lower.contains("500")
-                            || lower.contains("connection reset")
-                            || lower.contains("connection closed")
-                            || lower.contains("unexpected eof")
-                            || lower.contains("broken pipe")))
-                {
-                    Err(CredsError::Transient(msg))
-                } else {
-                    Err(CredsError::Provider(msg))
-                }
+                self.expired_cred_cooldown_until_ms
+                    .store(0, Ordering::Release);
+                Err(classify_provider_error(&err))
             }
         }
     }
@@ -403,10 +399,17 @@ impl CredentialsCache {
                     return Ok(false);
                 }
                 let after = SystemTime::now();
-                if !fresh.is_fresh(after) {
+                if !fresh.is_valid(after) {
+                    self.arm_expired_cred_cooldown();
+                    self.cooldown_until_ms.store(0, Ordering::Release);
+                } else if !fresh.is_fresh(after) {
                     self.arm_cooldown();
+                    self.expired_cred_cooldown_until_ms
+                        .store(0, Ordering::Release);
                 } else {
                     self.cooldown_until_ms.store(0, Ordering::Release);
+                    self.expired_cred_cooldown_until_ms
+                        .store(0, Ordering::Release);
                 }
                 self.expiry_cooldown_until_ms.store(0, Ordering::Release);
                 self.cached.store(Some(fresh));
@@ -418,11 +421,78 @@ impl CredentialsCache {
                     format_error_chain(&err)
                 );
                 if !speculative_head {
+                    if let CredsError::Transient(msg) = classify_provider_error(&err) {
+                        // Do not arm `expiry_cooldown` or fatally abort with
+                        // `ExpiredToken` on a transient STS/IMDS outage: let
+                        // callers retry as `CredentialsTransient`.
+                        return Err(CredsError::Transient(msg));
+                    }
                     self.arm_expiry_cooldown();
                 }
                 Ok(false)
             }
         }
+    }
+}
+
+/// Match a 3-digit HTTP status code token only when bounded on both sides by
+/// non-alphanumeric, non-hyphen characters so AWS 12-digit account IDs in ARNs
+/// (e.g. `arn:aws:iam::500123456789:user/bob`), ports (`:5030`), or UUID
+/// request IDs never false-positive as transient HTTP status errors.
+fn contains_isolated_status_code(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(code) {
+        let start = offset + rel;
+        let end = start + code.len();
+        let prev_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'-');
+        let next_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-');
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn classify_provider_error(
+    err: &aws_credential_types::provider::error::CredentialsError,
+) -> CredsError {
+    use aws_credential_types::provider::error::CredentialsError as AwsCredsErr;
+    let msg = format_error_chain(err);
+    let lower = msg.to_ascii_lowercase();
+    let is_missing =
+        matches!(err, AwsCredsErr::CredentialsNotLoaded(_)) || lower.contains("no credentials");
+    if is_missing {
+        CredsError::Missing(crate::error::MISSING_CREDENTIALS_MESSAGE.to_string())
+    } else if matches!(err, AwsCredsErr::ProviderTimedOut(_))
+        || has_transient_connector_error(err)
+        || (matches!(err, AwsCredsErr::ProviderError(_))
+            && (lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("temporarily unavailable")
+                || lower.contains("service unavailable")
+                || lower.contains("throttl")
+                || lower.contains("too many requests")
+                || lower.contains("toomanyrequests")
+                || lower.contains("slowdown")
+                || lower.contains("internalfailure")
+                || lower.contains("internalerror")
+                || contains_isolated_status_code(&lower, "429")
+                || contains_isolated_status_code(&lower, "504")
+                || contains_isolated_status_code(&lower, "503")
+                || contains_isolated_status_code(&lower, "502")
+                || contains_isolated_status_code(&lower, "500")
+                || lower.contains("connection reset")
+                || lower.contains("connection closed")
+                || lower.contains("unexpected eof")
+                || lower.contains("broken pipe")))
+    {
+        CredsError::Transient(msg)
+    } else {
+        CredsError::Provider(msg)
     }
 }
 
@@ -717,6 +787,134 @@ mod tests {
             cache.cooldown_until_ms.load(Ordering::Acquire),
             0,
             "failed refresh without valid fallback creds must not arm cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn soft_cooldown_never_returns_locally_expired_credentials() {
+        #[derive(Debug)]
+        struct ShortLivedThenFailProvider(Arc<AtomicUsize>);
+        impl ProvideCredentials for ShortLivedThenFailProvider {
+            fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    // Valid for 80ms (inside 120s REFRESH_MARGIN -> arms soft cooldown on fetch).
+                    let exp = SystemTime::now() + Duration::from_millis(80);
+                    future::ProvideCredentials::ready(Ok(Credentials::new(
+                        "TESTEXPSOFT000000001",
+                        "secret-1",
+                        Some("token-1".into()),
+                        Some(exp),
+                        "test",
+                    )))
+                } else {
+                    future::ProvideCredentials::ready(Err(
+                        aws_credential_types::provider::error::CredentialsError::provider_error(
+                            "STS returned HTTP 503 Service Unavailable",
+                        ),
+                    ))
+                }
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            ShortLivedThenFailProvider(Arc::clone(&calls)),
+        ))));
+
+        // Call 1 fetches short-lived creds (valid for 80ms) and arms 15s soft cooldown.
+        let c1 = cache.get().await.unwrap();
+        assert_eq!(c1.session_token.as_deref(), Some("token-1"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(cache.cooldown_until_ms.load(Ordering::Acquire) > 0);
+        assert_eq!(
+            cache.expired_cred_cooldown_until_ms.load(Ordering::Acquire),
+            0
+        );
+
+        // Wait until real wall-clock passes expiry while 15s soft cooldown is STILL active.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Must NOT return expired cached creds under soft cooldown; must refresh and
+        // surface CredsError::Transient from provider call 2.
+        let err = cache.get().await.unwrap_err();
+        assert!(
+            matches!(err, CredsError::Transient(_)),
+            "expired creds must never be returned under soft cooldown; got {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn arn_account_id_digits_do_not_misclassify_provider_error_as_transient() {
+        let arn_err_cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            FailingProvider {
+                cause: "User: arn:aws:iam::500123456789:user/bob is not authorized to perform sts:AssumeRole on resource arn:aws:iam::429987654321:role/read",
+            },
+        ))));
+        let err = arn_err_cache.get().await.unwrap_err();
+        assert!(
+            matches!(err, CredsError::Provider(_)),
+            "AWS account IDs containing 500/429 must not trigger transient classification: {err:?}"
+        );
+
+        let token_err_cache = Arc::new(CredentialsCache::new(Some(
+            SharedCredentialsProvider::new(FailingProvider {
+                cause: "SSO error code err-503-invalid-grant: token expired",
+            }),
+        )));
+        let err2 = token_err_cache.get().await.unwrap_err();
+        assert!(
+            matches!(err2, CredsError::Provider(_)),
+            "hyphenated identifier containing 503 must not trigger transient classification: {err2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_after_expiry_propagates_transient_error_without_arming_expiry_cooldown() {
+        #[derive(Debug)]
+        struct OkThenTransientProvider(Arc<AtomicUsize>);
+        impl ProvideCredentials for OkThenTransientProvider {
+            fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    future::ProvideCredentials::ready(Ok(Credentials::new(
+                        "TESTTRANSIENT0000001",
+                        "secret-1",
+                        Some("token-1".into()),
+                        None,
+                        "test",
+                    )))
+                } else {
+                    future::ProvideCredentials::ready(Err(
+                        aws_credential_types::provider::error::CredentialsError::provider_error(
+                            "STS returned HTTP 503 Service Unavailable",
+                        ),
+                    ))
+                }
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            OkThenTransientProvider(Arc::clone(&calls)),
+        ))));
+        let first = cache.get().await.unwrap();
+        let err = cache.refresh_after_expiry(&first).await.unwrap_err();
+        assert!(
+            matches!(err, CredsError::Transient(_)),
+            "transient refresh failure on explicit ExpiredToken must propagate CredsError::Transient, got {err:?}"
+        );
+        assert_eq!(
+            cache.expiry_cooldown_until_ms.load(Ordering::Acquire),
+            0,
+            "transient STS failure must not arm expiry_cooldown_until_ms"
         );
     }
 }

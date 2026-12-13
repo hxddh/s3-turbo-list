@@ -147,9 +147,15 @@ fn zstd_compress_slices_into(
 
         dst.clear();
         dst.reserve(zstd::zstd_safe::compress_bound(total_len));
+        let empty_fallback: [&[u8]; 1] = [&[]];
+        let input_slices: &[&[u8]] = if slices.is_empty() {
+            &empty_fallback
+        } else {
+            slices
+        };
         let mut out = OutBuffer::around_pos(dst, 0);
-        for (idx, slice) in slices.iter().enumerate() {
-            let is_last = idx + 1 == slices.len();
+        for (idx, slice) in input_slices.iter().enumerate() {
+            let is_last = idx + 1 == input_slices.len();
             let mut input = InBuffer::around(slice);
             let mode = if is_last {
                 ZSTD_EndDirective::ZSTD_e_end
@@ -709,52 +715,71 @@ fn finalize_column_chunk(
     let mut total_compressed_size: usize = 0;
     let mut total_uncompressed_size: usize = 0;
 
+    let def_len = def_levels.len();
+    let uncomp_size = def_len + values_raw.len();
+    let uncomp_size_i32 =
+        i32::try_from(uncomp_size).map_err(|_| "Parquet data page exceeds i32::MAX")?;
+    let num_rows_i32 =
+        i32::try_from(num_rows).map_err(|_| "Parquet row group exceeds i32::MAX rows")?;
+    let num_nulls_i32 =
+        i32::try_from(num_nulls).map_err(|_| "Parquet null count exceeds i32::MAX")?;
+    let def_len_i32 = i32::try_from(def_len).map_err(|_| "Parquet def_levels exceeds i32::MAX")?;
+    let skip_tiny_dict_zstd = dict_raw
+        .as_ref()
+        .is_some_and(|(d, _)| d.len() <= 64 && values_raw.len() <= 64);
+
     // 1. Optional DictionaryPage (MUST use column chunk's codec when compressed).
-    let dict_encoded: Option<(Vec<u8>, Vec<u8>)> = if let Some((dict_bytes, dict_num_values)) =
-        dict_raw
-    {
-        let uncomp_len = dict_bytes.len();
-        let payload = if let Some(lvl) = compression.zstd_level {
-            let mut comp = Vec::with_capacity(zstd::zstd_safe::compress_bound(uncomp_len));
-            zstd_compress_into(lvl, &dict_bytes, &mut comp)?;
-            drop(dict_bytes);
-            comp
+    let mut dict_compressed = false;
+    let dict_encoded: Option<(Vec<u8>, Vec<u8>)> =
+        if let Some((dict_bytes, dict_num_values)) = dict_raw {
+            let uncomp_len = dict_bytes.len();
+            let uncomp_dict_i32 = i32::try_from(uncomp_len)
+                .map_err(|_| "Parquet dictionary page exceeds i32::MAX")?;
+            let dict_count_i32 = i32::try_from(dict_num_values)
+                .map_err(|_| "Parquet dictionary count exceeds i32")?;
+            let payload = if let Some(lvl) = compression.zstd_level
+                && !skip_tiny_dict_zstd
+            {
+                let mut comp = Vec::with_capacity(zstd::zstd_safe::compress_bound(uncomp_len));
+                zstd_compress_into(lvl, &dict_bytes, &mut comp)?;
+                drop(dict_bytes);
+                dict_compressed = true;
+                comp
+            } else {
+                dict_bytes
+            };
+            let mut hdr = Vec::with_capacity(32);
+            write_dictionary_page_header(
+                &mut hdr,
+                uncomp_dict_i32,
+                i32::try_from(payload.len())
+                    .map_err(|_| "Parquet compressed dictionary page exceeds i32::MAX")?,
+                dict_count_i32,
+            );
+            total_uncompressed_size += hdr.len() + uncomp_len;
+            total_compressed_size += hdr.len() + payload.len();
+            encodings.push(Encoding::Plain);
+            encoding_stats.push(PageEncodingStat {
+                page_type: PageType::DictionaryPage,
+                encoding: Encoding::Plain,
+                count: 1,
+            });
+            Some((hdr, payload))
         } else {
-            dict_bytes
+            None
         };
-        let mut hdr = Vec::with_capacity(32);
-        write_dictionary_page_header(
-            &mut hdr,
-            i32::try_from(uncomp_len).map_err(|_| "Parquet dictionary page exceeds i32::MAX")?,
-            i32::try_from(payload.len())
-                .map_err(|_| "Parquet compressed dictionary page exceeds i32::MAX")?,
-            i32::try_from(dict_num_values).map_err(|_| "Parquet dictionary count exceeds i32")?,
-        );
-        total_uncompressed_size += hdr.len() + uncomp_len;
-        total_compressed_size += hdr.len() + payload.len();
-        encodings.push(Encoding::Plain);
-        encoding_stats.push(PageEncodingStat {
-            page_type: PageType::DictionaryPage,
-            encoding: Encoding::Plain,
-            count: 1,
-        });
-        Some((hdr, payload))
-    } else {
-        None
-    };
 
     // 2. DataPageV2: `[def_levels][compressed_or_raw values]`.
     // Compress via thread-local scratch (zero per-column mmap/munmap) and pack
     // compressed chunks directly into one contiguous buffer (1 allocation,
     // 1 async write), while keeping uncompressed payloads (e.g. 16 MiB random
     // etag_md5) zero-copy via `Bytes::from(values_raw)`.
-    let def_len = def_levels.len();
-    let uncomp_size = def_len + values_raw.len();
     let mut values_opt = Some(values_raw);
     let mut data_hdr = Vec::with_capacity(40);
     let mut compressed_out: Option<(Vec<u8>, usize)> = None;
 
     if let Some(lvl) = compression.zstd_level
+        && !skip_tiny_dict_zstd
         && !values_opt.as_ref().expect("values_raw present").is_empty()
     {
         compressed_out =
@@ -769,19 +794,14 @@ fn finalize_column_chunk(
                     let val_len = scratch.len();
                     write_data_page_v2_header(
                         &mut data_hdr,
-                        i32::try_from(uncomp_size)
-                            .map_err(|_| "Parquet data page exceeds i32::MAX")?,
+                        uncomp_size_i32,
                         i32::try_from(def_len + val_len)
                             .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                        i32::try_from(num_rows)
-                            .map_err(|_| "Parquet row group exceeds i32::MAX rows")?,
-                        i32::try_from(num_nulls)
-                            .map_err(|_| "Parquet null count exceeds i32::MAX")?,
-                        i32::try_from(num_rows)
-                            .map_err(|_| "Parquet row count exceeds i32::MAX")?,
+                        num_rows_i32,
+                        num_nulls_i32,
+                        num_rows_i32,
                         encoding,
-                        i32::try_from(def_len)
-                            .map_err(|_| "Parquet def_levels exceeds i32::MAX")?,
+                        def_len_i32,
                         true,
                     );
                     let dict_len = dict_encoded
@@ -816,14 +836,13 @@ fn finalize_column_chunk(
             let val_len = raw.len();
             write_data_page_v2_header(
                 &mut data_hdr,
-                i32::try_from(uncomp_size).map_err(|_| "Parquet data page exceeds i32::MAX")?,
-                i32::try_from(def_len + val_len)
-                    .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                i32::try_from(num_rows).map_err(|_| "Parquet row group exceeds i32::MAX rows")?,
-                i32::try_from(num_nulls).map_err(|_| "Parquet null count exceeds i32::MAX")?,
-                i32::try_from(num_rows).map_err(|_| "Parquet row count exceeds i32::MAX")?,
+                uncomp_size_i32,
+                uncomp_size_i32,
+                num_rows_i32,
+                num_nulls_i32,
+                num_rows_i32,
                 encoding,
-                i32::try_from(def_len).map_err(|_| "Parquet def_levels exceeds i32::MAX")?,
+                def_len_i32,
                 false,
             );
             let dict_len = dict_encoded
@@ -855,7 +874,7 @@ fn finalize_column_chunk(
         Some((dh, dp)) => (Some(0i64), (dh.len() + dp.len()) as i64),
         None => (None, 0i64),
     };
-    let codec = if dict_encoded.is_none() && !data_compressed {
+    let codec = if !dict_compressed && !data_compressed {
         CompressionCodec::Uncompressed
     } else {
         compression.codec
@@ -962,6 +981,10 @@ where
     let mut pfx_lens = prefix_enc.finish();
     let sfx_lens = suffix_enc.finish();
     let uncomp_len = pfx_lens.len() + sfx_lens.len() + suffixes.len();
+    let uncomp_i32 =
+        i32::try_from(uncomp_len).map_err(|_| "Parquet data page exceeds i32::MAX".to_string())?;
+    let rows_i32 = i32::try_from(total_rows)
+        .map_err(|_| "Parquet row group exceeds i32::MAX rows".to_string())?;
     let stats = ColumnStats::bytes(min_key, max_key, None, 0);
 
     // Stream the three delta segments directly into Zstd without concatenating
@@ -978,15 +1001,12 @@ where
                     let mut hdr = Vec::with_capacity(40);
                     write_data_page_v2_header(
                         &mut hdr,
-                        i32::try_from(uncomp_len)
-                            .map_err(|_| "Parquet data page exceeds i32::MAX")?,
+                        uncomp_i32,
                         i32::try_from(scratch.len())
                             .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                        i32::try_from(total_rows)
-                            .map_err(|_| "Parquet row group exceeds i32::MAX rows")?,
+                        rows_i32,
                         0,
-                        i32::try_from(total_rows)
-                            .map_err(|_| "Parquet row count exceeds i32::MAX")?,
+                        rows_i32,
                         Encoding::DeltaByteArray,
                         0,
                         true,
@@ -2967,6 +2987,35 @@ mod tests {
             raw_chunk.meta.codec,
             CompressionCodec::Uncompressed,
             "incompressible fallback chunk must report Uncompressed in column metadata"
+        );
+
+        // Empty slice list must produce a valid empty Zstd frame (not garbage or error).
+        let mut empty_zstd = Vec::new();
+        zstd_compress_slices_into(1, &[], 0, &mut empty_zstd).unwrap();
+        assert_eq!(zstd::bulk::decompress(&empty_zstd, 64).unwrap(), b"");
+
+        // Tiny dictionary + tiny values (<= 64B each, e.g. constant `storage_class`)
+        // must skip Zstd and emit CompressionCodec::Uncompressed.
+        let mut tiny_dict = Vec::new();
+        tiny_dict.extend_from_slice(&(8u32).to_le_bytes());
+        tiny_dict.extend_from_slice(b"STANDARD");
+        let tiny_chunk = finalize_column_chunk(
+            &columns_for(Layout::List)[3],
+            CompressionConfig::zstd(1),
+            Some((tiny_dict, 1)),
+            Vec::new(),
+            vec![0u8, 0x02, 0x00],
+            Encoding::RleDictionary,
+            1,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            tiny_chunk.meta.codec,
+            CompressionCodec::Uncompressed,
+            "tiny <=64B dict+values chunk must skip Zstd and report Uncompressed"
         );
     }
 }
