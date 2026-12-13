@@ -193,7 +193,7 @@ pub struct S3Shared {
 /// Resolve the ambient signing region strictly from local sources
 /// (non-blank `AWS_REGION` / `AWS_DEFAULT_REGION` and `~/.aws/config` profile)
 /// without hitting the EC2 IMDS network endpoint.
-async fn resolve_local_region() -> Option<String> {
+pub async fn resolve_local_region() -> Option<String> {
     for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
         if let Ok(val) = std::env::var(var) {
             if val.bytes().all(|b| b == b' ' || b == b'\t') {
@@ -378,24 +378,60 @@ impl S3Error {
         matches!(self, S3Error::MissingCredentials(_))
     }
 
+    /// Single canonical classification of an [`S3Error`] into [`crate::error::ErrorKind`].
+    ///
+    /// Exhaustive with no wildcard catch-all so adding an [`S3Error`] variant
+    /// forces an explicit classification decision in one place.
+    pub fn classify(&self, endpoint_answered: bool) -> crate::error::ErrorKind {
+        use crate::error::ErrorKind;
+        match self {
+            S3Error::MissingCredentials(_) => ErrorKind::MissingCredentials,
+            S3Error::Credentials(_) => ErrorKind::CredentialsProvider,
+            S3Error::CredentialsTransient(_) => ErrorKind::CredentialsTransient,
+            S3Error::ProxyConfig(_) => ErrorKind::EndpointUnreachable,
+            S3Error::Tls(_) => ErrorKind::TlsError,
+            S3Error::InvalidRequest(_) => ErrorKind::BadRequest,
+            S3Error::UnsupportedResponse(_) => ErrorKind::NotImplemented,
+            S3Error::Service { status, code, .. } => {
+                ErrorKind::from_service_response(code.as_deref(), *status)
+            }
+            S3Error::Timeout(_) => ErrorKind::ClientConnectionTimeout,
+            S3Error::Connect(_) => {
+                if endpoint_answered {
+                    ErrorKind::ClientGeneric
+                } else {
+                    ErrorKind::EndpointUnreachable
+                }
+            }
+            S3Error::Transport(_) | S3Error::XmlParse(_) => ErrorKind::ClientGeneric,
+        }
+    }
+
     /// Whether this error is a decisive non-retryable setup/configuration error
     /// (credentials, TLS, proxy config, invalid request, unsupported response,
     /// or non-retryable S3 4xx/501/505 service error).
     pub fn is_setup_error(&self) -> bool {
+        self.classify(true).is_setup_error()
+    }
+
+    /// Whether a non-idempotent operation (e.g. `CreateMultipartUpload`) can
+    /// safely retry this error because no server-side resource was created.
+    pub fn is_safe_pre_send_retry(&self, endpoint_answered: bool) -> bool {
         match self {
+            // `S3Error::Timeout` is only produced from `TransportError::ConnectTimeout`
+            // (pre-connect, zero bytes transmitted).
+            S3Error::Timeout(_) | S3Error::CredentialsTransient(_) => true,
+            S3Error::Connect(_) => endpoint_answered,
+            S3Error::Service { status, code, .. } => {
+                crate::error::ErrorKind::from_service_response(code.as_deref(), *status)
+                    .is_retryable()
+            }
             S3Error::MissingCredentials(_)
             | S3Error::Credentials(_)
             | S3Error::ProxyConfig(_)
             | S3Error::Tls(_)
             | S3Error::InvalidRequest(_)
-            | S3Error::UnsupportedResponse(_) => true,
-            S3Error::Service { status, code, .. } => {
-                crate::error::ErrorKind::from_service_response(code.as_deref(), *status)
-                    .is_setup_error()
-            }
-            S3Error::CredentialsTransient(_)
-            | S3Error::Timeout(_)
-            | S3Error::Connect(_)
+            | S3Error::UnsupportedResponse(_)
             | S3Error::Transport(_)
             | S3Error::XmlParse(_) => false,
         }
@@ -1151,13 +1187,10 @@ impl S3Client {
             // and CompleteMultipartUpload).
             if attempt == 0 && matches!(resp.status.as_u16(), 400 | 403) {
                 let err = read_service_error(resp).await;
-                let explicit_expired = matches!(
-                    err.code(),
-                    Some("ExpiredToken")
-                        | Some("ExpiredTokenException")
-                        | Some("InvalidToken")
-                        | Some("TokenRefreshRequired")
-                );
+                let explicit_expired = err.code().is_some_and(|code| {
+                    crate::error::ErrorKind::from_s3_code(Some(code))
+                        == crate::error::ErrorKind::ExpiredToken
+                });
                 let speculative_head = !explicit_expired
                     && method == Method::HEAD
                     && err.code().is_none()
@@ -1214,8 +1247,7 @@ fn map_transport_error(err: TransportError) -> S3Error {
 }
 
 fn map_xml_parse_error(msg: String) -> S3Error {
-    if msg.starts_with("unexpected root element <")
-        || msg.starts_with("unexpected empty root element <")
+    if msg.contains("unexpected root element <") || msg.contains("unexpected empty root element <")
     {
         S3Error::UnsupportedResponse(msg)
     } else {

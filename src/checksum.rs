@@ -8,7 +8,7 @@ use crate::data_map::ChecksumVerifier;
 use crate::s3::{HeadChecksumsResponse, ListObjectsV2Request, S3Client, S3Error};
 use crate::window::{Kind, Outcome, Window};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The checksums HeadObject reported for one object, stored inline in
@@ -163,6 +163,41 @@ pub struct Side {
 /// ACL, a policy on a prefix, SSE-C), which leave others readable. One
 /// allowed HEAD proves reads are granted, and refusals stay per object.
 const BUCKET_REFUSALS: usize = 32;
+
+/// High bit set on the shared refused counter once a side triggers bucket-wide
+/// refusal (`BUCKET_REFUSALS` refusals without a single allowed `HeadObject`).
+/// Using a single atomic bitfield makes bucket-refusal latching monotonic and
+/// race-free: once set, concurrent per-object refusals become no-ops and
+/// [`refused_head_count`] always returns `0`.
+pub const BUCKET_REFUSED_BIT: usize = 1usize << (usize::BITS - 1);
+
+/// Extract the per-object refused `HeadObject` count from the shared atomic
+/// returned by [`verifier`]. Returns `0` once bucket-wide refusal has tripped.
+#[inline]
+pub fn refused_head_count(raw: usize) -> usize {
+    if raw & BUCKET_REFUSED_BIT != 0 {
+        0
+    } else {
+        raw
+    }
+}
+
+#[inline]
+fn record_bucket_refused(counter: &AtomicUsize) {
+    counter.fetch_or(BUCKET_REFUSED_BIT, Ordering::Release);
+}
+
+#[inline]
+fn record_object_refused(counter: &AtomicUsize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur & BUCKET_REFUSED_BIT == 0 {
+        let next = cur.saturating_add(1) & !BUCKET_REFUSED_BIT;
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
 
 /// A side, with what its refusals have shown.
 struct SideState {
@@ -375,7 +410,6 @@ async fn head_checksums(
     retry: &Retry,
     g_state: &GlobalState,
     refused: &AtomicUsize,
-    bucket_refused: &AtomicBool,
 ) -> Result<Option<Checksums>, HeadFailure> {
     let side = &state.side;
     let mut attempt: u32 = 0;
@@ -454,8 +488,7 @@ async fn head_checksums(
                 if matches!(status, 401 | 403) {
                     let on_side = state.refused.fetch_add(1, Ordering::Relaxed) + 1;
                     if on_side >= BUCKET_REFUSALS && !state.allowed.load(Ordering::Relaxed) {
-                        bucket_refused.store(true, Ordering::Release);
-                        refused.store(0, Ordering::Release);
+                        record_bucket_refused(refused);
                         return Err(HeadFailure {
                             kind: crate::error::ErrorKind::AccessDenied,
                             message: format!(
@@ -467,12 +500,7 @@ async fn head_checksums(
                         });
                     }
                 }
-                if !bucket_refused.load(Ordering::Acquire) {
-                    refused.fetch_add(1, Ordering::Relaxed);
-                    if bucket_refused.load(Ordering::Acquire) {
-                        refused.store(0, Ordering::Release);
-                    }
-                }
+                record_object_refused(refused);
                 return Ok(None);
             }
             HeadError::Transient(kind, message) => (kind, message),
@@ -557,12 +585,10 @@ pub fn verifier(
     let (left, right) = (state(left), state(right));
     let refused = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&refused);
-    let bucket_refused = Arc::new(AtomicBool::new(false));
     let verify: ChecksumVerifier = Arc::new(move |key: String| {
         let (left, right) = (Arc::clone(&left), Arc::clone(&right));
         let (retry, g_state) = (Arc::clone(&retry), g_state.clone());
         let refused = Arc::clone(&counted);
-        let bucket_refused = Arc::clone(&bucket_refused);
         Box::pin(async move {
             if g_state.is_quit() {
                 return None;
@@ -582,21 +608,14 @@ pub fn verifier(
                 right_owned.as_str()
             };
             let left_fut = async {
-                head_checksums(&left, left_key, &retry, &g_state, &refused, &bucket_refused)
+                head_checksums(&left, left_key, &retry, &g_state, &refused)
                     .await
                     .map_err(|f| (true, f))
             };
             let right_fut = async {
-                head_checksums(
-                    &right,
-                    right_key,
-                    &retry,
-                    &g_state,
-                    &refused,
-                    &bucket_refused,
-                )
-                .await
-                .map_err(|f| (false, f))
+                head_checksums(&right, right_key, &retry, &g_state, &refused)
+                    .await
+                    .map_err(|f| (false, f))
             };
             match tokio::try_join!(left_fut, right_fut) {
                 Ok((l, r)) => settle(&l?, &r?),
@@ -685,6 +704,37 @@ mod tests {
         assert_eq!(settle(&a, &b), Some(true));
 
         let c = sums(&[("SHA256", "CCC=-4"), ("CRC64NVME", "DIFF==")], None);
-        assert_eq!(settle(&a, &c), Some(false));
+        assert_eq!(settle(&c, &a), Some(false));
+    }
+
+    #[test]
+    fn bucket_refused_bit_is_monotonic_under_concurrent_increments() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        record_object_refused(&counter);
+        record_object_refused(&counter);
+        assert_eq!(refused_head_count(counter.load(Ordering::Acquire)), 2);
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let c = Arc::clone(&counter);
+                std::thread::spawn(move || {
+                    for step in 0..1000 {
+                        if i == 3 && step == 50 {
+                            record_bucket_refused(&c);
+                        } else {
+                            record_object_refused(&c);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_ne!(counter.load(Ordering::Acquire) & BUCKET_REFUSED_BIT, 0);
+        assert_eq!(refused_head_count(counter.load(Ordering::Acquire)), 0);
+        // Further per-object increments remain no-ops once the bit is latched.
+        record_object_refused(&counter);
+        assert_eq!(refused_head_count(counter.load(Ordering::Acquire)), 0);
     }
 }

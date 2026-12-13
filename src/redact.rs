@@ -46,6 +46,12 @@ pub fn redact_url(url: &str) -> String {
             .and_then(|h| h.rsplit_once(':'))
             .is_some_and(|(_, p)| !p.is_empty() && p.parse::<u16>().is_ok())
     };
+    let is_host_label = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && s.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
+    };
     let looks_like_authority_host = |host: &str| {
         !host.is_empty()
             && (has_port(host)
@@ -68,27 +74,29 @@ pub fn redact_url(url: &str) -> String {
                 if at <= auth_end {
                     break;
                 }
-                let prev_at = rest[..at].rfind('@').unwrap_or(auth_at);
-                let between = &rest[prev_at + 1..at];
+                let full_between = &rest[auth_at + 1..at];
                 let after_at = &rest[at + 1..];
                 let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
                 let host_after = clean.split('/').next().unwrap_or("");
-                let after_real_host_path = between
-                    .find('/')
-                    .is_some_and(|sl| looks_like_authority_host(&between[..sl]));
-                let after_real_host_qf = between.find(['?', '#']).is_some_and(|qf| {
-                    let host_before = &between[..qf];
+                let after_real_host_path = full_between.find('/').is_some_and(|sl| {
+                    let h = &full_between[..sl];
+                    looks_like_authority_host(h)
+                        || (is_host_label(h)
+                            && (full_between[sl + 1..].contains('/')
+                                || (!has_port(clean) && !clean.contains('/'))))
+                });
+                let after_real_host_qf = full_between.find(['?', '#']).is_some_and(|qf| {
+                    let host_before = &full_between[..qf];
                     looks_like_authority_host(host_before)
                         || (!host_before.is_empty()
-                            && between[qf..].contains('=')
+                            && full_between[qf..].contains('=')
                             && !has_port(clean)
                             && !host_after.starts_with('[')
                             && !clean.contains('/'))
                 });
-                if !after_real_host_path
-                    && !after_real_host_qf
-                    && looks_like_authority_host(host_after)
-                {
+                let target_is_host = looks_like_authority_host(host_after)
+                    || (is_host_label(host_after) && clean.contains('/') && !clean.contains('@'));
+                if !after_real_host_path && !after_real_host_qf && target_is_host {
                     chosen_at = at;
                     break;
                 }
@@ -139,13 +147,11 @@ pub fn redact_url(url: &str) -> String {
                 break;
             }
             let after_at = &rest[at + 1..];
-            // If an earlier `@` already introduced a real host followed by `/` or
-            // `?`/`#` (e.g. `http://alice:p/w@host:9000/users/bob@example.com` or
-            // `http://alice:p?w@host:9000/x?email=bob@example.com`), skip `@`s in
-            // the trailing path/query/fragment so the real host is preserved.
-            let earlier_at_in_rest = rest[auth_end..at].rfind('@').map(|rel| auth_end + rel);
-            if let Some(prev_at) = earlier_at_in_rest {
-                let between = &rest[prev_at + 1..at];
+            // If ANY earlier `@` already introduced a real host followed by `/` or
+            // `?`/`#` (e.g. `http://alice:p/w@host:9000/x?a=foo@bar&b=baz@qux.com`),
+            // skip `@`s in the trailing path/query/fragment so the real host is preserved.
+            let behind_real_host = rest[auth_end..at].match_indices('@').any(|(rel, _)| {
+                let between = &rest[auth_end + rel + 1..at];
                 let in_query_or_frag = between
                     .find(['?', '#'])
                     .is_some_and(|qf| !between[..qf].is_empty());
@@ -154,10 +160,11 @@ pub fn redact_url(url: &str) -> String {
                     !host.is_empty()
                         && (has_port(host) || host.starts_with('[') || host.contains('.'))
                 });
-                if in_query_or_frag || after_real_host_path {
-                    search_end = at;
-                    continue;
-                }
+                in_query_or_frag || after_real_host_path
+            });
+            if behind_real_host {
+                search_end = at;
+                continue;
             }
             let clean = after_at.split(['?', '#']).next().unwrap_or(after_at);
             let before_at = &rest[auth_end..at];
@@ -372,5 +379,120 @@ mod tests {
             r("\t https://alice:1234/secret@s3.amazonaws.com/bucket "),
             "https://<redacted>@s3.amazonaws.com/bucket"
         );
+    }
+
+    #[test]
+    fn redact_url_v334_regressions_multi_at_query_path_and_single_label_hosts() {
+        use super::redact_url as r;
+        // Valid userinfo + real host + multiple `@`s in query/path must NEVER truncate host or path.
+        assert_eq!(
+            r("http://user:pass@s3.amazonaws.com/x?a=foo@bar&b=baz@qux.com"),
+            "http://<redacted>@s3.amazonaws.com/x"
+        );
+        assert_eq!(
+            r("http://user:pass@host:9000/org@team/users/alice@example.com"),
+            "http://<redacted>@host:9000/org@team/users/alice@example.com"
+        );
+        assert_eq!(
+            r("http://user:pass@minio/users/alice@example.com"),
+            "http://<redacted>@minio/users/alice@example.com"
+        );
+        // Raw password containing `@` and `/` before a single-label Docker host must NEVER leak `word`.
+        assert_eq!(
+            r("http://user:p@ss/word@minio/bucket"),
+            "http://<redacted>@minio/bucket"
+        );
+        // Raw password containing `/` before a host followed by multiple `@`s in query.
+        assert_eq!(
+            r("http://alice:p/w@host:9000/x?a=foo@bar&b=baz@qux.com"),
+            "http://<redacted>@host:9000/x"
+        );
+    }
+
+    #[test]
+    fn redact_url_property_matrix_never_leaks_secrets_or_corrupts_rfc3986_hosts() {
+        use super::{redact_uri_strict as strict, redact_url as r};
+
+        let schemes = ["http://", "https://"];
+        let hosts = [
+            "s3.amazonaws.com",
+            "host:9000",
+            "minio",
+            "localhost:9000",
+            "[::1]:8443",
+        ];
+        let paths = [
+            "",
+            "/bucket",
+            "/org@team/users/alice@example.com",
+            "/a/b/c@d.example/obj",
+        ];
+        let queries = [
+            "",
+            "?X-Amz-Security-Token=TOKSECRET",
+            "?a=foo@bar&b=baz@qux.com",
+            "#frag@ment",
+        ];
+        let valid_secrets = ["user:s3cr3tPASS", "alice:p%2Fw", "tokONLY999", "user:12345"];
+        let raw_pw_secrets = [
+            "alice:p/SECRET1",
+            "alice:p?SECRET2",
+            "alice:p#SECRET3",
+            "user:p@ss/SECRET4",
+            "user:p@ss?SECRET5",
+        ];
+
+        // 1) Valid RFC 3986 URLs with userinfo: neither `redact_url` nor `redact_uri_strict`
+        //    may leak userinfo or query/fragment, and BOTH must preserve host + path verbatim.
+        let mut checked = 0usize;
+        for scheme in schemes {
+            for host in hosts {
+                for path in paths {
+                    for query in queries {
+                        for secret in valid_secrets {
+                            let url = format!("{scheme}{secret}@{host}{path}{query}");
+                            let expected = format!("{scheme}<redacted>@{host}{path}");
+                            let out = r(&url);
+                            assert_eq!(out, expected, "redact_url failed on {url}");
+                            assert!(!out.contains(secret), "secret leaked in {out}");
+                            assert!(!out.contains("TOKSECRET"), "query leaked in {out}");
+                            assert_eq!(strict(&url), expected, "redact_uri_strict failed on {url}");
+                            checked += 1;
+                        }
+                        // Unauthenticated valid URLs must preserve host + path verbatim.
+                        let plain = format!("{scheme}{host}{path}{query}");
+                        let expected_plain = format!("{scheme}{host}{path}");
+                        assert_eq!(strict(&plain), expected_plain, "strict corrupted {plain}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked >= 500, "checked {checked} combinations");
+
+        // 2) Raw-delimiter passwords on standard/single-label hosts must NEVER leak the secret.
+        for scheme in schemes {
+            for host in ["s3.example.com", "host:9000", "minio"] {
+                for path in ["/bucket", "/x"] {
+                    for query in ["", "?a=foo@bar&b=baz@qux.com"] {
+                        for secret in raw_pw_secrets {
+                            if host == "minio" && !secret.contains('@') {
+                                continue;
+                            }
+                            let url = format!("{scheme}{secret}@{host}{path}{query}");
+                            let out = r(&url);
+                            assert!(
+                                !out.contains("SECRET"),
+                                "raw password secret leaked: {url} -> {out}"
+                            );
+                            assert!(
+                                out.starts_with(&format!("{scheme}<redacted>@")),
+                                "expected <redacted>@ prefix: {url} -> {out}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -1163,9 +1163,15 @@ where
     if write_failed {
         g_state.quit();
     }
-    let dispatched_seqs = dispatcher.await.ok();
-    let mut merged_prefix_stats = PrefixStats::default();
     let mut worker_error: Option<String> = None;
+    let dispatched_seqs = match dispatcher.await {
+        Ok(sent) => Some(sent),
+        Err(e) => {
+            worker_error = Some(format!("NDJSON dispatcher task failed: {e}"));
+            None
+        }
+    };
+    let mut merged_prefix_stats = PrefixStats::default();
     for h in worker_handles {
         match h.await {
             Ok(Ok(ps)) => merged_prefix_stats.merge(ps),
@@ -1350,7 +1356,8 @@ fn format_list_stdout_batch(
     const SLOW_HINTS: u8 = core::PAGE_HINT_NULL_ETAG
         | core::PAGE_HINT_ZERO_LM
         | core::PAGE_HINT_ZERO_SC
-        | core::PAGE_HINT_EXTRA_SC;
+        | core::PAGE_HINT_EXTRA_SC
+        | core::PAGE_HINT_SUMMARY;
     if !batch.versioned && (batch.page_hints & SLOW_HINTS) == 0 && batch.etag_other.is_none() {
         let mut ints = itoa::Buffer::new();
         let sizes = &batch.sizes;
@@ -1533,20 +1540,25 @@ fn render_text_row_at(
     out.extend_from_slice(b",\"size\":");
     out.extend_from_slice(ints.format(batch.size(idx)).as_bytes());
     out.extend_from_slice(b",\"last_modified\":");
-    match batch.last_modified_millis(idx).max(0) as u64 {
+    let lm = if batch.is_summary() {
+        0
+    } else {
+        batch.last_modified_millis(idx).max(0) as u64
+    };
+    match lm {
         0 => out.extend_from_slice(b"null"),
         ms => push_rfc3339_millis_quoted_cached(out, ms, date_cache),
     }
     out.extend_from_slice(b",\"etag\":");
-    if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 && batch.etag_other.is_none() {
+    if batch.is_summary() || batch.is_common_prefix_at(idx) {
+        out.extend_from_slice(b"null");
+    } else if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 && batch.etag_other.is_none() {
         push_md5_etag_quoted(
             out,
             batch.etag_md5_at(idx),
             batch.etag_parts_at(idx) as u32,
             &mut ints,
         );
-    } else if batch.is_common_prefix_at(idx) {
-        out.extend_from_slice(b"null");
     } else if let Some(other) = batch.etag_other_at(idx) {
         push_json_str(out, other)?;
     } else {
@@ -1559,7 +1571,7 @@ fn render_text_row_at(
         }
     }
     out.extend_from_slice(b",\"storage_class\":");
-    let sc_code = batch.storage_class_slice()[idx];
+    let sc_code = batch.storage_class_slice().get(idx).copied().unwrap_or(0);
     if (sc_code as usize) < core::KNOWN_STORAGE_CLASS_JSON.len() {
         out.extend_from_slice(core::KNOWN_STORAGE_CLASS_JSON[sc_code as usize]);
     } else {
@@ -4676,5 +4688,229 @@ mod tests {
         assert_eq!(sink.tally.plus, 0);
         assert_eq!(sink.tally.minus, 0);
         assert_eq!(out.0, vec!["obj-0005".to_string(), "obj-0012".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_and_splits() {
+        use crate::core::{
+            CompareMode, DIFF_STATUS_CHANGED, DIFF_STATUS_LEFT_ONLY, DIFF_STATUS_RIGHT_ONLY,
+            ObjectPage, ObjectProps,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let splitmix = |s: &mut u64| -> u64 {
+            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let modes = [CompareMode::Etag, CompareMode::Size, CompareMode::Checksum];
+
+        for seed_idx in 0..36u64 {
+            let mut rng = 0xB7EE_0000_0000_0001u64 ^ seed_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mode = modes[(seed_idx as usize) % modes.len()];
+            let same_prefix = seed_idx % 2 == 0;
+            let (lpfx, rpfx) = if same_prefix {
+                ("src/", "src/")
+            } else {
+                ("left/", "right/")
+            };
+
+            let mut left_items: Vec<(String, ObjectProps)> = Vec::new();
+            let mut right_items: Vec<(String, ObjectProps)> = Vec::new();
+            let mut oracle_left: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
+            let mut oracle_right: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
+
+            let universe = (splitmix(&mut rng) % 80 + 5) as usize;
+            for i in 0..universe {
+                let rel = format!("k-{i:04}");
+                let present = splitmix(&mut rng) % 4; // 0=left, 1=right, 2/3=both
+                let sz_l = splitmix(&mut rng) % 500;
+                let sz_r = if splitmix(&mut rng) % 2 == 0 {
+                    sz_l
+                } else {
+                    splitmix(&mut rng) % 500
+                };
+                let mk_etag = |tag: u64| -> Option<String> {
+                    match tag % 5 {
+                        0 => Some("\"00000000000000000000000000000000\"".to_string()),
+                        1 => Some("\"11111111111111111111111111111111\"".to_string()),
+                        2 => Some("\"11111111111111111111111111111111-3\"".to_string()),
+                        3 => Some("\"custom-opaque\"".to_string()),
+                        _ => None,
+                    }
+                };
+                let et_l = mk_etag(splitmix(&mut rng));
+                let et_r = if splitmix(&mut rng) % 2 == 0 {
+                    et_l.clone()
+                } else {
+                    mk_etag(splitmix(&mut rng))
+                };
+
+                if present != 1 {
+                    let mut p = ObjectProps::new_open(0, sz_l, [0; 16]);
+                    if let Some(ref e) = et_l {
+                        p.set_etag(e);
+                    }
+                    left_items.push((format!("{lpfx}{rel}"), p));
+                    oracle_left.insert(rel.clone(), (sz_l, et_l.clone()));
+                }
+                if present != 0 {
+                    let mut p = ObjectProps::new_open(0, sz_r, [0; 16]);
+                    if let Some(ref e) = et_r {
+                        p.set_etag(e);
+                    }
+                    right_items.push((format!("{rpfx}{rel}"), p));
+                    oracle_right.insert(rel.clone(), (sz_r, et_r.clone()));
+                }
+            }
+
+            let mut oracle_rows: BTreeMap<String, u8> = BTreeMap::new();
+            let mut oracle_equal = 0usize;
+            let all_keys: BTreeSet<&String> =
+                oracle_left.keys().chain(oracle_right.keys()).collect();
+            for k in all_keys {
+                match (oracle_left.get(k), oracle_right.get(k)) {
+                    (Some(_), None) => {
+                        oracle_rows.insert(k.clone(), DIFF_STATUS_LEFT_ONLY);
+                    }
+                    (None, Some(_)) => {
+                        oracle_rows.insert(k.clone(), DIFF_STATUS_RIGHT_ONLY);
+                    }
+                    (Some((sl, el)), Some((sr, er))) => {
+                        let equal = match mode {
+                            CompareMode::Size => sl == sr,
+                            CompareMode::Etag | CompareMode::Checksum => {
+                                sl == sr && el.is_some() && el == er
+                            }
+                        };
+                        if equal {
+                            oracle_equal += 1;
+                        } else {
+                            oracle_rows.insert(k.clone(), DIFF_STATUS_CHANGED);
+                        }
+                    }
+                    (None, None) => unreachable!(),
+                }
+            }
+
+            let send_pages = |items: Vec<(String, ObjectProps)>, rng: &mut u64| {
+                let (tx, rx) = tokio::sync::mpsc::channel(64);
+                let mut pos = 0usize;
+                while pos < items.len() {
+                    if splitmix(rng) % 5 == 0 {
+                        let _ = tx.try_send(ObjectPage::new());
+                    }
+                    let chunk = ((splitmix(rng) % 9) + 1) as usize;
+                    let end = (pos + chunk).min(items.len());
+                    let mut page = ObjectPage::with_capacity(end - pos, (end - pos) * 16);
+                    for (k, p) in &items[pos..end] {
+                        page.push(k, p.clone());
+                    }
+                    let _ = tx.try_send(page);
+                    if end < items.len() && splitmix(rng) % 7 == 0 {
+                        let mut dup = ObjectPage::new();
+                        dup.push(&items[end - 1].0, items[end - 1].1.clone());
+                        let _ = tx.try_send(dup);
+                    }
+                    pos = end;
+                }
+                drop(tx);
+                rx
+            };
+
+            let l_rx = send_pages(left_items, &mut rng);
+            let r_rx = send_pages(right_items, &mut rng);
+
+            struct CollectMap(BTreeMap<String, u8>);
+            impl super::RowOut for CollectMap {
+                async fn send(
+                    &mut self,
+                    batch: crate::core::DiffColumnBatch,
+                ) -> Result<(), String> {
+                    for i in 0..batch.len() {
+                        let prev = self.0.insert(batch.key(i).to_string(), batch.status_at(i));
+                        assert!(
+                            prev.is_none(),
+                            "duplicate diff row for key {}",
+                            batch.key(i)
+                        );
+                    }
+                    Ok(())
+                }
+                fn is_closed(&self) -> bool {
+                    false
+                }
+            }
+
+            let mut l_stream = super::DiffSideStream::new(
+                super::DiffSideSource::Receivers(std::collections::VecDeque::from([l_rx])),
+                "left",
+            );
+            let mut r_stream = super::DiffSideStream::new(
+                super::DiffSideSource::Receivers(std::collections::VecDeque::from([r_rx])),
+                "right",
+            );
+            let mut out = CollectMap(BTreeMap::new());
+            let mut sink = super::DiffRowSink::for_compare(mode);
+            let aborted = || false;
+            super::merge_diff_streams(
+                &mut l_stream,
+                &mut r_stream,
+                (lpfx.len(), rpfx.len()),
+                same_prefix,
+                mode,
+                &mut out,
+                &mut sink,
+                &aborted,
+            )
+            .await
+            .unwrap();
+            sink.flush_all(&mut out).await.unwrap();
+
+            assert_eq!(
+                out.0, oracle_rows,
+                "seed={seed_idx} mode={mode:?} same_prefix={same_prefix} diff rows mismatch"
+            );
+            assert_eq!(
+                sink.tally.equal, oracle_equal,
+                "seed={seed_idx} mode={mode:?} equal count mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn format_page_ndjson_handles_summary_object_page_without_panicking() {
+        let mut page = crate::core::ObjectPage::with_summary_capacity(2, 32);
+        page.key_buf_mut().extend_from_slice(b"a/obj");
+        page.commit_summary_row(42);
+        page.push_common_prefix("a/sub/");
+
+        let mut out = Vec::new();
+        let mut stats = super::ListStreamingStats::default();
+        let mut ps = super::PrefixStats::default();
+        let mut folder = super::PrefixRunFolder::default();
+        let mut dc = super::DatePrefixCache::default();
+        assert!(super::format_list_stdout_batch(
+            &mut ps,
+            &mut folder,
+            &mut stats,
+            &mut out,
+            &mut dc,
+            page
+        ));
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let r0: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r0["key"], "a/obj");
+        assert_eq!(r0["size"], 42);
+        assert!(r0["etag"].is_null());
+        assert!(r0["storage_class"].is_null());
+        let r1: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r1["key"], "a/sub/");
+        assert!(r1["etag"].is_null());
     }
 }

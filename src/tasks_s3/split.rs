@@ -981,8 +981,14 @@ async fn cut_flat_run(
         .and_then(|(scale, end)| scale.spans_to(end).map(|spans| (scale, spans)));
     let cuts: Vec<String> = match bounded {
         Some((scale, spans)) if spans.is_finite() && spans > 0.0 => {
-            let page = ctx.max_keys.unwrap_or(1000).max(1) as f64;
-            let pages = spans * run.keys as f64 / page;
+            // When `--max-keys` is omitted, a truncated rung page's key count
+            // IS the server's actual page size (`spans` is already in pages);
+            // when `--max-keys` is explicit, scale rung spans into listing pages.
+            let effective_page = ctx
+                .max_keys
+                .filter(|m| *m > 0)
+                .map_or(run.keys.max(1), |m| m as usize) as f64;
+            let pages = spans * run.keys as f64 / effective_page;
             let children = (pages / SPLIT_CHILD_MIN_SPAN_PAGES).floor() as usize;
             if children < 2 {
                 return SplitProbe::TooShort;
@@ -990,14 +996,12 @@ async fn cut_flat_run(
             let k = k.min(children - 1);
             // Overflow-safe positions in thousandths of a page span, evenly over the range.
             let span = (spans * 1000.0).min(u128::MAX as f64) as u128;
-            let den = 1000u128.saturating_mul(k as u128 + 1);
             let candidates: Vec<String> = (1..=k as u128)
                 .filter_map(|j| {
                     let pos = crate::flat_cut::mul_div_u128(span, j, k as u128 + 1)?;
                     scale.at_fraction(pos, 1000)
                 })
                 .collect();
-            let _ = den;
             let found = futures_util::future::join_all(
                 candidates
                     .into_iter()
@@ -1058,10 +1062,10 @@ fn local_cuts_with_min_span(
     cursor: &str,
     end: &str,
     k: usize,
-    page: usize,
+    _page: usize,
     min_span_pages: f64,
 ) -> Option<Vec<String>> {
-    let (first, last, keys) = sample;
+    let (first, last, _keys) = sample;
     let scale = crate::flat_cut::RunScale::new(first, last, listing_prefix)?;
     if !end.starts_with(&scale.scope) {
         return None;
@@ -1070,9 +1074,10 @@ fn local_cuts_with_min_span(
     if to <= from {
         return None;
     }
-    // The sample's span held `keys` keys: the range holds about this many
-    // pages.
-    let pages = (to - from) * *keys as f64 / page.max(1) as f64;
+    // `sample` comes directly from one full listing page of this segment, so
+    // `1.0` span on `scale` IS one listing page of this endpoint (even when
+    // the provider caps page sizes below 1,000 keys).
+    let pages = to - from;
     let children = (pages / min_span_pages.max(1.0)).floor() as usize;
     if children < 2 {
         return Some(Vec::new());

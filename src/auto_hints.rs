@@ -687,18 +687,24 @@ where
     let final_target = target_fn();
     let total_found = boundaries.len();
     let all_boundaries: Vec<String> = boundaries.into_iter().collect();
+    let exact_leaf_limit = if final_target >= crate::window::AUTO_START * 2 {
+        crate::window::AUTO_CEILING
+    } else {
+        final_target
+    };
     let all_exact_leaf = !root_page_truncated
         && root_page_keys == 0
         && !all_boundaries.is_empty()
-        && all_boundaries.len() <= crate::window::AUTO_CEILING
+        && all_boundaries.len() <= exact_leaf_limit
         && flat_runs.is_empty()
         && tails.is_empty()
         && all_boundaries.iter().all(|b| b.ends_with('/'))
         && all_boundaries.windows(2).all(|w| !w[1].starts_with(&w[0]));
-    // Keep all exact leaf prefixes when they fit within AUTO_CEILING (e.g. a
-    // single untruncated root page of 1,000 leaf directories): dropping a few
-    // to match a smaller structural target would forfeit exact prefix scoping
-    // and add hundreds of overshoot pages.
+    // Keep all exact leaf prefixes when they fit within `exact_leaf_limit`
+    // (e.g. a single untruncated root page of 1,000 leaf directories in auto
+    // or high-concurrency mode): dropping a few to match a smaller structural
+    // target would forfeit exact prefix scoping and add hundreds of overshoot
+    // pages, while explicit small `-c` runs stay bounded by `final_target`.
     let cap_limit = if all_exact_leaf {
         final_target.max(total_found)
     } else {
@@ -1242,6 +1248,8 @@ where
                                 }
                                 all.extend(extras);
                             }
+                            all.sort();
+                            all.dedup();
                             if let Some(post_first) = dense.post_scope_key.as_ref()
                                 && post_share > 0
                                 && all.last().is_none_or(|c| c.as_str() < post_first.as_str())
@@ -1279,18 +1287,28 @@ where
                     // probe-verified scale rounds, then bisection.
                     if let Some(ref s) = span {
                         let (reached, upto) = s.bounds();
+                        let post_scope_key = match s {
+                            RunSpan::Dense(d) => d.post_scope_key.clone(),
+                            RunSpan::Coarse(_, _) => None,
+                        };
+                        let post_share = if post_scope_key.is_some() && share >= 2 {
+                            (share / 2).max(1)
+                        } else {
+                            0
+                        };
+                        let scale_budget = share.saturating_sub(post_share).max(1);
                         // A scale round returns at most about
                         // `MAX_SCALE_CANDIDATES` cuts: a larger share is
                         // judged against that.
-                        let enough = share.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
-                        let first_round = crate::flat_cut::scale_candidates(share);
+                        let enough = scale_budget.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
+                        let first_round = crate::flat_cut::scale_candidates(scale_budget);
                         let scale_round = |upto: u64, candidates: usize| {
                             crate::flat_cut::scale_cuts_with_extent(
                                 &run.first_key,
                                 &run.last_key,
                                 &run.prefix,
                                 upto,
-                                share,
+                                scale_budget,
                                 candidates,
                                 &scoped,
                             )
@@ -1302,12 +1320,12 @@ where
                         // in a sparse gap).
                         if let Ok(Some((found, farthest_pos))) = &cuts
                             && !found.is_empty()
-                            && found.len() < share
+                            && found.len() < scale_budget
                         {
                             let n = first_round as u64;
                             let hit_span = (*farthest_pos).max(found.len()) as u64;
                             let extent = (upto * (hit_span + 1)).div_ceil(n + 1).max(reached);
-                            let target_r2 = share.min(crate::flat_cut::MAX_SCALE_CANDIDATES);
+                            let target_r2 = scale_budget.min(crate::flat_cut::MAX_SCALE_CANDIDATES);
                             if found.len() * 2 >= target_r2 && found.len() < target_r2 {
                                 // Round 1 already covered the run densely
                                 // (>= 50% of the scale cap). Emit Round-1 cuts
@@ -1383,7 +1401,7 @@ where
                                 emit(found);
                                 if let Ok(Some((more, more_pos))) = scale_round(
                                     extent,
-                                    crate::flat_cut::second_round_candidates(share),
+                                    crate::flat_cut::second_round_candidates(scale_budget),
                                 )
                                 .await
                                     && more.len() > found.len()
@@ -1400,9 +1418,31 @@ where
                                 }
                             }
                         }
-                        if let Ok(Some((cuts, _))) = cuts
+                        if let Ok(Some((mut cuts, _))) = cuts
                             && cuts.len() * 2 >= enough
                         {
+                            cuts.sort();
+                            cuts.dedup();
+                            if let Some(post_first) = post_scope_key.as_ref()
+                                && post_share > 0
+                                && cuts.last().is_none_or(|c| c.as_str() < post_first.as_str())
+                            {
+                                cuts.push(post_first.clone());
+                                emit(std::slice::from_ref(post_first));
+                                if post_share > 1 {
+                                    let post_cuts = discover_flat_boundaries_emitting(
+                                        &run.prefix,
+                                        post_share.saturating_sub(1),
+                                        Some(post_first.clone()),
+                                        |sa| probe(run.prefix.clone(), sa),
+                                        emit,
+                                    )
+                                    .await;
+                                    cuts.extend(post_cuts);
+                                }
+                                cuts.sort();
+                                cuts.dedup();
+                            }
                             return cuts;
                         }
                     }
@@ -1465,13 +1505,14 @@ where
         None => return Vec::new(),
     };
     // Accept both full-linearity (`dense.contiguous`, reached >= 4) and short
-    // dense prefix series (1,001–4,000 prefixes, reached >= 1) whose last hit
-    // lands linearly on the scale so `refine_contiguous_tail_fractional` can
-    // resolve spans inside `(1, 2)` page multiples as well.
+    // dense prefix series (1,001–4,000 prefixes, 1 <= reached < 4) whose last
+    // hit lands linearly on the scale so `refine_contiguous_tail_fractional`
+    // can resolve spans inside `(1, 4)` page multiples without bypassing the
+    // contiguity check on gapped runs with `reached >= 4`.
     let last_hit_pos = match scale.spans_to(&last_hit) {
         Some(pos)
             if dense.contiguous
-                || (dense.reached >= 1
+                || ((1..4).contains(&dense.reached)
                     && pos >= (dense.reached as f64) * 0.85
                     && pos <= (dense.reached as f64) * 1.15 + 1.5) =>
         {
@@ -1522,20 +1563,23 @@ where
     };
     let scale_share = budget.saturating_sub(post_share).max(1);
     let min_step = 1.0 / (page_prefixes.max(1) as f64);
-    let step = (end_pos / (scale_share as f64)).max(min_step);
+    // Page 1 already produced boundaries covering `[0.0, 1.0]` (`first_prefix..=last_prefix`);
+    // synthesize tail cuts strictly across `(1.0, end_pos]` so we never re-cut Page 1 into slivers.
+    let tail_span = (end_pos - 1.0).max(0.0);
+    let step = (tail_span / (scale_share as f64)).max(min_step);
 
     let mut cuts = crate::flat_cut::synthesize_scale_cuts_step(
         first_prefix,
         last_prefix,
         prefix,
-        0.0,
+        1.0,
         end_pos,
         step,
         scale_share.saturating_sub(1),
         Some(end_key.as_str()),
     )
     .unwrap_or_default();
-    if cuts.last().is_none_or(|c| c.as_str() < end_key.as_str()) {
+    if end_key.as_str() > last_prefix && cuts.last().is_none_or(|c| c.as_str() < end_key.as_str()) {
         cuts.push(end_key);
     }
     if !cuts.is_empty() {
@@ -2976,6 +3020,174 @@ mod tests {
         assert!(
             c2025 >= 4 && c2026 >= 4,
             "multi-family flat bucket must partition both 2025-* ({c2025}) and 2026-* ({c2026})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v334_distribution_matrix_multi_family_gapped_wide_and_small_c() {
+        // 1) Full-width 6-digit family (`2025-000000..2025-999999` sampled at 1K/page) + `2026-*`:
+        //    dense sizing hits space ceiling AND probes `past_ceiling_key()` to catch `2026-*`
+        //    without emitting a bogus `proven_miss_key`.
+        let dense = crate::flat_cut::size_run_pages_dense(
+            "2025-000000",
+            "2025-000999",
+            "",
+            &|sa: String| async move {
+                if sa.as_str() < "2025-999999" {
+                    // Dense synthetic oracle for `2025-000000..=2025-999999`.
+                    let next = if let Some(rest) = sa.strip_prefix("2025-")
+                        && let Ok(n) = rest.parse::<u32>()
+                        && n < 999_999
+                    {
+                        format!("2025-{:06}", n + 1)
+                    } else {
+                        "2026-000000".to_string()
+                    };
+                    Ok::<Option<String>, String>(Some(next))
+                } else {
+                    Ok(Some("2026-000000".to_string()))
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            dense.post_scope_key.as_deref(),
+            Some("2026-000000"),
+            "full-width family hitting space ceiling must detect post-ceiling family"
+        );
+        assert!(
+            dense.proven_miss_key.is_none(),
+            "proven_miss_key must stay None whenever an out-of-scope follow-on family exists"
+        );
+
+        // 2) Gapped Family 1 (`2025-000000..005999`, gap, `2025-040000..045999`) + Family 2 (`2026-*`):
+        //    non-contiguous `scale_round` fallback must STILL partition `2026-*`.
+        let mut gapped: Vec<String> = (0..6_000u32).map(|i| format!("2025-{i:06}")).collect();
+        gapped.extend((40_000..46_000u32).map(|i| format!("2025-{i:06}")));
+        gapped.extend((0..30_000u32).map(|i| format!("2026-{i:06}")));
+        let gapped_ref = &gapped;
+        let run = FlatRun {
+            prefix: String::new(),
+            keys: 1000,
+            first_key: gapped[0].clone(),
+            last_key: gapped[999].clone(),
+        };
+        let (cuts, miss) = partition_flat_runs_emitting_with_bound(
+            &[run],
+            24,
+            |_p, sa| async move {
+                let found = match sa.as_deref() {
+                    Some(s) => {
+                        let idx = gapped_ref.partition_point(|k| k.as_str() <= s);
+                        gapped_ref.get(idx).cloned()
+                    }
+                    None => gapped_ref.first().cloned(),
+                };
+                Ok::<Option<String>, String>(found)
+            },
+            |_| {},
+        )
+        .await;
+        assert!(
+            miss.is_none(),
+            "multi-family gapped bucket must not report proven_miss_key"
+        );
+        assert!(
+            cuts.iter().any(|c| c.starts_with("2026-")),
+            "gapped Family 1 fallback must still discover Family 2 (2026-*): {cuts:?}"
+        );
+
+        // 3) Wide-prefix tail must only emit cuts strictly after `last_prefix` (`03e7/`),
+        //    never re-cutting Page 1's `[0000/..03e7/]` into slivers.
+        let wide_keys: Vec<String> = (0..4_000u32).map(|i| format!("{i:04x}/obj")).collect();
+        let wide_ref = &wide_keys;
+        let wide_cuts = partition_wide_prefix_tail_emitting(
+            "",
+            "0000/",
+            "03e7/",
+            1000,
+            32,
+            |sa| async move {
+                let found = match sa.as_deref() {
+                    Some(s) => {
+                        let idx = wide_ref.partition_point(|k| k.as_str() <= s);
+                        wide_ref.get(idx).cloned()
+                    }
+                    None => wide_ref.first().cloned(),
+                };
+                Ok::<Option<String>, String>(found)
+            },
+            |_| {},
+        )
+        .await;
+        assert!(wide_cuts.len() >= 24, "got {} cuts", wide_cuts.len());
+        assert!(
+            wide_cuts.iter().all(|c| c.as_str() > "03e7/"),
+            "wide-prefix tail must not re-cut Page 1 [0000/..03e7/]: first={:?}",
+            wide_cuts.first()
+        );
+
+        // 4) Gapped wide-prefix series with `reached >= 4` (`0000..03e7` + huge gap + `4000..4fff`)
+        //    must NOT bypass `dense.contiguous` and synthesize empty-gap cuts.
+        let mut gapped_wide: Vec<String> = (0..1_000u32).map(|i| format!("{i:04x}/obj")).collect();
+        gapped_wide.extend((0x4000..0x5000u32).map(|i| format!("{i:04x}/obj")));
+        let gw_ref = &gapped_wide;
+        let gw_cuts = partition_wide_prefix_tail_emitting(
+            "",
+            "0000/",
+            "03e7/",
+            1000,
+            32,
+            |sa| async move {
+                let found = match sa.as_deref() {
+                    Some(s) => {
+                        let idx = gw_ref.partition_point(|k| k.as_str() <= s);
+                        gw_ref.get(idx).cloned()
+                    }
+                    None => gw_ref.first().cloned(),
+                };
+                Ok::<Option<String>, String>(found)
+            },
+            |_| {},
+        )
+        .await;
+        assert!(
+            gw_cuts.is_empty(),
+            "gapped wide-prefix series with reached >= 4 must fall back to open bisection instead of synthesizing gap cuts"
+        );
+
+        // 5) 1,000 tiny leaf dirs with explicit small `-c 4` (`target = 16`) must NOT amplify to 1,000 segments.
+        let dirs: Vec<String> = (0..1_000u32).map(|i| format!("d{i:04}/")).collect();
+        let no_fk = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+        let small_c = discover_with_paged_probe(
+            "",
+            &|| 16,
+            &|_| {},
+            |p: String, _pages| {
+                let prefixes = if p.is_empty() {
+                    dirs.clone()
+                } else {
+                    Vec::new()
+                };
+                async move {
+                    Ok(ProbePage {
+                        prefixes,
+                        truncated: false,
+                        keys: 0,
+                        first_key: None,
+                        last_key: None,
+                    })
+                }
+            },
+            Some(&no_fk),
+        )
+        .await;
+        assert_eq!(small_c.boundaries.len(), 16);
+        assert!(
+            !small_c.exact_leaf_prefixes,
+            "small explicit -c must not force 1,000 exact-leaf segments"
         );
     }
 }

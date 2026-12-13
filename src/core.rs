@@ -878,11 +878,46 @@ impl ObjectPage {
         }
     }
 
+    /// Whether this page uses the lightweight summary layout (keys, sizes, and
+    /// row_flags only; metadata columns remain empty).
+    #[inline]
+    pub fn is_summary(&self) -> bool {
+        (self.page_hints & PAGE_HINT_SUMMARY) != 0
+    }
+
+    /// Verify internal SoA column-length and hint invariants in debug/test builds.
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_invariants(&self) {
+        let n = self.sizes.len();
+        debug_assert_eq!(self.key_offsets.len(), n + 1);
+        debug_assert_eq!(self.row_flags.len(), n);
+        debug_assert_eq!(
+            *self.key_offsets.last().unwrap() as usize,
+            self.key_data.len()
+        );
+        if self.is_summary() {
+            debug_assert!(self.last_modified.is_empty());
+            debug_assert!(self.etag_md5.is_empty());
+            debug_assert!(self.etag_parts.is_empty());
+            debug_assert!(self.storage_class.is_empty());
+            debug_assert!(self.etag_other.is_none());
+            debug_assert!(self.version_id.is_none());
+            debug_assert!(self.zero_md5_rows.is_none());
+        } else {
+            debug_assert_eq!(self.last_modified.len(), n);
+            debug_assert_eq!(self.etag_md5.len(), n * 16);
+            debug_assert_eq!(self.etag_parts.len(), n);
+            debug_assert_eq!(self.storage_class.len(), n);
+        }
+    }
+
     /// Copy row `idx` from `src` without materializing `ObjectProps`.
+    /// Preserves both summary and full `ObjectPage` layout invariants across
+    /// all four `(self.is_summary(), src.is_summary())` combinations.
     #[inline]
     pub fn copy_row_from(&mut self, src: &ObjectPage, idx: usize) {
         self.versioned |= src.versioned;
-        if src.last_modified.len() <= idx {
+        if self.is_summary() {
             let rf = src.row_flags[idx];
             self.key_data.extend_from_slice(src.key(idx).as_bytes());
             self.key_offsets
@@ -893,6 +928,21 @@ impl ObjectPage {
                 self.page_hints |= PAGE_HINT_NULL_ETAG;
             }
             self.page_hints &= !PAGE_HINT_SORTED;
+            return;
+        }
+        if src.is_summary() {
+            self.push_columns_with_md5(
+                src.key(idx),
+                src.sizes[idx],
+                0,
+                [0; 16],
+                0,
+                false,
+                0,
+                src.row_flags[idx],
+                None,
+                None,
+            );
             return;
         }
         self.push_columns_with_md5(
@@ -2972,7 +3022,7 @@ impl S3TaskContext {
             dir: p.dir,
             g_state: p.g_state,
             trace_writer: p.trace_writer,
-            endpoint_url: crate::redact::redact_url(
+            endpoint_url: crate::redact::redact_uri_strict(
                 p.endpoint.unwrap_or("https://s3.amazonaws.com"),
             ),
             region: p.region.map(str::to_string),
@@ -3880,5 +3930,153 @@ mod tests {
         let r_zero = filtered.right_zero_md5_rows.as_ref().unwrap();
         assert!(r_zero.contains(2));
         assert!(!filtered.track_checksum);
+    }
+
+    #[test]
+    fn object_page_copy_row_from_preserves_invariants_across_all_summary_full_combinations() {
+        let mut full_src = ObjectPage::new();
+        let mut p1 = ObjectProps::new_open(0, 100, [0x11; 16]);
+        p1.set_last_modified_millis(1_700_000_000_000);
+        p1.set_etag("\"11111111111111111111111111111111-3\"");
+        p1.set_storage_class("GLACIER");
+        full_src.push("a/obj", p1);
+        full_src.push_common_prefix("a/dir/");
+        full_src.debug_assert_invariants();
+
+        let mut summary_src = ObjectPage::with_summary_capacity(4, 32);
+        summary_src.key_buf_mut().extend_from_slice(b"b/obj");
+        summary_src.commit_summary_row(200);
+        summary_src.push_common_prefix("b/dir/");
+        summary_src.debug_assert_invariants();
+
+        // 1) summary <- summary & summary <- full
+        let mut dst_summary = ObjectPage::with_summary_capacity(4, 64);
+        dst_summary.copy_row_from(&summary_src, 0);
+        dst_summary.copy_row_from(&summary_src, 1);
+        dst_summary.copy_row_from(&full_src, 0);
+        dst_summary.copy_row_from(&full_src, 1);
+        dst_summary.debug_assert_invariants();
+        assert!(dst_summary.is_summary());
+        assert!(!dst_summary.has_fast_md5());
+        assert_eq!(dst_summary.len(), 4);
+        assert_eq!(dst_summary.key(0), "b/obj");
+        assert_eq!(dst_summary.size(0), 200);
+        assert!(dst_summary.is_common_prefix_at(1));
+        assert_eq!(dst_summary.key(2), "a/obj");
+        assert_eq!(dst_summary.size(2), 100);
+        assert!(dst_summary.is_common_prefix_at(3));
+
+        // 2) full <- summary & full <- full (previously corrupted full column lengths!)
+        let mut dst_full = ObjectPage::with_capacity(4, 64);
+        dst_full.copy_row_from(&summary_src, 0);
+        dst_full.copy_row_from(&full_src, 0);
+        dst_full.copy_row_from(&summary_src, 1);
+        dst_full.copy_row_from(&full_src, 1);
+        dst_full.debug_assert_invariants();
+        assert!(!dst_full.is_summary());
+        assert!(!dst_full.has_fast_md5(), "copied summary row has null ETag");
+        assert_eq!(dst_full.len(), 4);
+        assert_eq!(dst_full.key(1), "a/obj");
+        assert_eq!(dst_full.etag_parts_at(1), 3);
+        assert_eq!(
+            dst_full.storage_class_name_at(1).as_deref(),
+            Some("GLACIER")
+        );
+        assert!(dst_full.is_common_prefix_at(2));
+    }
+
+    #[test]
+    fn object_page_seeded_mutation_sequence_preserves_invariants_and_cells() {
+        let mut seed: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || -> u64 {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for round in 0..32u64 {
+            let mut page = ObjectPage::new();
+            let mut model: Vec<(String, u64, bool)> = Vec::new();
+            let count = (next_u64() % 40 + 1) as usize;
+            for i in 0..count {
+                let kind = next_u64() % 5;
+                let key = if kind == 4 {
+                    format!("r{round}/k%20{i:03}")
+                } else {
+                    format!("r{round}/k{i:03}")
+                };
+                if kind == 0 {
+                    let pfx = format!("{key}/");
+                    page.push_common_prefix(&pfx);
+                    model.push((pfx, 0, true));
+                } else {
+                    let size = next_u64() % 1_000_000;
+                    let mut props = ObjectProps::new_open(0, size, [0; 16]);
+                    match kind {
+                        1 => props.set_etag("\"00000000000000000000000000000000\""),
+                        2 => props.set_etag("\"0123456789abcdef0123456789abcdef-12\""),
+                        3 => props.set_etag("\"custom-opaque-etag\""),
+                        _ => {}
+                    }
+                    if next_u64() % 2 == 0 {
+                        props.set_last_modified_millis(1_700_000_000_000 + i as u64);
+                    }
+                    if next_u64() % 3 == 0 {
+                        props.set_storage_class("CUSTOM_TIER_X");
+                    }
+                    page.push(&key, props);
+                    model.push((key, size, false));
+                }
+            }
+            page.debug_assert_invariants();
+
+            // split_off + append round-trip
+            let mid = page.len() / 2;
+            let mut tail = page.split_off(mid);
+            page.debug_assert_invariants();
+            tail.debug_assert_invariants();
+            page.append(&mut tail);
+            page.debug_assert_invariants();
+
+            // retain_indices (keep even indices)
+            page.retain_indices(|i| i % 2 == 0);
+            model = model
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 0)
+                .map(|(_, v)| v)
+                .collect();
+            page.debug_assert_invariants();
+
+            // reorder_by (reverse)
+            let order: Vec<usize> = (0..page.len()).rev().collect();
+            page = page.reorder_by(&order);
+            model.reverse();
+            page.debug_assert_invariants();
+
+            // url_decode_in_place
+            page.url_decode_in_place();
+            for (k, _, _) in &mut model {
+                if let Some(dec) = crate::s3::url_decode_key(k) {
+                    *k = dec;
+                }
+            }
+            page.debug_assert_invariants();
+
+            assert_eq!(page.len(), model.len());
+            for (i, (k, sz, is_cp)) in model.iter().enumerate() {
+                assert_eq!(page.key(i), k.as_str());
+                assert_eq!(page.size(i), *sz);
+                assert_eq!(page.is_common_prefix_at(i), *is_cp);
+            }
+
+            // truncate to half
+            let keep = page.len() / 2;
+            page.truncate(keep);
+            page.debug_assert_invariants();
+            assert_eq!(page.len(), keep);
+        }
     }
 }

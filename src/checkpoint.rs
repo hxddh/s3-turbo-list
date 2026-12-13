@@ -102,13 +102,18 @@ impl DirLock {
         }
         #[cfg(not(unix))]
         {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(DirLockError::Io)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create(true).truncate(false);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                // Omit FILE_SHARE_DELETE so another process's `remove_file` can
+                // never mark an actively held lockfile delete-pending.
+                const FILE_SHARE_READ: u32 = 0x0000_0001;
+                const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+                opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            }
+            let file = opts.open(&path).map_err(DirLockError::Io)?;
             match file.try_lock() {
                 Ok(()) => Ok(Self {
                     file: Some(file),
@@ -120,27 +125,44 @@ impl DirLock {
         }
     }
 
-    /// Remove the hidden lockfile once all directory work is finished, then
-    /// release the OS advisory lock.
-    pub fn release_and_remove(mut self) {
+    fn release_inner(&mut self) {
+        let Some(file) = self.file.take() else {
+            return;
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            let same_inode = self.file.as_ref().is_some_and(|file| {
-                matches!(
-                    (file.metadata(), std::fs::symlink_metadata(&self.path)),
-                    (Ok(fd_m), Ok(p_m)) if fd_m.dev() == p_m.dev() && fd_m.ino() == p_m.ino()
-                )
-            });
+            let same_inode = matches!(
+                (file.metadata(), std::fs::symlink_metadata(&self.path)),
+                (Ok(fd_m), Ok(p_m)) if fd_m.dev() == p_m.dev() && fd_m.ino() == p_m.ino()
+            );
             if same_inode {
                 let _ = std::fs::remove_file(&self.path);
             }
+            drop(file);
         }
         #[cfg(not(unix))]
         {
+            // Release the handle BEFORE removing the file so Windows never
+            // enters a delete-pending state while held; if a concurrent opener
+            // grabs the lockfile immediately (without FILE_SHARE_DELETE),
+            // `remove_file` harmlessly returns sharing violation instead of
+            // deleting the new holder's lockfile.
+            drop(file);
             let _ = std::fs::remove_file(&self.path);
         }
-        drop(self.file.take());
+    }
+
+    /// Remove the hidden lockfile once all directory work is finished, then
+    /// release the OS advisory lock.
+    pub fn release_and_remove(mut self) {
+        self.release_inner();
+    }
+}
+
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        self.release_inner();
     }
 }
 
@@ -1425,18 +1447,14 @@ impl WalCommitter {
         Ok(())
     }
 
+    /// Typed result of rolling back mid-run WAL records and published parts.
+    ///
     /// Undo all WAL records and parts published mid-run by this run.
     /// Always truncates/removes and fsyncs `_checkpoint.wal` BEFORE removing
     /// any part files so a crash between the two steps can never leave a WAL
     /// claiming keys from deleted parts (orphan parts are safely pruned on
     /// the next `--resume`).
-    ///
-    /// Returns `true` when the WAL was rolled back (and this run's published
-    /// parts were removed). Returns `false` if WAL removal/truncation failed,
-    /// in which case published parts are intentionally preserved so the
-    /// surviving WAL stays consistent and `--resume` never fails with a
-    /// missing part file.
-    pub fn rollback(&self) -> bool {
+    pub fn rollback(&self) -> RollbackOutcome {
         let mut state = self.lock_state();
         // Drop open file handle before truncating/removing.
         state.wal_file.take();
@@ -1509,20 +1527,19 @@ impl WalCommitter {
             },
         };
         if !wal_ok {
-            return false;
+            return RollbackOutcome::PreservedWal;
         }
-        if touched_wal {
-            if let Err(e) = crate::utils::sync_dir(&self.dir)
-                && removed_wal
-            {
-                log::warn!(
-                    "WAL rollback could not sync {} after removing {}: {} — preserving published parts so WAL stays consistent",
-                    self.dir.display(),
-                    wal_path.display(),
-                    e
-                );
-                return false;
-            }
+        if touched_wal
+            && let Err(e) = crate::utils::sync_dir(&self.dir)
+            && removed_wal
+        {
+            log::warn!(
+                "WAL rollback could not sync {} after removing {}: {} — preserving published parts without a resumable WAL",
+                self.dir.display(),
+                wal_path.display(),
+                e
+            );
+            return RollbackOutcome::Inconsistent;
         }
         let mut removed_any = false;
         for path in state.published_this_run.drain(..) {
@@ -1533,8 +1550,22 @@ impl WalCommitter {
         if removed_any {
             let _ = crate::utils::sync_dir(&self.dir);
         }
-        true
+        RollbackOutcome::Reverted
     }
+}
+
+/// Typed outcome of [`WalCommitter::rollback`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackOutcome {
+    /// WAL was cleanly removed (fresh) or truncated to its initial length
+    /// (resume), synced, and all parts published in this run were removed.
+    Reverted,
+    /// WAL removal/truncation failed; parts published in this run were
+    /// preserved so the surviving WAL stays loadable on disk.
+    PreservedWal,
+    /// WAL was unlinked, but post-unlink directory sync failed; parts were
+    /// preserved on disk without a resumable checkpoint.
+    Inconsistent,
 }
 
 #[cfg(test)]
@@ -1732,7 +1763,7 @@ mod tests {
             vec![range("f", Some("m")), range("m", None)]
         );
 
-        wal.rollback();
+        assert_eq!(wal.rollback(), RollbackOutcome::Reverted);
         assert!(!dir.path().join("part-00000.parquet").exists());
         assert!(!Checkpoint::path(dir.path()).exists());
     }
@@ -1873,10 +1904,10 @@ mod tests {
         // Make directory read-only so unlinking `_checkpoint.wal` fails (skipped if running as root).
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
         let can_unlink_when_ro = std::fs::remove_file(dir.path().join("__probe_nonexistent")).err();
-        let rolled_back = wal.rollback();
+        let outcome = wal.rollback();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        if can_unlink_when_ro.is_some() && !rolled_back {
+        if can_unlink_when_ro.is_some() && outcome == RollbackOutcome::PreservedWal {
             assert!(
                 published.exists(),
                 "published part must remain intact when WAL removal failed"
@@ -1910,6 +1941,26 @@ mod tests {
             !dir.path().join("_result.json").exists(),
             "stale _result.json must be removed when resuming from checkpoint"
         );
+    }
+
+    #[test]
+    fn dir_lock_drop_releases_and_removes_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let _lock = DirLock::acquire(dir.path()).expect("first lock succeeds");
+            assert!(dir.path().join(DIR_LOCK_FILE).exists());
+            assert!(matches!(
+                DirLock::acquire(dir.path()),
+                Err(DirLockError::Busy(_))
+            ));
+        }
+        assert!(
+            !dir.path().join(DIR_LOCK_FILE).exists(),
+            "dropping DirLock must remove the lockfile"
+        );
+        let lock2 = DirLock::acquire(dir.path()).expect("re-acquire succeeds after Drop");
+        drop(lock2);
+        assert!(!dir.path().join(DIR_LOCK_FILE).exists());
     }
 
     #[cfg(unix)]

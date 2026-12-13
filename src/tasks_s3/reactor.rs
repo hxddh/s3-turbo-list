@@ -635,12 +635,14 @@ async fn flat_reactor_task(
             }
             let within_left_budget = probes_at_start.is_none_or(|start| {
                 let stats = window.stats();
-                stats.probes.saturating_sub(start) <= 2 * cap as u64 + stats.list_requests / 8
+                stats.probes.saturating_sub(start)
+                    <= (2 * cap as u64).max(64) + stats.list_requests / 8
             });
             let within_right_budget = pairs.as_ref().is_some_and(|p| {
                 right_probes_at_start.is_none_or(|start| {
                     let stats = p.right.window.stats();
-                    stats.probes.saturating_sub(start) <= 2 * cap as u64 + stats.list_requests / 8
+                    stats.probes.saturating_sub(start)
+                        <= (2 * cap as u64).max(64) + stats.list_requests / 8
                 })
             });
             let active = busy(set_len, controls);
@@ -812,6 +814,13 @@ async fn flat_reactor_task(
                     Discovered::Done(batch) => {
                         late = None;
                         finished_discovery = true;
+                        // Re-snapshot probe counters after discovery finishes so
+                        // startup discovery probes (especially on >1 s WAN runs)
+                        // never drain the runtime split probe budget.
+                        probes_at_start = Some(window.stats().probes);
+                        if let Some(p) = pairs.as_ref() {
+                            right_probes_at_start = Some(p.right.window.stats().probes);
+                        }
                         (
                             batch.boundaries,
                             batch.exact_leaf_prefixes && !in_key_order && split_count == 0,

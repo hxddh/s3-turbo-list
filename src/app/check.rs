@@ -120,16 +120,11 @@ pub fn run(cli: &Cli) -> Outcome {
     };
     let env_region = || -> String {
         side.region.clone().unwrap_or_else(|| {
-            std::env::var("AWS_REGION")
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
                 .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("AWS_DEFAULT_REGION")
-                        .ok()
-                        .filter(|v| !v.trim().is_empty())
-                })
-                .map(|v| v.trim().to_string())
-                .filter(|v| s3tl::s3::endpoint::validate_region(v).is_ok())
+                .and_then(|rt| rt.block_on(s3tl::s3::resolve_local_region()))
                 .unwrap_or_else(|| "us-east-1".to_string())
         })
     };
@@ -335,12 +330,10 @@ pub fn run(cli: &Cli) -> Outcome {
                         } else {
                             probe.tests.iter().filter(|t| t.status == "error").collect()
                         };
-                    let pagination_broken = primary_errors.iter().copied().find(|t| {
-                        matches!(
-                            t.diagnostic_code.as_deref(),
-                            Some("pagination_token_missing" | "max_keys_ignored")
-                        )
-                    });
+                    let pagination_broken = primary_errors
+                        .iter()
+                        .copied()
+                        .find(|t| t.is_pagination_broken());
                     let failed = pagination_broken
                         .or_else(|| {
                             primary_errors
@@ -361,46 +354,18 @@ pub fn run(cli: &Cli) -> Outcome {
                         && primary_errors
                             .iter()
                             .all(|t| t.diagnostic_code.as_deref() == Some("endpoint_unreachable"));
-                    let classify_probe_test = |t: &s3tl::compat_probe::ProbeTestResult| {
-                        use s3tl::error::ErrorKind;
-                        if t.s3_error_code.is_some() || t.http_status.is_some() {
-                            let k = ErrorKind::from_service_response(
-                                t.s3_error_code.as_deref(),
-                                t.http_status.unwrap_or(0),
-                            );
-                            if k != ErrorKind::Unknown {
-                                return Some(k);
-                            }
-                        }
-                        match t.diagnostic_code.as_deref() {
-                            Some("credentials_missing") => Some(ErrorKind::MissingCredentials),
-                            Some("credentials_provider") => Some(ErrorKind::CredentialsProvider),
-                            Some("credentials_transient") => Some(ErrorKind::CredentialsTransient),
-                            Some("proxy_config" | "endpoint_unreachable") => {
-                                Some(ErrorKind::EndpointUnreachable)
-                            }
-                            Some("tls_error") => Some(ErrorKind::TlsError),
-                            Some("operation_not_supported") => Some(ErrorKind::NotImplemented),
-                            Some("bad_request") => Some(ErrorKind::BadRequest),
-                            Some("timeout") => Some(ErrorKind::ClientConnectionTimeout),
-                            Some("throttled") => Some(ErrorKind::TooManyRequests),
-                            Some("server_error") => Some(ErrorKind::InternalError),
-                            _ => None,
-                        }
+                    let primary_are_setup = if primary_errors.len()
+                        == probe.tests.iter().filter(|t| t.status == "error").count()
+                    {
+                        probe.failures_are_setup_errors()
+                    } else {
+                        !primary_errors.is_empty()
+                            && primary_errors.iter().all(|t| {
+                                t.is_pagination_broken()
+                                    || t.classified_error_kind()
+                                        .is_some_and(s3tl::error::ErrorKind::is_setup_error)
+                            })
                     };
-                    let primary_are_setup = !primary_errors.is_empty()
-                        && primary_errors.iter().all(|t| {
-                            matches!(
-                                t.diagnostic_code.as_deref(),
-                                Some(
-                                    "credentials_missing"
-                                        | "credentials_provider"
-                                        | "proxy_config"
-                                        | "tls_error"
-                                )
-                            ) || classify_probe_test(t)
-                                .is_some_and(s3tl::error::ErrorKind::is_setup_error)
-                        });
                     let (failure, chosen_test) = if let Some(t) = pagination_broken {
                         (
                             Failure::setup(
@@ -423,7 +388,7 @@ pub fn run(cli: &Cli) -> Outcome {
                         let picked = primary_errors
                             .iter()
                             .copied()
-                            .find_map(|t| classify_probe_test(t).map(|k| (t, k)));
+                            .find_map(|t| t.classified_error_kind().map(|k| (t, k)));
                         let (chosen, kind) = match picked {
                             Some((t, k)) => (Some(t), k),
                             None => (failed, s3tl::error::ErrorKind::AccessDenied),
@@ -439,11 +404,24 @@ pub fn run(cli: &Cli) -> Outcome {
                         };
                         (f, chosen)
                     } else {
-                        let picked = primary_errors.iter().copied().find_map(|t| {
-                            classify_probe_test(t)
-                                .filter(|k| !k.is_setup_error())
-                                .map(|k| (t, k))
-                        });
+                        let picked = primary_errors
+                            .iter()
+                            .copied()
+                            .find_map(|t| {
+                                t.classified_error_kind()
+                                    .filter(|k| !k.is_setup_error())
+                                    .map(|k| (t, k))
+                            })
+                            .or_else(|| {
+                                primary_errors
+                                    .iter()
+                                    .copied()
+                                    .find(|t| {
+                                        !t.classified_error_kind()
+                                            .is_some_and(s3tl::error::ErrorKind::is_setup_error)
+                                    })
+                                    .map(|t| (t, s3tl::error::ErrorKind::Unknown))
+                            });
                         let (chosen, kind) = match picked {
                             Some((t, k)) => (Some(t), k),
                             None => (failed, s3tl::error::ErrorKind::Unknown),

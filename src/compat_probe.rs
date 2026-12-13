@@ -51,43 +51,10 @@ impl CompatProbeReport {
     pub fn failures_are_setup_errors(&self) -> bool {
         let mut errors = self.tests.iter().filter(|t| t.status == "error").peekable();
         errors.peek().is_some()
-            && errors.all(|t| match (t.s3_error_code.as_deref(), t.http_status) {
-                // When the endpoint returned an explicit S3 error code, let the
-                // canonical S3 error classifier decide (e.g. HTTP 400
-                // `RequestTimeout` is retryable, not a setup error).
-                (Some(code), status) => {
-                    crate::error::ErrorKind::from_service_response(Some(code), status.unwrap_or(0))
-                        .is_setup_error()
-                }
-                // Local setup failures or protocol-level probe failures without
-                // an S3 error code (e.g. broken credentials, TLS, proxy, or
-                // missing pagination token).
-                (None, _)
-                    if matches!(
-                        t.diagnostic_code.as_deref(),
-                        Some(
-                            "credentials_missing"
-                                | "credentials_provider"
-                                | "proxy_config"
-                                | "tls_error"
-                                | "operation_not_supported"
-                                | "bad_request"
-                                | "endpoint_unreachable"
-                                | "pagination_token_missing"
-                                | "max_keys_ignored"
-                        )
-                    ) =>
-                {
-                    true
-                }
-                // HEAD responses carry no body, so HeadBucket's refusal has a
-                // status and no code: 301/307/308 is region, 400 is auth/region
-                // header setup, 401/403 is access, 404 is bucket.
-                (None, Some(301 | 307 | 308 | 400 | 401 | 403 | 404)) => true,
-                (None, status) => {
-                    crate::error::ErrorKind::from_service_response(None, status.unwrap_or(0))
-                        .is_setup_error()
-                }
+            && errors.all(|t| {
+                t.is_pagination_broken()
+                    || t.classified_error_kind()
+                        .is_some_and(crate::error::ErrorKind::is_setup_error)
             })
     }
 
@@ -132,6 +99,51 @@ pub struct ProbeTestResult {
     pub contents_count: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_continuation_token_present: Option<bool>,
+    /// Canonical typed classification from [`crate::s3::S3Error::classify`],
+    /// kept out of JSON so `check` never reverse-parses `diagnostic_code`.
+    #[serde(skip)]
+    pub classified_kind: Option<crate::error::ErrorKind>,
+}
+
+impl ProbeTestResult {
+    /// Whether this test failed due to broken S3 pagination semantics.
+    pub fn is_pagination_broken(&self) -> bool {
+        matches!(
+            self.diagnostic_code.as_deref(),
+            Some("pagination_token_missing" | "max_keys_ignored")
+        )
+    }
+
+    /// Canonical [`crate::error::ErrorKind`] for a failed probe test.
+    pub fn classified_error_kind(&self) -> Option<crate::error::ErrorKind> {
+        use crate::error::ErrorKind;
+        if let Some(kind) = self.classified_kind {
+            return Some(kind);
+        }
+        if self.s3_error_code.is_some() || self.http_status.is_some() {
+            let k = ErrorKind::from_service_response(
+                self.s3_error_code.as_deref(),
+                self.http_status.unwrap_or(0),
+            );
+            if k != ErrorKind::Unknown {
+                return Some(k);
+            }
+        }
+        match self.diagnostic_code.as_deref() {
+            Some("credentials_missing") => Some(ErrorKind::MissingCredentials),
+            Some("credentials_provider") => Some(ErrorKind::CredentialsProvider),
+            Some("credentials_transient") => Some(ErrorKind::CredentialsTransient),
+            Some("proxy_config" | "endpoint_unreachable") => Some(ErrorKind::EndpointUnreachable),
+            Some("tls_error") => Some(ErrorKind::TlsError),
+            Some("operation_not_supported") => Some(ErrorKind::NotImplemented),
+            Some("bad_request") => Some(ErrorKind::BadRequest),
+            Some("timeout") => Some(ErrorKind::ClientConnectionTimeout),
+            Some("throttled") => Some(ErrorKind::TooManyRequests),
+            Some("server_error") => Some(ErrorKind::InternalError),
+            Some("transport_failure" | "invalid_response") => Some(ErrorKind::ClientGeneric),
+            _ => None,
+        }
+    }
 }
 
 /// What every probe request is sent to, as recorded in its trace event.
@@ -476,6 +488,13 @@ impl ProbeCallError {
         }
     }
 
+    fn classified_kind(&self) -> crate::error::ErrorKind {
+        match self {
+            Self::S3(e) => e.classify(false),
+            Self::Timeout(_) => crate::error::ErrorKind::ClientConnectionTimeout,
+        }
+    }
+
     fn concise(&self) -> String {
         match self {
             Self::S3(e) => e.to_string(),
@@ -522,6 +541,7 @@ async fn pagination_probe_result(
                     key_count: Some(key_count),
                     contents_count: Some(content_count),
                     next_continuation_token_present: Some(false),
+                    classified_kind: None,
                 }
             } else if is_truncated {
                 pagination_second_page_result(
@@ -559,6 +579,7 @@ async fn pagination_probe_result(
                     key_count: Some(key_count),
                     contents_count: Some(content_count),
                     next_continuation_token_present: Some(false),
+                    classified_kind: None,
                 }
             }
         }
@@ -634,6 +655,7 @@ async fn pagination_second_page_result(
                             key_count: Some(key_count + second_key_count),
                             contents_count: Some(content_count + second_content_count),
                             next_continuation_token_present: Some(false),
+                            classified_kind: None,
                         };
                     }
                     if second_resp.page.is_truncated && second_token == Some(token.as_str()) {
@@ -657,6 +679,7 @@ async fn pagination_second_page_result(
                             key_count: Some(key_count + second_key_count),
                             contents_count: Some(content_count + second_content_count),
                             next_continuation_token_present: Some(true),
+                            classified_kind: None,
                         };
                     }
                     if let (Some(p1_last), Some(p2_first)) =
@@ -684,6 +707,7 @@ async fn pagination_second_page_result(
                             key_count: Some(key_count + second_key_count),
                             contents_count: Some(content_count + second_content_count),
                             next_continuation_token_present: Some(true),
+                            classified_kind: None,
                         };
                     }
                     ProbeTestResult {
@@ -705,11 +729,13 @@ async fn pagination_second_page_result(
                         key_count: Some(key_count + second_key_count),
                         contents_count: Some(content_count + second_content_count),
                         next_continuation_token_present: Some(true),
+                        classified_kind: None,
                     }
                 }
                 Err(e) => {
                     let http_status = http_status_option(second_evt.http_status);
                     let error_kind = e.error_kind();
+                    let classified_kind = e.classified_kind();
                     let (diagnostic_code, recommendation) =
                         diagnostic_for(error_kind, http_status, second_evt.s3_error_code.as_deref());
                     ProbeTestResult {
@@ -728,6 +754,7 @@ async fn pagination_second_page_result(
                         key_count: Some(key_count),
                         contents_count: Some(content_count),
                         next_continuation_token_present: Some(true),
+                        classified_kind: Some(classified_kind),
                     }
                 }
             }
@@ -753,6 +780,7 @@ async fn pagination_second_page_result(
             key_count: Some(key_count),
             contents_count: Some(content_count),
             next_continuation_token_present: Some(false),
+            classified_kind: None,
         },
     }
 }
@@ -790,8 +818,10 @@ where
             annotate(resp, &mut event);
         }
         Err(e) => {
+            let kind = e.classified_kind();
             event.http_status = 0;
-            event.fatal = true;
+            event.retryable = kind.is_retryable();
+            event.fatal = !kind.is_retryable();
             e.apply_to_event(&mut event);
         }
     }
@@ -826,10 +856,12 @@ fn probe_result_from<T>(
             key_count: None,
             contents_count: None,
             next_continuation_token_present: None,
+            classified_kind: None,
         },
         Err(e) => {
             let http_status = http_status_option(event.http_status);
             let error_kind = e.error_kind();
+            let classified_kind = e.classified_kind();
             let (diagnostic_code, recommendation) =
                 diagnostic_for(error_kind, http_status, event.s3_error_code.as_deref());
             ProbeTestResult {
@@ -848,6 +880,7 @@ fn probe_result_from<T>(
                 key_count: None,
                 contents_count: None,
                 next_continuation_token_present: None,
+                classified_kind: Some(classified_kind),
             }
         }
     }
@@ -923,7 +956,8 @@ fn diagnostic_for(
         Some("InvalidArgument")
         | Some("InvalidRequest")
         | Some("BadRequest")
-        | Some("MalformedXML") => {
+        | Some("MalformedXML")
+        | Some("AuthorizationQueryParametersError") => {
             return (
                 "bad_request",
                 "Check endpoint URL, region, bucket name, and addressing style",
@@ -1039,7 +1073,7 @@ mod tests {
             test: "probe".to_string(),
             status: status.to_string(),
             latency_ms: 1,
-            http_status: Some(200),
+            http_status: None,
             s3_error_code: None,
             error_message: None,
             error_kind: None,
@@ -1051,6 +1085,7 @@ mod tests {
             key_count: None,
             contents_count: None,
             next_continuation_token_present: None,
+            classified_kind: None,
         }
     }
 
@@ -1196,5 +1231,141 @@ mod tests {
             !report.failures_are_setup_errors(),
             "HTTP 400 RequestTimeout is retryable, not a setup error"
         );
+    }
+
+    #[test]
+    fn diagnostic_and_classification_cover_auth_query_params_and_mixed_failures() {
+        use crate::error::ErrorKind;
+
+        assert_eq!(
+            diagnostic_for(
+                Some("service"),
+                Some(400),
+                Some("AuthorizationQueryParametersError")
+            )
+            .0,
+            "bad_request"
+        );
+        assert_eq!(
+            diagnostic_for(
+                Some("service"),
+                Some(400),
+                Some("AuthorizationHeaderMalformed")
+            )
+            .0,
+            "region_or_endpoint_mismatch"
+        );
+
+        let skipped = super::CapabilityCheck {
+            status: "skipped".into(),
+            latency_ms: 0,
+            http_status: None,
+            s3_error_code: None,
+            detail: None,
+        };
+        // A setup error paired with an Unknown / transient failure must NOT cause
+        // `failures_are_setup_errors()` to report true (every failed test must be a setup error).
+        let mut setup_err = result("error");
+        setup_err.http_status = Some(403);
+        setup_err.s3_error_code = Some("AccessDenied".into());
+        setup_err.classified_kind = Some(ErrorKind::AccessDenied);
+
+        let mut transient_err = result("error");
+        transient_err.http_status = Some(503);
+        transient_err.s3_error_code = Some("SlowDown".into());
+        transient_err.classified_kind = Some(ErrorKind::SlowDown);
+
+        let mixed = CompatProbeReport {
+            endpoint_url: "https://example.invalid".into(),
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            addressing_style: "path".into(),
+            overall_status: "incompatible".into(),
+            tests: vec![setup_err.clone(), transient_err],
+            capabilities: super::ProbeCapabilities {
+                start_after: skipped.clone(),
+                versions: skipped.clone(),
+            },
+        };
+        assert!(
+            !mixed.failures_are_setup_errors(),
+            "mixed setup + transient failure must not be classified as all-setup"
+        );
+
+        let only_setup = CompatProbeReport {
+            endpoint_url: "https://example.invalid".into(),
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            addressing_style: "path".into(),
+            overall_status: "incompatible".into(),
+            tests: vec![setup_err],
+            capabilities: super::ProbeCapabilities {
+                start_after: skipped.clone(),
+                versions: skipped,
+            },
+        };
+        assert!(only_setup.failures_are_setup_errors());
+    }
+
+    #[tokio::test]
+    async fn timed_s3_call_sets_trace_retryable_and_fatal_accurately() {
+        use super::{ProbeTarget, timed_s3_call_annotated};
+        use crate::s3::S3Error;
+        use crate::trace::{S3CompatEvent, S3TraceWriter};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        struct Capture(Arc<Mutex<Vec<S3CompatEvent>>>);
+        impl S3TraceWriter for Capture {
+            fn write_event(&self, event: S3CompatEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let writer = Capture(Arc::clone(&events));
+        let target = ProbeTarget {
+            endpoint_url: "https://s3.example.com",
+            bucket: "b",
+            prefix: "",
+            region: "us-east-1",
+            addressing_style: "path",
+            timeout: Duration::from_secs(5),
+        };
+
+        let (_, ev_throttle) = timed_s3_call_annotated(
+            || async {
+                Err::<(), S3Error>(S3Error::Service {
+                    status: 503,
+                    code: Some("SlowDown".into()),
+                    message: Some("slow down".into()),
+                    request_id: None,
+                    request_id_2: None,
+                    bucket_region: None,
+                    body_excerpt: None,
+                })
+            },
+            "t1",
+            &target,
+            &writer,
+            None,
+            |_, _| {},
+        )
+        .await;
+        assert!(ev_throttle.retryable);
+        assert!(!ev_throttle.fatal);
+
+        let (_, ev_setup) = timed_s3_call_annotated(
+            || async { Err::<(), S3Error>(S3Error::Tls("bad cert".into())) },
+            "t2",
+            &target,
+            &writer,
+            None,
+            |_, _| {},
+        )
+        .await;
+        assert!(!ev_setup.retryable);
+        assert!(ev_setup.fatal);
+        assert_eq!(events.lock().unwrap().len(), 2);
     }
 }

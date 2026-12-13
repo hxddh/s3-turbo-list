@@ -404,7 +404,7 @@ impl<T> SegmentOrder<T> {
                     .waiters
                     .keys()
                     .next()
-                    .is_none_or(|(k, w)| *w == id || k.as_str() > key);
+                    .is_none_or(|(k, w)| (k.as_str(), *w) >= (key, id));
                 let grant = inner.reached.or(inner.first) == Some(id)
                     || (inner.pages < self.budget / 2 && lowest)
                     || (inner.pages < self.budget && inner.is_near(id));
@@ -790,5 +790,48 @@ mod tests {
 
         order.close();
         let _ = far_task.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn equal_key_waiters_never_deadlock_on_acquire() {
+        // budget = 4 -> half-budget = 2. Fill 2 pages so far segments wait.
+        // Two far segments (`id_lo < id_hi`) wait on the EXACT same key `"same"`.
+        // Releasing 1 page (pages -> 1 < budget/2) wakes `id_lo` (lowest in
+        // BTreeMap `(key, id)` order); a third caller with `id < id_lo` and
+        // key `"same"` must also compare `(key, id)` consistently, and `id_lo`
+        // must acquire immediately without deadlocking against `id_hi`.
+        let order = budgeted(NEAR_SEGMENTS + 20, 4);
+        let id_lo = NEAR_SEGMENTS + 5;
+        let id_hi = NEAR_SEGMENTS + 10;
+        assert!(take(&order, 1, "a1").await);
+        assert!(take(&order, 2, "a2").await);
+        assert_eq!(order.pages(), 2);
+
+        let t_hi = {
+            let order = Arc::clone(&order);
+            tokio::spawn(async move { order.acquire(id_hi, "same", |_| {}).await.sent() })
+        };
+        tokio::task::yield_now().await;
+        let t_lo = {
+            let order = Arc::clone(&order);
+            tokio::spawn(async move { order.acquire(id_lo, "same", |_| {}).await.sent() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!t_hi.is_finished());
+        assert!(!t_lo.is_finished());
+
+        // Release 1 page: pages drops to 1 (< budget / 2 = 2), so `id_lo` must wake and succeed.
+        order.release();
+        tokio::time::timeout(std::time::Duration::from_secs(1), t_lo)
+            .await
+            .expect("lowest (key, id) waiter must acquire without deadlocking")
+            .unwrap();
+
+        // Release another page: `id_hi` must now acquire cleanly too.
+        order.release();
+        tokio::time::timeout(std::time::Duration::from_secs(1), t_hi)
+            .await
+            .expect("second equal-key waiter must acquire once budget frees")
+            .unwrap();
     }
 }

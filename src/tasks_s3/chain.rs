@@ -585,10 +585,18 @@ fn emit_segment_summary(
 
 /// Merge two key-ordered row lists into one key-ordered page.
 fn merge_by_key(left: ObjectPage, right: ObjectPage) -> ObjectPage {
-    let mut merged = ObjectPage::with_capacity(
-        left.len() + right.len(),
-        left.key_data().len() + right.key_data().len(),
-    );
+    let is_summary = left.is_summary() || right.is_summary();
+    let mut merged = if is_summary {
+        ObjectPage::with_summary_capacity(
+            left.len() + right.len(),
+            left.key_data().len() + right.key_data().len(),
+        )
+    } else {
+        ObjectPage::with_capacity(
+            left.len() + right.len(),
+            left.key_data().len() + right.key_data().len(),
+        )
+    };
     let mut li = 0usize;
     let mut ri = 0usize;
     while li < left.len() && ri < right.len() {
@@ -608,6 +616,8 @@ fn merge_by_key(left: ObjectPage, right: ObjectPage) -> ObjectPage {
         merged.copy_row_from(&right, ri);
         ri += 1;
     }
+    #[cfg(debug_assertions)]
+    merged.debug_assert_invariants();
     merged
 }
 
@@ -1103,7 +1113,11 @@ fn shape_page(
     let objects = batch.len();
     let last_prefix = prefixes.last().cloned();
     if emit_common_prefixes {
-        let mut folders = ObjectPage::new();
+        let mut folders = if batch.is_summary() {
+            ObjectPage::with_summary_capacity(prefixes.len(), prefixes.len() * 16)
+        } else {
+            ObjectPage::with_capacity(prefixes.len(), prefixes.len() * 16)
+        };
         for cp in prefixes {
             let within = until.is_none_or(|end| {
                 if end_exclusive {

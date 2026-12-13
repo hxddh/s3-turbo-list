@@ -320,7 +320,15 @@ impl CredentialsCache {
                     self.expired_cred_cooldown_until_ms
                         .store(0, Ordering::Release);
                 }
-                self.expiry_cooldown_until_ms.store(0, Ordering::Release);
+                let prev = self.cached.load_full();
+                let changed = prev.as_ref().is_none_or(|p| {
+                    p.access_key_id != cached.access_key_id
+                        || p.session_token != cached.session_token
+                        || p.secret_fingerprint != cached.secret_fingerprint
+                });
+                if changed {
+                    self.expiry_cooldown_until_ms.store(0, Ordering::Release);
+                }
                 self.cached.store(Some(Arc::clone(&cached)));
                 Ok(cached)
             }
@@ -915,6 +923,52 @@ mod tests {
             cache.expiry_cooldown_until_ms.load(Ordering::Acquire),
             0,
             "transient STS failure must not arm expiry_cooldown_until_ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn soft_refresh_preserves_expiry_cooldown_when_credentials_unchanged() {
+        #[derive(Debug)]
+        struct StaticExpiringProvider(Arc<AtomicUsize>);
+        impl ProvideCredentials for StaticExpiringProvider {
+            fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                // Expires in 20s (inside REFRESH_LEAD_SECS=60s so `get()` triggers soft refresh).
+                let exp = std::time::SystemTime::now() + Duration::from_secs(20);
+                future::ProvideCredentials::ready(Ok(Credentials::new(
+                    "TESTSTATICCOOLDOWN01",
+                    "secret-same",
+                    Some("token-same".into()),
+                    Some(exp),
+                    "test",
+                )))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            StaticExpiringProvider(Arc::clone(&calls)),
+        ))));
+        let first = cache.get().await.unwrap();
+        // Server rejects with ExpiredToken; provider returns identical credentials -> arms expiry cooldown.
+        assert!(!cache.refresh_after_expiry(&first).await.unwrap());
+        let armed = cache.expiry_cooldown_until_ms.load(Ordering::Acquire);
+        assert!(
+            armed > 0,
+            "expiry cooldown must be armed after unchanged refresh"
+        );
+
+        // Trigger a subsequent soft `get()` refresh returning the SAME credentials:
+        // expiry_cooldown_until_ms must NOT be cleared to 0!
+        cache.cooldown_until_ms.store(0, Ordering::Release);
+        let _ = cache.get().await.unwrap();
+        assert_eq!(
+            cache.expiry_cooldown_until_ms.load(Ordering::Acquire),
+            armed,
+            "soft refresh returning identical credentials must preserve expiry_cooldown_until_ms"
         );
     }
 }
