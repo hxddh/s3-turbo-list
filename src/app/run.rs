@@ -429,11 +429,14 @@ async fn run_listing(
     cfg: &EngineConfig,
     g_state: &core::GlobalState,
 ) -> Result<Listing, Failure> {
-    let region_hint = job
-        .source
-        .region
-        .as_deref()
-        .or_else(|| job.target.as_ref().and_then(|t| t.region.as_deref()));
+    // Only pass an explicit `--region` from a side targeting AWS S3 (no custom
+    // `--endpoint-url`) as an SDK STS/SSO fallback hint, so custom-provider
+    // regions like R2 `auto` or BOS `bj` never poison AWS STS endpoints.
+    let region_hint = [&job.source]
+        .into_iter()
+        .chain(job.target.iter())
+        .find(|side| side.endpoint.is_none() && side.region.is_some())
+        .and_then(|side| side.region.as_deref());
     let shared = tokio::select! {
         biased;
         _ = g_state.quit_signalled() => return Err(Failure::interrupted("interrupted by a signal")),
@@ -975,6 +978,45 @@ fn unpublish(dir: &Path, published: &[PathBuf]) {
     let _ = s3tl::utils::sync_dir(dir);
 }
 
+/// Roll back mid-run WAL commits and remove newly published parts. If WAL
+/// rollback fails, preserve any parts referenced by the surviving checkpoint
+/// so `--resume` never breaks with a missing part file. Returns `true` iff
+/// the WAL was fully rolled back.
+fn rollback_and_unpublish(
+    dir: &Path,
+    job: &Job,
+    wal: Option<&s3tl::checkpoint::WalCommitter>,
+    published: &[PathBuf],
+) -> bool {
+    let rolled_back = wal.is_none_or(|w| w.rollback());
+    if rolled_back {
+        unpublish(dir, published);
+        return true;
+    }
+    if let Ok(surviving) = Checkpoint::load(dir, &job.identity()) {
+        let saved_names: std::collections::HashSet<&str> = surviving
+            .parts
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let extra: Vec<PathBuf> = published
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_none_or(|name| !saved_names.contains(name))
+            })
+            .cloned()
+            .collect();
+        if !extra.is_empty() {
+            unpublish(dir, &extra);
+        }
+    }
+    false
+}
+
 /// A failed run leaves the dataset as it was before it: its temp parts are
 /// removed, and a directory it created and left empty is removed too.
 fn cleanup_failed_output(job: &Job, parts: &[core::OutputPart]) {
@@ -1044,10 +1086,11 @@ fn finish(
     let mut result_dir = None;
 
     // Disarm 2nd-signal immediate `process::exit` while performing local
-    // atomic rename/WAL/`_result.json` commits or bounded S3 commit/abort
-    // cleanup so a rapid double Ctrl-C cannot tear dataset atomicity or
-    // abandon multipart uploads.
-    if matches!(job.output, Output::Dir(_) | Output::S3(_)) {
+    // atomic rename/WAL/`_result.json` commits so a rapid double Ctrl-C cannot
+    // tear dataset atomicity. S3 network commits keep 2nd-signal force-exit
+    // armed so a stalled remote endpoint cannot hang the process; only the
+    // 15 s-bounded `abort_all()` cleanup temporarily disarms it below.
+    if matches!(job.output, Output::Dir(_)) {
         signal_state.can_force_exit.store(false, Ordering::Release);
     }
 
@@ -1143,20 +1186,26 @@ fn finish(
                                     Some((Checkpoint::path(dir).display().to_string(), remaining))
                             }
                             Err(e) => {
-                                if let Some(wal) = &listing.wal {
-                                    wal.rollback();
-                                }
-                                unpublish(dir, &published);
-                                output_kept = false;
-                                let resumable = job.resume_from.is_some();
+                                let rolled_back = rollback_and_unpublish(
+                                    dir,
+                                    &job,
+                                    listing.wal.as_deref(),
+                                    &published,
+                                );
+                                output_kept = !rolled_back;
+                                let resumable = job.resume_from.is_some() || !rolled_back;
                                 if !resumable {
                                     result_dir = None;
                                     cleanup_failed_output(&job, &[]);
                                 }
                                 let f = Failure::output(format!(
-                                    "the run stopped, and the checkpoint could not be saved ({}); \
-                                     this run's parts were removed so the dataset stays consistent",
-                                    e
+                                    "the run stopped, and the checkpoint could not be saved ({}); {}",
+                                    e,
+                                    if rolled_back {
+                                        "this run's parts were removed so the dataset stays consistent"
+                                    } else {
+                                        "the existing checkpoint could not be rolled back, so its parts were preserved"
+                                    }
                                 ));
                                 failure = Some(if resumable {
                                     f.hint("--resume continues from the previous checkpoint")
@@ -1203,7 +1252,12 @@ fn finish(
                 }
             }
         } else {
+            // `abort_all()` is strictly bounded (15 s); temporarily disarm
+            // 2nd-signal force-exit so rapid double Ctrl-C doesn't orphan
+            // multipart uploads, then restore immediately.
+            signal_state.can_force_exit.store(false, Ordering::Release);
             rt.block_on(out.abort_all());
+            signal_state.can_force_exit.store(true, Ordering::Release);
             output_kept = false;
         }
     }
@@ -1320,14 +1374,12 @@ fn finish(
         let resumed = job.resume_from.as_ref();
         match super::write_result_file(dir, &result) {
             Err(e) => {
-                if let Some(wal) = &listing.wal {
-                    wal.rollback();
-                }
-                unpublish(dir, &published);
-                if resumed.is_none() {
+                let rolled_back =
+                    rollback_and_unpublish(dir, &job, listing.wal.as_deref(), &published);
+                if rolled_back && resumed.is_none() {
                     cleanup_failed_output(&job, &[]);
                 }
-                if let Some(output) = result.output.as_mut() {
+                if rolled_back && let Some(output) = result.output.as_mut() {
                     output
                         .files
                         .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
@@ -1343,12 +1395,16 @@ fn finish(
                 result_dir = None;
                 result.fail(
                     Failure::output(format!(
-                        "cannot write {}: {}; this run's parts were removed so the dataset \
-                         stays as it was",
+                        "cannot write {}: {}; {}",
                         super::RESULT_FILE,
-                        e
+                        e,
+                        if rolled_back {
+                            "this run's parts were removed so the dataset stays as it was"
+                        } else {
+                            "the checkpoint could not be rolled back, so its parts were preserved"
+                        }
                     ))
-                    .hint(if resumed.is_some() {
+                    .hint(if resumed.is_some() || !rolled_back {
                         "fix the directory, then --resume continues from the checkpoint"
                     } else {
                         "fix the directory, then rerun"
@@ -1370,11 +1426,13 @@ fn finish(
                     }
                     Err(e) => {
                         if let Some(cp) = resumed {
-                            if let Some(wal) = &listing.wal {
-                                wal.rollback();
-                            }
-                            unpublish(dir, &published);
-                            if let Some(output) = result.output.as_mut() {
+                            let rolled_back = rollback_and_unpublish(
+                                dir,
+                                &job,
+                                listing.wal.as_deref(),
+                                &published,
+                            );
+                            if rolled_back && let Some(output) = result.output.as_mut() {
                                 output
                                     .files
                                     .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
@@ -1421,11 +1479,13 @@ fn finish(
                                 remaining_ranges: surviving.remaining.len(),
                             });
                         } else {
-                            if let Some(wal) = &listing.wal {
-                                wal.rollback();
-                            }
-                            unpublish(dir, &published);
-                            if let Some(output) = result.output.as_mut() {
+                            let rolled_back = rollback_and_unpublish(
+                                dir,
+                                &job,
+                                listing.wal.as_deref(),
+                                &published,
+                            );
+                            if rolled_back && let Some(output) = result.output.as_mut() {
                                 output
                                     .files
                                     .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));

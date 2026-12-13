@@ -306,9 +306,11 @@ async fn diff_boundaries_pair_inner(
             bounds.dedup();
             // Hand all primary cuts (including tail + midpoint fill) to the
             // reactor immediately so equal-sized diffs never wait an extra RTT
-            // for the secondary tail check below.
+            // for the secondary tail check below. Tag them with the primary
+            // side (`!use_right`) so `absorb_filtered` never self-filters
+            // right-primary cuts against earlier `emit_right` rounds.
             if !bounds.is_empty() {
-                emit_left(&bounds);
+                emit_filtered(!use_right, bounds.clone());
             }
 
             // Check in 1 parallel RTT whether the secondary side has a multi-page
@@ -830,16 +832,23 @@ pub async fn bisect_tails(
     );
     let found = futures_util::future::join_all(tails.iter().map(|tail| async move {
         if let Some((first_key, last_key, keys)) = &tail.scale_sample {
-            let run = auto_hints::FlatRun {
-                prefix: tail.prefix.clone(),
-                first_key: first_key.clone(),
-                last_key: last_key.clone(),
-                keys: *keys,
-            };
-            let cuts = auto_hints::partition_flat_runs_emitting(
-                &[run],
+            let cuts = auto_hints::partition_wide_prefix_tail_emitting(
+                &tail.prefix,
+                first_key,
+                last_key,
+                *keys,
                 share,
-                |p, sa| single_key_probe(client, bucket, window, p, sa, timeout_secs, versions),
+                |start_after| {
+                    single_key_probe(
+                        client,
+                        bucket,
+                        window,
+                        tail.prefix.clone(),
+                        start_after,
+                        timeout_secs,
+                        versions,
+                    )
+                },
                 emit,
             )
             .await;

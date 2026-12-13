@@ -1325,7 +1325,7 @@ pub(super) fn maybe_start_split_probes(
     for index in targets {
         let control = Arc::clone(&controls[&index]);
         let (cursor, end) = control.snapshot();
-        if cursor.is_empty() {
+        if cursor.is_empty() || end.as_deref().is_some_and(|e| cursor.as_str() >= e) {
             continue;
         }
         let scoped = control.scoped_prefix();
@@ -1470,7 +1470,7 @@ pub(super) fn maybe_start_right_split_probes(
         let Some((cursor, end)) = control.right_snapshot() else {
             continue;
         };
-        if cursor.is_empty() {
+        if cursor.is_empty() || end.as_deref().is_some_and(|e| cursor.as_str() >= e) {
             continue;
         }
         if let Some(sample) = twin_control.latest_sample()

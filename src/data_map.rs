@@ -17,10 +17,11 @@ use crate::segment_order::SegmentOrder;
 
 // ── Output direction flags ─────────────────────────────────
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct ListStreamingStats {
     received_batches: usize,
     received_objects: usize,
+    non_folder_objects: usize,
     streamed_rows: usize,
     bytes_total: u64,
 }
@@ -348,12 +349,7 @@ pub async fn data_map_task_list_streaming_with_wal(
     let started_at = Instant::now();
     let write_started_at = Instant::now();
     let mut last_ts = core::epoch_secs();
-    let mut stats = ListStreamingStats {
-        received_batches: 0,
-        received_objects: 0,
-        streamed_rows: 0,
-        bytes_total: 0,
-    };
+    let mut stats = ListStreamingStats::default();
     let mut prefix_stats = PrefixStats::default();
     let mut prefix_folder = PrefixRunFolder::default();
     let mut parts: Vec<core::OutputPart> = Vec::new();
@@ -454,8 +450,8 @@ pub async fn data_map_task_list_streaming_with_wal(
                 let flushed_cursors = std::mem::take(seg_max_keys);
                 let finished_idx = *current_index;
                 let run_totals = crate::checkpoint::WalTotals {
-                    objects: stats.received_objects,
-                    folders: stats.streamed_rows.saturating_sub(stats.received_objects),
+                    objects: stats.non_folder_objects,
+                    folders: stats.streamed_rows.saturating_sub(stats.non_folder_objects),
                     bytes: stats.bytes_total,
                     ..Default::default()
                 };
@@ -531,8 +527,24 @@ pub async fn data_map_task_list_streaming_with_wal(
     };
 
     loop {
+        if is_s3_sink && ctx.is_quit() {
+            close_and_drain_start(&mut ctx.data_map_channel);
+            output_ok = false;
+            info!(
+                "Data Map Task — list streaming S3 output force quit, discarding buffered batches"
+            );
+            break;
+        }
         match ctx.data_map_channel.recv().await {
             Some(batch) => {
+                if is_s3_sink && ctx.is_quit() {
+                    close_and_drain_start(&mut ctx.data_map_channel);
+                    output_ok = false;
+                    info!(
+                        "Data Map Task — list streaming S3 output force quit, discarding buffered batches"
+                    );
+                    break;
+                }
                 if !process_batch(
                     batch,
                     &mut parquet,
@@ -560,10 +572,22 @@ pub async fn data_map_task_list_streaming_with_wal(
         }
 
         if ctx.is_quit() || !ctx.all_list_tasks_is_running() {
+            if is_s3_sink && ctx.is_quit() {
+                close_and_drain_start(&mut ctx.data_map_channel);
+                output_ok = false;
+                info!(
+                    "Data Map Task — list streaming S3 output force quit, discarding buffered batches"
+                );
+                break;
+            }
             // Drain buffered batches before finalizing so an interrupt never
             // drops batches from segments recorded as completed.
             close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
+                if is_s3_sink && ctx.is_quit() {
+                    output_ok = false;
+                    break;
+                }
                 if !process_batch(
                     batch,
                     &mut parquet,
@@ -672,12 +696,7 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
     let mut prefix_stats = PrefixStats::default();
     let started_at = Instant::now();
     let mut last_ts = core::epoch_secs();
-    let mut stats = ListStreamingStats {
-        received_batches: 0,
-        received_objects: 0,
-        streamed_rows: 0,
-        bytes_total: 0,
-    };
+    let mut stats = ListStreamingStats::default();
 
     let mut prefix_folder = PrefixRunFolder::default();
 
@@ -884,12 +903,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
             while let Some((seq, pages)) = w_rx.blocking_recv() {
                 let mut buf = take_buf();
                 buf.clear();
-                let mut chunk_stats = ListStreamingStats {
-                    received_batches: 0,
-                    received_objects: 0,
-                    streamed_rows: 0,
-                    bytes_total: 0,
-                };
+                let mut chunk_stats = ListStreamingStats::default();
                 for page in pages {
                     if !format_list_stdout_batch(
                         &mut prefix_stats,
@@ -1029,12 +1043,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         seq
     });
 
-    let mut total_stats = ListStreamingStats {
-        received_batches: 0,
-        received_objects: 0,
-        streamed_rows: 0,
-        bytes_total: 0,
-    };
+    let mut total_stats = ListStreamingStats::default();
     let mut write_failed = false;
     let mut last_ts = core::epoch_secs();
     let mut next_seq = 0u64;
@@ -1050,6 +1059,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
                 Ok(recycled) => {
                     total_stats.received_batches += ready.stats.received_batches;
                     total_stats.received_objects += ready.stats.received_objects;
+                    total_stats.non_folder_objects += ready.stats.non_folder_objects;
                     total_stats.streamed_rows += ready.stats.streamed_rows;
                     total_stats.bytes_total = total_stats
                         .bytes_total
@@ -1105,7 +1115,9 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
         }
     }
     if write_failed {
-        record_list_stdout_metrics(&g_state, &merged_prefix_stats, &total_stats);
+        // Workers may have formatted chunks beyond what stdout accepted; report
+        // counts strictly from written chunks and omit un-written prefix stats.
+        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &total_stats);
         g_state.note_output_error(
             "writing rows to stdout failed (a closed pipe, e.g. `| head`, or a \
              full disk); the rows streamed before it are complete"
@@ -1117,7 +1129,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
     }
     if let Some(err) = worker_error {
         g_state.quit();
-        record_list_stdout_metrics(&g_state, &merged_prefix_stats, &total_stats);
+        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &total_stats);
         g_state.note_output_error(err);
         g_state.inc_output_error();
         g_state.data_map_task_complete();
@@ -1125,7 +1137,7 @@ async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, mut sink: S) {
     }
     if !reorder.is_empty() || dispatched_seqs.is_some_and(|sent| next_seq != sent) {
         g_state.quit();
-        record_list_stdout_metrics(&g_state, &merged_prefix_stats, &total_stats);
+        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &total_stats);
         g_state.note_output_error(format!(
             "NDJSON pipeline exited with missing or buffered chunks (written {next_seq}, dispatched {:?}, buffered {})",
             dispatched_seqs,
@@ -1189,7 +1201,9 @@ async fn ingest_list_streaming_batch<W: crate::utils::AsyncByteSink>(
     stats.received_objects += n;
 
     let mut bytes = 0u64;
+    let mut non_folders = 0usize;
     if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 {
+        non_folders = n;
         for i in 0..n {
             let size = batch.size(i);
             bytes = bytes.saturating_add(size);
@@ -1200,11 +1214,13 @@ async fn ingest_list_streaming_batch<W: crate::utils::AsyncByteSink>(
             let size = batch.size(i);
             bytes = bytes.saturating_add(size);
             if !batch.is_common_prefix_at(i) {
+                non_folders += 1;
                 folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
             }
         }
     }
     let written = parquet.write_list_page(batch).await?;
+    stats.non_folder_objects += non_folders;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);
     stats.streamed_rows += written;
     Ok(())
@@ -1259,16 +1275,19 @@ fn format_list_stdout_batch(
             out.extend_from_slice(core::KNOWN_STORAGE_CLASS_JSON[scs[i] as usize]);
             out.extend_from_slice(b"}\n");
         }
+        stats.non_folder_objects += n;
         stats.streamed_rows += n;
         stats.bytes_total = stats.bytes_total.saturating_add(bytes);
         return true;
     }
 
     let no_folders = batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0;
+    let mut non_folders = 0usize;
     for i in 0..n {
         let key = batch.key(i);
         let size = batch.size(i);
         if no_folders || !batch.is_common_prefix_at(i) {
+            non_folders += 1;
             folder.add(prefix_stats, core::key_prefix(key), size);
         }
         bytes = bytes.saturating_add(size);
@@ -1279,6 +1298,7 @@ fn format_list_stdout_batch(
         }
     }
 
+    stats.non_folder_objects += non_folders;
     stats.streamed_rows += n;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);
     true
@@ -1571,7 +1591,9 @@ fn ingest_list_summary_batch(
     stats.received_objects += n;
 
     let mut bytes = 0u64;
+    let mut non_folders = 0usize;
     if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 {
+        non_folders = n;
         for i in 0..n {
             let size = batch.size(i);
             folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
@@ -1581,11 +1603,13 @@ fn ingest_list_summary_batch(
         for i in 0..n {
             let size = batch.size(i);
             if !batch.is_common_prefix_at(i) {
+                non_folders += 1;
                 folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
             }
             bytes = bytes.saturating_add(size);
         }
     }
+    stats.non_folder_objects += non_folders;
     stats.streamed_rows += n;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);
 }
@@ -1636,7 +1660,7 @@ fn list_summary(
     rows_written: usize,
     parts: Vec<core::OutputPart>,
 ) -> core::DataSummary {
-    let objects = prefix_stats.total_objects;
+    let objects = stats.non_folder_objects;
     core::DataSummary {
         objects,
         folders: stats.streamed_rows.saturating_sub(objects),
@@ -2051,6 +2075,11 @@ struct DiffRowSink {
     tally: DiffTally,
     /// Rows a flushed batch holds.
     flush_rows: usize,
+    /// Equal keys counted after the last differing row pushed into `buf` (or
+    /// after the last emitted batch/progress marker). Folded into
+    /// `buf.equal_count` on the next differing row, or emitted on a progress
+    /// marker / end-of-range marker.
+    trailing_equal: usize,
 }
 
 /// What a merge classified (and received), summed over a diff's ranges.
@@ -2115,6 +2144,7 @@ impl DiffRowSink {
             buf: DiffColumnBatch::new_for(compare == core::CompareMode::Checksum),
             tally: DiffTally::default(),
             flush_rows: DIFF_SINK_FLUSH_ROWS,
+            trailing_equal: 0,
         }
     }
 
@@ -2130,6 +2160,25 @@ impl DiffRowSink {
     #[inline]
     fn push_equal(&mut self) {
         self.tally.equal += 1;
+        self.trailing_equal += 1;
+    }
+
+    /// Count `n` consecutive equal keys; they are never written.
+    #[inline]
+    fn push_equal_n(&mut self, n: usize) {
+        self.tally.equal += n;
+        self.trailing_equal += n;
+    }
+
+    /// Fold equal keys strictly before a newly pushed differing row into `buf`
+    /// so committing `buf` (and advancing `resume_after` to `buf.last_key()`)
+    /// accounts for them in lockstep.
+    #[inline]
+    fn claim_equal_for_diff(&mut self) {
+        if self.trailing_equal > 0 {
+            self.buf.equal_count += self.trailing_equal;
+            self.trailing_equal = 0;
+        }
     }
 
     #[inline]
@@ -2208,6 +2257,7 @@ async fn merge_diff_streams(
                 let l_len = left.safe_len();
                 if li < l_len {
                     sink.ensure_reserved();
+                    sink.claim_equal_for_diff();
                 }
                 while li < l_len && sink.buf.len() < sink.flush_rows {
                     let rel = if no_strip {
@@ -2231,6 +2281,7 @@ async fn merge_diff_streams(
                 let r_len = right.safe_len();
                 if ri < r_len {
                     sink.ensure_reserved();
+                    sink.claim_equal_for_diff();
                 }
                 while ri < r_len && sink.buf.len() < sink.flush_rows {
                     let rel = if no_strip {
@@ -2273,7 +2324,7 @@ async fn merge_diff_streams(
                     if compare == core::CompareMode::Size
                         && left.buf.sizes[..l_len] == right.buf.sizes[..l_len]
                     {
-                        sink.tally.equal += l_len;
+                        sink.push_equal_n(l_len);
                         equal_since_progress += l_len;
                         let tail_k = left.buf.key(l_len - 1);
                         left.cursor = l_len;
@@ -2281,13 +2332,25 @@ async fn merge_diff_streams(
                         if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
                             if !sink.buf.is_empty() {
                                 sink.flush_all(writer_tx).await?;
-                            } else {
+                            }
+                            if sink.trailing_equal > 0 {
                                 writer_tx
-                                    .send(DiffColumnBatch::progress_marker(tail_k.to_string()))
+                                    .send(DiffColumnBatch::progress_marker_with_equal(
+                                        tail_k.to_string(),
+                                        std::mem::take(&mut sink.trailing_equal),
+                                    ))
                                     .await?;
                             }
                             equal_since_progress = 0;
                             last_equal_rel = None;
+                        } else {
+                            match last_equal_rel.as_mut() {
+                                Some(buf) => {
+                                    buf.clear();
+                                    buf.push_str(tail_k);
+                                }
+                                None => last_equal_rel = Some(tail_k.to_string()),
+                            }
                         }
                         continue;
                     }
@@ -2296,7 +2359,7 @@ async fn merge_diff_streams(
                         && left.buf.etag_parts[..l_len] == right.buf.etag_parts[..l_len]
                         && left.buf.etag_md5[..l_len * 16] == right.buf.etag_md5[..l_len * 16]
                     {
-                        sink.tally.equal += l_len;
+                        sink.push_equal_n(l_len);
                         equal_since_progress += l_len;
                         let tail_k = left.buf.key(l_len - 1);
                         left.cursor = l_len;
@@ -2304,13 +2367,25 @@ async fn merge_diff_streams(
                         if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
                             if !sink.buf.is_empty() {
                                 sink.flush_all(writer_tx).await?;
-                            } else {
+                            }
+                            if sink.trailing_equal > 0 {
                                 writer_tx
-                                    .send(DiffColumnBatch::progress_marker(tail_k.to_string()))
+                                    .send(DiffColumnBatch::progress_marker_with_equal(
+                                        tail_k.to_string(),
+                                        std::mem::take(&mut sink.trailing_equal),
+                                    ))
                                     .await?;
                             }
                             equal_since_progress = 0;
                             last_equal_rel = None;
+                        } else {
+                            match last_equal_rel.as_mut() {
+                                Some(buf) => {
+                                    buf.clear();
+                                    buf.push_str(tail_k);
+                                }
+                                None => last_equal_rel = Some(tail_k.to_string()),
+                            }
                         }
                         continue;
                     }
@@ -2328,11 +2403,12 @@ async fn merge_diff_streams(
                                 && lp[li] == rp[li]
                                 && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(li)
                             {
-                                sink.tally.equal += 1;
+                                sink.push_equal();
                                 iter_equal += 1;
                                 iter_last_eq_idx = Some(li);
                             } else {
                                 sink.ensure_reserved();
+                                sink.claim_equal_for_diff();
                                 sink.tally.astrisk += 1;
                                 let k = left.buf.key(li);
                                 sink.buf.push_changed(&left.buf, li, &right.buf, li, k);
@@ -2346,6 +2422,16 @@ async fn merge_diff_streams(
                         left.cursor = li;
                         right.cursor = li;
                         equal_since_progress += iter_equal;
+                        if let Some(idx) = iter_last_eq_idx {
+                            let k = left.buf.key(idx);
+                            match last_equal_rel.as_mut() {
+                                Some(buf) => {
+                                    buf.clear();
+                                    buf.push_str(k);
+                                }
+                                None => last_equal_rel = Some(k.to_string()),
+                            }
+                        }
                         if sink.buf.len() >= flush_at {
                             equal_since_progress = 0;
                             last_equal_rel = None;
@@ -2353,10 +2439,14 @@ async fn merge_diff_streams(
                         } else if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
                             if !sink.buf.is_empty() {
                                 sink.flush_all(writer_tx).await?;
-                            } else if let Some(idx) = iter_last_eq_idx {
+                            }
+                            if sink.trailing_equal > 0
+                                && let Some(k) = last_equal_rel.take()
+                            {
                                 writer_tx
-                                    .send(DiffColumnBatch::progress_marker(
-                                        left.buf.key(idx).to_string(),
+                                    .send(DiffColumnBatch::progress_marker_with_equal(
+                                        k,
+                                        std::mem::take(&mut sink.trailing_equal),
                                     ))
                                     .await?;
                             }
@@ -2376,12 +2466,14 @@ async fn merge_diff_streams(
                         match lk.cmp(rk) {
                             std::cmp::Ordering::Less => {
                                 sink.ensure_reserved();
+                                sink.claim_equal_for_diff();
                                 sink.tally.plus += 1;
                                 sink.buf.push_left_only(&left.buf, li, lk);
                                 li += 1;
                             }
                             std::cmp::Ordering::Greater => {
                                 sink.ensure_reserved();
+                                sink.claim_equal_for_diff();
                                 sink.tally.minus += 1;
                                 sink.buf.push_right_only(&right.buf, ri, rk);
                                 ri += 1;
@@ -2396,6 +2488,7 @@ async fn merge_diff_streams(
                                     iter_last_eq_idx = Some(li);
                                 } else {
                                     sink.ensure_reserved();
+                                    sink.claim_equal_for_diff();
                                     sink.tally.astrisk += 1;
                                     sink.buf.push_changed(&left.buf, li, &right.buf, ri, lk);
                                 }
@@ -2419,12 +2512,14 @@ async fn merge_diff_streams(
                         match lk.cmp(rk) {
                             std::cmp::Ordering::Less => {
                                 sink.ensure_reserved();
+                                sink.claim_equal_for_diff();
                                 sink.tally.plus += 1;
                                 sink.buf.push_left_only(&left.buf, li, lk);
                                 li += 1;
                             }
                             std::cmp::Ordering::Greater => {
                                 sink.ensure_reserved();
+                                sink.claim_equal_for_diff();
                                 sink.tally.minus += 1;
                                 sink.buf.push_right_only(&right.buf, ri, rk);
                                 ri += 1;
@@ -2445,6 +2540,7 @@ async fn merge_diff_streams(
                                     iter_last_eq_idx = Some(li);
                                 } else {
                                     sink.ensure_reserved();
+                                    sink.claim_equal_for_diff();
                                     sink.tally.astrisk += 1;
                                     sink.buf.push_changed(&left.buf, li, &right.buf, ri, lk);
                                 }
@@ -2478,8 +2574,16 @@ async fn merge_diff_streams(
                 } else if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
                     if !sink.buf.is_empty() {
                         sink.flush_all(writer_tx).await?;
-                    } else if let Some(k) = last_equal_rel.take() {
-                        writer_tx.send(DiffColumnBatch::progress_marker(k)).await?;
+                    }
+                    if sink.trailing_equal > 0
+                        && let Some(k) = last_equal_rel.take()
+                    {
+                        writer_tx
+                            .send(DiffColumnBatch::progress_marker_with_equal(
+                                k,
+                                std::mem::take(&mut sink.trailing_equal),
+                            ))
+                            .await?;
                     }
                     equal_since_progress = 0;
                     last_equal_rel = None;
@@ -3017,6 +3121,9 @@ async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
             unverified += unsettled;
             let n = batch.len();
             if n == 0 {
+                if let Some(progress) = &progress {
+                    progress.finished_batch();
+                }
                 continue;
             }
             for i in 0..n {
@@ -3030,6 +3137,9 @@ async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
             }
             rows += n;
             if !parquet.is_some() {
+                if let Some(progress) = &progress {
+                    progress.finished_batch();
+                }
                 continue;
             }
             let result = if keeps_writes {
@@ -3048,18 +3158,19 @@ async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
                 progress.finished_batch();
             }
             if parquet.needs_rotate() {
-                let after = progress
+                let (after, covered_equal) = progress
                     .as_ref()
-                    .map(|p| p.resume_after())
+                    .map(|p| p.resume_snapshot())
                     .unwrap_or_default();
+                let equal = covered_equal + verified_equal;
                 let run_totals = crate::checkpoint::WalTotals {
-                    objects: written.plus + written.minus + written.astrisk,
+                    objects: written.plus + written.minus + written.astrisk + equal,
                     folders: 0,
-                    bytes: prefix_stats.total_bytes,
+                    bytes: prefix_stats.total_bytes.saturating_add(prefix_run.bytes),
                     left_only: written.plus,
                     right_only: written.minus,
                     changed: written.astrisk,
-                    equal: 0,
+                    equal,
                     verified_equal,
                     unverified,
                 };
@@ -3272,12 +3383,11 @@ pub async fn data_map_task_diff_streaming_with_wal(
                 output_ok = false;
             } else if let Some(progress) = &progress {
                 // Stopped by the run: what it wrote stands.
-                stopped = progress
-                    .partial
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .map(|partial| (partial, progress.resume_after()));
+                stopped = progress.partial.lock().unwrap().take().map(|mut partial| {
+                    let (after, covered_equal) = progress.resume_snapshot();
+                    partial.equal = covered_equal + partial.verified_equal;
+                    (partial, after)
+                });
             }
             None
         }
@@ -3321,7 +3431,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
                     });
                 }
                 g_state.record_data(core::DataSummary {
-                    objects: partial.plus + partial.minus + partial.astrisk,
+                    objects: partial.plus + partial.minus + partial.astrisk + partial.equal,
                     folders: 0,
                     bytes: partial.bytes_total,
                     rows_written: committed_rows + if kept { rows } else { 0 },
@@ -3331,7 +3441,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
                         left_only: partial.plus,
                         right_only: partial.minus,
                         changed: partial.astrisk,
-                        equal: 0,
+                        equal: partial.equal,
                         verified_equal: partial.verified_equal,
                         unverified: partial.unverified,
                     }),
@@ -3474,26 +3584,32 @@ struct ProgressMarks {
     /// Batches the emitter sent, and the writer finished.
     sent: usize,
     done: usize,
-    /// `(n, key)`: every key up to `key` (relative to the left prefix) is
-    /// accounted for once `n` batches are finished.
-    pending: std::collections::VecDeque<(usize, String)>,
+    /// `(n, key, equal_delta)`: every key up to `key` (relative to the left
+    /// prefix) and `equal_delta` equal keys are accounted for once `n` batches
+    /// are finished.
+    pending: std::collections::VecDeque<(usize, Option<String>, usize)>,
     /// `None`: nothing yet (a relative `""` is the key equal to the prefix).
     covered: Option<String>,
+    /// Equal keys strictly accounted for up to `covered`.
+    covered_equal: usize,
 }
 
 impl ProgressMarks {
-    fn push(&mut self, n: usize, key: String) {
+    fn push(&mut self, n: usize, key: Option<String>, equal_delta: usize) {
         if n <= self.done {
-            self.cover(key);
+            self.apply(key, equal_delta);
         } else {
-            self.pending.push_back((n, key));
+            self.pending.push_back((n, key, equal_delta));
         }
     }
 
-    fn cover(&mut self, key: String) {
-        if self.covered.as_ref().is_none_or(|c| key > *c) {
+    fn apply(&mut self, key: Option<String>, equal_delta: usize) {
+        if let Some(key) = key
+            && self.covered.as_ref().is_none_or(|c| key > *c)
+        {
             self.covered = Some(key);
         }
+        self.covered_equal += equal_delta;
     }
 }
 
@@ -3551,19 +3667,27 @@ impl DiffProgress {
 
     /// The emitter moved to a range starting at `key`; `buffered`: rows of
     /// earlier ranges wait in its next batch.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn moved_to(&self, key: String, buffered: bool) {
-        let mut marks = self.marks.lock().unwrap();
-        let n = marks.sent + usize::from(buffered);
-        marks.push(n, key);
+        self.moved_to_with_equal(key, buffered, 0);
     }
 
-    /// The emitter is sending a batch whose last row is `key`.
-    fn sending(&self, key: Option<String>) {
+    /// Like [`Self::moved_to`], also crediting `equal_count` equal keys covered
+    /// up to `key`.
+    fn moved_to_with_equal(&self, key: String, buffered: bool, equal_count: usize) {
+        let mut marks = self.marks.lock().unwrap();
+        let n = marks.sent + usize::from(buffered);
+        marks.push(n, Some(key), equal_count);
+    }
+
+    /// The emitter is sending a batch whose last row is `key`, carrying
+    /// `equal_count` equal keys strictly before `key`.
+    fn sending(&self, key: Option<String>, equal_count: usize) {
         let mut marks = self.marks.lock().unwrap();
         marks.sent += 1;
-        if let Some(key) = key {
+        if key.is_some() || equal_count > 0 {
             let n = marks.sent;
-            marks.push(n, key);
+            marks.push(n, key, equal_count);
         }
     }
 
@@ -3571,19 +3695,31 @@ impl DiffProgress {
     fn finished_batch(&self) {
         let mut marks = self.marks.lock().unwrap();
         marks.done += 1;
-        while marks.pending.front().is_some_and(|(n, _)| *n <= marks.done) {
-            let (_, key) = marks.pending.pop_front().unwrap();
-            marks.cover(key);
+        while marks
+            .pending
+            .front()
+            .is_some_and(|(n, _, _)| *n <= marks.done)
+        {
+            let (_, key, equal_delta) = marks.pending.pop_front().unwrap();
+            marks.apply(key, equal_delta);
         }
+    }
+
+    /// The left key a resume continues after and the exact equal count covered
+    /// up to that key, read atomically from the same `ProgressMarks` snapshot.
+    pub fn resume_snapshot(&self) -> (String, usize) {
+        let marks = self.marks.lock().unwrap();
+        let after = match &marks.covered {
+            Some(covered) => format!("{}{}", self.left_prefix, covered),
+            None => String::new(),
+        };
+        (after, marks.covered_equal)
     }
 
     /// The left key a resume continues after: every key up to it is
     /// accounted for (`""`: none).
     pub fn resume_after(&self) -> String {
-        match &self.marks.lock().unwrap().covered {
-            Some(covered) => format!("{}{}", self.left_prefix, covered),
-            None => String::new(),
-        }
+        self.resume_snapshot().0
     }
 }
 
@@ -3658,7 +3794,17 @@ pub async fn merge_range(
     )
     .await
     {
-        Ok(()) => sink.flush_all(out).await,
+        Ok(()) => {
+            let flushed = sink.flush_all(out).await;
+            if flushed.is_ok() && sink.trailing_equal > 0 {
+                out.send(DiffColumnBatch::equal_only(std::mem::take(
+                    &mut sink.trailing_equal,
+                )))
+                .await
+            } else {
+                flushed
+            }
+        }
         Err(e) => Err(e),
     };
     if let Err(e) = &merged {
@@ -3691,7 +3837,7 @@ async fn emit_ranges(
         batch: DiffWriteBatch,
     ) -> Result<(), String> {
         if let Some(progress) = progress {
-            progress.sending(batch.last_key().map(str::to_string));
+            progress.sending(batch.last_key().map(str::to_string), batch.equal_count);
         }
         RowOut::send(tx, batch).await
     }
@@ -3705,6 +3851,7 @@ async fn emit_ranges(
     let mut current = order.first();
     let mut rx = current.and_then(|id| order.take_receiver(id));
     let mut last: Option<String> = None;
+    let mut range_trailing_equal = 0usize;
     while let Some(id) = current {
         if aborted() {
             if let (Some(rx), Some(progress)) = (rx.as_mut(), progress) {
@@ -3714,7 +3861,7 @@ async fn emit_ranges(
                         break;
                     }
                     if let Some(key) = batch.progress_key {
-                        progress.moved_to(key, false);
+                        progress.moved_to_with_equal(key, false, batch.equal_count);
                     }
                 }
             }
@@ -3743,10 +3890,11 @@ async fn emit_ranges(
             if let (Some(head), Some(next)) = (&head, current) {
                 head.send_replace(next);
             }
+            let trailing = std::mem::take(&mut range_trailing_equal);
             if let (Some(progress), Some(next)) = (progress, current)
                 && let Some(start) = progress.range_start(next)
             {
-                progress.moved_to(start, false);
+                progress.moved_to_with_equal(start, false, trailing);
             }
             continue;
         };
@@ -3772,10 +3920,12 @@ async fn emit_ranges(
         // `row_group_size` without copying, so re-chunking here only wasted CPU/RAM.
         if !batch.is_empty() {
             send(&mut writer_tx, progress, batch).await?;
-        } else if let Some(key) = batch.progress_key
-            && let Some(progress) = progress
-        {
-            progress.moved_to(key, false);
+        } else if let Some(key) = batch.progress_key {
+            if let Some(progress) = progress {
+                progress.moved_to_with_equal(key, false, batch.equal_count);
+            }
+        } else if batch.equal_count > 0 {
+            range_trailing_equal += batch.equal_count;
         }
     }
     if aborted() {
@@ -3822,15 +3972,19 @@ mod progress_tests {
         p.record_start(1, "p/m");
         p.moved_to(p.range_start(1).unwrap(), false);
         assert_eq!(p.resume_after(), "p/m");
-        p.sending(Some("q".to_string()));
+        p.sending(Some("q".to_string()), 10);
         p.record_start(2, "p/t");
         p.moved_to(p.range_start(2).unwrap(), true);
-        assert_eq!(p.resume_after(), "p/m", "not written yet");
+        assert_eq!(
+            p.resume_snapshot(),
+            ("p/m".to_string(), 0),
+            "not written yet"
+        );
         p.finished_batch();
-        assert_eq!(p.resume_after(), "p/q");
-        p.sending(Some("u".to_string()));
+        assert_eq!(p.resume_snapshot(), ("p/q".to_string(), 10));
+        p.sending(Some("u".to_string()), 5);
         p.finished_batch();
-        assert_eq!(p.resume_after(), "p/u");
+        assert_eq!(p.resume_snapshot(), ("p/u".to_string(), 15));
     }
 
     #[test]
@@ -3838,7 +3992,7 @@ mod progress_tests {
         let p = DiffProgress::new("p/", "p/k");
         assert_eq!(p.resume_after(), "p/k");
         let q = DiffProgress::new("p/", "");
-        q.sending(Some(String::new()));
+        q.sending(Some(String::new()), 0);
         q.finished_batch();
         assert_eq!(q.resume_after(), "p/");
     }
@@ -3847,8 +4001,8 @@ mod progress_tests {
     fn progress_ignores_the_order_of_send_and_finish() {
         let p = DiffProgress::new("", "");
         p.finished_batch();
-        p.sending(Some("b".to_string()));
-        assert_eq!(p.resume_after(), "b");
+        p.sending(Some("b".to_string()), 3);
+        assert_eq!(p.resume_snapshot(), ("b".to_string(), 3));
     }
 }
 
@@ -4146,5 +4300,130 @@ mod tests {
             "merged giant prefix must rank #1: {merged_top:?}"
         );
         assert_eq!(merged_top[0].objects, 30_000);
+    }
+
+    #[tokio::test]
+    async fn all_verified_equal_batch_still_advances_diff_progress() {
+        use crate::core::{CompareMode, ObjectPage, ObjectProps};
+        use std::sync::Arc;
+
+        let order = Arc::new(crate::segment_order::SegmentOrder::new(1).with_page_budget(16));
+        let progress = Arc::new(super::DiffProgress::new("", ""));
+        let tally = Arc::new(std::sync::Mutex::new(super::DiffTally::default()));
+
+        let tx = order.take_sender(0).unwrap();
+        let mut out = super::RangeOut::new(Arc::clone(&order), 0, tx, Arc::new(|_| {}));
+
+        let (l_tx, l_rx) = tokio::sync::mpsc::channel(4);
+        let (r_tx, r_rx) = tokio::sync::mpsc::channel(4);
+        // 3 equal keys, 2 changed keys (verified equal by checksum).
+        let mut lp = ObjectPage::new();
+        let mut rp = ObjectPage::new();
+        for k in ["a0", "a1", "a2"] {
+            lp.push(k, ObjectProps::new_open(0, 10, [1; 16]));
+            rp.push(k, ObjectProps::new_open(0, 10, [1; 16]));
+        }
+        for k in ["b0", "b1"] {
+            lp.push(k, ObjectProps::new_open(0, 10, [2; 16]));
+            rp.push(k, ObjectProps::new_open(0, 10, [3; 16]));
+        }
+        l_tx.send(lp).await.unwrap();
+        r_tx.send(rp).await.unwrap();
+        drop(l_tx);
+        drop(r_tx);
+
+        let range_tally = super::merge_range(
+            l_rx,
+            r_rx,
+            (0, 0),
+            CompareMode::Checksum,
+            &mut out,
+            &|| false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        tally.lock().unwrap().add(&range_tally);
+        progress.completed(0);
+        drop(out);
+        order.seal(0);
+
+        let verifier: super::ChecksumVerifier = Arc::new(|_k| Box::pin(async { Some(true) }));
+        let ranges = super::DiffRanges {
+            order,
+            head: None,
+            tally,
+            progress: Some(Arc::clone(&progress)),
+        };
+        let outcome = super::run_diff_ranges::<Vec<u8>>(
+            ranges,
+            None,
+            super::DiffOptions {
+                compare: CompareMode::Checksum,
+                verifier: Some(verifier),
+            },
+            || false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.verified_equal, 2);
+        assert_eq!(outcome.equal, 5);
+        // Even though the entire changed batch settled to n == 0, `finished_batch()`
+        // MUST have fired so `resume_after()` advances to `"b1"` and `covered_equal` == 3.
+        assert_eq!(progress.resume_snapshot(), ("b1".to_string(), 3));
+    }
+
+    #[tokio::test]
+    async fn ndjson_write_failure_counts_only_written_chunks() {
+        use crate::core::{GlobalState, ObjectPage, ObjectProps};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        struct FailAfterFirst(usize);
+        impl super::NdjsonSink for FailAfterFirst {
+            async fn write_buf(&mut self, buf: Vec<u8>) -> Result<Option<Vec<u8>>, ()> {
+                self.0 += 1;
+                if self.0 == 1 { Ok(Some(buf)) } else { Err(()) }
+            }
+            async fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let g_state = GlobalState::new(Arc::new(AtomicBool::new(false)));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let mut p1 = ObjectPage::new();
+        p1.push("a/obj1", ObjectProps::new_open(0, 100, [1; 16]));
+        p1.push_common_prefix("a/dir/");
+        let mut p2 = ObjectPage::new();
+        for i in 0..5_000 {
+            p2.push(&format!("b/k{i:05}"), ObjectProps::new_open(0, 10, [2; 16]));
+        }
+        let mut p3 = ObjectPage::new();
+        for i in 0..5_000 {
+            p3.push(&format!("c/k{i:05}"), ObjectProps::new_open(0, 10, [3; 16]));
+        }
+        tx.send(p1).await.unwrap();
+        tx.send(p2).await.unwrap();
+        tx.send(p3).await.unwrap();
+        drop(tx);
+
+        let ctx = super::DataMapContext::new(rx, g_state.clone());
+        super::run_ndjson_pipeline(ctx, FailAfterFirst(0)).await;
+
+        let summary = g_state.metrics_snapshot().data;
+        assert_eq!(
+            summary.objects + summary.folders,
+            summary.rows_written,
+            "objects + folders must strictly match written rows on broken pipe"
+        );
+        assert!(
+            summary.rows_written < 10_002,
+            "failing after first chunk must not count un-written chunks"
+        );
+        assert!(
+            summary.top_prefixes.is_empty(),
+            "un-written worker prefix stats must not leak into broken-pipe summary"
+        );
     }
 }

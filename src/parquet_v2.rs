@@ -104,20 +104,12 @@ fn zstd_compress_into(level: i32, src: &[u8], dst: &mut Vec<u8>) -> Result<(), S
                 guard.as_mut().expect("just initialized")
             }
         };
-        let bound = zstd::zstd_safe::compress_bound(src.len());
-        let start = dst.len();
-        dst.reserve(bound);
-        // `compress_to_buffer` writes into an uninitialized spare-capacity slice safely via `set_len`.
-        let spare = dst.spare_capacity_mut();
-        let out_slice =
-            unsafe { std::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<u8>(), spare.len()) };
-        let written = cached
+        dst.clear();
+        dst.reserve(zstd::zstd_safe::compress_bound(src.len()));
+        cached
             .compressor
-            .compress_to_buffer(src, out_slice)
+            .compress_to_buffer(src, dst)
             .map_err(|e| format!("ZSTD compress failed: {e}"))?;
-        unsafe {
-            dst.set_len(start + written);
-        }
         Ok(())
     })
 }
@@ -1459,16 +1451,20 @@ fn encode_sparse_string_column<'a, I>(
 where
     I: IntoIterator<Item = (usize, Option<&'a SparseStringArena>)> + Clone,
 {
-    let any_present = arenas
-        .clone()
-        .into_iter()
-        .any(|(_, a)| a.is_some_and(|x| !x.is_empty()));
-    if !any_present {
+    let mut non_null_count = 0usize;
+    let mut values_bytes = 0usize;
+    for (_, arena) in arenas.clone() {
+        if let Some(a) = arena {
+            non_null_count += a.entries.len();
+            values_bytes += a.entries.len() * 4 + a.data.len();
+        }
+    }
+    if non_null_count == 0 {
         return encode_all_null_column(col, total_rows);
     }
 
     let mut def = RleU8Encoder::new(1, 64);
-    let mut values = Vec::new();
+    let mut values = Vec::with_capacity(values_bytes);
     let mut num_nulls = 0usize;
     for (n, arena) in arenas {
         let Some(arena) = arena.filter(|a| !a.is_empty()) else {
@@ -2761,5 +2757,31 @@ mod tests {
         // Column 3 is `etag_md5`: high-entropy random MD5 must choose Plain + Uncompressed.
         assert_eq!(rg.chunks[3].meta.codec, CompressionCodec::Uncompressed);
         assert!(rg.chunks[3].meta.rel_dict_page_offset.is_none());
+    }
+
+    #[test]
+    fn zstd_compress_into_safe_roundtrip_and_sparse_strings() {
+        let mut dst = vec![0xAA; 16];
+        let payload = b"s3tl-parquet-v2-zstd-safe-writebuf-".repeat(64);
+        zstd_compress_into(3, &payload, &mut dst).unwrap();
+        let decoded = zstd::bulk::decompress(&dst, payload.len() * 2).unwrap();
+        assert_eq!(decoded, payload);
+
+        // Reuse the same Vec across a smaller payload to ensure clear + set_len is exact.
+        zstd_compress_into(3, b"", &mut dst).unwrap();
+        assert_eq!(zstd::bulk::decompress(&dst, 64).unwrap(), b"");
+
+        // Sparse string column with mixed empty string, non-empty string, and nulls.
+        let mut arena = crate::core::SparseStringArena::default();
+        arena.push(1, "");
+        arena.push(4, "custom-etag-value");
+        let chunk = encode_sparse_string_column(
+            &columns_for(Layout::List)[5],
+            CompressionConfig::zstd(3),
+            [(6usize, Some(&arena))],
+            6,
+        )
+        .unwrap();
+        assert_eq!(chunk.meta.num_values, 6);
     }
 }

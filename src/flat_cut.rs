@@ -599,7 +599,7 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
-    if !lo.starts_with(listing_prefix) {
+    if !lo.starts_with(listing_prefix) || end.is_some_and(|e| lo >= e) {
         return Ok(None);
     }
     // Candidate positions: every character of `lo` after the listing prefix,
@@ -985,8 +985,8 @@ impl RunScale {
     }
 
     /// How many page spans past the first key `key` lies, along the run's
-    /// number; `None` when it is not a key of the run's scope or precedes
-    /// the first key.
+    /// number; `None` when it is not a key of the run's scope, contains a byte
+    /// outside the run's alphabet, or precedes the first key.
     pub(crate) fn spans_to(&self, key: &str) -> Option<f64> {
         let tail = key.strip_prefix(self.scope.as_str())?;
         let run = if self.alphabet.len() == 10 && self.alphabet[0] == b'0' {
@@ -994,14 +994,19 @@ impl RunScale {
         } else {
             alnum_run(tail)
         };
+        if run.is_empty() {
+            return None;
+        }
         let radix = self.alphabet.len() as u128;
-        let mut digits = run
-            .bytes()
-            .map(|b| self.alphabet.binary_search(&b).map_or(0, |i| i as u128))
-            .chain(std::iter::repeat(0));
-        let v = (0..self.width).try_fold(0u128, |acc, _| {
-            acc.checked_mul(radix)?.checked_add(digits.next()?)
-        })?;
+        let bytes = run.as_bytes();
+        let mut v = 0u128;
+        for i in 0..self.width {
+            let digit = match bytes.get(i) {
+                Some(&b) => self.alphabet.binary_search(&b).ok()? as u128,
+                None => 0,
+            };
+            v = v.checked_mul(radix)?.checked_add(digit)?;
+        }
         (v >= self.lo).then(|| (v - self.lo) as f64 / (self.hi - self.lo) as f64)
     }
 
@@ -1029,6 +1034,20 @@ impl RunScale {
             self.scope,
             String::from_utf8(encoded).ok()?
         ))
+    }
+
+    /// The smallest key strictly greater than every key sharing the maximum
+    /// `width`-digit value of this scale (e.g. `"fffg"` for 4-digit hex
+    /// `"0000"`..`"ffff"`), used to detect post-alphabet tails like `"zzz/"`.
+    pub(crate) fn past_ceiling_key(&self) -> Option<String> {
+        let max_digit = *self.alphabet.last()?;
+        let mut ceiling = String::with_capacity(self.scope.len() + self.width);
+        ceiling.push_str(&self.scope);
+        for _ in 0..self.width {
+            ceiling.push(max_digit as char);
+        }
+        let last_idx = ceiling.len().checked_sub(1)?;
+        bump_at(&ceiling, last_idx)
     }
 }
 
@@ -2088,6 +2107,50 @@ mod candidate_tests {
             probes.load(std::sync::atomic::Ordering::Relaxed),
             3,
             "4-page gap should issue at most 3 probes, not 52"
+        );
+    }
+
+    #[test]
+    fn test_run_scale_spans_to_rejects_out_of_alphabet_and_computes_past_ceiling() {
+        let scale = super::RunScale::new("0000/", "03e7/", "").unwrap();
+        assert_eq!(scale.spans_to("0000/a"), Some(0.0));
+        assert!(scale.spans_to("07ce/a").is_some());
+        assert_eq!(
+            scale.spans_to("zzz/a"),
+            None,
+            "out-of-alphabet key must return None instead of mapping digits to 0"
+        );
+        assert_eq!(scale.spans_to("/a"), None);
+        assert_eq!(scale.past_ceiling_key().as_deref(), Some("fffg"));
+
+        let dec = super::RunScale::new("p/0000/", "p/0999/", "p/").unwrap();
+        assert_eq!(dec.spans_to("p/abcd/"), None);
+        assert_eq!(dec.past_ceiling_key().as_deref(), Some("p/999:"));
+    }
+
+    #[tokio::test]
+    async fn test_discover_high_key_short_circuits_when_lo_ge_end() {
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let probe = |_sa: String| {
+            probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::future::ready(Ok::<Option<String>, String>(Some("z".to_string())))
+        };
+        assert_eq!(
+            super::discover_high_key("", "m", Some("m"), &probe)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            super::discover_high_key("", "z", Some("m"), &probe)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "discover_high_key must fire 0 probes when lo >= end"
         );
     }
 }

@@ -226,6 +226,12 @@ impl SideState {
     ) -> Result<(), Check> {
         let mut attempt: u32 = 0;
         loop {
+            if g_state.is_quit() {
+                return Err(Check::Unsettled(HeadFailure {
+                    kind: crate::error::ErrorKind::Unknown,
+                    message: "run stopped".to_string(),
+                }));
+            }
             attempt += 1;
             let req = ListObjectsV2Request {
                 prefix: &self.side.prefix,
@@ -245,6 +251,7 @@ impl SideState {
                     Ok(Ok(_)) => {
                         permit.finish(Outcome::Answered(sent.elapsed()));
                         g_state.mark_answered();
+                        self.side.window.mark_answered();
                         return Ok(());
                     }
                     Ok(Err(err)) if !matches!(err, S3Error::Service { .. }) => {
@@ -366,6 +373,9 @@ async fn head_checksums(
     let side = &state.side;
     let mut attempt: u32 = 0;
     loop {
+        if g_state.is_quit() {
+            return Ok(None);
+        }
         attempt += 1;
         // A HEAD the endpoint holds long past its peers' latencies is sent
         // once more, like a listing page (`crate::hedge`): one slow answer
@@ -376,6 +386,7 @@ async fn head_checksums(
                 Err(err) => {
                     if matches!(err, S3Error::Service { .. }) {
                         g_state.mark_answered();
+                        side.window.mark_answered();
                     }
                     Err(classify(&err))
                 }
@@ -410,6 +421,7 @@ async fn head_checksums(
         let error = match sent.answer {
             Some(Ok(checksums)) => {
                 g_state.mark_answered();
+                side.window.mark_answered();
                 state.allowed.store(true, Ordering::Relaxed);
                 return Ok(Some(checksums));
             }
@@ -423,6 +435,9 @@ async fn head_checksums(
             HeadError::Inconclusive => return Ok(None),
             HeadError::Setup(kind, message) => return Err(HeadFailure { kind, message }),
             HeadError::Refused(status) => {
+                if g_state.is_quit() {
+                    return Ok(None);
+                }
                 state.refusal(status, retry, g_state).await?;
                 refused.fetch_add(1, Ordering::Relaxed);
                 // HTTP 400 on HeadObject is typically SSE-C (per-object
@@ -446,6 +461,9 @@ async fn head_checksums(
             HeadError::Transient(kind, message) => (kind, message),
         };
         count_transient(kind, g_state);
+        if g_state.is_quit() {
+            return Ok(None);
+        }
         let throttled = kind.is_throttle();
         if attempt >= retry.max_attempts.max(1) {
             return Err(HeadFailure {
@@ -530,6 +548,9 @@ pub fn verifier(
         let (retry, g_state) = (Arc::clone(&retry), g_state.clone());
         let refused = Arc::clone(&counted);
         Box::pin(async move {
+            if g_state.is_quit() {
+                return None;
+            }
             let left_owned;
             let left_key = if left.side.prefix.is_empty() {
                 key.as_str()
@@ -544,32 +565,36 @@ pub fn verifier(
                 right_owned = format!("{}{}", right.side.prefix, key);
                 right_owned.as_str()
             };
-            let (l, r) = tokio::join!(
-                head_checksums(&left, left_key, &retry, &g_state, &refused),
-                head_checksums(&right, right_key, &retry, &g_state, &refused)
-            );
-            let fail = |side: &Side, key: &str, f: HeadFailure| {
-                if !g_state.is_quit() {
-                    g_state.record_fatal_kind(
-                        f.kind,
-                        format!(
-                            "HeadObject s3://{}/{} (--compare checksum): {}",
-                            side.bucket, key, f.message
-                        ),
-                    );
-                    g_state.quit();
-                }
+            let left_fut = async {
+                head_checksums(&left, left_key, &retry, &g_state, &refused)
+                    .await
+                    .map_err(|f| (true, f))
             };
-            match (l, r) {
-                (Err(f), _) => {
-                    fail(&left.side, left_key, f);
+            let right_fut = async {
+                head_checksums(&right, right_key, &retry, &g_state, &refused)
+                    .await
+                    .map_err(|f| (false, f))
+            };
+            match tokio::try_join!(left_fut, right_fut) {
+                Ok((l, r)) => settle(&l?, &r?),
+                Err((is_left, f)) => {
+                    let (side, k) = if is_left {
+                        (&left.side, left_key)
+                    } else {
+                        (&right.side, right_key)
+                    };
+                    if !g_state.is_quit() {
+                        g_state.record_fatal_kind(
+                            f.kind,
+                            format!(
+                                "HeadObject s3://{}/{} (--compare checksum): {}",
+                                side.bucket, k, f.message
+                            ),
+                        );
+                        g_state.quit();
+                    }
                     None
                 }
-                (_, Err(f)) => {
-                    fail(&right.side, right_key, f);
-                    None
-                }
-                (Ok(l), Ok(r)) => settle(&l?, &r?),
             }
         })
     });

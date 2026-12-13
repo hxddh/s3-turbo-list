@@ -300,7 +300,7 @@ impl CredentialsCache {
                 {
                     return Ok(existing);
                 }
-                let msg = err.to_string();
+                let msg = format_error_chain(&err);
                 let lower = msg.to_ascii_lowercase();
                 use aws_credential_types::provider::error::CredentialsError as AwsCredsErr;
                 let is_missing = matches!(err, AwsCredsErr::CredentialsNotLoaded(_))
@@ -399,7 +399,10 @@ impl CredentialsCache {
                 Ok(true)
             }
             Err(err) => {
-                log::warn!("credential refresh after rejection failed: {err}");
+                log::warn!(
+                    "credential refresh after rejection failed: {}",
+                    format_error_chain(&err)
+                );
                 if !speculative_head {
                     self.arm_expiry_cooldown();
                 }
@@ -407,6 +410,25 @@ impl CredentialsCache {
             }
         }
     }
+}
+
+/// Format an error together with its full `Error::source()` chain so wrapped
+/// SDK `ProviderError`s preserve their underlying cause (e.g. HTTP 503,
+/// timeout, or STS/SSO error details).
+fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(src) = source {
+        let s = src.to_string();
+        if !s.is_empty() && !out.contains(&s) {
+            if !out.is_empty() {
+                out.push_str(": ");
+            }
+            out.push_str(&s);
+        }
+        source = src.source();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -586,5 +608,49 @@ mod tests {
         ));
         let blank_creds = blank_cache.get().await.unwrap();
         assert_eq!(blank_creds.session_token, None);
+    }
+
+    #[derive(Debug)]
+    struct FailingProvider {
+        cause: &'static str,
+    }
+
+    impl ProvideCredentials for FailingProvider {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            let cause = self.cause;
+            future::ProvideCredentials::ready(Err(
+                aws_credential_types::provider::error::CredentialsError::provider_error(
+                    std::io::Error::other(cause),
+                ),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_error_walks_source_chain_for_transient_and_permanent_causes() {
+        let transient_cache = Arc::new(CredentialsCache::new(Some(
+            SharedCredentialsProvider::new(FailingProvider {
+                cause: "STS returned HTTP 503 Service Unavailable",
+            }),
+        )));
+        let err = transient_cache.get().await.unwrap_err();
+        assert!(
+            matches!(err, CredsError::Transient(ref msg) if msg.contains("503")),
+            "expected Transient preserving source chain, got {err:?}"
+        );
+
+        let perm_cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            FailingProvider {
+                cause: "AccessDeniedException: Not authorized to perform sts:AssumeRole",
+            },
+        ))));
+        let err = perm_cache.get().await.unwrap_err();
+        assert!(
+            matches!(err, CredsError::Provider(ref msg) if msg.contains("AccessDeniedException")),
+            "expected Provider preserving source chain, got {err:?}"
+        );
     }
 }

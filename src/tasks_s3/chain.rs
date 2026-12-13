@@ -355,6 +355,7 @@ async fn flat_list(
             }
             Some(Ok(response)) => {
                 ctx.g_state.mark_answered();
+                ctx.window.mark_answered();
                 let page = response.page;
                 let is_truncated = page.is_truncated;
                 let is_truncated_reported = page.is_truncated_reported;
@@ -856,6 +857,7 @@ async fn versions_list(
             }
             Some(Ok(resp)) => {
                 ctx.g_state.mark_answered();
+                ctx.window.mark_answered();
                 resp
             }
         };

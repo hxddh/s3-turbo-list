@@ -190,15 +190,10 @@ pub struct S3Shared {
     pub default_region: Option<String>,
 }
 
-/// Resolve the signing region strictly from local sources (CLI `--region`,
-/// non-blank `AWS_REGION` / `AWS_DEFAULT_REGION`, and `~/.aws/config` profile)
+/// Resolve the ambient signing region strictly from local sources
+/// (non-blank `AWS_REGION` / `AWS_DEFAULT_REGION` and `~/.aws/config` profile)
 /// without hitting the EC2 IMDS network endpoint.
-async fn resolve_local_region(explicit: Option<&str>) -> Option<String> {
-    if let Some(r) = explicit.map(str::trim).filter(|r| !r.is_empty())
-        && super::endpoint::validate_region(r).is_ok()
-    {
-        return Some(r.to_string());
-    }
+async fn resolve_local_region() -> Option<String> {
     for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
         if let Ok(val) = std::env::var(var) {
             if val.bytes().all(|b| b == b' ' || b == b'\t') {
@@ -227,24 +222,33 @@ impl S3Shared {
         Self::from_env_with_region(connect_timeout, None).await
     }
 
-    /// Like [`Self::from_env`], accepting an explicit CLI `--region` hint so
-    /// `aws-config` never stalls on serial IMDS region probes.
+    /// Like [`Self::from_env`], accepting an optional AWS-only CLI `--region`
+    /// fallback for `aws-config` STS/SSO credential providers when no local
+    /// `AWS_REGION`/`~/.aws/config` region is set. `self.default_region` always
+    /// reflects only ambient local env/profile config so one side's `--region`
+    /// (e.g. R2 `auto` or BOS `bj`) never poisons another side's bucket region.
     pub async fn from_env_with_region(
         connect_timeout: Duration,
-        region_hint: Option<&str>,
+        aws_region_hint: Option<&str>,
     ) -> Self {
         let transport = tokio::task::spawn_blocking(move || S3Transport::new(connect_timeout))
             .await
             .unwrap_or_else(|_| S3Transport::new(connect_timeout));
-        let default_region = resolve_local_region(region_hint).await;
+        let default_region = resolve_local_region().await;
+        let sanitized_hint = aws_region_hint
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && super::endpoint::validate_region(r).is_ok())
+            .map(str::to_string);
         // Always pass a concrete `Region` into `aws_config` so `ConfigLoader`,
         // `DefaultCredentialsChain`, and `DefaultTokenChain` never issue 3
         // sequential IMDS region requests (~3-6s stall on non-IMDS machines).
-        // `self.default_region` preserves the true local value (`None` when
-        // unset) so AWS S3 still auto-discovers bucket region via HeadBucket.
+        // `self.default_region` preserves the true ambient local value (`None`
+        // when unset) so AWS S3 still auto-discovers bucket region via HeadBucket
+        // and cross-provider runs never leak one side's region to another.
         let sdk_region = aws_config::Region::new(
             default_region
                 .clone()
+                .or(sanitized_hint)
                 .unwrap_or_else(|| "us-east-1".to_string()),
         );
         let sdk = aws_config::from_env()
@@ -989,7 +993,7 @@ impl S3Client {
         let (path_and_query_str, query_start) = build_path_and_query(canonical_uri, query_params);
         let path_and_query_bytes = Bytes::from(path_and_query_str);
         let path_and_query = PathAndQuery::from_maybe_shared(path_and_query_bytes.clone())
-            .map_err(|e| S3Error::Transport(format!("invalid request path/query: {e}")))?;
+            .map_err(|e| S3Error::InvalidRequest(format!("invalid request path/query: {e}")))?;
         let canonical_query = std::str::from_utf8(&path_and_query_bytes[query_start..])
             .expect("canonical query is valid ASCII");
 
@@ -1050,7 +1054,9 @@ impl S3Client {
             headers[hlen] = (
                 AUTHORIZATION,
                 HeaderValue::from_maybe_shared(Bytes::from(signed.authorization)).map_err(|e| {
-                    S3Error::Transport(format!("invalid Authorization header: {e}"))
+                    S3Error::Credentials(format!(
+                        "invalid Authorization header (check AWS_ACCESS_KEY_ID for control characters): {e}"
+                    ))
                 })?,
             );
             hlen += 1;
@@ -1061,7 +1067,9 @@ impl S3Client {
                 headers[hlen] = (
                     H_AMZ_SECURITY_TOKEN.clone(),
                     HeaderValue::from_str(tok).map_err(|e| {
-                        S3Error::Transport(format!("invalid session token header: {e}"))
+                        S3Error::Credentials(format!(
+                            "invalid session token header (check AWS_SESSION_TOKEN for control characters): {e}"
+                        ))
                     })?,
                 );
                 hlen += 1;
@@ -1075,15 +1083,15 @@ impl S3Client {
                     "content-type" => (
                         CONTENT_TYPE,
                         HeaderValue::from_str(eh.value).map_err(|e| {
-                            S3Error::Transport(format!("invalid Content-Type: {e}"))
+                            S3Error::InvalidRequest(format!("invalid Content-Type: {e}"))
                         })?,
                     ),
                     other => {
                         let name = HeaderName::from_bytes(other.as_bytes()).map_err(|e| {
-                            S3Error::Transport(format!("invalid header '{other}': {e}"))
+                            S3Error::InvalidRequest(format!("invalid header '{other}': {e}"))
                         })?;
                         let val = HeaderValue::from_str(eh.value).map_err(|e| {
-                            S3Error::Transport(format!("invalid header value: {e}"))
+                            S3Error::InvalidRequest(format!("invalid header value: {e}"))
                         })?;
                         (name, val)
                     }
@@ -1173,7 +1181,9 @@ fn map_transport_error(err: TransportError) -> S3Error {
 }
 
 fn map_xml_parse_error(msg: String) -> S3Error {
-    if msg.starts_with("unexpected root element <") {
+    if msg.starts_with("unexpected root element <")
+        || msg.starts_with("unexpected empty root element <")
+    {
         S3Error::UnsupportedResponse(msg)
     } else {
         S3Error::XmlParse(msg)
@@ -1302,4 +1312,59 @@ fn escape_xml_text(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_xml_parse_error_treats_unexpected_empty_root_as_unsupported() {
+        let err = map_xml_parse_error(
+            "unexpected empty root element <ListBucketResult/> (expected <ListVersionsResult>)"
+                .into(),
+        );
+        assert!(
+            matches!(err, S3Error::UnsupportedResponse(_)),
+            "expected UnsupportedResponse, got {err:?}"
+        );
+        let normal = map_xml_parse_error("malformed XML token".into());
+        assert!(matches!(normal, S3Error::XmlParse(_)));
+    }
+
+    #[tokio::test]
+    async fn send_signed_rejects_control_char_credentials_as_non_retryable() {
+        let shared = S3Shared::with_credentials(
+            Arc::new(CredentialsCache::static_creds(
+                "AKIA\r\nBADKEY",
+                "secret",
+                None,
+            )),
+            None,
+            Duration::from_secs(2),
+        );
+        let client = S3Client::new(
+            &shared,
+            "bucket",
+            Some("us-east-1"),
+            Some("http://127.0.0.1:1"),
+            true,
+        )
+        .unwrap();
+        let err = client.head_bucket().await.unwrap_err();
+        assert!(
+            matches!(err, S3Error::Credentials(ref m) if m.contains("AWS_ACCESS_KEY_ID")),
+            "expected non-retryable Credentials error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn from_env_with_region_does_not_overwrite_default_region_with_hint() {
+        let shared = S3Shared::from_env_with_region(Duration::from_secs(1), Some("auto")).await;
+        assert_ne!(
+            shared.default_region.as_deref(),
+            Some("auto"),
+            "CLI region hint must never poison ambient S3Shared::default_region"
+        );
+    }
 }

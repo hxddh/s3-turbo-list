@@ -974,10 +974,11 @@ impl Window {
         (us > 0).then(|| us as f64 / 1000.0)
     }
 
-    /// Whether this side's endpoint has pushed back (throttled or timed out) — lock-free.
+    /// Whether this side's endpoint recently pushed back (throttled or timed
+    /// out) within its adaptive quiet recovery window — lock-free.
     #[inline]
     pub fn is_throttled(&self) -> bool {
-        self.last_decrease_rel_ns.load(Ordering::Acquire) != NO_DECREASE_SENTINEL
+        self.pushed_back_recently_fast(Kind::List)
     }
 
     /// The window (requests the run may have in flight now) — lock-free.
@@ -1598,5 +1599,37 @@ mod tests {
             w_max_3 < 80.0,
             "multi-step drain must decay w_max (got {w_max_3})"
         );
+    }
+
+    #[tokio::test]
+    async fn is_throttled_decays_after_quiet_recovery_window() {
+        let w = Window::new(100);
+        assert!(!w.is_throttled());
+        w.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(5)));
+        w.acquire(Kind::List).await.finish(Outcome::Throttled);
+        assert!(
+            w.is_throttled(),
+            "must report throttled right after decrease"
+        );
+
+        // Age `last_decrease` well past the quiet window: `is_throttled()` must decay back to false.
+        let past = w
+            .started
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or(w.started);
+        w.sync_last_decrease(Some(past));
+        if w.started.elapsed() + Duration::from_secs(60) >= MIN_HEDGE_QUIET {
+            // Manually set relative ns far in the past to guarantee deterministic test independent of uptime.
+            w.last_decrease_rel_ns.store(
+                -(MIN_HEDGE_QUIET.as_nanos() as i64) - 1_000_000_000,
+                Ordering::Release,
+            );
+            assert!(
+                !w.is_throttled(),
+                "is_throttled() must decay after quiet recovery window instead of latching forever"
+            );
+        }
     }
 }

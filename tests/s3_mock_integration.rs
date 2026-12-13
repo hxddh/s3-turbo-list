@@ -9599,3 +9599,284 @@ fn local_mock_wide_hex_prefixes_discover_fast_and_cover_all_keys() {
         "wide hex prefix root discovery must stop at Page 1 instead of paging sequentially"
     );
 }
+
+#[test]
+fn local_mock_diff_unreachable_right_side_fails_fast_as_unreachable() {
+    // Left side is a healthy local mock server (answers immediately); right side
+    // points to a closed loopback port. Even though left answered on shared
+    // `g_state`, right's initial connect error must fail fast as
+    // `endpoint.unreachable` (exit 3), not retry as a generic client error.
+    let left_keys = sorted((0..50u32).map(|i| format!("k{i:04}")).collect());
+    let left_srv = MockS3Server::start(move |request, _| {
+        MockResponse::ok_xml(emulated_list(&left_keys, &request.query))
+    });
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = closed.local_addr().unwrap().port();
+    drop(closed);
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = strings(&[
+        "diff",
+        "s3://left-bucket/",
+        "s3://right-bucket/",
+        "--endpoint-url",
+        &left_srv.endpoint(),
+        "--target-endpoint-url",
+        &format!("http://127.0.0.1:{dead_port}"),
+        "--region",
+        "us-east-1",
+        "--path-style",
+        "--no-auto-hints",
+    ]);
+    let started = std::time::Instant::now();
+    let (code, stdout, stderr) = run_cli_with_env(&args, dir.path(), &[]);
+    let elapsed = started.elapsed();
+    failed_result(code, &stdout, &stderr, 3, "endpoint.unreachable");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "unreachable right side must fail fast instead of retrying, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn local_mock_versions_self_closing_list_bucket_result_fails_fast_unsupported() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let server = MockS3Server::start(move |_, _| {
+        calls_srv.fetch_add(1, Ordering::SeqCst);
+        MockResponse::ok_xml(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"
+                .to_string(),
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket/", "--versions", "--no-auto-hints"],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    failed_result(code, &stdout, &stderr, 3, "endpoint.unsupported");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "self-closing unexpected root element must fail fast on first attempt"
+    );
+}
+
+#[test]
+fn local_mock_list_delimiter_midrun_wal_preserves_folder_counts() {
+    // 10 root objects + 20 folder prefixes (`d00/`..`d19/`), max-keys=5 so we
+    // get 6 pages. Inject a fatal 503 on the 4th page (after 15 rows have
+    // triggered a mid-run WAL rotation with S3TL_WAL_PART_ROWS=10), then
+    // `--resume` and verify cumulative `objects == 10` and `folders == 20`.
+    let mut keys: Vec<String> = (0..10u32).map(|i| format!("a-file-{i:02}.txt")).collect();
+    for i in 0..20u32 {
+        keys.push(format!("d{i:02}/inside.bin"));
+    }
+    keys.sort();
+    let reqs = Arc::new(AtomicUsize::new(0));
+    let reqs_srv = Arc::clone(&reqs);
+    let fail_run1 = Arc::new(AtomicBool::new(true));
+    let fail_srv = Arc::clone(&fail_run1);
+    let keys_srv = keys.clone();
+    let server = MockS3Server::start(move |request, _| {
+        let n = reqs_srv.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= 4 && fail_srv.load(Ordering::SeqCst) {
+            return MockResponse::error(503, "SlowDown", "injected mid-run failure");
+        }
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("delim-wal");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/",
+            "--delimiter",
+            "/",
+            "--max-keys",
+            "5",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    let env = [
+        ("S3TL_WAL_PART_ROWS", "10"),
+        ("S3TL_MAX_ATTEMPTS", "1"),
+        ("S3TL_INITIAL_BACKOFF_SECS", "0"),
+    ];
+    let (code1, stdout1, stderr1) = run_cli_with_env(&args, dir.path(), &env);
+    failed_result(code1, &stdout1, &stderr1, 4, "net.throttled");
+    fail_run1.store(false, Ordering::SeqCst);
+
+    let mut resume_args = args.clone();
+    resume_args.push("--resume".to_string());
+    let (code2, stdout2, stderr2) = run_cli_with_env(&resume_args, dir.path(), &env);
+    let res = ok_result(code2, &stdout2, &stderr2);
+    assert_eq!(
+        res["stats"]["objects"], 10,
+        "delimiter mid-run WAL resume must keep exact object count: {res}"
+    );
+    assert_eq!(
+        res["stats"]["folders"], 20,
+        "delimiter mid-run WAL resume must keep exact folder count: {res}"
+    );
+}
+
+#[test]
+fn local_mock_diff_checksum_resume_all_verified_equal_no_dupes_and_preserves_equal() {
+    // Keys `k0000`..`k1499` (1,500 keys):
+    // - 0000..0099 (100): equal by ETag directly
+    // - 0100..1199 (1,100): differing ETag, HeadObject CRC32C matches -> verified_equal!
+    //   Exceeds `DIFF_RANGE_FLUSH_ROWS = 1024`, so an ENTIRE batch settles to
+    //   `n == 0` (all verified_equal) and must still advance `DiffProgress`.
+    // - 1200..1249 (50): left-only
+    // - 1250..1499 (250): equal by ETag directly
+    // Fail right side on `after >= "k1350"` during run 1 (after the all-verified-equal
+    // batch + left-only keys have been flushed and committed), then `--resume`
+    // finishes and asserts zero duplicate rows and exact `equal` / `verified_equal`.
+    let left_keys: Vec<String> = (0..1500u32).map(|i| format!("k{i:04}")).collect();
+    let right_keys: Vec<String> = (0..1500u32)
+        .filter(|i| !(1200..1250).contains(i))
+        .map(|i| format!("k{i:04}"))
+        .collect();
+    let fail_run1 = Arc::new(AtomicBool::new(true));
+    let fail_srv = Arc::clone(&fail_run1);
+    let head_done = Arc::new(AtomicUsize::new(0));
+    let head_srv = Arc::clone(&head_done);
+
+    let server = MockS3Server::start(move |request, _| {
+        let is_right = request.path.starts_with("/right");
+        if request.method == "HEAD" {
+            let key = request.path.rsplit('/').next().unwrap_or("");
+            let idx: u32 = key
+                .strip_prefix('k')
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(9999);
+            let mut headers = Vec::new();
+            if (100..1200).contains(&idx) {
+                headers.push(("x-amz-checksum-crc32c".to_string(), "AAAAAA==".to_string()));
+                headers.push(("x-amz-checksum-type".to_string(), "FULL_OBJECT".to_string()));
+            }
+            head_srv.fetch_add(1, Ordering::SeqCst);
+            return MockResponse {
+                status: 200,
+                reason: "OK",
+                headers,
+                body: String::new(),
+                drop_connection: false,
+            };
+        }
+        let max_keys: usize = request
+            .query
+            .get("max-keys")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1000);
+        let after = request
+            .query
+            .get("continuation-token")
+            .or_else(|| request.query.get("start-after"))
+            .map(String::as_str)
+            .unwrap_or("");
+        if is_right && after >= "k1350" && fail_srv.load(Ordering::SeqCst) {
+            // Wait until the first 1,024-row all-verified-equal batch (2,048 HEADs)
+            // has completed and settled in the writer before injecting the failure.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while head_srv.load(Ordering::SeqCst) < 2048 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            return MockResponse::error(503, "SlowDown", "injected mid-diff failure");
+        }
+        let keys = if is_right { &right_keys } else { &left_keys };
+        let start = keys.partition_point(|k| k.as_str() <= after);
+        let end = (start + max_keys).min(keys.len());
+        let page = &keys[start..end];
+        let truncated = end < keys.len();
+        let next_tok = truncated.then(|| page.last().unwrap().as_str());
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
+        );
+        xml.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
+        xml.push_str(&format!("<KeyCount>{}</KeyCount>", page.len()));
+        if let Some(t) = next_tok {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{t}</NextContinuationToken>"
+            ));
+        }
+        for k in page {
+            let idx: u32 = k.strip_prefix('k').unwrap().parse().unwrap();
+            let etag = if (100..1200).contains(&idx) {
+                if is_right {
+                    "22222222222222222222222222222222"
+                } else {
+                    "11111111111111111111111111111111"
+                }
+            } else {
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            };
+            xml.push_str(&format!(
+                "<Contents><Key>{k}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;{etag}&quot;</ETag><Size>42</Size><StorageClass>STANDARD</StorageClass></Contents>"
+            ));
+        }
+        xml.push_str("</ListBucketResult>");
+        MockResponse::ok_xml(xml)
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("diff-cksum-wal");
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "--target-endpoint-url",
+            &server.endpoint(),
+            "--compare",
+            "checksum",
+            "-c",
+            "16",
+            "--max-keys",
+            "100",
+            "--no-auto-hints",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    let env = [
+        ("S3TL_WAL_PART_ROWS", "20"),
+        ("S3TL_MAX_ATTEMPTS", "1"),
+        ("S3TL_INITIAL_BACKOFF_SECS", "0"),
+        ("S3TL_OPERATION_TIMEOUT_SECS", "15"),
+    ];
+    let (code1, stdout1, stderr1) = run_cli_with_env(&args, dir.path(), &env);
+    let res1 = failed_result(code1, &stdout1, &stderr1, 4, "net.throttled");
+    assert!(
+        res1["resume"]["checkpoint"].is_string(),
+        "run 1 must save a resumable checkpoint after flushing the all-verified-equal batch: {res1}"
+    );
+    fail_run1.store(false, Ordering::SeqCst);
+
+    let mut resume_args = args.clone();
+    resume_args.push("--resume".to_string());
+    let (code2, stdout2, stderr2) = run_cli_with_env(&resume_args, dir.path(), &env);
+    let res = ok_result(code2, &stdout2, &stderr2);
+    let rows = dataset_keys(&out);
+    let expected_diff: Vec<String> = (1200..1250u32).map(|i| format!("k{i:04}")).collect();
+    assert_eq!(
+        rows, expected_diff,
+        "resumed checksum diff must write each differing key exactly once with zero duplicates"
+    );
+    assert_eq!(res["diff"]["left_only"], 50);
+    assert_eq!(res["diff"]["right_only"], 0);
+    assert_eq!(res["diff"]["changed"], 0);
+    assert_eq!(res["diff"]["verified_equal"], 1100);
+    assert_eq!(
+        res["diff"]["equal"], 1450,
+        "cumulative equal must preserve pre-resume equal + verified_equal counts: {res}"
+    );
+}

@@ -91,6 +91,7 @@ pub(super) fn handle_sdk_error(
             ..
         } => {
             ctx.g_state.mark_answered();
+            ctx.window.mark_answered();
             let kind = ErrorKind::from_service_response(code.as_deref(), status);
             let retryable = kind.is_retryable();
 
@@ -161,7 +162,7 @@ pub(super) fn handle_sdk_error(
         }
         S3Error::Connect(cause) => {
             debug!("Connect error: {cause}");
-            let kind = if !ctx.g_state.has_answered() && !ctx.window.has_answered() {
+            let kind = if !ctx.window.has_answered() {
                 ErrorKind::EndpointUnreachable
             } else {
                 ctx.g_state.inc_s3_client_generic_error();

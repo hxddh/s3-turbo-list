@@ -1672,14 +1672,16 @@ fn strip_ipv6_brackets(host: &str) -> &str {
 }
 
 /// Returns `true` for AWS instance/container link-local metadata endpoints
-/// (`169.254.0.0/16` — EC2 IMDSv2, ECS, EKS Pod Identity — and IPv6 EC2 IMDS
-/// `fd00:ec2::254`), which must never be forwarded through an HTTP proxy.
+/// (`169.254.0.0/16` — EC2 IMDSv2, ECS, EKS Pod Identity — plus IPv6 EC2 IMDS
+/// `fd00:ec2::254` and IPv6 EKS Pod Identity `fd00:ec2::23`), which must never
+/// be forwarded through an HTTP proxy.
 #[inline]
 fn is_aws_link_local_host(host: &str) -> bool {
     const EC2_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
-    match host.parse::<IpAddr>() {
+    const EKS_POD_ID_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023);
+    match strip_ipv6_brackets(host).parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => v4.is_link_local(),
-        Ok(IpAddr::V6(v6)) => v6 == EC2_IMDS_V6,
+        Ok(IpAddr::V6(v6)) => v6 == EC2_IMDS_V6 || v6 == EKS_POD_ID_V6,
         Err(_) => false,
     }
 }
@@ -2621,5 +2623,17 @@ mod tests {
             classify_tls_handshake_error(&eof_err),
             TransportError::Tls(_)
         ));
+    }
+
+    #[test]
+    fn aws_link_local_includes_eks_pod_identity_ipv6() {
+        assert!(is_aws_link_local_host("169.254.169.254"));
+        assert!(is_aws_link_local_host("169.254.170.23"));
+        assert!(is_aws_link_local_host("fd00:ec2::254"));
+        assert!(is_aws_link_local_host("[fd00:ec2::254]"));
+        assert!(is_aws_link_local_host("fd00:ec2::23"));
+        assert!(is_aws_link_local_host("[fd00:ec2::23]"));
+        assert!(!is_aws_link_local_host("fd00:ec2::99"));
+        assert!(!is_aws_link_local_host("s3.amazonaws.com"));
     }
 }
