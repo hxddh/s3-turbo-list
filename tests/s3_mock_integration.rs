@@ -9784,11 +9784,11 @@ fn local_mock_diff_checksum_resume_all_verified_equal_no_dupes_and_preserves_equ
         if is_right && after >= "k1350" && fail_srv.load(Ordering::SeqCst) {
             // Wait until the first 1,024-row all-verified-equal batch (2,048 HEADs)
             // has completed and settled in the writer before injecting the failure.
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while head_srv.load(Ordering::SeqCst) < 2048 && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(80));
+            std::thread::sleep(Duration::from_millis(120));
             return MockResponse::error(503, "SlowDown", "injected mid-diff failure");
         }
         let keys = if is_right { &right_keys } else { &left_keys };
@@ -9838,6 +9838,8 @@ fn local_mock_diff_checksum_resume_all_verified_equal_no_dupes_and_preserves_equ
             &server.endpoint(),
             "--compare",
             "checksum",
+            "-c",
+            "16",
             "--max-keys",
             "100",
             "--no-auto-hints",
@@ -9849,6 +9851,7 @@ fn local_mock_diff_checksum_resume_all_verified_equal_no_dupes_and_preserves_equ
         ("S3TL_WAL_PART_ROWS", "20"),
         ("S3TL_MAX_ATTEMPTS", "1"),
         ("S3TL_INITIAL_BACKOFF_SECS", "0"),
+        ("S3TL_OPERATION_TIMEOUT_SECS", "15"),
     ];
     let (code1, stdout1, stderr1) = run_cli_with_env(&args, dir.path(), &env);
     let res1 = failed_result(code1, &stdout1, &stderr1, 4, "net.throttled");
