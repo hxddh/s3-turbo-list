@@ -1638,7 +1638,8 @@ impl XmlSink for ListV2Sink {
             b"ETag" if !self.summary_only => {
                 let inner = raw
                     .strip_prefix(b"&quot;")
-                    .and_then(|r| r.strip_suffix(b"&quot;"))?;
+                    .and_then(|r| r.strip_suffix(b"&quot;"))
+                    .or_else(|| raw.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")))?;
                 let (md5, parts) = parse_etag_inner(inner)?;
                 let parts_u16 = u16::try_from(parts).ok()?;
                 self.active.etag_md5 = md5;
@@ -1650,6 +1651,20 @@ impl XmlSink for ListV2Sink {
             b"StorageClass" if !self.summary_only => {
                 let code = parse_storage_class_ascii_fast(raw)?;
                 self.active.storage_class = code;
+                Some(Ok(()))
+            }
+            b"ChecksumAlgorithm" if !self.summary_only => {
+                let name = match raw {
+                    b"CRC32" => "CRC32",
+                    b"CRC32C" => "CRC32C",
+                    b"SHA1" => "SHA1",
+                    b"SHA256" => "SHA256",
+                    b"CRC64NVME" => "CRC64NVME",
+                    _ => return None,
+                };
+                if !self.active.checksum_unknown {
+                    self.active.checksum_mask |= checksum_algorithm_bit(name);
+                }
                 Some(Ok(()))
             }
             _ => None,
@@ -2088,7 +2103,8 @@ impl XmlSink for ListVersionsSink {
             b"ETag" => {
                 let inner = raw
                     .strip_prefix(b"&quot;")
-                    .and_then(|r| r.strip_suffix(b"&quot;"))?;
+                    .and_then(|r| r.strip_suffix(b"&quot;"))
+                    .or_else(|| raw.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")))?;
                 let (md5, parts) = parse_etag_inner(inner)?;
                 let parts_u16 = u16::try_from(parts).ok()?;
                 self.active.etag_md5 = md5;

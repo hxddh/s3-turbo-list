@@ -389,7 +389,7 @@ async fn flat_reactor_task(
     // runtime probe budget counts from there (tracked per side for diffs).
     let mut probes_at_start: Option<u64> = None;
     let mut right_probes_at_start: Option<u64> = None;
-    let mut last_ts = core::epoch_secs();
+    let mut last_heartbeat = tokio::time::Instant::now();
     // In-flight split probes. Each holds a context clone — and with it a
     // data-map sender — so a detached probe kept the output open, delaying
     // the end of the run (and Ctrl-C) by up to its request timeouts. They
@@ -431,6 +431,7 @@ async fn flat_reactor_task(
         flat_concurrency.max(1)
     };
 
+    let mut completed_normally = false;
     loop {
         // Fill up to the active concurrency cap (bounded by both the adaptive
         // window limit and explicit `flat_concurrency`): split children first,
@@ -439,7 +440,11 @@ async fn flat_reactor_task(
             Some(p) => {
                 let l_lim = window.limit();
                 let r_lim = p.right.window.limit();
-                let combined = if window.is_throttled() || p.right.window.is_throttled() {
+                let throttled_or_recovering = window.is_throttled()
+                    || window.is_backing_off()
+                    || p.right.window.is_throttled()
+                    || p.right.window.is_backing_off();
+                let combined = if throttled_or_recovering {
                     l_lim.min(r_lim)
                 } else {
                     l_lim.max(r_lim)
@@ -585,7 +590,12 @@ async fn flat_reactor_task(
             }
         }
 
-        if set.is_empty() && pending_children.is_empty() && held.is_none() {
+        if ctx.is_quit() {
+            break;
+        }
+
+        if set.is_empty() && pending_children.is_empty() && held.is_none() && hints.is_empty() {
+            completed_normally = true;
             ctx.complete();
             if let Some(pairs) = &pairs {
                 pairs.right.complete();
@@ -606,12 +616,17 @@ async fn flat_reactor_task(
                               probes: &mut tokio::task::JoinSet<()>| {
             // In a diff, an asymmetric pair (e.g. LAN vs WAN) needs the slower
             // side's latency-sized concurrency when neither side is throttled;
-            // if either side throttles, both respect the throttled floor.
+            // if either side throttles or is still recovering below its cap,
+            // both respect the throttled floor.
             let cap = match pairs.as_ref() {
                 Some(p) => {
                     let l_lim = window.limit();
                     let r_lim = p.right.window.limit();
-                    let combined = if window.is_throttled() || p.right.window.is_throttled() {
+                    let throttled_or_recovering = window.is_throttled()
+                        || window.is_backing_off()
+                        || p.right.window.is_throttled()
+                        || p.right.window.is_backing_off();
+                    let combined = if throttled_or_recovering {
                         l_lim.min(r_lim)
                     } else {
                         l_lim.max(r_lim)
@@ -688,7 +703,11 @@ async fn flat_reactor_task(
                 Some(p) => {
                     let l_lim = window.limit();
                     let r_lim = p.right.window.limit();
-                    let combined = if window.is_throttled() || p.right.window.is_throttled() {
+                    let throttled_or_recovering = window.is_throttled()
+                        || window.is_backing_off()
+                        || p.right.window.is_throttled()
+                        || p.right.window.is_backing_off();
+                    let combined = if throttled_or_recovering {
                         l_lim.min(r_lim)
                     } else {
                         l_lim.max(r_lim)
@@ -864,8 +883,7 @@ async fn flat_reactor_task(
             },
             _ = ctx.g_state.quit_signalled(), if wake.quit => {}
             _ = split_check.tick() => {
-                let now = core::epoch_secs();
-                if now - last_ts >= core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
+                if last_heartbeat.elapsed().as_secs() >= core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
                     info!(
                         "Flat List S3 Task — {} — heartbeat, {} segments in-flight, {} done, {} remaining, {} runtime splits",
                         ctx.s3_bucket_name,
@@ -874,7 +892,7 @@ async fn flat_reactor_task(
                         hints.len(),
                         split_count,
                     );
-                    last_ts = now;
+                    last_heartbeat = tokio::time::Instant::now();
                 }
                 if !ctx.is_quit() {
                     try_steal_work(
@@ -894,40 +912,43 @@ async fn flat_reactor_task(
 
         // Handle global quit.
         if ctx.is_quit() {
-            set.abort_all();
-            let mut finished_on_abort: Vec<(usize, Option<String>)> = Vec::new();
-            while let Some(joined) = set.join_next().await {
-                if let Ok(outcome) = joined
-                    && outcome.completed
-                {
-                    let control = controls.remove(&outcome.index);
-                    starts.remove(&outcome.index);
-                    completed_pieces += 1;
-                    if wal.is_some() {
-                        let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
-                        finished_on_abort.push((outcome.index, sent));
-                    }
-                }
-            }
-            probes.shutdown().await;
-            let mut abort_children = Vec::new();
-            while let Ok(range) = split_rx.try_recv() {
-                abort_children.push(range);
-            }
-            if !linked.is_some() {
-                link_children_batch(abort_children, &mut pending_children);
-            }
-            if let Some(wal) = &wal {
-                for (index, sent) in finished_on_abort {
-                    wal.finish_list_segment(index, sent);
-                }
-            }
-            if let Some(pair) = held.take() {
-                remaining_held.push(pair);
-            }
-            info!("Flat List S3 Task — {} — aborted", ctx.s3_bucket_name);
             break;
         }
+    }
+
+    if !completed_normally && ctx.is_quit() {
+        set.abort_all();
+        let mut finished_on_abort: Vec<(usize, Option<String>)> = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(outcome) = joined
+                && outcome.completed
+            {
+                let control = controls.remove(&outcome.index);
+                starts.remove(&outcome.index);
+                completed_pieces += 1;
+                if wal.is_some() {
+                    let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
+                    finished_on_abort.push((outcome.index, sent));
+                }
+            }
+        }
+        probes.shutdown().await;
+        let mut abort_children = Vec::new();
+        while let Ok(range) = split_rx.try_recv() {
+            abort_children.push(range);
+        }
+        if !linked.is_some() {
+            link_children_batch(abort_children, &mut pending_children);
+        }
+        if let Some(wal) = &wal {
+            for (index, sent) in finished_on_abort {
+                wal.finish_list_segment(index, sent);
+            }
+        }
+        if let Some(pair) = held.take() {
+            remaining_held.push(pair);
+        }
+        info!("Flat List S3 Task — {} — aborted", ctx.s3_bucket_name);
     }
 
     probes.abort_all();
@@ -1037,7 +1058,10 @@ async fn run_range(
         let control = Arc::clone(&control);
         Arc::new(move |w: bool| control.set_waiting(w)) as Arc<dyn Fn(bool) + Send + Sync>
     };
-    let mut out = crate::data_map::RangeOut::new(ranges, index, out, waiting);
+    let fallback_key = start.get(pairs.strip.0..).unwrap_or(&start).to_string();
+    let mut out =
+        crate::data_map::RangeOut::new(ranges, index, out, waiting).with_fallback_key(fallback_key);
+    let same_prefix = left_prefix == pairs.right_prefix;
     let left = async {
         let ctx = left_ctx;
         flat_list_run_to_complete(&ctx, index, &left_prefix, &start, &control).await
@@ -1069,6 +1093,7 @@ async fn run_range(
         left_rx,
         right_rx,
         pairs.strip,
+        same_prefix,
         pairs.compare,
         &mut out,
         &aborted,

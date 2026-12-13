@@ -160,16 +160,30 @@ pub async fn discover_startup_boundaries_sized(
         let client = client.clone();
         let window = std::sync::Arc::clone(window);
         let bucket = bucket.to_string();
+        let root_start_after = root_start_after.clone();
         move |p: String| {
             let client = client.clone();
             let window = std::sync::Arc::clone(&window);
             let bucket = bucket.clone();
+            let sa = root_start_after
+                .as_ref()
+                .filter(|sa| sa.starts_with(&p))
+                .cloned();
             async move {
-                crate::probe::first_key(&window, timeout_secs, &client, &bucket, &p, None, versions)
-                    .await
+                crate::probe::first_key(
+                    &window,
+                    timeout_secs,
+                    &client,
+                    &bucket,
+                    &p,
+                    sa.as_deref(),
+                    versions,
+                )
+                .await
             }
         }
     };
+    let _ = root_prefix;
     discover_with_paged_probe(
         prefix,
         &dynamic_target,
@@ -179,9 +193,10 @@ pub async fn discover_startup_boundaries_sized(
             let window = std::sync::Arc::clone(window);
             let early_window = std::sync::Arc::clone(&early_target_window);
             let bucket = bucket.to_string();
-            let page_start_after = (p == root_prefix)
-                .then(|| root_start_after.clone())
-                .flatten();
+            let page_start_after = root_start_after
+                .as_ref()
+                .filter(|sa| sa.starts_with(&p))
+                .cloned();
             async move {
                 let compute_early_cap = || {
                     if latency_sized {
@@ -551,7 +566,7 @@ where
                     // entry was never seen.
                     let mut wide_scale_root = false;
                     if page.truncated && !page.prefixes.is_empty() {
-                        let scale_sample = (depth == 0 && page.keys == 0)
+                        let scale_sample = (level_len == 1 && page.keys == 0)
                             .then(|| wide_prefix_scale_sample(parent, &page.prefixes))
                             .flatten();
                         let last_prefix = page.prefixes.iter().max();
@@ -938,8 +953,26 @@ where
     Fut: std::future::Future<Output = Result<Option<String>, String>>,
     E: Fn(&[String]),
 {
+    partition_flat_runs_emitting_with_bound(runs, budget, probe, emit)
+        .await
+        .0
+}
+
+/// [`partition_flat_runs_emitting`], also returning the single-run sizing's
+/// earliest proven empty upper-bound key (`proven_miss_key`) when available.
+pub async fn partition_flat_runs_emitting_with_bound<F, Fut, E>(
+    runs: &[FlatRun],
+    budget: usize,
+    probe: F,
+    emit: E,
+) -> (Vec<String>, Option<String>)
+where
+    F: Fn(String, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+    E: Fn(&[String]),
+{
     if budget == 0 || runs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let permits = tokio::sync::Semaphore::new(FLAT_SIZING_MAX_IN_FLIGHT);
     let scoped = |run: &FlatRun| {
@@ -1011,6 +1044,14 @@ where
         }
     }))
     .await;
+    let proven_miss_key = if use_dense {
+        spans.first().and_then(|s| match s {
+            Some(RunSpan::Dense(d)) => d.proven_miss_key.clone(),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let sizes: Vec<Option<u64>> = runs
         .iter()
         .zip(&spans)
@@ -1353,7 +1394,7 @@ where
     let mut boundaries: Vec<String> = found.into_iter().flatten().collect();
     boundaries.sort();
     boundaries.dedup();
-    boundaries
+    (boundaries, proven_miss_key)
 }
 
 /// Partition a wide top-level numeric/hex prefix series (e.g. `0000/`..`ffff/`,

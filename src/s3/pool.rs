@@ -1105,9 +1105,25 @@ impl S3Transport {
         port: u16,
         proxy_intercept: Option<&Intercept>,
     ) -> Option<Arc<H2Conn>> {
+        self.pick_h2_balanced_excluding(pool, host, port, proxy_intercept, &[])
+            .await
+    }
+
+    async fn pick_h2_balanced_excluding(
+        &self,
+        pool: &Arc<OriginPool>,
+        host: &str,
+        port: u16,
+        proxy_intercept: Option<&Intercept>,
+        excluded: &[&Arc<H2Conn>],
+    ) -> Option<Arc<H2Conn>> {
         let mut waited = false;
         loop {
-            let (maybe_h2, should_scale) = pool.pick_h2();
+            let (maybe_h2, should_scale) = if excluded.is_empty() {
+                pool.pick_h2()
+            } else {
+                pool.pick_h2_excluding(excluded)
+            };
             if maybe_h2.is_some() && should_scale {
                 self.maybe_spawn_h2_scale_out(pool, host, port, proxy_intercept);
             }
@@ -1282,6 +1298,19 @@ impl S3Transport {
                     if should_scale {
                         self.maybe_spawn_h2_scale_out(pool, host, port, proxy_intercept);
                     }
+                    let h2 = if h2.in_flight.load(Ordering::Relaxed) >= H2_MAX_STREAMS_PER_CONN {
+                        self.pick_h2_balanced_excluding(
+                            pool,
+                            host,
+                            port,
+                            proxy_intercept,
+                            &excluded_buf,
+                        )
+                        .await
+                        .unwrap_or(h2)
+                    } else {
+                        h2
+                    };
                     let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
                     return send_on_h2(&h2, pool, &method, &abs_uri, headers, body)
                         .await
@@ -1709,7 +1738,10 @@ fn no_proxy_matches(raw: &str, uri: &Uri) -> bool {
     };
     let target_host = strip_ipv6_brackets(uri_host);
     let target_port = uri.port_u16().unwrap_or_else(|| {
-        if uri.scheme_str() == Some("https") {
+        if uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+        {
             443
         } else {
             80
@@ -1757,6 +1789,26 @@ fn no_proxy_matches(raw: &str, uri: &Uri) -> bool {
             && a == b
         {
             return true;
+        }
+        // Domain-suffix matching (handles `.s3.internal:9000` and `s3.internal:9000`
+        // matching virtual-hosted `bucket.s3.internal:9000`, which hyper-util's
+        // NoProxy misses when `:port` is present). Never suffix-match IP literals.
+        let suffix = entry_host.strip_prefix('.').unwrap_or(entry_host);
+        if !suffix.is_empty()
+            && suffix.parse::<IpAddr>().is_err()
+            && target_host.parse::<IpAddr>().is_err()
+        {
+            let target_len = target_host.len();
+            let suffix_len = suffix.len();
+            if target_len == suffix_len && target_host.eq_ignore_ascii_case(suffix) {
+                return true;
+            }
+            if target_len > suffix_len
+                && target_host.as_bytes()[target_len - suffix_len - 1] == b'.'
+                && target_host[target_len - suffix_len..].eq_ignore_ascii_case(suffix)
+            {
+                return true;
+            }
         }
     }
     false
@@ -2635,5 +2687,28 @@ mod tests {
         assert!(is_aws_link_local_host("[fd00:ec2::23]"));
         assert!(!is_aws_link_local_host("fd00:ec2::99"));
         assert!(!is_aws_link_local_host("s3.amazonaws.com"));
+    }
+
+    #[test]
+    fn no_proxy_matches_uppercase_https_and_domain_suffix_with_port() {
+        let np = ".example.com:8443,corp.local:9000,10.0.0.1:8080";
+        let u = |s: &str| s.parse::<Uri>().unwrap();
+        assert!(no_proxy_matches(
+            np,
+            &u("HTTPS://s3.example.com:8443/bucket")
+        ));
+        assert!(no_proxy_matches(np, &u("https://example.com:8443/bucket")));
+        assert!(!no_proxy_matches(np, &u("HTTPS://s3.example.com/bucket")));
+        assert!(no_proxy_matches(
+            np,
+            &u("http://sub.corp.local:9000/bucket")
+        ));
+        assert!(!no_proxy_matches(
+            np,
+            &u("http://notcorp.local:9000/bucket")
+        ));
+        assert!(no_proxy_matches(np, &u("http://10.0.0.1:8080/bucket")));
+        assert!(!no_proxy_matches(np, &u("http://10.0.0.1:8081/bucket")));
+        assert!(!no_proxy_matches(np, &u("http://110.0.0.1:8080/bucket")));
     }
 }

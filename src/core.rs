@@ -1680,12 +1680,18 @@ impl DiffColumnBatch {
 
     /// Return a compacted batch retaining only rows where `keep[i]` is true.
     pub fn filter_mask(&self, keep: &[bool]) -> DiffColumnBatch {
-        let kept = keep.iter().filter(|&&b| b).count();
+        let mut kept = 0usize;
+        let mut kept_key_bytes = 0usize;
+        for (i, &b) in keep.iter().enumerate() {
+            if b {
+                kept += 1;
+                kept_key_bytes += (self.key_offsets[i + 1] - self.key_offsets[i]) as usize;
+            }
+        }
         if kept == 0 {
             return DiffColumnBatch::new_for(self.track_checksum);
         }
-        let mut out =
-            DiffColumnBatch::with_capacity_for(kept, self.key_data.len(), self.track_checksum);
+        let mut out = DiffColumnBatch::with_capacity_for(kept, kept_key_bytes, self.track_checksum);
         out.hints = self.hints;
         for (i, &k) in keep.iter().enumerate() {
             if !k {
@@ -2306,15 +2312,6 @@ pub fn storage_class_name(code: u8) -> Option<std::borrow::Cow<'static, str>> {
             .get(c as usize - KNOWN_STORAGE_CLASSES.len() - 1)
             .map(|s| std::borrow::Cow::Owned(s.to_string())),
     }
-}
-
-/// The current time in whole seconds since the epoch (0 if the clock is set
-/// before it); the task heartbeats' clock.
-pub(crate) fn epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 /// Parsed S3 ETag separating valid MD5 digests (including an all-zero 32-hex
@@ -3742,5 +3739,29 @@ mod tests {
             &right,
             0
         ));
+    }
+
+    #[test]
+    fn diff_column_batch_filter_mask_allocates_exact_kept_key_bytes() {
+        let mut page = ObjectPage::with_capacity(1024, 1024 * 64);
+        let mut batch = DiffColumnBatch::with_capacity(1024, 1024 * 64);
+        for i in 0..1024usize {
+            let key = format!("prefix/segment/{i:06}/object-payload-name-padding-0123456789");
+            let mut p = ObjectProps::new_open(0, 100, [i as u8; 16]);
+            p.set_last_modified_millis(1_700_000_000_000);
+            page.push(&key, p);
+            batch.push_left_only(&page, i, &key);
+        }
+        let mut mask = vec![false; 1024];
+        mask[512] = true;
+        let kept_key = batch.key(512).to_string();
+        let filtered = batch.filter_mask(&mask);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.key(0), kept_key);
+        assert_eq!(
+            filtered.key_data.capacity(),
+            kept_key.len(),
+            "filter_mask must size key_data to exact kept bytes, not full pre-filter size"
+        );
     }
 }

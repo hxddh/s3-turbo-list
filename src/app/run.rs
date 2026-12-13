@@ -192,7 +192,7 @@ struct Listing {
 }
 
 /// Run `job` to the end (or the interrupt) and build its result.
-pub fn execute(job: Job, mut result: RunResult) -> Outcome {
+pub fn execute(mut job: Job, mut result: RunResult) -> Outcome {
     let started = Instant::now();
     let stdout_is_data = matches!(job.output, Output::Stdout);
     result.source = Some(job.describe_source(job.source.region.as_deref()));
@@ -202,7 +202,7 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
         .target
         .as_ref()
         .map(|_| format!("{:?}", job.compare).to_lowercase());
-    let fail = |mut result: RunResult, mut failure: Failure| {
+    let fail = |mut job: Job, mut result: RunResult, mut failure: Failure| {
         if result.output.is_none() {
             let mut out = job.output_info();
             out.rows = 0;
@@ -240,6 +240,7 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
             stdout_is_data,
             result_dir: None,
             stored: None,
+            dir_lock: job.dir_lock.take(),
         }
     };
 
@@ -249,17 +250,53 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
     cfg.s3.force_path_style = job.source.path_style;
     cfg.s3.endpoint_url = job.source.endpoint.clone();
 
-    if let Some(dir) = job.output.dir()
-        && let Err(e) = std::fs::create_dir_all(dir)
-    {
-        return fail(
-            result,
-            Failure::output(format!(
-                "cannot create output directory '{}': {}",
-                dir.display(),
-                e
-            )),
-        );
+    if let Some(dir) = job.output.dir().map(Path::to_path_buf) {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return fail(
+                job,
+                result,
+                Failure::output(format!(
+                    "cannot create output directory '{}': {}",
+                    dir.display(),
+                    e
+                )),
+            );
+        }
+        if job.dir_lock.is_none() {
+            let lock = match super::job::acquire_dir_lock(&dir) {
+                Ok(lock) => lock,
+                Err(f) => return fail(job, result, f),
+            };
+            match super::job::dir_has_non_lock_entries(&dir) {
+                Ok(false) => job.dir_lock = Some(lock),
+                Ok(true) => {
+                    lock.release_and_remove();
+                    let has_checkpoint = Checkpoint::path(&dir).exists();
+                    let f = Failure::usage(
+                        "usage.output_not_empty",
+                        format!("output directory '{}' is not empty", dir.display()),
+                    );
+                    let f = if has_checkpoint {
+                        f.hint("it holds an interrupted run: add --resume to continue it")
+                    } else {
+                        f.hint("write to a new directory, or delete this one")
+                    };
+                    return fail(job, result, f);
+                }
+                Err(e) => {
+                    lock.release_and_remove();
+                    return fail(
+                        job,
+                        result,
+                        Failure::output(format!(
+                            "cannot read output directory '{}': {}",
+                            dir.display(),
+                            e
+                        )),
+                    );
+                }
+            }
+        }
     }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -268,15 +305,22 @@ pub fn execute(job: Job, mut result: RunResult) -> Outcome {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => return fail(result, Failure::internal(format!("tokio runtime: {}", e))),
+        Err(e) => {
+            cleanup_failed_output(&mut job, &[]);
+            return fail(
+                job,
+                result,
+                Failure::internal(format!("tokio runtime: {}", e)),
+            );
+        }
     };
     let signal_state = install_interrupt_handler(&rt, &g_state);
     let listing = match rt.block_on(run_listing(&job, &cfg, &g_state)) {
         Ok(listing) => listing,
         Err(f) => {
             rt.shutdown_background();
-            cleanup_failed_output(&job, &[]);
-            return fail(result, f);
+            cleanup_failed_output(&mut job, &[]);
+            return fail(job, result, f);
         }
     };
     result.source = Some(job.describe_source(Some(&listing.source_region)));
@@ -890,6 +934,11 @@ async fn spawn_diff(
     let options = data_map::DiffOptions {
         compare: job.compare,
         verifier,
+        verify_concurrency: if job.auto_concurrency {
+            0
+        } else {
+            job.concurrency
+        },
     };
     let (part, slot) = (job.first_part, resume_slot.clone());
     let wal_diff = contexts.wal.clone();
@@ -1017,18 +1066,63 @@ fn rollback_and_unpublish(
     false
 }
 
-/// A failed run leaves the dataset as it was before it: its temp parts are
-/// removed, and a directory it created and left empty is removed too.
-fn cleanup_failed_output(job: &Job, parts: &[core::OutputPart]) {
-    let Some(dir) = job.output.dir() else {
-        return;
-    };
+fn remove_temp_parts(dir: &Path, parts: &[core::OutputPart]) {
     for part in parts {
         let _ = std::fs::remove_file(data_map::tmp_part_path(dir, part.index));
     }
+}
+
+/// A failed run leaves the dataset as it was before it: its temp parts are
+/// removed, and a directory it created and left empty is removed too.
+fn cleanup_failed_output(job: &mut Job, parts: &[core::OutputPart]) {
+    let Some(dir) = job.output.dir().map(Path::to_path_buf) else {
+        return;
+    };
+    remove_temp_parts(&dir, parts);
     if job.creates_dir {
-        let _ = std::fs::remove_dir(dir); // only succeeds when empty
+        // Release and unlink `._s3tl.lock` before `remove_dir` so an empty
+        // newly-created directory can actually be removed.
+        if let Some(lock) = job.dir_lock.take() {
+            lock.release_and_remove();
+        }
+        let _ = std::fs::remove_dir(&dir); // only succeeds when empty
     }
+}
+
+fn apply_wal_totals(result: &mut RunResult, totals: s3tl::checkpoint::WalTotals, emit_diff: bool) {
+    if let Some(stats) = result.stats.as_mut() {
+        stats.objects = totals.objects;
+        stats.folders = totals.folders;
+        stats.bytes = totals.bytes;
+    }
+    if emit_diff {
+        result.diff = Some(s3tl::core::DiffCounts {
+            left_only: totals.left_only,
+            right_only: totals.right_only,
+            changed: totals.changed,
+            equal: totals.equal,
+            verified_equal: totals.verified_equal,
+            unverified: totals.unverified,
+        });
+    }
+}
+
+fn reconcile_surviving_wal(dir: &Path, job: &Job, result: &mut RunResult, emit_diff: bool) -> bool {
+    let Ok(surviving) = Checkpoint::load(dir, &job.identity()) else {
+        return false;
+    };
+    if let Some(output) = result.output.as_mut() {
+        let files = job.output_info().files;
+        output.rows = files.iter().map(|f| f.rows).sum();
+        output.files = files;
+    }
+    apply_wal_totals(result, surviving.totals, emit_diff);
+    result.resume = Some(ResumeInfo {
+        resumed: job.resume_from.is_some(),
+        checkpoint: Some(Checkpoint::path(dir).display().to_string()),
+        remaining_ranges: surviving.remaining.len(),
+    });
+    true
 }
 
 /// The run's failure, if any: an output error, then a listing error, then
@@ -1069,7 +1163,7 @@ fn listing_finished(job: &Job, g_state: &core::GlobalState, listing: &Listing) -
 }
 
 fn finish(
-    job: Job,
+    mut job: Job,
     mut result: RunResult,
     g_state: &core::GlobalState,
     signal_state: &InterruptState,
@@ -1113,9 +1207,10 @@ fn finish(
 
     // Commit (or discard) the dataset and the checkpoint.
     let mut checkpoint_saved: Option<(String, usize)> = None;
+    let mut surviving_wal: Option<Checkpoint> = None;
     let mut finished_parts: Option<Vec<PathBuf>> = None;
     let mut output_kept = true;
-    if let Some(dir) = job.output.dir() {
+    if let Some(dir) = job.output.dir().map(Path::to_path_buf) {
         let keep = match &failure {
             None => true,
             Some(f) => {
@@ -1136,20 +1231,25 @@ fn finish(
             }
         };
         if keep {
-            match commit_parts(dir, &data.parts, failure.is_none()) {
+            match commit_parts(&dir, &data.parts, failure.is_none()) {
                 Err(e) => {
                     failure = Some(Failure::output(e));
-                    if let Some(wal) = &listing.wal {
-                        wal.rollback();
-                    }
-                    cleanup_failed_output(&job, &data.parts);
-                    output_kept = false;
-                    if job.resume_from.is_some() {
-                        result_dir = Some(dir.to_path_buf());
+                    let rolled_back = listing.wal.as_ref().is_none_or(|wal| wal.rollback());
+                    if rolled_back {
+                        cleanup_failed_output(&mut job, &data.parts);
+                        output_kept = false;
+                        if job.resume_from.is_some() {
+                            result_dir = Some(dir);
+                        }
+                    } else {
+                        remove_temp_parts(&dir, &data.parts);
+                        surviving_wal = Checkpoint::load(&dir, &job.identity()).ok();
+                        output_kept = false;
+                        result_dir = Some(dir);
                     }
                 }
                 Ok(published) => {
-                    result_dir = Some(dir.to_path_buf());
+                    result_dir = Some(dir.clone());
                     if failure.is_none() {
                         finished_parts = Some(published);
                     } else {
@@ -1172,10 +1272,10 @@ fn finish(
                                     wal.close_wal_handle();
                                 }
                                 Checkpoint::new(job.identity(), progress.remaining)
-                                    .with_parts_of(dir)
+                                    .with_parts_of(&dir)
                                     .with_seq(next_seq)
                                     .with_totals(cumulative_totals)
-                                    .save(dir)
+                                    .save(&dir)
                                     .map(|()| remaining)
                             }
                             None => Err("no resume progress was recorded".to_string()),
@@ -1183,20 +1283,23 @@ fn finish(
                         match saved {
                             Ok(remaining) => {
                                 checkpoint_saved =
-                                    Some((Checkpoint::path(dir).display().to_string(), remaining))
+                                    Some((Checkpoint::path(&dir).display().to_string(), remaining))
                             }
                             Err(e) => {
                                 let rolled_back = rollback_and_unpublish(
-                                    dir,
+                                    &dir,
                                     &job,
                                     listing.wal.as_deref(),
                                     &published,
                                 );
+                                if !rolled_back {
+                                    surviving_wal = Checkpoint::load(&dir, &job.identity()).ok();
+                                }
                                 output_kept = !rolled_back;
                                 let resumable = job.resume_from.is_some() || !rolled_back;
                                 if !resumable {
                                     result_dir = None;
-                                    cleanup_failed_output(&job, &[]);
+                                    cleanup_failed_output(&mut job, &[]);
                                 }
                                 let f = Failure::output(format!(
                                     "the run stopped, and the checkpoint could not be saved ({}); {}",
@@ -1218,21 +1321,27 @@ fn finish(
                 }
             }
         } else {
-            if let Some(wal) = &listing.wal {
-                wal.rollback();
-            }
-            cleanup_failed_output(&job, &data.parts);
-            output_kept = false;
-            // A failed resume leaves the earlier runs' parts and checkpoint.
-            if job.resume_from.is_some() {
-                result_dir = Some(dir.to_path_buf());
+            let rolled_back = listing.wal.as_ref().is_none_or(|wal| wal.rollback());
+            if rolled_back {
+                cleanup_failed_output(&mut job, &data.parts);
+                output_kept = false;
+                // A failed resume leaves the earlier runs' parts and checkpoint.
+                if job.resume_from.is_some() {
+                    result_dir = Some(dir);
+                }
+            } else {
+                remove_temp_parts(&dir, &data.parts);
+                surviving_wal = Checkpoint::load(&dir, &job.identity()).ok();
+                output_kept = false;
+                result_dir = Some(dir);
             }
         }
     }
 
     let checkpoint_left = checkpoint_saved.clone().or_else(|| {
-        let (dir, cp) = (job.output.dir()?, job.resume_from.as_ref()?);
+        let dir = job.output.dir()?;
         failure.as_ref()?;
+        let cp = surviving_wal.as_ref().or(job.resume_from.as_ref())?;
         let cp_path = Checkpoint::path(dir);
         cp_path
             .exists()
@@ -1263,7 +1372,13 @@ fn finish(
     }
 
     let mut output = job.output_info();
-    output.rows = if output_kept { data.rows_written } else { 0 };
+    output.rows = if surviving_wal.is_some() {
+        output.files.iter().map(|f| f.rows).sum()
+    } else if output_kept {
+        data.rows_written
+    } else {
+        0
+    };
     if let Some(objects) = &s3_committed {
         output.files = objects
             .iter()
@@ -1276,7 +1391,9 @@ fn finish(
     }
     result.output = Some(output);
     let window = s3tl::window::aggregate_stats(&listing.windows);
-    let reported_totals = if !output_kept && job.resume_from.is_some() {
+    let reported_totals = if let Some(cp) = &surviving_wal {
+        cp.totals
+    } else if !output_kept && job.resume_from.is_some() {
         prior_totals
     } else {
         cumulative_totals
@@ -1297,7 +1414,9 @@ fn finish(
         avg_concurrency: (window.avg_concurrency * 10.0).round() / 10.0,
         peak_concurrency: window.peak_concurrency,
     });
-    result.diff = data.diff.as_ref().map(|_| s3tl::core::DiffCounts {
+    let emit_diff =
+        data.diff.is_some() || (job.mode == RunMode::BiDir && job.resume_from.is_some());
+    result.diff = emit_diff.then_some(s3tl::core::DiffCounts {
         left_only: reported_totals.left_only,
         right_only: reported_totals.right_only,
         changed: reported_totals.changed,
@@ -1309,7 +1428,7 @@ fn finish(
         .refused_heads
         .as_ref()
         .map_or(0, |n| n.load(Ordering::Relaxed));
-    if refused > 0 {
+    if refused > 0 && reported_totals.unverified > 0 {
         result.warnings.push(format!(
             "--compare checksum: HeadObject was refused for {} object(s) whose bucket the \
              credentials can list (an object ACL, a policy on its prefix, SSE-C); \
@@ -1370,25 +1489,39 @@ fn finish(
         }
         result.fail(f);
     }
-    if let (Some(published), Some(dir)) = (finished_parts.take(), job.output.dir()) {
-        let resumed = job.resume_from.as_ref();
-        match super::write_result_file(dir, &result) {
+    if let (Some(published), Some(dir)) = (
+        finished_parts.take(),
+        job.output.dir().map(Path::to_path_buf),
+    ) {
+        match super::write_result_file(&dir, &result) {
             Err(e) => {
                 let rolled_back =
-                    rollback_and_unpublish(dir, &job, listing.wal.as_deref(), &published);
-                if rolled_back && resumed.is_none() {
-                    cleanup_failed_output(&job, &[]);
-                }
-                if rolled_back && let Some(output) = result.output.as_mut() {
-                    output
-                        .files
-                        .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
-                    output.rows = 0;
-                }
-                if let Some(cp) = resumed {
+                    rollback_and_unpublish(&dir, &job, listing.wal.as_deref(), &published);
+                let had_resume = job.resume_from.is_some();
+                if rolled_back {
+                    if !had_resume {
+                        cleanup_failed_output(&mut job, &[]);
+                    }
+                    if let Some(output) = result.output.as_mut() {
+                        output
+                            .files
+                            .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
+                        output.rows = 0;
+                    }
+                    if let Some(cp) = job.resume_from.as_ref() {
+                        apply_wal_totals(&mut result, cp.totals, emit_diff);
+                        result.resume = Some(ResumeInfo {
+                            resumed: true,
+                            checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
+                            remaining_ranges: cp.remaining.len(),
+                        });
+                    }
+                } else if !reconcile_surviving_wal(&dir, &job, &mut result, emit_diff)
+                    && let Some(cp) = job.resume_from.as_ref()
+                {
                     result.resume = Some(ResumeInfo {
                         resumed: true,
-                        checkpoint: Some(Checkpoint::path(dir).display().to_string()),
+                        checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
                         remaining_ranges: cp.remaining.len(),
                     });
                 }
@@ -1404,7 +1537,7 @@ fn finish(
                             "the checkpoint could not be rolled back, so its parts were preserved"
                         }
                     ))
-                    .hint(if resumed.is_some() || !rolled_back {
+                    .hint(if had_resume || !rolled_back {
                         "fix the directory, then --resume continues from the checkpoint"
                     } else {
                         "fix the directory, then rerun"
@@ -1417,7 +1550,7 @@ fn finish(
                 if let Some(wal) = &listing.wal {
                     wal.close_wal_handle();
                 }
-                match Checkpoint::remove(dir) {
+                match Checkpoint::remove(&dir) {
                     Ok(s3tl::checkpoint::WalRemoveOutcome::Removed) => {}
                     Ok(s3tl::checkpoint::WalRemoveOutcome::RemovedSyncFailed(e)) => {
                         result.warnings.push(format!(
@@ -1425,25 +1558,34 @@ fn finish(
                         ));
                     }
                     Err(e) => {
-                        if let Some(cp) = resumed {
+                        if let Some(cp) = job.resume_from.as_ref() {
                             let rolled_back = rollback_and_unpublish(
-                                dir,
+                                &dir,
                                 &job,
                                 listing.wal.as_deref(),
                                 &published,
                             );
-                            if rolled_back && let Some(output) = result.output.as_mut() {
-                                output
-                                    .files
-                                    .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
-                                output.rows = 0;
+                            if rolled_back {
+                                if let Some(output) = result.output.as_mut() {
+                                    output.files.retain(|f| {
+                                        !published.iter().any(|p| p.ends_with(&f.path))
+                                    });
+                                    output.rows = 0;
+                                }
+                                apply_wal_totals(&mut result, cp.totals, emit_diff);
+                                result.resume = Some(ResumeInfo {
+                                    resumed: true,
+                                    checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
+                                    remaining_ranges: cp.remaining.len(),
+                                });
+                            } else if !reconcile_surviving_wal(&dir, &job, &mut result, emit_diff) {
+                                result.resume = Some(ResumeInfo {
+                                    resumed: true,
+                                    checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
+                                    remaining_ranges: cp.remaining.len(),
+                                });
                             }
-                            result.resume = Some(ResumeInfo {
-                                resumed: true,
-                                checkpoint: Some(Checkpoint::path(dir).display().to_string()),
-                                remaining_ranges: cp.remaining.len(),
-                            });
-                        } else if let Ok(surviving) = Checkpoint::load(dir, &job.identity()) {
+                        } else if let Ok(surviving) = Checkpoint::load(&dir, &job.identity()) {
                             // Fresh run whose mid-run WAL could not be removed:
                             // preserve only WAL-committed parts so `--resume` stays valid
                             // without leaving unaccounted final parts on disk.
@@ -1463,7 +1605,7 @@ fn finish(
                                 })
                                 .cloned()
                                 .collect();
-                            unpublish(dir, &extra_published);
+                            unpublish(&dir, &extra_published);
                             if let Some(output) = result.output.as_mut() {
                                 output.files.retain(|f| {
                                     Path::new(&f.path)
@@ -1473,14 +1615,15 @@ fn finish(
                                 });
                                 output.rows = output.files.iter().map(|f| f.rows).sum();
                             }
+                            apply_wal_totals(&mut result, surviving.totals, emit_diff);
                             result.resume = Some(ResumeInfo {
                                 resumed: false,
-                                checkpoint: Some(Checkpoint::path(dir).display().to_string()),
+                                checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
                                 remaining_ranges: surviving.remaining.len(),
                             });
                         } else {
                             let rolled_back = rollback_and_unpublish(
-                                dir,
+                                &dir,
                                 &job,
                                 listing.wal.as_deref(),
                                 &published,
@@ -1500,7 +1643,7 @@ fn finish(
                             ))
                             .hint("--resume continues from the checkpoint"),
                         );
-                        result_dir = Some(dir.to_path_buf());
+                        result_dir = Some(dir);
                     }
                 }
             }
@@ -1535,6 +1678,7 @@ fn finish(
         stdout_is_data,
         result_dir,
         stored: None,
+        dir_lock: job.dir_lock.take(),
     }
 }
 

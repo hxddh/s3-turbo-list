@@ -25,7 +25,10 @@ impl SideSpec {
             bucket: self.url.bucket.clone(),
             prefix: self.url.prefix.clone(),
             region: region.map(str::to_string),
-            endpoint_url: self.endpoint.as_deref().map(s3tl::redact::redact_url),
+            endpoint_url: self
+                .endpoint
+                .as_deref()
+                .map(s3tl::redact::redact_uri_strict),
             path_style: self.path_style,
             delimiter: None,
         }
@@ -84,6 +87,9 @@ pub struct Job {
     pub compare: s3tl::core::CompareMode,
     /// `list --versions`.
     pub versions: bool,
+    /// Advisory exclusive lock on `DIR/._s3tl.lock` held for the lifetime of a
+    /// local `-o DIR` run (released and removed after `_result.json` is written).
+    pub dir_lock: Option<s3tl::checkpoint::DirLock>,
 }
 
 impl Job {
@@ -418,9 +424,40 @@ fn remove_stale_temp_parts(dir: &Path) {
     }
 }
 
-/// Validate a fresh output directory: absent, or an empty directory.
+/// Acquire the exclusive advisory lock on `DIR/._s3tl.lock`.
+pub(super) fn acquire_dir_lock(dir: &Path) -> Result<s3tl::checkpoint::DirLock, Failure> {
+    s3tl::checkpoint::DirLock::acquire(dir).map_err(|e| match e {
+        s3tl::checkpoint::DirLockError::Busy(_) => Failure::usage(
+            "usage.output_locked",
+            format!(
+                "output directory '{}' is locked by another running s3tl process",
+                dir.display()
+            ),
+        )
+        .hint("wait for the other s3tl process to finish or choose a different -o directory"),
+        s3tl::checkpoint::DirLockError::Io(io) => Failure::output(format!(
+            "cannot lock output directory '{}': {}",
+            dir.display(),
+            io
+        )),
+    })
+}
+
+/// Whether `dir` contains any entry other than the advisory lockfile `._s3tl.lock`.
+pub(super) fn dir_has_non_lock_entries(dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() != s3tl::checkpoint::DIR_LOCK_FILE {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Validate a fresh output directory: absent, or an empty directory (ignoring
+/// any stale unlocked `._s3tl.lock`; an active run is caught by `acquire_dir_lock`).
 fn check_fresh_dir(dir: &Path) -> Result<bool, Failure> {
-    match std::fs::read_dir(dir) {
+    match dir_has_non_lock_entries(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(_) if dir.is_file() => Err(Failure::usage(
             "usage.output_not_a_directory",
@@ -440,22 +477,19 @@ fn check_fresh_dir(dir: &Path) -> Result<bool, Failure> {
             dir.display(),
             e
         ))),
-        Ok(mut entries) => {
-            if entries.next().is_some() {
-                let has_checkpoint = Checkpoint::path(dir).exists();
-                let failure = Failure::usage(
-                    "usage.output_not_empty",
-                    format!("output directory '{}' is not empty", dir.display()),
-                );
-                Err(if has_checkpoint {
-                    failure.hint("it holds an interrupted run: add --resume to continue it")
-                } else {
-                    failure.hint("write to a new directory, or delete this one")
-                })
+        Ok(true) => {
+            let has_checkpoint = Checkpoint::path(dir).exists();
+            let failure = Failure::usage(
+                "usage.output_not_empty",
+                format!("output directory '{}' is not empty", dir.display()),
+            );
+            Err(if has_checkpoint {
+                failure.hint("it holds an interrupted run: add --resume to continue it")
             } else {
-                Ok(false)
-            }
+                failure.hint("write to a new directory, or delete this one")
+            })
         }
+        Ok(false) => Ok(false),
     }
 }
 
@@ -618,7 +652,10 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
             format!("{:?}", spec.url.prefix),
         );
         let stored_endpoint = stored["endpoint_url"].as_str().map(str::to_string);
-        let endpoint = spec.endpoint.as_deref().map(s3tl::redact::redact_url);
+        let endpoint = spec
+            .endpoint
+            .as_deref()
+            .map(s3tl::redact::redact_uri_strict);
         check(
             &format!("{}endpoint_url", side_name),
             s3tl::checkpoint::normalized_endpoint(&stored_endpoint)
@@ -760,6 +797,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         creates_dir: false,
         compare: compare_mode,
         versions: list_versions,
+        dir_lock: None,
     };
     if let Some(path) = &job.trace {
         check_trace_path(path)?;
@@ -774,15 +812,27 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
             )
             .hint("add -o DIR, the directory of the run to continue"));
         };
+        if !cli.global.dry_run
+            && (dir.join(s3tl::checkpoint::DIR_LOCK_FILE).exists()
+                || Checkpoint::path(&dir).exists())
+        {
+            job.dir_lock = Some(acquire_dir_lock(&dir)?);
+        }
         // A dataset that finished (its result says so, and no checkpoint is
         // left) has nothing to resume: report its result again.
         if !Checkpoint::path(&dir).exists() {
             match finished_dataset(&dir, &job) {
                 Finished::Same(stored) => {
+                    if let Some(lock) = job.dir_lock.take() {
+                        lock.release_and_remove();
+                    }
                     job.already_complete = Some(stored);
                     return Ok(job);
                 }
                 Finished::Other(differ) => {
+                    if let Some(lock) = job.dir_lock.take() {
+                        lock.release_and_remove();
+                    }
                     return Err(Failure::usage(
                         "usage.no_checkpoint",
                         format!(
@@ -797,23 +847,35 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
                 Finished::No => {}
             }
         }
-        let checkpoint = Checkpoint::load(&dir, &job.identity()).map_err(|e| match e {
-            CheckpointError::Missing => Failure::usage(
-                "usage.no_checkpoint",
-                format!("'{}' has no checkpoint to resume", dir.display()),
-            )
-            .hint("the run there never wrote a checkpoint; drop --resume and use a new directory"),
-            CheckpointError::Mismatch(_) => Failure::usage(
-                "usage.checkpoint_mismatch",
-                format!("'{}': {}", dir.display(), e),
-            )
-            .hint("resume with the same S3 URL, endpoint and options as the interrupted run"),
-            CheckpointError::Unreadable(_) => Failure::usage(
-                "usage.checkpoint_unreadable",
-                format!("'{}': {}", dir.display(), e),
-            )
-            .hint("the checkpoint is damaged: list again into a new directory"),
-        })?;
+        let checkpoint = match Checkpoint::load(&dir, &job.identity()) {
+            Ok(cp) => cp,
+            Err(e) => {
+                if let Some(lock) = job.dir_lock.take() {
+                    lock.release_and_remove();
+                }
+                return Err(match e {
+                    CheckpointError::Missing => Failure::usage(
+                        "usage.no_checkpoint",
+                        format!("'{}' has no checkpoint to resume", dir.display()),
+                    )
+                    .hint(
+                        "the run there never wrote a checkpoint; drop --resume and use a new directory",
+                    ),
+                    CheckpointError::Mismatch(_) => Failure::usage(
+                        "usage.checkpoint_mismatch",
+                        format!("'{}': {}", dir.display(), e),
+                    )
+                    .hint(
+                        "resume with the same S3 URL, endpoint and options as the interrupted run",
+                    ),
+                    CheckpointError::Unreadable(_) => Failure::usage(
+                        "usage.checkpoint_unreadable",
+                        format!("'{}': {}", dir.display(), e),
+                    )
+                    .hint("the checkpoint is damaged: list again into a new directory"),
+                });
+            }
+        };
         if !cli.global.dry_run {
             remove_stale_temp_parts(&dir);
             checkpoint.remove_unaccounted_parts(&dir);

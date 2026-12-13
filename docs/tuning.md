@@ -61,11 +61,11 @@ concurrently and hands cuts to running and queued segments as they arrive.
 - Both left-heavy and right-heavy ranges split dynamically at runtime (and
   right-heavy discovery cuts delegate after the left twin finishes).
 - Only differing rows enter `SegmentOrder` (`DIFF_RANGE_SIDE_CAP = 1`,
-  `DIFF_OUTPUT_BUDGET = 512` slots, 8,192-row batches) with bounded parallel
-  Parquet writers (`clamp(2, 6)`).
+  `DIFF_OUTPUT_BUDGET = 512` slots, 1,024-row batches with write-side
+  coalescing) with bounded parallel Parquet writers (`available_parallelism().clamp(2, 6)`).
 - `--compare checksum` issues `HeadObject` checksum checks only on same-size
-  ETag mismatches, up to 1,024 concurrent pairs with independent hedging and
-  refusal verification.
+  ETag mismatches, up to 1,024 concurrent pairs (or explicit `-c`, clamped
+  `16..=4096`) with independent hedging and refusal verification.
 
 ## 3. Direct S3 Transport, Congestion Window & Hedging
 
@@ -101,8 +101,8 @@ concurrently and hands cuts to running and queued segments as they arrive.
   thread-local reusable `ZSTD_CCtx` + reusable compression scratch buffer per
   worker) and streams split `prefix + body` chunks zero-copy (eliminating
   multi-MiB `memcpy` and `mmap`/`munmap` churn):
-  - `DELTA_BYTE_ARRAY` with word-wise common-prefix scan and fast native `u32`
-    bit-packing (`pack_32_u32`) for `key`
+  - `DELTA_BYTE_ARRAY` with word-wise common-prefix scan, fast native `u32`
+    bit-packing (`pack_32_u32`), and streaming multi-slice Zstd compression for `key`
   - `DELTA_BINARY_PACKED` for `size` / `last_modified` (O(n/128) fast path for
     all-zero/constant runs)
   - Direct `RLE_DICTIONARY` for `storage_class` and `status`
@@ -112,11 +112,11 @@ concurrently and hands cuts to running and queued segments as they arrive.
     MD5 hashes (avoiding futile Zstd compression CPU on random bytes)
   - O(1) all-null chunk short-circuit for sparse optional columns (`etag_parts`,
     `etag_other`, `version_id`)
-- **Multi-core scaling**: Parquet starts with 1 writer and doubles up to CPU
-  core count (max 32) when CPU-bound, streaming row groups with
-  `MAX_ROW_GROUPS_IN_FLIGHT = 6` and cooperative `Drop` cancellation; NDJSON
-  (`-o -`) parallelizes formatting across cores with bounded in-flight memory
-  and a dedicated blocking stdout writer.
+- **Multi-core scaling**: Parquet encodes row groups concurrently across
+  `available_parallelism().clamp(2, 6)` bounded in-flight workers
+  (`MAX_ROW_GROUPS_IN_FLIGHT = 6`) with single-hop vectored file writes and
+  cooperative `Drop` cancellation; NDJSON (`-o -`) parallelizes formatting
+  across cores with bounded buffer pooling and a dedicated blocking stdout writer.
 - **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally, a 256-slot
   indexed binary min-heap for `PrefixStats` (O(1) victim lookup, O(log 256)
   eviction on sparse-leaf buckets), incremental WAL part rotation every 2M rows

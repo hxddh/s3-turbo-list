@@ -29,6 +29,7 @@ pub fn redact_uri_strict(url: &str) -> String {
 /// `<redacted>`, and a query string or fragment (a presigned URL's
 /// `X-Amz-Security-Token`, ...) is dropped.
 pub fn redact_url(url: &str) -> String {
+    let url = url.trim();
     let Some(scheme_end) = url.find("://").map(|i| i + 3) else {
         return url.split(['?', '#']).next().unwrap_or(url).to_string();
     };
@@ -272,6 +273,19 @@ mod tests {
         assert_eq!(
             strict("https://[::1]:8443/v1/tenant@org"),
             "https://[::1]:8443/v1/tenant@org"
+        );
+    }
+
+    #[test]
+    fn redact_url_trims_leading_whitespace_before_redacting_raw_password() {
+        use super::redact_url as r;
+        assert_eq!(
+            r("  http://alice:p/w@host:9000/x"),
+            "http://<redacted>@host:9000/x"
+        );
+        assert_eq!(
+            r("\t https://alice:1234/secret@s3.amazonaws.com/bucket "),
+            "https://<redacted>@s3.amazonaws.com/bucket"
         );
     }
 }

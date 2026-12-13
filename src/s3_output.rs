@@ -68,17 +68,73 @@ impl AsyncByteSink for DirectLocalFileWriter {
         })
     }
 
-    fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
+    fn write_chunks(&mut self, chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            use std::io::Write;
-            let Some(mut file) = self.file.take() else {
+            use std::io::{IoSlice, Write};
+            if chunks.is_empty() {
                 return Ok(());
-            };
-            tokio::task::spawn_blocking(move || file.flush())
-                .await
-                .map_err(|e| format!("local file flush task failed: {e}"))?
-                .map_err(|e| e.to_string())
+            }
+            let mut file = self
+                .file
+                .take()
+                .ok_or_else(|| "local file writer already closed".to_string())?;
+            let (file, res) = tokio::task::spawn_blocking(move || {
+                let res = (|| -> std::io::Result<()> {
+                    let mut idx = 0usize;
+                    let mut off = 0usize;
+                    let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(chunks.len());
+                    while idx < chunks.len() {
+                        slices.clear();
+                        if off < chunks[idx].len() {
+                            slices.push(IoSlice::new(&chunks[idx][off..]));
+                        }
+                        for c in &chunks[idx + 1..] {
+                            if !c.is_empty() {
+                                slices.push(IoSlice::new(c));
+                            }
+                        }
+                        if slices.is_empty() {
+                            break;
+                        }
+                        match file.write_vectored(&slices) {
+                            Ok(0) => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::WriteZero,
+                                    "failed to write whole row group",
+                                ));
+                            }
+                            Ok(mut n) => {
+                                while idx < chunks.len() && n > 0 {
+                                    let rem = chunks[idx].len() - off;
+                                    if n >= rem {
+                                        n -= rem;
+                                        idx += 1;
+                                        off = 0;
+                                    } else {
+                                        off += n;
+                                        n = 0;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                })();
+                (file, res)
+            })
+            .await
+            .map_err(|e| format!("local file write task failed: {e}"))?;
+            self.file = Some(file);
+            res.map_err(|e| e.to_string())
         })
+    }
+
+    fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
+        // `std::fs::File::flush()` is a no-op; dropping the handle closes the fd cleanly.
+        self.file.take();
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 
@@ -446,7 +502,21 @@ impl S3Output {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, S3Error>>,
     {
-        self.retry_call_inner(timeout, true, make).await
+        self.retry_call_inner(timeout, true, None, make).await
+    }
+
+    async fn retry_call_with_abort<T, F, Fut>(
+        &self,
+        timeout: Duration,
+        abort: &(AtomicBool, tokio::sync::Notify),
+        make: F,
+    ) -> Result<T, OutputCallError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, S3Error>>,
+    {
+        self.retry_call_inner(timeout, true, Some(abort), make)
+            .await
     }
 
     /// Non-cancellable retry loop used for rollback/cleanup calls (`abort_upload`,
@@ -460,13 +530,14 @@ impl S3Output {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, S3Error>>,
     {
-        self.retry_call_inner(timeout, false, make).await
+        self.retry_call_inner(timeout, false, None, make).await
     }
 
     async fn retry_call_inner<T, F, Fut>(
         &self,
         timeout: Duration,
         cancellable: bool,
+        abort: Option<&(AtomicBool, tokio::sync::Notify)>,
         mut make: F,
     ) -> Result<T, OutputCallError>
     where
@@ -475,15 +546,39 @@ impl S3Output {
     {
         let mut attempt: u32 = 0;
         let mut ever_ambiguous = false;
+        let is_aborted = || {
+            (cancellable && self.is_quit())
+                || abort.is_some_and(|(flag, _)| flag.load(Ordering::Acquire))
+        };
+        let wait_abort = async {
+            if let Some((flag, notify)) = abort {
+                loop {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    notified.await;
+                    if flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(wait_abort);
         loop {
-            if cancellable && self.is_quit() {
+            if is_aborted() {
                 return Err(OutputCallError::Interrupted);
             }
             attempt += 1;
-            let call_res = if cancellable {
+            let call_res = if cancellable || abort.is_some() {
                 tokio::select! {
                     biased;
-                    _ = self.wait_quit() => return Err(OutputCallError::Interrupted),
+                    _ = self.wait_quit(), if cancellable => return Err(OutputCallError::Interrupted),
+                    _ = &mut wait_abort, if abort.is_some() => return Err(OutputCallError::Interrupted),
                     res = tokio::time::timeout(timeout, make()) => res,
                 }
             } else {
@@ -513,7 +608,7 @@ impl S3Output {
                     (true, false, OutputCallError::TimedOut)
                 }
             };
-            if !retryable || attempt >= self.max_attempts {
+            if !retryable || attempt >= self.max_attempts || is_aborted() {
                 return Err(err);
             }
             let delay = if throttled {
@@ -522,10 +617,11 @@ impl S3Output {
                 crate::tasks_s3::retry_backoff(self.initial_backoff_secs, attempt)
             };
             if !delay.is_zero() {
-                if cancellable {
+                if cancellable || abort.is_some() {
                     tokio::select! {
                         biased;
-                        _ = self.wait_quit() => return Err(OutputCallError::Interrupted),
+                        _ = self.wait_quit(), if cancellable => return Err(OutputCallError::Interrupted),
+                        _ = &mut wait_abort, if abort.is_some() => return Err(OutputCallError::Interrupted),
                         _ = tokio::time::sleep(delay) => {}
                     }
                 } else {
@@ -813,21 +909,26 @@ impl S3Output {
             },
         }
 
-        // Short-circuit queued commits as soon as any part fails so we don't
-        // publish remaining parts only to immediately delete them during rollback.
-        let commit_failed = Arc::new(AtomicBool::new(false));
+        // Short-circuit queued and in-flight sibling commits as soon as any
+        // part fails so we don't wait out retry backoffs or publish remaining
+        // parts only to immediately delete them during rollback.
+        let commit_abort = Arc::new((AtomicBool::new(false), tokio::sync::Notify::new()));
+        let signal_commit_failed = |abort: &(AtomicBool, tokio::sync::Notify)| {
+            abort.0.store(true, Ordering::Release);
+            abort.1.notify_waiters();
+        };
         let results: Vec<CommitOutcome> = futures_util::stream::iter(to_complete)
             .map(|(order, part, upload)| {
-                let commit_failed = Arc::clone(&commit_failed);
+                let commit_abort = Arc::clone(&commit_abort);
                 async move {
-                    if commit_failed.load(Ordering::Acquire) {
+                    if commit_abort.0.load(Ordering::Acquire) {
                         return CommitOutcome::Skipped(upload);
                     }
                     match upload {
                         Upload::Small { key, body, sha256 } => {
                             let bytes = body.len() as u64;
                             let res = self
-                                .retry_call(self.upload_timeout, || {
+                                .retry_call_with_abort(self.upload_timeout, &commit_abort, || {
                                     self.client.put_object_with_sha256(
                                         &key,
                                         "application/vnd.apache.parquet",
@@ -850,7 +951,7 @@ impl S3Output {
                                     attempts,
                                     ever_ambiguous,
                                 }) => {
-                                    commit_failed.store(true, Ordering::Release);
+                                    signal_commit_failed(&commit_abort);
                                     CommitOutcome::Err {
                                         message: format!(
                                             "cannot commit {}: {}",
@@ -863,7 +964,7 @@ impl S3Output {
                                     }
                                 }
                                 Err(OutputCallError::Interrupted) => {
-                                    commit_failed.store(true, Ordering::Release);
+                                    signal_commit_failed(&commit_abort);
                                     CommitOutcome::Err {
                                         message: format!(
                                             "committing {} interrupted",
@@ -874,7 +975,7 @@ impl S3Output {
                                     }
                                 }
                                 Err(OutputCallError::TimedOut) => {
-                                    commit_failed.store(true, Ordering::Release);
+                                    signal_commit_failed(&commit_abort);
                                     CommitOutcome::Err {
                                         message: format!("committing {} timed out", self.url(&key)),
                                         upload: Upload::Small { key, body, sha256 },
@@ -892,7 +993,7 @@ impl S3Output {
                             // Use upload_timeout (60s default) because server-side
                             // CompleteMultipartUpload assembly can take >10s on large parts.
                             let res = self
-                                .retry_call(self.upload_timeout, || {
+                                .retry_call_with_abort(self.upload_timeout, &commit_abort, || {
                                     self.client
                                         .complete_multipart_upload(&key, &upload_id, &mp_parts)
                                 })
@@ -911,7 +1012,7 @@ impl S3Output {
                                     attempts,
                                     ever_ambiguous,
                                 }) => {
-                                    commit_failed.store(true, Ordering::Release);
+                                    signal_commit_failed(&commit_abort);
                                     CommitOutcome::Err {
                                         message: format!(
                                             "cannot commit {}: {}",
@@ -929,7 +1030,7 @@ impl S3Output {
                                     }
                                 }
                                 Err(OutputCallError::Interrupted) => {
-                                    commit_failed.store(true, Ordering::Release);
+                                    signal_commit_failed(&commit_abort);
                                     CommitOutcome::Err {
                                         message: format!(
                                             "committing {} interrupted",
@@ -945,7 +1046,7 @@ impl S3Output {
                                     }
                                 }
                                 Err(OutputCallError::TimedOut) => {
-                                    commit_failed.store(true, Ordering::Release);
+                                    signal_commit_failed(&commit_abort);
                                     CommitOutcome::Err {
                                         message: format!("committing {} timed out", self.url(&key)),
                                         upload: Upload::Multipart {
@@ -1165,7 +1266,9 @@ impl AsyncByteSink for S3PartWriter {
                 let need = part_bytes.saturating_sub(self.buf.len());
                 if bs.len() >= need {
                     if self.buf.capacity() < part_bytes {
-                        self.buf.reserve(need);
+                        let mut exact = BytesMut::with_capacity(part_bytes);
+                        exact.extend_from_slice(&self.buf);
+                        self.buf = exact;
                     }
                     self.buf.extend_from_slice(&bs.split_to(need));
                     // Freeze an exact-sized owned buffer and start a fresh empty
@@ -1177,6 +1280,13 @@ impl AsyncByteSink for S3PartWriter {
                         self.upload(body).await?;
                     }
                 } else {
+                    if self.buf.capacity() < part_bytes
+                        && (self.upload_id.is_some() || self.buf.len() + bs.len() >= part_bytes / 2)
+                    {
+                        let mut exact = BytesMut::with_capacity(part_bytes);
+                        exact.extend_from_slice(&self.buf);
+                        self.buf = exact;
+                    }
                     self.buf.extend_from_slice(&bs);
                     break;
                 }

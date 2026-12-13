@@ -377,6 +377,29 @@ impl S3Error {
     pub fn is_missing_credentials(&self) -> bool {
         matches!(self, S3Error::MissingCredentials(_))
     }
+
+    /// Whether this error is a decisive non-retryable setup/configuration error
+    /// (credentials, TLS, proxy config, invalid request, unsupported response,
+    /// or non-retryable S3 4xx/501/505 service error).
+    pub fn is_setup_error(&self) -> bool {
+        match self {
+            S3Error::MissingCredentials(_)
+            | S3Error::Credentials(_)
+            | S3Error::ProxyConfig(_)
+            | S3Error::Tls(_)
+            | S3Error::InvalidRequest(_)
+            | S3Error::UnsupportedResponse(_) => true,
+            S3Error::Service { status, code, .. } => {
+                crate::error::ErrorKind::from_service_response(code.as_deref(), *status)
+                    .is_setup_error()
+            }
+            S3Error::CredentialsTransient(_)
+            | S3Error::Timeout(_)
+            | S3Error::Connect(_)
+            | S3Error::Transport(_)
+            | S3Error::XmlParse(_) => false,
+        }
+    }
 }
 
 /// Request parameters for `ListObjectsV2`.
@@ -1138,7 +1161,10 @@ impl S3Client {
                 let speculative_head = !explicit_expired
                     && method == Method::HEAD
                     && err.code().is_none()
-                    && creds.session_token.is_some();
+                    && creds.session_token.is_some()
+                    && err
+                        .bucket_region()
+                        .is_none_or(|r| r.eq_ignore_ascii_case(&ep.region));
                 let refreshed = if explicit_expired {
                     self.inner
                         .shared

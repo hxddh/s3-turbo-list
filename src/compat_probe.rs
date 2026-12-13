@@ -62,6 +62,9 @@ impl CompatProbeReport {
                             | "tls_error"
                             | "operation_not_supported"
                             | "bad_request"
+                            | "endpoint_unreachable"
+                            | "pagination_token_missing"
+                            | "max_keys_ignored"
                     )
                 ) =>
                 {
@@ -594,6 +597,58 @@ async fn pagination_second_page_result(
                 Ok(second_resp) => {
                     let second_key_count = second_resp.page.key_count.unwrap_or(0);
                     let second_content_count = second_resp.page.objects.len() as i32;
+                    let second_token = second_resp
+                        .page
+                        .next_continuation_token
+                        .as_deref()
+                        .filter(|t| !t.is_empty());
+                    if second_resp.page.is_truncated && second_token.is_none() {
+                        return ProbeTestResult {
+                            test: "ListObjectsV2 pagination check".to_string(),
+                            status: "error".to_string(),
+                            latency_ms: evt.latency_ms + second_evt.latency_ms,
+                            http_status: Some(200),
+                            s3_error_code: None,
+                            error_message: Some(
+                                "page 2 returned IsTruncated=true without NextContinuationToken"
+                                    .to_string(),
+                            ),
+                            error_kind: Some("response".to_string()),
+                            diagnostic_code: Some("pagination_token_missing".to_string()),
+                            recommendation: Some(
+                                "Endpoint truncated page 2 without returning NextContinuationToken; check S3 ListObjectsV2 pagination compatibility".to_string(),
+                            ),
+                            request_id: second_evt.request_id.clone(),
+                            request_id_2: second_evt.request_id_2.clone(),
+                            is_truncated: Some(true),
+                            key_count: Some(key_count + second_key_count),
+                            contents_count: Some(content_count + second_content_count),
+                            next_continuation_token_present: Some(false),
+                        };
+                    }
+                    if second_resp.page.is_truncated && second_token == Some(token.as_str()) {
+                        return ProbeTestResult {
+                            test: "ListObjectsV2 pagination check".to_string(),
+                            status: "error".to_string(),
+                            latency_ms: evt.latency_ms + second_evt.latency_ms,
+                            http_status: Some(200),
+                            s3_error_code: None,
+                            error_message: Some(
+                                "page 2 returned the same NextContinuationToken as page 1: endpoint pagination is looping".to_string(),
+                            ),
+                            error_kind: Some("response".to_string()),
+                            diagnostic_code: Some("pagination_token_missing".to_string()),
+                            recommendation: Some(
+                                "Endpoint repeated the same NextContinuationToken across pages; check S3 ListObjectsV2 pagination compatibility".to_string(),
+                            ),
+                            request_id: second_evt.request_id.clone(),
+                            request_id_2: second_evt.request_id_2.clone(),
+                            is_truncated: Some(true),
+                            key_count: Some(key_count + second_key_count),
+                            contents_count: Some(content_count + second_content_count),
+                            next_continuation_token_present: Some(true),
+                        };
+                    }
                     if let (Some(p1_last), Some(p2_first)) =
                         (page1_last_key, second_resp.page.objects.first_key())
                         && p2_first <= p1_last
@@ -834,7 +889,7 @@ fn diagnostic_for(
                 "Check bucket name, account/project scope, region, and addressing style",
             );
         }
-        Some("NotImplemented") | Some("NotSupported") => {
+        Some("NotImplemented") | Some("NotSupported") | Some("MethodNotAllowed") => {
             return (
                 "operation_not_supported",
                 "Endpoint does not implement this S3 operation or option; inspect which probe test failed before full listing",
@@ -866,13 +921,17 @@ fn diagnostic_for(
             "not_found",
             "Check bucket name, endpoint URL, region, and addressing style",
         ),
-        Some(405) | Some(501) => (
+        Some(405) | Some(501) | Some(505) => (
             "operation_not_supported",
             "Endpoint responded but does not support this S3 operation or option",
         ),
-        Some(429) => (
+        Some(408) => (
+            "timeout",
+            "Endpoint timed out while handling the probe request (HTTP 408); retry or check endpoint health",
+        ),
+        Some(429) | Some(503) => (
             "throttled",
-            "Endpoint rate-limited the probe request (HTTP 429); retry later or reduce concurrency",
+            "Endpoint rate-limited or temporarily refused load on the probe request (HTTP 429/503); retry later or reduce concurrency",
         ),
         Some(status) if status >= 500 => (
             "server_error",
@@ -1003,7 +1062,14 @@ mod tests {
 
     #[test]
     fn failures_are_setup_errors_recognizes_tls_unsupported_and_bad_request() {
-        for diag in ["tls_error", "operation_not_supported", "bad_request"] {
+        for diag in [
+            "tls_error",
+            "operation_not_supported",
+            "bad_request",
+            "endpoint_unreachable",
+            "pagination_token_missing",
+            "max_keys_ignored",
+        ] {
             let mut r = result("error");
             r.diagnostic_code = Some(diag.to_string());
             let skipped = super::CapabilityCheck {
@@ -1030,5 +1096,25 @@ mod tests {
                 "expected {diag} to classify as setup error"
             );
         }
+    }
+
+    #[test]
+    fn diagnostic_for_aligns_http_408_503_505_and_method_not_allowed() {
+        assert_eq!(
+            diagnostic_for(Some("service"), Some(405), Some("MethodNotAllowed")).0,
+            "operation_not_supported"
+        );
+        assert_eq!(
+            diagnostic_for(Some("service"), Some(505), None).0,
+            "operation_not_supported"
+        );
+        assert_eq!(
+            diagnostic_for(Some("service"), Some(503), None).0,
+            "throttled"
+        );
+        assert_eq!(
+            diagnostic_for(Some("service"), Some(408), None).0,
+            "timeout"
+        );
     }
 }

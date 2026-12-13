@@ -880,6 +880,7 @@ async fn test_compare_modes_size_and_checksum() {
     let size = run(DiffOptions {
         compare: CompareMode::Size,
         verifier: None,
+        ..DiffOptions::default()
     })
     .await;
     assert_eq!((size.astrisk, size.equal), (1, 2), "only c's size differs");
@@ -894,6 +895,7 @@ async fn test_compare_modes_size_and_checksum() {
             log.lock().unwrap().push(key.clone());
             Box::pin(async move { (key == "a").then_some(true) })
         })),
+        ..DiffOptions::default()
     })
     .await;
     assert_eq!((checksum.astrisk, checksum.equal), (2, 1));
@@ -1009,6 +1011,7 @@ async fn test_checksum_verification_stops_when_the_writer_fails() {
             DiffOptions {
                 compare: CompareMode::Checksum,
                 verifier: Some(hanging_verifier(8192, calls.clone(), dropped.clone())),
+                ..DiffOptions::default()
             },
             || false,
         ),
@@ -1056,6 +1059,7 @@ async fn test_checksum_verification_stops_when_the_run_aborts() {
             DiffOptions {
                 compare: CompareMode::Checksum,
                 verifier: Some(hanging_verifier(0, calls.clone(), dropped.clone())),
+                ..DiffOptions::default()
             },
             move || quit.load(Ordering::SeqCst),
         ),
@@ -1161,6 +1165,7 @@ async fn test_a_failed_write_does_not_wait_for_a_slow_side() {
             DiffOptions {
                 compare: CompareMode::Checksum,
                 verifier: Some(hanging_verifier(usize::MAX, counters.0, counters.1)),
+                ..DiffOptions::default()
             }
         } else {
             DiffOptions::default()
@@ -1210,6 +1215,7 @@ async fn test_a_stopping_run_does_not_wait_for_a_stalled_write() {
             DiffOptions {
                 compare: CompareMode::Checksum,
                 verifier: Some(hanging_verifier(8192, calls.clone(), dropped.clone())),
+                ..DiffOptions::default()
             }
         } else {
             DiffOptions::default()

@@ -24,6 +24,9 @@ pub struct Outcome {
     /// A finished dataset's own result, reported as is (`--resume` of a
     /// dataset that is already complete).
     pub stored: Option<String>,
+    /// Exclusive output directory lock released and removed once `_result.json`
+    /// has been written.
+    pub dir_lock: Option<s3tl::checkpoint::DirLock>,
 }
 
 impl Outcome {
@@ -33,6 +36,7 @@ impl Outcome {
             stdout_is_data: false,
             result_dir: None,
             stored: None,
+            dir_lock: None,
         }
     }
 }
@@ -333,6 +337,9 @@ fn report_stdout_write_failure(err: &std::io::Error, result: &mut RunResult) -> 
 /// exit code.
 fn emit(mut outcome: Outcome) -> i32 {
     if let Some(stored) = &outcome.stored {
+        if let Some(lock) = outcome.dir_lock.take() {
+            lock.release_and_remove();
+        }
         write_stderr_line("s3tl: the dataset is already complete; its result follows");
         if outcome.stdout_is_data {
             write_stderr_line(stored);
@@ -360,6 +367,9 @@ fn emit(mut outcome: Outcome) -> i32 {
                 .warnings
                 .push(format!("cannot write {}: {}", RESULT_FILE, e));
         }
+    }
+    if let Some(lock) = outcome.dir_lock.take() {
+        lock.release_and_remove();
     }
     if let Some(error) = &outcome.result.error {
         // One line for humans; agents read the JSON.

@@ -50,14 +50,8 @@ fn is_throttle(err: &S3Error) -> bool {
 fn rank<T>(answer: &Result<T, S3Error>) -> u8 {
     match answer {
         Ok(_) => 0,
-        Err(err) => {
-            let kind = crate::error::ErrorKind::from_service_response(err.code(), http_status(err));
-            if err.is_missing_credentials() || kind.is_setup_error() {
-                2
-            } else {
-                1
-            }
-        }
+        Err(err) if err.is_setup_error() => 2,
+        Err(_) => 1,
     }
 }
 
