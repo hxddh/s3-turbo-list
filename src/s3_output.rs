@@ -285,6 +285,9 @@ pub struct S3Output {
     /// Set once `finish()` decides to commit a completed run (`failure.is_none()`),
     /// so a late Ctrl-C after listing finished or normal shutdown never aborts commit.
     committing: AtomicBool,
+    /// Set once any S3 HTTP response (`Ok` or `S3Error::Service`) is observed
+    /// from the output endpoint so unreachable endpoints fail fast on attempt 1.
+    endpoint_answered: AtomicBool,
     /// Uploads by part index: opened, then filled in when the part is done.
     uploads: Mutex<BTreeMap<usize, Upload>>,
     /// Total bytes currently buffered in `Upload::Small` entries awaiting commit.
@@ -296,26 +299,25 @@ pub struct S3Output {
 }
 
 /// Retryability of a failed S3 output call: `(retryable, throttled)`.
-fn output_error_retryable(err: &S3Error) -> (bool, bool) {
-    match err {
+fn output_error_retryable(err: &S3Error, endpoint_answered: bool) -> (bool, bool) {
+    let kind = err.classify(endpoint_answered);
+    let throttled = match err {
         S3Error::Service { status, code, .. } => {
-            let kind = ErrorKind::from_service_response(code.as_deref(), *status);
-            let throttled = kind.is_throttle()
-                || crate::error::is_throttle_response(code.as_deref(), Some(*status));
-            (kind.is_retryable(), throttled)
+            kind.is_throttle() || crate::error::is_throttle_response(code.as_deref(), Some(*status))
         }
-        S3Error::MissingCredentials(_)
-        | S3Error::Credentials(_)
-        | S3Error::ProxyConfig(_)
-        | S3Error::Tls(_)
-        | S3Error::InvalidRequest(_)
-        | S3Error::UnsupportedResponse(_) => (false, false),
-        S3Error::CredentialsTransient(_)
-        | S3Error::Timeout(_)
-        | S3Error::Connect(_)
-        | S3Error::Transport(_)
-        | S3Error::XmlParse(_) => (true, false),
-    }
+        _ => kind.is_throttle(),
+    };
+    (kind.is_retryable(), throttled)
+}
+
+/// Explicit cancellation policy for retried S3 output calls.
+#[derive(Clone, Copy)]
+struct RetryPolicy<'a> {
+    /// Whether the run-level `quit` signal may cancel an in-flight call or backoff sleep.
+    cancel_on_quit: bool,
+    /// Optional sibling-commit abort signal (checked before each attempt and during
+    /// backoff sleeps, NEVER mid-flight on an already-transmitted commit request).
+    abort: Option<&'a (AtomicBool, tokio::sync::Notify)>,
 }
 
 /// Whether an `S3Error` from `PutObject` or `CompleteMultipartUpload` leaves
@@ -340,6 +342,7 @@ fn commit_error_may_have_committed(err: &S3Error, retried: bool) -> bool {
 }
 
 /// Outcome of one retried S3 output call.
+#[derive(Debug)]
 enum OutputCallError {
     S3 {
         err: S3Error,
@@ -350,7 +353,10 @@ enum OutputCallError {
         ever_ambiguous: bool,
     },
     TimedOut,
-    Interrupted,
+    Interrupted {
+        /// `true` if at least one request attempt had been sent before abort.
+        attempted: bool,
+    },
 }
 
 impl S3Output {
@@ -388,11 +394,22 @@ impl S3Output {
             upload_slots: Arc::new(Semaphore::new(MAX_TOTAL_UPLOADS_IN_FLIGHT)),
             quit: OnceLock::new(),
             committing: AtomicBool::new(false),
+            endpoint_answered: AtomicBool::new(false),
             uploads: Mutex::new(BTreeMap::new()),
             small_buffered_bytes: AtomicUsize::new(0),
             active_uploads: Arc::new(AtomicUsize::new(0)),
             active_uploads_done: Arc::new(Notify::new()),
         })
+    }
+
+    #[inline]
+    fn has_answered(&self) -> bool {
+        self.endpoint_answered.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_answered(&self) {
+        self.endpoint_answered.store(true, Ordering::Release);
     }
 
     async fn wait_active_uploads_drained(&self) {
@@ -502,7 +519,15 @@ impl S3Output {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, S3Error>>,
     {
-        self.retry_call_inner(timeout, true, None, make).await
+        self.retry_call_inner(
+            timeout,
+            RetryPolicy {
+                cancel_on_quit: true,
+                abort: None,
+            },
+            make,
+        )
+        .await
     }
 
     async fn retry_call_with_abort<T, F, Fut>(
@@ -515,8 +540,18 @@ impl S3Output {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, S3Error>>,
     {
-        self.retry_call_inner(timeout, true, Some(abort), make)
-            .await
+        // Commit calls must NEVER cancel an already-transmitted PutObject /
+        // CompleteMultipartUpload on quit; sibling `abort` is checked before
+        // each attempt and during backoff sleeps only.
+        self.retry_call_inner(
+            timeout,
+            RetryPolicy {
+                cancel_on_quit: false,
+                abort: Some(abort),
+            },
+            make,
+        )
+        .await
     }
 
     /// Non-cancellable retry loop used for rollback/cleanup calls (`abort_upload`,
@@ -530,14 +565,21 @@ impl S3Output {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, S3Error>>,
     {
-        self.retry_call_inner(timeout, false, None, make).await
+        self.retry_call_inner(
+            timeout,
+            RetryPolicy {
+                cancel_on_quit: false,
+                abort: None,
+            },
+            make,
+        )
+        .await
     }
 
     async fn retry_call_inner<T, F, Fut>(
         &self,
         timeout: Duration,
-        cancellable: bool,
-        abort: Option<&(AtomicBool, tokio::sync::Notify)>,
+        policy: RetryPolicy<'_>,
         mut make: F,
     ) -> Result<T, OutputCallError>
     where
@@ -547,11 +589,13 @@ impl S3Output {
         let mut attempt: u32 = 0;
         let mut ever_ambiguous = false;
         let is_aborted = || {
-            (cancellable && self.is_quit())
-                || abort.is_some_and(|(flag, _)| flag.load(Ordering::Acquire))
+            (policy.cancel_on_quit && self.is_quit())
+                || policy
+                    .abort
+                    .is_some_and(|(flag, _)| flag.load(Ordering::Acquire))
         };
         let wait_abort = async {
-            if let Some((flag, notify)) = abort {
+            if let Some((flag, notify)) = policy.abort {
                 loop {
                     let notified = notify.notified();
                     tokio::pin!(notified);
@@ -571,32 +615,40 @@ impl S3Output {
         tokio::pin!(wait_abort);
         loop {
             if is_aborted() {
-                return Err(OutputCallError::Interrupted);
+                return Err(OutputCallError::Interrupted {
+                    attempted: attempt > 0,
+                });
             }
             attempt += 1;
-            // Only upload calls (`cancellable == true`) cancel in-flight I/O on
-            // quit. Commit calls (`cancellable == false`, `abort.is_some()`)
+            // Only upload calls (`cancel_on_quit == true`) cancel in-flight I/O
+            // on quit. Commit calls (`cancel_on_quit == false`, `abort.is_some()`)
             // check `is_aborted()` before each attempt and during backoff sleeps
             // so an already-transmitted `CompleteMultipartUpload` / `PutObject`
             // finishes before rollback issues `DeleteObject`.
-            let call_res = if cancellable {
+            let call_res = if policy.cancel_on_quit {
                 tokio::select! {
                     biased;
-                    _ = self.wait_quit() => return Err(OutputCallError::Interrupted),
+                    _ = self.wait_quit() => return Err(OutputCallError::Interrupted { attempted: true }),
                     res = tokio::time::timeout(timeout, make()) => res,
                 }
             } else {
                 tokio::time::timeout(timeout, make()).await
             };
             let (retryable, throttled, err) = match call_res {
-                Ok(Ok(val)) => return Ok(val),
+                Ok(Ok(val)) => {
+                    self.mark_answered();
+                    return Ok(val);
+                }
                 Ok(Err(e)) => {
+                    if matches!(e, S3Error::Service { .. }) {
+                        self.mark_answered();
+                    }
                     if commit_error_may_have_committed(&e, attempt > 1)
                         || matches!(e, S3Error::Service { status, .. } if status >= 500)
                     {
                         ever_ambiguous = true;
                     }
-                    let (r, t) = output_error_retryable(&e);
+                    let (r, t) = output_error_retryable(&e, self.has_answered());
                     (
                         r,
                         t,
@@ -612,8 +664,11 @@ impl S3Output {
                     (true, false, OutputCallError::TimedOut)
                 }
             };
-            if !retryable || attempt >= self.max_attempts || is_aborted() {
+            if !retryable || attempt >= self.max_attempts {
                 return Err(err);
+            }
+            if is_aborted() {
+                return Err(OutputCallError::Interrupted { attempted: true });
             }
             let delay = if throttled {
                 crate::tasks_s3::throttle_backoff(self.initial_backoff_secs, attempt)
@@ -621,11 +676,15 @@ impl S3Output {
                 crate::tasks_s3::retry_backoff(self.initial_backoff_secs, attempt)
             };
             if !delay.is_zero() {
-                if cancellable || abort.is_some() {
+                if policy.cancel_on_quit || policy.abort.is_some() {
                     tokio::select! {
                         biased;
-                        _ = self.wait_quit(), if cancellable => return Err(OutputCallError::Interrupted),
-                        _ = &mut wait_abort, if abort.is_some() => return Err(OutputCallError::Interrupted),
+                        _ = self.wait_quit(), if policy.cancel_on_quit => {
+                            return Err(OutputCallError::Interrupted { attempted: true });
+                        }
+                        _ = &mut wait_abort, if policy.abort.is_some() => {
+                            return Err(OutputCallError::Interrupted { attempted: true });
+                        }
                         _ = tokio::time::sleep(delay) => {}
                     }
                 } else {
@@ -662,7 +721,7 @@ impl S3Output {
             })
             .await
             .map_err(|err| match err {
-                OutputCallError::Interrupted => (
+                OutputCallError::Interrupted { .. } => (
                     ErrorKind::Unknown,
                     format!("listing the output {} interrupted", self.root_url()),
                 ),
@@ -672,22 +731,7 @@ impl S3Output {
                 ),
                 OutputCallError::S3 { err, .. } => {
                     let message = format!("cannot list the output {}: {}", self.root_url(), err);
-                    let kind = match &err {
-                        S3Error::MissingCredentials(_) => ErrorKind::MissingCredentials,
-                        S3Error::Credentials(_) => ErrorKind::CredentialsProvider,
-                        S3Error::CredentialsTransient(_) => ErrorKind::CredentialsTransient,
-                        S3Error::Connect(_) | S3Error::ProxyConfig(_) => {
-                            ErrorKind::EndpointUnreachable
-                        }
-                        S3Error::Tls(_) => ErrorKind::TlsError,
-                        S3Error::InvalidRequest(_) => ErrorKind::BadRequest,
-                        S3Error::UnsupportedResponse(_) => ErrorKind::NotImplemented,
-                        S3Error::Service { status, code, .. } => {
-                            ErrorKind::from_service_response(code.as_deref(), *status)
-                        }
-                        S3Error::Timeout(_) => ErrorKind::ClientConnectionTimeout,
-                        _ => ErrorKind::Unknown,
-                    };
+                    let kind = err.classify(self.has_answered());
                     (kind, message)
                 }
             })?;
@@ -741,18 +785,17 @@ impl S3Output {
                 ) => r,
             };
             let (retryable, throttled, msg) = match res {
-                Ok(Ok(id)) => break id,
+                Ok(Ok(id)) => {
+                    self.mark_answered();
+                    break id;
+                }
                 Ok(Err(e)) => {
-                    let safe_to_retry = matches!(
-                        e,
-                        S3Error::Connect(_)
-                            | S3Error::CredentialsTransient(_)
-                            | S3Error::Service {
-                                status: 408 | 429 | 500 | 502 | 503 | 504,
-                                ..
-                            }
-                    );
-                    let (r, t) = output_error_retryable(&e);
+                    if matches!(e, S3Error::Service { .. }) {
+                        self.mark_answered();
+                    }
+                    let answered = self.has_answered();
+                    let safe_to_retry = e.is_safe_pre_send_retry(answered);
+                    let (r, t) = output_error_retryable(&e, answered);
                     (
                         r && safe_to_retry,
                         t,
@@ -962,6 +1005,11 @@ impl S3Output {
         enum CommitOutcome {
             Ok(usize, CommittedObject),
             Skipped(Upload),
+            AbortedBySibling {
+                message: String,
+                upload: Upload,
+                maybe_committed: bool,
+            },
             Err {
                 message: String,
                 upload: Upload,
@@ -1023,15 +1071,14 @@ impl S3Output {
                                             || commit_error_may_have_committed(&err, attempts > 1),
                                     }
                                 }
-                                Err(OutputCallError::Interrupted) => {
-                                    signal_commit_failed(&commit_abort);
-                                    CommitOutcome::Err {
+                                Err(OutputCallError::Interrupted { attempted }) => {
+                                    CommitOutcome::AbortedBySibling {
                                         message: format!(
                                             "committing {} interrupted",
                                             self.url(&key)
                                         ),
                                         upload: Upload::Small { key, body, sha256 },
-                                        maybe_committed: true,
+                                        maybe_committed: attempted,
                                     }
                                 }
                                 Err(OutputCallError::TimedOut) => {
@@ -1089,9 +1136,8 @@ impl S3Output {
                                             || commit_error_may_have_committed(&err, attempts > 1),
                                     }
                                 }
-                                Err(OutputCallError::Interrupted) => {
-                                    signal_commit_failed(&commit_abort);
-                                    CommitOutcome::Err {
+                                Err(OutputCallError::Interrupted { attempted }) => {
+                                    CommitOutcome::AbortedBySibling {
                                         message: format!(
                                             "committing {} interrupted",
                                             self.url(&key)
@@ -1102,7 +1148,7 @@ impl S3Output {
                                             parts: mp_parts,
                                             bytes,
                                         },
-                                        maybe_committed: true,
+                                        maybe_committed: attempted,
                                     }
                                 }
                                 Err(OutputCallError::TimedOut) => {
@@ -1129,11 +1175,25 @@ impl S3Output {
 
         let mut published: Vec<(usize, CommittedObject)> = Vec::new();
         let mut failed: Option<String> = None;
+        let mut fallback_aborted: Option<String> = None;
         let mut maybe_keys: Vec<String> = Vec::new();
         for outcome in results {
             match outcome {
                 CommitOutcome::Ok(order, obj) => published.push((order, obj)),
                 CommitOutcome::Skipped(upload) => to_abort.push(upload),
+                CommitOutcome::AbortedBySibling {
+                    message,
+                    upload,
+                    maybe_committed,
+                } => {
+                    if fallback_aborted.is_none() {
+                        fallback_aborted = Some(message);
+                    }
+                    if maybe_committed {
+                        maybe_keys.push(upload.key().to_string());
+                    }
+                    to_abort.push(upload);
+                }
                 CommitOutcome::Err {
                     message,
                     upload,
@@ -1152,7 +1212,7 @@ impl S3Output {
 
         self.abort_uploads(to_abort).await;
 
-        if let Some(e) = failed {
+        if let Some(e) = failed.or(fallback_aborted) {
             let mut rollback: Vec<CommittedObject> =
                 published.into_iter().map(|(_, o)| o).collect();
             for key in maybe_keys {
@@ -1199,7 +1259,9 @@ impl S3Output {
         })
         .await
         .map_err(|e| match e {
-            OutputCallError::Interrupted => format!("writing {} interrupted", self.url(&key)),
+            OutputCallError::Interrupted { .. } => {
+                format!("writing {} interrupted", self.url(&key))
+            }
             OutputCallError::TimedOut => format!("writing {} timed out", self.url(&key)),
             OutputCallError::S3 { err, .. } => format!("cannot write {}: {}", self.url(&key), err),
         })?;
@@ -1282,7 +1344,7 @@ impl S3PartWriter {
                 })
                 .await
                 .map_err(|e| match e {
-                    OutputCallError::Interrupted => {
+                    OutputCallError::Interrupted { .. } => {
                         format!("uploading part {} of {} interrupted", number, out.url(&key))
                     }
                     OutputCallError::TimedOut => {
@@ -1423,5 +1485,166 @@ impl AsyncByteSink for S3PartWriter {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+    use std::sync::atomic::AtomicU32;
+
+    fn test_s3_output() -> Arc<S3Output> {
+        let creds = Arc::new(crate::s3::credentials::CredentialsCache::new(None));
+        let shared = crate::s3::S3Shared::with_credentials(
+            creds,
+            Some("us-east-1".into()),
+            Duration::from_secs(5),
+        );
+        let client = crate::core::build_s3_client(
+            &shared,
+            "test-bucket",
+            Some("us-east-1"),
+            Some("http://127.0.0.1:9"),
+            true,
+        );
+        S3Output::new_with_retry(client, "test-bucket", "out", 5, 5 * 1024 * 1024, 3, 0)
+    }
+
+    #[test]
+    fn canonical_classification_gates_output_retry_and_pre_send_multipart() {
+        let connect = S3Error::Connect("connection refused".into());
+        let timeout = S3Error::Timeout("connect timeout".into());
+        let transport = S3Error::Transport("broken pipe".into());
+        let xml_parse = S3Error::XmlParse("truncated xml".into());
+        let tls = S3Error::Tls("invalid cert".into());
+        let access_denied = S3Error::Service {
+            status: 403,
+            code: Some("AccessDenied".into()),
+            message: Some("denied".into()),
+            request_id: None,
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: None,
+        };
+        let req_timeout = S3Error::Service {
+            status: 400,
+            code: Some("RequestTimeout".into()),
+            message: None,
+            request_id: None,
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: None,
+        };
+        let r2_522 = S3Error::Service {
+            status: 522,
+            code: None,
+            message: None,
+            request_id: None,
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: None,
+        };
+        let internal_500 = S3Error::Service {
+            status: 500,
+            code: Some("InternalError".into()),
+            message: None,
+            request_id: None,
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: None,
+        };
+
+        // Before endpoint answers, Connect fails fast as EndpointUnreachable (not retried 10x).
+        assert!(!output_error_retryable(&connect, false).0);
+        assert_eq!(connect.classify(false), ErrorKind::EndpointUnreachable);
+        // Once endpoint has answered, transient Connect/Transport/XmlParse retry.
+        assert!(output_error_retryable(&connect, true).0);
+        assert!(output_error_retryable(&transport, false).0);
+        assert!(output_error_retryable(&xml_parse, false).0);
+        assert_eq!(transport.classify(false), ErrorKind::ClientGeneric);
+        assert_eq!(xml_parse.classify(false), ErrorKind::ClientGeneric);
+
+        // Setup errors never retry regardless of answered state.
+        assert!(!output_error_retryable(&tls, true).0);
+        assert!(!output_error_retryable(&access_denied, true).0);
+        assert!(output_error_retryable(&req_timeout, true).0);
+        assert!(output_error_retryable(&r2_522, true).0);
+
+        // start_multipart pre-send retry safety: pre-send network errors and explicit retryable
+        // S3 service errors (RequestTimeout/522/500) retry; ambiguous Transport/XmlParse do NOT
+        // (server may already have created an upload ID).
+        assert!(connect.is_safe_pre_send_retry(true));
+        assert!(!connect.is_safe_pre_send_retry(false));
+        assert!(timeout.is_safe_pre_send_retry(false));
+        assert!(req_timeout.is_safe_pre_send_retry(true));
+        assert!(r2_522.is_safe_pre_send_retry(true));
+        assert!(internal_500.is_safe_pre_send_retry(true));
+        assert!(!transport.is_safe_pre_send_retry(true));
+        assert!(!xml_parse.is_safe_pre_send_retry(true));
+    }
+
+    #[tokio::test]
+    async fn retry_policy_commit_ignores_quit_and_aborted_tracks_attempted() {
+        let out = test_s3_output();
+        let quit = Arc::new(AtomicBool::new(true));
+        let quit_notify = Arc::new(Notify::new());
+        out.set_quit_signal(Arc::clone(&quit), Arc::clone(&quit_notify));
+
+        // Standard retry_call aborts immediately before sending when quit is set (`attempted: false`).
+        let calls = AtomicU32::new(0);
+        let err = out
+            .retry_call(Duration::from_secs(1), || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok::<(), S3Error>(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            err,
+            OutputCallError::Interrupted { attempted: false }
+        ));
+
+        // Commit-phase retry_call_with_abort ignores `quit` (only responds to sibling `abort`).
+        let abort = (AtomicBool::new(false), Notify::new());
+        let ok = out
+            .retry_call_with_abort(Duration::from_secs(1), &abort, || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok::<u32, S3Error>(42)
+            })
+            .await;
+        assert_eq!(ok.unwrap(), 42);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // When sibling `abort` is already armed, returns Interrupted { attempted: false } without sending.
+        abort.0.store(true, Ordering::Release);
+        let err2 = out
+            .retry_call_with_abort(Duration::from_secs(1), &abort, || async {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok::<u32, S3Error>(99)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            err2,
+            OutputCallError::Interrupted { attempted: false }
+        ));
+
+        // If a call fails transiently and sibling abort fires during backoff, `attempted` is true.
+        abort.0.store(false, Ordering::Release);
+        let err3 = out
+            .retry_call_with_abort(Duration::from_secs(1), &abort, || {
+                abort.0.store(true, Ordering::Release);
+                abort.1.notify_waiters();
+                async { Err::<u32, S3Error>(S3Error::Transport("reset".into())) }
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err3,
+            OutputCallError::Interrupted { attempted: true }
+        ));
     }
 }

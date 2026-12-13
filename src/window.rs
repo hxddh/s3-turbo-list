@@ -286,10 +286,6 @@ struct State {
     /// Latencies of quiet `Kind::List` pages, and of all `Kind::List` pages, until it is set, ms.
     quiet_ms: Vec<f64>,
     pages_ms: Vec<f64>,
-    /// Whether at least one quiet `Kind::Probe` answered while `auto_ceiling` is open,
-    /// allowing `open_auto` to size on the first quiet `Kind::List` page (RTT 1)
-    /// without letting fast `max-keys=1` probes close or under-size the window.
-    quiet_probe_seen: bool,
     /// O(1) log-linear latency histograms for pages and HEADs.
     page_hist: LatencyHist,
     head_hist: LatencyHist,
@@ -314,7 +310,6 @@ impl State {
             head_ceiling: None,
             quiet_ms: Vec::new(),
             pages_ms: Vec::new(),
-            quiet_probe_seen: false,
             page_hist: LatencyHist::default(),
             head_hist: LatencyHist::default(),
             page_hist_updates: 0,
@@ -350,13 +345,6 @@ impl State {
         None
     }
 
-    /// A quiet startup probe answered while the automatic cap is still open.
-    fn record_quiet_probe(&mut self) {
-        if self.auto_ceiling.is_some() {
-            self.quiet_probe_seen = true;
-        }
-    }
-
     /// A listing page's latency, while the automatic cap is still to set.
     fn record_page(&mut self, ms: f64, quiet: bool) {
         let Some(ceiling) = self.auto_ceiling else {
@@ -366,9 +354,7 @@ impl State {
             self.quiet_ms.push(ms);
         }
         self.pages_ms.push(ms);
-        let ready_quiet = self.quiet_ms.len() >= AUTO_SAMPLES
-            || (self.quiet_probe_seen && !self.quiet_ms.is_empty());
-        let samples = if ready_quiet {
+        let samples = if self.quiet_ms.len() >= AUTO_SAMPLES {
             std::mem::take(&mut self.quiet_ms)
         } else if self.pages_ms.len() >= AUTO_FALLBACK_PAGES {
             std::mem::take(&mut self.pages_ms)
@@ -378,7 +364,6 @@ impl State {
         self.auto_ceiling = None;
         self.quiet_ms = Vec::new();
         self.pages_ms = Vec::new();
-        self.quiet_probe_seen = false;
         let mut samples = samples;
         samples.sort_by(f64::total_cmp);
         let latency_ms = if samples.len() <= 2 {
@@ -889,12 +874,7 @@ impl Window {
             match outcome {
                 Outcome::Answered(latency) => {
                     let ms = latency.as_secs_f64() * 1000.0;
-                    // A quiet startup `Probe` lets `open_auto` close on the
-                    // first quiet `List` page (RTT 1) without letting tiny
-                    // `max-keys=1` probes close or under-size the cap alone.
-                    if kind == Kind::Probe && quiet {
-                        s.record_quiet_probe();
-                    } else if kind == Kind::List {
+                    if kind == Kind::List {
                         let prev_max = s.max;
                         s.record_page(ms, quiet);
                         if s.max != prev_max {
@@ -1379,15 +1359,31 @@ mod tests {
         let expected = ((cores as f64 * PAGES_PER_CORE_SECOND * 0.2).round() as usize)
             .clamp(AUTO_START, AUTO_CEILING);
         assert_eq!(w.limit(), expected);
-        // Quiet probe + quiet list page open the cap in a single RTT.
-        let rtt1 = open_auto(AUTO_CEILING);
-        rtt1.acquire(Kind::Probe)
+        // Probes + 1 cold-TLS List page must NOT lock the cap early: a warm
+        // 2nd List page at 5 ms must keep the LAN cap via min(200, 5) = 5 ms.
+        let cold_tls = open_auto(AUTO_CEILING);
+        cold_tls
+            .acquire(Kind::Probe)
             .await
             .finish(Outcome::Answered(Duration::from_millis(200)));
-        rtt1.acquire(Kind::List)
+        cold_tls
+            .acquire(Kind::List)
             .await
             .finish(Outcome::Answered(Duration::from_millis(200)));
-        assert_eq!(rtt1.limit(), expected);
+        assert_eq!(
+            cold_tls.limit(),
+            AUTO_START,
+            "single List page after a probe must not lock the auto cap"
+        );
+        cold_tls
+            .acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(5)));
+        assert_eq!(
+            cold_tls.limit(),
+            AUTO_START,
+            "min of (cold 200ms, warm 5ms) must keep LAN cap"
+        );
         // A fast endpoint keeps the start.
         let fast = open_auto(AUTO_CEILING);
         for _ in 0..AUTO_SAMPLES {
@@ -1727,8 +1723,16 @@ mod tests {
             "auto_ceiling must remain open until a full-page List response arrives"
         );
 
-        // First full-page List response at 200ms WAN latency sizes the window
-        // from the 200ms List latency (not diluted by 15ms probes).
+        // First full-page List response alone keeps auto_ceiling open (filtering
+        // cold TLS/TCP handshake outliers); the 2nd quiet List page locks the
+        // window from the 200ms List latency (not diluted by 15ms probes).
+        w.acquire(Kind::List)
+            .await
+            .finish(Outcome::Answered(Duration::from_millis(200)));
+        assert!(
+            w.state.lock().unwrap().auto_ceiling.is_some(),
+            "auto_ceiling must wait for AUTO_SAMPLES=2 full-page List responses"
+        );
         w.acquire(Kind::List)
             .await
             .finish(Outcome::Answered(Duration::from_millis(200)));

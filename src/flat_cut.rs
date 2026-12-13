@@ -1216,17 +1216,44 @@ where
     let Some(scale) = RunScale::new(first, last, floor) else {
         return Ok(None);
     };
+    #[derive(Debug)]
+    enum DenseProbeOutcome {
+        InScope(String),
+        OutOfScope,
+        Empty,
+        Err,
+    }
+
     let points: Vec<(u64, String)> = SIZE_DENSE_POINTS
         .iter()
         .map_while(|&m| scale.at(m).map(|c| (m, c)))
         .collect();
     let hit_space_ceiling = points.len() < SIZE_DENSE_POINTS.len();
-    let found = futures_util::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
+    let past_ceiling = hit_space_ceiling
+        .then(|| scale.past_ceiling_key())
+        .flatten();
+    let (found, ceiling_res) = tokio::join!(
+        futures_util::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))),
+        async {
+            match past_ceiling {
+                Some(c) => Some(probe(c).await),
+                None => None,
+            }
+        }
+    );
 
     let mut reached = 1u64;
     let mut last_hit_key: Option<String> = None;
     let mut post_scope_key: Option<String> = None;
-    let mut outcomes: Vec<(u64, Option<Option<String>>)> = Vec::with_capacity(points.len());
+    let mut note_post_scope = |k: String| {
+        if post_scope_key
+            .as_deref()
+            .is_none_or(|prev| k.as_str() < prev)
+        {
+            post_scope_key = Some(k);
+        }
+    };
+    let mut outcomes: Vec<(u64, DenseProbeOutcome)> = Vec::with_capacity(points.len());
     for ((m, _), res) in points.iter().zip(found) {
         match res {
             Ok(Some(k)) if k.as_str() > first && k.starts_with(&scale.scope) => {
@@ -1234,24 +1261,25 @@ where
                     reached = *m;
                     last_hit_key = Some(k.clone());
                 }
-                outcomes.push((*m, Some(Some(k))));
+                outcomes.push((*m, DenseProbeOutcome::InScope(k)));
             }
             Ok(Some(k)) if k.as_str() > first => {
-                if post_scope_key
-                    .as_deref()
-                    .is_none_or(|prev| k.as_str() < prev)
-                {
-                    post_scope_key = Some(k);
-                }
-                outcomes.push((*m, Some(None)));
+                note_post_scope(k);
+                outcomes.push((*m, DenseProbeOutcome::OutOfScope));
             }
             Ok(_) => {
-                outcomes.push((*m, Some(None)));
+                outcomes.push((*m, DenseProbeOutcome::Empty));
             }
             Err(_) => {
-                outcomes.push((*m, None));
+                outcomes.push((*m, DenseProbeOutcome::Err));
             }
         }
+    }
+    if let Some(Ok(Some(k))) = ceiling_res
+        && k.as_str() > first
+        && !k.starts_with(&scale.scope)
+    {
+        note_post_scope(k);
     }
 
     let next = SIZE_DENSE_POINTS
@@ -1260,28 +1288,36 @@ where
         .find(|&m| m > reached)
         .unwrap_or(reached * 2);
 
-    let proven_miss_key = points
-        .iter()
-        .zip(&outcomes)
-        .find(|((m, _), (_, o))| *m > reached && matches!(o, Some(None)))
-        .map(|((_, c), _)| c.clone());
-    let found_end = proven_miss_key.is_some();
+    let found_scope_end = outcomes.iter().any(|(m, o)| {
+        *m > reached && matches!(o, DenseProbeOutcome::Empty | DenseProbeOutcome::OutOfScope)
+    });
+    // Only record `proven_miss_key` when a probe strictly past `reached` returned
+    // genuinely empty AND no out-of-scope follow-on key family was seen.
+    let proven_miss_key = if post_scope_key.is_none() {
+        points
+            .iter()
+            .zip(&outcomes)
+            .find(|((m, _), (_, o))| *m > reached && matches!(o, DenseProbeOutcome::Empty))
+            .map(|((_, c), _)| c.clone())
+    } else {
+        None
+    };
     let full_space =
-        hit_space_ceiling && !found_end && points.last().is_some_and(|(m, _)| *m == reached);
+        hit_space_ceiling && !found_scope_end && points.last().is_some_and(|(m, _)| *m == reached);
 
     // Verify contiguity & linearity across every checkpoint `<= reached`:
     // zero interior misses, at least 2 hits, and every hit sits within
     // `1.15 * m + 1.5` spans of its probe point (rules out sparse gaps or
     // strongly skewed distributions).
     let mut interior_hits = 0usize;
-    let mut linear_ok = reached >= 4 && (found_end || full_space);
+    let mut linear_ok = reached >= 4 && (found_scope_end || full_space);
     if linear_ok {
         for (m, o) in &outcomes {
             if *m > reached {
                 break;
             }
             match o {
-                Some(Some(k)) => {
+                DenseProbeOutcome::InScope(k) => {
                     interior_hits += 1;
                     let in_band = scale
                         .spans_to(k)
@@ -1291,11 +1327,11 @@ where
                         break;
                     }
                 }
-                Some(None) => {
+                DenseProbeOutcome::OutOfScope | DenseProbeOutcome::Empty => {
                     linear_ok = false;
                     break;
                 }
-                None => {
+                DenseProbeOutcome::Err => {
                     // Transient single-probe error: ignore if enough linear hits exist.
                 }
             }

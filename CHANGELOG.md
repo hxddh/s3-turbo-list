@@ -3,6 +3,30 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.4] - 2026-12-13
+
+Pure convergence & structural stabilization release: consolidates error classification, local dataset commit/rollback projection, `ObjectPage` layout invariants, single-atomic checksum refusal tracking, and `DenseProbeOutcome` typing across the engine; fixes 18 verified correctness/scheduling bugs; and adds deterministic fault-injection, differential oracle, and zero-test-module suites.
+
+### Fixed
+- **Canonical Error Classification, Auth, Region & Redaction (`src/s3/client.rs`, `src/s3/credentials.rs`, `src/compat_probe.rs`, `src/app/check.rs`, `src/s3_output.rs`, `src/redact.rs`, `src/core.rs`, `src/tasks_s3/sdk_error.rs`)**:
+  - Consolidated S3 error classification into a single exhaustive `S3Error::classify(endpoint_answered)` and `S3Error::is_safe_pre_send_retry(endpoint_answered)` source of truth, eliminating classification drift across `client.rs`, `compat_probe.rs`, `check.rs`, and `s3_output.rs`.
+  - Fixed `S3Output::is_empty()` misclassifying `Transport`/`XmlParse` as exit 5 (`output.write_failed`) and burning 10 retries on unreachable `Connect` before first answer; added `RetryPolicy { cancel_on_quit, abort }`, `OutputCallError::Interrupted { attempted }`, and `CommitOutcome::AbortedBySibling` so sibling aborts never mask root-cause errors or schedule spurious `DeleteObject` calls.
+  - Preserved `expiry_cooldown_until_ms` across soft `CredentialsCache::refresh()` calls returning identical credentials, matched `map_xml_parse_error` with `contains` so `complete_multipart_upload` prefixes still classify non-S3 responses as `UnsupportedResponse`, unified `check --dry-run` offline region resolution via `resolve_local_region()`, fixed mixed-error `CompatProbeReport::failures_are_setup_errors()` and trace `retryable`/`fatal` flags, and mapped `AuthorizationQueryParametersError` in `diagnostic_for`.
+  - Fixed v3.3.3 `redact_url` regressions on valid multi-`@` query/path URLs and single-label hosts with `@`/`/` passwords, and switched remaining validated-endpoint call sites in `src/core.rs` and `src/tasks_s3/sdk_error.rs` to `redact_uri_strict`.
+- **Typed Local Commit State Machine, `RollbackOutcome` & RAII `DirLock` (`src/checkpoint.rs`, `src/app/run.rs`)**:
+  - Added RAII `Drop` and Windows non-delete-sharing (`FILE_SHARE_READ | FILE_SHARE_WRITE`) to `DirLock`, closing the handle before unlinking on non-Unix platforms.
+  - Replaced boolean `WalCommitter::rollback()` with typed `RollbackOutcome::{Reverted, PreservedWal, Inconsistent}` and refactored `src/app/run.rs` into a single `finalize_local` state machine + pure `project_result()` over `LocalCommitOps`, guaranteeing `Inconsistent` or corrupt-WAL rollbacks never emit false `--resume` hints or stale `refused_heads` warnings.
+- **ObjectPage Layout Invariants, Single-Atomic Checksum Counter & NDJSON Panic Propagation (`src/core.rs`, `src/tasks_s3/chain.rs`, `src/data_map.rs`, `src/checksum.rs`)**:
+  - Added `ObjectPage::is_summary()` and `debug_assert_invariants()`, fixed `ObjectPage::copy_row_from` across all four `(summary, full)` combinations, made `shape_page` and `merge_by_key` preserve summary layouts, guarded NDJSON `SLOW_HINTS` and `render_text_row_at` against summary pages, and propagated NDJSON dispatcher panics as output errors instead of marking `list_output_complete()`.
+  - Consolidated `refused` and `bucket_refused` in `src/checksum.rs` into a single atomic counter with monotonic `BUCKET_REFUSED_BIT` and `refused_head_count()`.
+- **Partitioning, Scheduling & Auto-Window Calibration (`src/flat_cut.rs`, `src/auto_hints.rs`, `src/segment_order.rs`, `src/window.rs`, `src/tasks_s3/reactor.rs`, `src/tasks_s3/split.rs`)**:
+  - Replaced `Option<Option<String>>` in `size_run_pages_dense` with typed `DenseProbeOutcome`, probed `past_ceiling_key()` in parallel when hitting `hit_space_ceiling`, and gated `proven_miss_key` strictly on genuine `Empty` with `post_scope_key.is_none()`.
+  - Consumed `post_scope_key` in the non-contiguous `scale_round` fallback, sorted cuts before `all.last()`, restricted `partition_wide_prefix_tail_emitting`'s short-series bypass to `1..4` and started tail synthesis at `from_spans = 1.0`, and capped `all_exact_leaf` expansion on explicit small `-c` runs.
+  - Fixed `SegmentOrder::acquire` equal-key waiter tie-breaking (`(k.as_str(), *w) >= (key, id)`), restored 2-sample full-page cold-TLS filtering in `Window::record_page`, isolated discovery probes from runtime split probe budgets on `Discovered::Done` with a 64-probe small-`-c` floor, and fixed server-capped page-span sizing in `local_cuts_with_min_span` / `cut_flat_run`.
+
+### Testing
+- Added a deterministic `FaultyCommitOps` fault-injection matrix in `src/app/run.rs`, direct unit tests for `src/s3_output.rs` and `src/parquet_thrift.rs`, 40-seed Parquet v2 differential oracle tests (`List`, `ListVersions`, `Diff`), 36-seed `BTreeMap` `merge_diff_streams` differential oracle tests, randomized `ObjectPage` mutation invariant tests, 500+ case `redact_url` property tests, `auto_hints` distribution matrix tests, and `SegmentOrder` equal-key concurrency tests.
+
 ## [3.3.3] - 2026-12-13
 
 Patch release addressing 30 deep-audit findings across credential cooldown & error classification, Unix `DirLock` inode safety & WAL/rollback consistency, S3 output multipart commit/creation safety, full-page auto-window sizing & asymmetric diff throttling, multi-family flat & wide-prefix partitioning, `CompareMode::Size` SIMD diff fast path, Parquet v2/NDJSON throughput, and `s3tl check` / tooling polish.

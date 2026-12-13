@@ -4,7 +4,9 @@
 
 use super::Outcome;
 use super::job::{Job, Output, SideSpec};
-use super::result::{ExitCode, Failure, FileInfo, ResumeInfo, RunResult, Stats, Status};
+use super::result::{
+    ExitCode, Failure, FileInfo, OutputInfo, ResumeInfo, RunResult, Stats, Status,
+};
 use log::info;
 use s3tl::checkpoint::{Checkpoint, ResumeProgress};
 use s3tl::config::EngineConfig;
@@ -1027,83 +1029,24 @@ fn unpublish(dir: &Path, published: &[PathBuf]) {
     let _ = s3tl::utils::sync_dir(dir);
 }
 
-/// Roll back mid-run WAL commits and remove newly published parts. If WAL
-/// rollback fails, preserve any parts referenced by the surviving checkpoint
-/// so `--resume` never breaks with a missing part file. Returns `true` iff
-/// the WAL was fully rolled back.
-fn rollback_and_unpublish(
-    dir: &Path,
-    job: &Job,
-    wal: Option<&s3tl::checkpoint::WalCommitter>,
-    published: &[PathBuf],
-) -> bool {
-    let rolled_back = wal.is_none_or(|w| w.rollback());
-    if rolled_back {
-        unpublish(dir, published);
-        return true;
-    }
-    if let Ok(surviving) = Checkpoint::load(dir, &job.identity()) {
-        let saved_names: std::collections::HashSet<&str> = surviving
-            .parts
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let extra: Vec<PathBuf> = published
-            .iter()
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_none_or(|name| !saved_names.contains(name))
-            })
-            .cloned()
-            .collect();
-        if !extra.is_empty() {
-            unpublish(dir, &extra);
-        }
-    }
-    false
-}
-
 fn remove_temp_parts(dir: &Path, parts: &[core::OutputPart]) {
     for part in parts {
         let _ = std::fs::remove_file(data_map::tmp_part_path(dir, part.index));
     }
 }
 
-/// A failed run leaves the dataset as it was before it: its temp parts are
-/// removed, and a directory it created and left empty is removed too.
+/// A failed run before listing leaves the directory as it was: any temp parts
+/// are removed, and a directory this run created and left empty is removed too.
 fn cleanup_failed_output(job: &mut Job, parts: &[core::OutputPart]) {
     let Some(dir) = job.output.dir().map(Path::to_path_buf) else {
         return;
     };
     remove_temp_parts(&dir, parts);
     if job.creates_dir {
-        // Release and unlink `._s3tl.lock` before `remove_dir` so an empty
-        // newly-created directory can actually be removed.
         if let Some(lock) = job.dir_lock.take() {
             lock.release_and_remove();
         }
-        let _ = std::fs::remove_dir(&dir); // only succeeds when empty
-    }
-}
-
-fn apply_wal_totals(result: &mut RunResult, totals: s3tl::checkpoint::WalTotals, emit_diff: bool) {
-    if let Some(stats) = result.stats.as_mut() {
-        stats.objects = totals.objects;
-        stats.folders = totals.folders;
-        stats.bytes = totals.bytes;
-    }
-    if emit_diff {
-        result.diff = Some(s3tl::core::DiffCounts {
-            left_only: totals.left_only,
-            right_only: totals.right_only,
-            changed: totals.changed,
-            equal: totals.equal,
-            verified_equal: totals.verified_equal,
-            unverified: totals.unverified,
-        });
+        let _ = std::fs::remove_dir(&dir);
     }
 }
 
@@ -1145,23 +1088,806 @@ fn filter_surviving_wal_files(
     (files, rows)
 }
 
-fn reconcile_surviving_wal(dir: &Path, job: &Job, result: &mut RunResult, emit_diff: bool) -> bool {
-    let Ok(surviving) = Checkpoint::load(dir, &job.identity()) else {
-        return false;
-    };
-    if let Some(output) = result.output.as_mut() {
-        let (files, rows) =
-            filter_surviving_wal_files(job.output_info().files, &surviving, job.first_part);
-        output.rows = rows;
-        output.files = files;
+/// Abstract side-effect boundary for local `-o DIR` dataset commit and rollback
+/// so the state machine in [`finalize_local`] can be verified exhaustively under
+/// deterministic fault injection in unit tests.
+trait LocalCommitOps {
+    fn commit_parts(
+        &mut self,
+        dir: &Path,
+        parts: &[core::OutputPart],
+        allow_empty_part: bool,
+    ) -> Result<Vec<PathBuf>, String>;
+    fn unpublish(&mut self, dir: &Path, published: &[PathBuf]);
+    fn rollback_wal(&mut self) -> s3tl::checkpoint::RollbackOutcome;
+    fn close_wal_handle(&mut self);
+    fn next_wal_seq(&self, fallback: u64) -> u64;
+    fn load_checkpoint(
+        &self,
+        dir: &Path,
+        identity: &s3tl::checkpoint::CheckpointIdentity,
+    ) -> Option<Checkpoint>;
+    fn save_checkpoint(
+        &mut self,
+        dir: &Path,
+        identity: s3tl::checkpoint::CheckpointIdentity,
+        remaining: Vec<s3tl::checkpoint::ResumeRange>,
+        seq: u64,
+        totals: s3tl::checkpoint::WalTotals,
+    ) -> Result<Checkpoint, String>;
+    fn remove_checkpoint(
+        &mut self,
+        dir: &Path,
+    ) -> Result<s3tl::checkpoint::WalRemoveOutcome, String>;
+    fn write_result(&mut self, dir: &Path, result: &RunResult) -> Result<(), String>;
+    fn remove_result_file(&mut self, dir: &Path);
+    fn remove_temp_parts(&mut self, dir: &Path, parts: &[core::OutputPart]);
+    fn cleanup_empty_created_dir(&mut self, dir: &Path);
+    fn committed_files(&self, dir: &Path) -> Vec<FileInfo>;
+}
+
+struct RealLocalCommitOps<'a> {
+    wal: Option<&'a s3tl::checkpoint::WalCommitter>,
+    creates_dir: bool,
+    dir_lock: &'a mut Option<s3tl::checkpoint::DirLock>,
+}
+
+impl LocalCommitOps for RealLocalCommitOps<'_> {
+    fn commit_parts(
+        &mut self,
+        dir: &Path,
+        parts: &[core::OutputPart],
+        allow_empty_part: bool,
+    ) -> Result<Vec<PathBuf>, String> {
+        commit_parts(dir, parts, allow_empty_part)
     }
-    apply_wal_totals(result, surviving.totals, emit_diff);
-    result.resume = Some(ResumeInfo {
-        resumed: job.resume_from.is_some(),
-        checkpoint: Some(Checkpoint::path(dir).display().to_string()),
-        remaining_ranges: surviving.remaining.len(),
+
+    fn unpublish(&mut self, dir: &Path, published: &[PathBuf]) {
+        if !published.is_empty() {
+            unpublish(dir, published);
+        }
+    }
+
+    fn rollback_wal(&mut self) -> s3tl::checkpoint::RollbackOutcome {
+        self.wal
+            .map_or(s3tl::checkpoint::RollbackOutcome::Reverted, |w| {
+                w.rollback()
+            })
+    }
+
+    fn close_wal_handle(&mut self) {
+        if let Some(wal) = self.wal {
+            wal.close_wal_handle();
+        }
+    }
+
+    fn next_wal_seq(&self, fallback: u64) -> u64 {
+        self.wal.map_or(fallback, |w| w.next_seq())
+    }
+
+    fn load_checkpoint(
+        &self,
+        dir: &Path,
+        identity: &s3tl::checkpoint::CheckpointIdentity,
+    ) -> Option<Checkpoint> {
+        Checkpoint::load(dir, identity).ok()
+    }
+
+    fn save_checkpoint(
+        &mut self,
+        dir: &Path,
+        identity: s3tl::checkpoint::CheckpointIdentity,
+        remaining: Vec<s3tl::checkpoint::ResumeRange>,
+        seq: u64,
+        totals: s3tl::checkpoint::WalTotals,
+    ) -> Result<Checkpoint, String> {
+        let cp = Checkpoint::new(identity, remaining)
+            .with_parts_of(dir)
+            .with_seq(seq)
+            .with_totals(totals);
+        cp.save(dir)?;
+        Ok(cp)
+    }
+
+    fn remove_checkpoint(
+        &mut self,
+        dir: &Path,
+    ) -> Result<s3tl::checkpoint::WalRemoveOutcome, String> {
+        Checkpoint::remove(dir)
+    }
+
+    fn write_result(&mut self, dir: &Path, result: &RunResult) -> Result<(), String> {
+        super::write_result_file(dir, result).map_err(|e| e.to_string())
+    }
+
+    fn remove_result_file(&mut self, dir: &Path) {
+        let _ = std::fs::remove_file(dir.join(super::RESULT_FILE));
+    }
+
+    fn remove_temp_parts(&mut self, dir: &Path, parts: &[core::OutputPart]) {
+        if !parts.is_empty() {
+            remove_temp_parts(dir, parts);
+        }
+    }
+
+    fn cleanup_empty_created_dir(&mut self, dir: &Path) {
+        if self.creates_dir {
+            // Release and unlink `._s3tl.lock` before `remove_dir` so an empty
+            // newly-created directory can actually be removed.
+            if let Some(lock) = self.dir_lock.take() {
+                lock.release_and_remove();
+            }
+            let _ = std::fs::remove_dir(dir); // only succeeds when empty
+        }
+    }
+
+    fn committed_files(&self, dir: &Path) -> Vec<FileInfo> {
+        super::job::committed_parts(dir)
+    }
+}
+
+/// Verified outcome of rolling back a local `-o DIR` run.
+#[derive(Debug)]
+enum LocalRollback {
+    /// WAL and this run's published parts were reverted cleanly.
+    /// `Some(prior)` when resuming from an intact prior checkpoint; `None` on a fresh run.
+    Reverted(Option<Checkpoint>),
+    /// WAL could not be removed/truncated, but a valid checkpoint was loaded and all
+    /// extra parts outside `checkpoint.parts` were removed.
+    Preserved(Checkpoint),
+    /// Rollback left no valid readable checkpoint on disk (e.g. dir-sync failure after
+    /// WAL unlink, or corrupt/unreadable surviving WAL). Must NEVER claim resumability.
+    Inconsistent,
+}
+
+fn rollback_local(
+    ops: &mut impl LocalCommitOps,
+    dir: &Path,
+    identity: &s3tl::checkpoint::CheckpointIdentity,
+    resumed: bool,
+    published: &[PathBuf],
+    temp_parts: &[core::OutputPart],
+    premature_result_written: bool,
+) -> LocalRollback {
+    use s3tl::checkpoint::RollbackOutcome;
+    match ops.rollback_wal() {
+        RollbackOutcome::Reverted => {
+            ops.unpublish(dir, published);
+            ops.remove_temp_parts(dir, temp_parts);
+            if resumed {
+                match ops.load_checkpoint(dir, identity) {
+                    Some(prior) => LocalRollback::Reverted(Some(prior)),
+                    None => {
+                        if premature_result_written {
+                            ops.remove_result_file(dir);
+                        }
+                        LocalRollback::Inconsistent
+                    }
+                }
+            } else {
+                if premature_result_written {
+                    ops.remove_result_file(dir);
+                }
+                ops.cleanup_empty_created_dir(dir);
+                LocalRollback::Reverted(None)
+            }
+        }
+        RollbackOutcome::PreservedWal => {
+            ops.remove_temp_parts(dir, temp_parts);
+            if let Some(surviving) = ops.load_checkpoint(dir, identity) {
+                let saved_names: std::collections::HashSet<&str> = surviving
+                    .parts
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let extra: Vec<PathBuf> = published
+                    .iter()
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_none_or(|name| !saved_names.contains(name))
+                    })
+                    .cloned()
+                    .collect();
+                ops.unpublish(dir, &extra);
+                LocalRollback::Preserved(surviving)
+            } else {
+                if premature_result_written {
+                    ops.remove_result_file(dir);
+                }
+                LocalRollback::Inconsistent
+            }
+        }
+        RollbackOutcome::Inconsistent => {
+            ops.remove_temp_parts(dir, temp_parts);
+            if premature_result_written {
+                ops.remove_result_file(dir);
+            }
+            LocalRollback::Inconsistent
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumableFilesSource {
+    /// This run's final checkpoint was saved; all `rows_written` are kept.
+    CurrentRun,
+    /// A mid-run WAL survived failed rollback; files/rows/totals come from `checkpoint`.
+    SurvivingWal,
+    /// A resumed run was cleanly reverted to its prior checkpoint (`rows = 0`).
+    RevertedToPrior,
+}
+
+#[derive(Debug)]
+enum LocalCommitState {
+    /// All parts committed, `_result.json` written, `_checkpoint.wal` removed.
+    Committed { extra_warning: Option<String> },
+    /// A valid, readable `_checkpoint.wal` backs the dataset on disk.
+    Resumable {
+        checkpoint: Box<Checkpoint>,
+        files_source: ResumableFilesSource,
+        write_result_on_emit: bool,
+        failure: Failure,
+    },
+    /// No valid dataset or resumable checkpoint remains from this run.
+    Discarded { failure: Failure },
+}
+
+struct RunProjectionInput<'a> {
+    base_result: &'a RunResult,
+    job_mode: RunMode,
+    output_info: OutputInfo,
+    dir: Option<&'a Path>,
+    is_s3_output: bool,
+    resumed: bool,
+    prior_totals: s3tl::checkpoint::WalTotals,
+    run_totals: s3tl::checkpoint::WalTotals,
+    rows_written: usize,
+    first_part: usize,
+    has_diff_data: bool,
+    elapsed_secs: f64,
+    throttled: usize,
+    timeouts: usize,
+    top_prefixes: &'a [s3tl::core::PrefixMetric],
+    window: &'a s3tl::window::WindowStats,
+    segments_started: usize,
+    refused_heads: usize,
+}
+
+enum DatasetProjection<'a> {
+    Plain {
+        output_kept: bool,
+        s3_objects: Option<&'a [CommittedObject]>,
+        failure: Option<Failure>,
+    },
+    Local {
+        state: &'a LocalCommitState,
+        files: Vec<FileInfo>,
+    },
+}
+
+/// Single pure projection from final commit state into the emitted [`RunResult`].
+/// Every cross-field invariant (`output.rows`, `output.files`, `stats`, `diff`,
+/// `warnings` for refused `HeadObject`s, `resume.checkpoint`, and `--resume`
+/// hints) is derived here once so rollback paths can never drift out of sync.
+fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<'_>) -> RunResult {
+    let mut result = input.base_result.clone();
+    let cumulative_totals = input.prior_totals.saturating_add(input.run_totals);
+
+    let (
+        output_kept,
+        output_files,
+        output_rows,
+        reported_totals,
+        checkpoint_left,
+        emit_diff_from_wal,
+        extra_warning,
+        failure,
+    ) = match projection {
+        DatasetProjection::Plain {
+            output_kept,
+            s3_objects,
+            failure,
+        } => {
+            let files = if let Some(objects) = s3_objects {
+                objects
+                    .iter()
+                    .map(|o| FileInfo {
+                        path: o.url.clone(),
+                        rows: o.rows,
+                        bytes: o.bytes,
+                    })
+                    .collect()
+            } else {
+                input.output_info.files.clone()
+            };
+            let rows = if output_kept { input.rows_written } else { 0 };
+            (
+                output_kept,
+                files,
+                rows,
+                cumulative_totals,
+                None,
+                false,
+                None,
+                failure,
+            )
+        }
+        DatasetProjection::Local { state, files } => {
+            let dir = input.dir.expect("local projection always has a directory");
+            match state {
+                LocalCommitState::Committed { extra_warning } => (
+                    true,
+                    files,
+                    input.rows_written,
+                    cumulative_totals,
+                    None,
+                    false,
+                    extra_warning.clone(),
+                    None,
+                ),
+                LocalCommitState::Resumable {
+                    checkpoint,
+                    files_source,
+                    failure,
+                    ..
+                } => {
+                    let cp_left = Some((
+                        Checkpoint::path(dir).display().to_string(),
+                        checkpoint.remaining.len(),
+                    ));
+                    match files_source {
+                        ResumableFilesSource::CurrentRun => (
+                            true,
+                            files,
+                            input.rows_written,
+                            cumulative_totals,
+                            cp_left,
+                            false,
+                            None,
+                            Some(failure.clone()),
+                        ),
+                        ResumableFilesSource::SurvivingWal => {
+                            let (filtered, rows) =
+                                filter_surviving_wal_files(files, checkpoint, input.first_part);
+                            (
+                                true,
+                                filtered,
+                                rows,
+                                checkpoint.totals,
+                                cp_left,
+                                true,
+                                None,
+                                Some(failure.clone()),
+                            )
+                        }
+                        ResumableFilesSource::RevertedToPrior => (
+                            false,
+                            files,
+                            0,
+                            checkpoint.totals,
+                            cp_left,
+                            false,
+                            None,
+                            Some(failure.clone()),
+                        ),
+                    }
+                }
+                LocalCommitState::Discarded { failure } => {
+                    let totals = if input.resumed {
+                        input.prior_totals
+                    } else {
+                        cumulative_totals
+                    };
+                    (
+                        false,
+                        files,
+                        0,
+                        totals,
+                        None,
+                        false,
+                        None,
+                        Some(failure.clone()),
+                    )
+                }
+            }
+        }
+    };
+
+    let mut output = input.output_info.clone();
+    output.files = output_files;
+    output.rows = output_rows;
+    result.output = Some(output);
+
+    result.stats = Some(Stats {
+        objects: reported_totals.objects,
+        folders: reported_totals.folders,
+        bytes: reported_totals.bytes,
+        elapsed_secs: input.elapsed_secs,
+        throttled: input.throttled,
+        timeouts: input.timeouts,
+        top_prefixes: input.top_prefixes.to_vec(),
+        requests: input.window.list_requests,
+        probes: input.window.probes,
+        hedged: input.window.hedged,
+        head_requests: input.window.head_requests,
+        segments: input.segments_started,
+        avg_concurrency: (input.window.avg_concurrency * 10.0).round() / 10.0,
+        peak_concurrency: input.window.peak_concurrency,
     });
-    true
+
+    let emit_diff = input.has_diff_data
+        || (input.job_mode == RunMode::BiDir && (input.resumed || emit_diff_from_wal));
+    result.diff = emit_diff.then_some(s3tl::core::DiffCounts {
+        left_only: reported_totals.left_only,
+        right_only: reported_totals.right_only,
+        changed: reported_totals.changed,
+        equal: reported_totals.equal,
+        verified_equal: reported_totals.verified_equal,
+        unverified: reported_totals.unverified,
+    });
+
+    if let Some(warning) = extra_warning {
+        result.warnings.push(warning);
+    }
+
+    if input.refused_heads > 0
+        && output_kept
+        && reported_totals.unverified > input.prior_totals.unverified
+        && failure
+            .as_ref()
+            .is_none_or(|f| f.error.code != "auth.access_denied")
+    {
+        result.warnings.push(format!(
+            "--compare checksum: HeadObject was refused for {} object(s) whose bucket the \
+             credentials can list (an object ACL, a policy on its prefix, SSE-C); \
+             their pairs are counted in diff.unverified",
+            input.refused_heads
+        ));
+    }
+
+    if input.dir.is_some() {
+        result.resume = Some(match &checkpoint_left {
+            Some((path, remaining)) => ResumeInfo {
+                resumed: input.resumed,
+                checkpoint: Some(path.clone()),
+                remaining_ranges: *remaining,
+            },
+            None => ResumeInfo {
+                resumed: input.resumed,
+                checkpoint: None,
+                remaining_ranges: 0,
+            },
+        });
+    }
+
+    if let Some(mut f) = failure {
+        if f.exit != ExitCode::Interrupted
+            && let Some((_, remaining)) = &checkpoint_left
+            && !f
+                .error
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("--resume"))
+        {
+            let then = format!(
+                "then rerun the same command with --resume ({} key range(s) left)",
+                remaining
+            );
+            let hint = match f.error.hint.take() {
+                Some(fix) => format!("{}; {}", fix, then),
+                None => then,
+            };
+            f = f.hint(hint);
+        }
+        if f.exit == ExitCode::Interrupted {
+            f = match &checkpoint_left {
+                Some((_, remaining)) => Failure::interrupted(format!(
+                    "interrupted; {} key range(s) left: rerun with --resume",
+                    remaining
+                ))
+                .hint("rerun the same command with --resume"),
+                None if input.dir.is_some() => {
+                    Failure::interrupted("interrupted; no checkpoint was saved")
+                }
+                None if input.is_s3_output => {
+                    Failure::interrupted("interrupted; nothing was written to the S3 output")
+                        .hint("rerun the command (an S3 output is not resumable)")
+                }
+                None => Failure::interrupted("interrupted; the output is partial"),
+            };
+        }
+        result.fail(f);
+    }
+
+    result
+}
+
+/// Convert a [`LocalRollback`] outcome + failure into a terminal [`LocalCommitState`].
+fn state_from_rollback(
+    rb: LocalRollback,
+    failure: Failure,
+    write_result_if_resumable: bool,
+) -> LocalCommitState {
+    match rb {
+        LocalRollback::Reverted(Some(prior)) => LocalCommitState::Resumable {
+            checkpoint: Box::new(prior),
+            files_source: ResumableFilesSource::RevertedToPrior,
+            write_result_on_emit: write_result_if_resumable,
+            failure,
+        },
+        LocalRollback::Preserved(surviving) => LocalCommitState::Resumable {
+            checkpoint: Box::new(surviving),
+            files_source: ResumableFilesSource::SurvivingWal,
+            write_result_on_emit: write_result_if_resumable,
+            failure,
+        },
+        LocalRollback::Reverted(None) | LocalRollback::Inconsistent => {
+            LocalCommitState::Discarded { failure }
+        }
+    }
+}
+
+struct LocalFinalizeContext<'a> {
+    dir: &'a Path,
+    identity: s3tl::checkpoint::CheckpointIdentity,
+    job_mode: RunMode,
+    resumed: bool,
+    prior_seq: Option<u64>,
+    cumulative_totals: s3tl::checkpoint::WalTotals,
+    objects_plus_folders: usize,
+    parts: &'a [core::OutputPart],
+    progress: Option<ResumeProgress>,
+}
+
+/// Execute the local `-o DIR` commit / checkpoint / rollback state machine and
+/// return `(final_result, write_result_on_emit)`.
+fn finalize_local(
+    ops: &mut impl LocalCommitOps,
+    ctx: LocalFinalizeContext<'_>,
+    proj_input: &RunProjectionInput<'_>,
+    initial_failure: Option<Failure>,
+) -> (RunResult, bool) {
+    let keep = match &initial_failure {
+        None => true,
+        Some(f) => {
+            let stoppable = f.exit == ExitCode::Interrupted
+                || matches!(f.exit, ExitCode::Retryable | ExitCode::Setup);
+            match ctx.job_mode {
+                RunMode::List => {
+                    f.exit == ExitCode::Interrupted || (stoppable && ctx.objects_plus_folders > 0)
+                }
+                RunMode::BiDir => stoppable && ctx.progress.is_some(),
+            }
+        }
+    };
+
+    let state = if !keep {
+        let rb = rollback_local(
+            ops,
+            ctx.dir,
+            &ctx.identity,
+            ctx.resumed,
+            &[],
+            ctx.parts,
+            false,
+        );
+        state_from_rollback(
+            rb,
+            initial_failure.expect("keep is always true when initial_failure is None"),
+            true,
+        )
+    } else {
+        match ops.commit_parts(ctx.dir, ctx.parts, initial_failure.is_none()) {
+            Err(e) => {
+                let rb = rollback_local(
+                    ops,
+                    ctx.dir,
+                    &ctx.identity,
+                    ctx.resumed,
+                    &[],
+                    ctx.parts,
+                    false,
+                );
+                state_from_rollback(rb, Failure::output(e), true)
+            }
+            Ok(published) => match initial_failure {
+                None => {
+                    let committed_state = LocalCommitState::Committed {
+                        extra_warning: None,
+                    };
+                    let committed_result = project_result(
+                        proj_input,
+                        DatasetProjection::Local {
+                            state: &committed_state,
+                            files: ops.committed_files(ctx.dir),
+                        },
+                    );
+                    match ops.write_result(ctx.dir, &committed_result) {
+                        Err(e) => {
+                            let rb = rollback_local(
+                                ops,
+                                ctx.dir,
+                                &ctx.identity,
+                                ctx.resumed,
+                                &published,
+                                &[],
+                                false,
+                            );
+                            let failure = match &rb {
+                                LocalRollback::Reverted(Some(_)) => Failure::output(format!(
+                                    "cannot write {}: {}; this run's parts were removed so the dataset stays as it was",
+                                    super::RESULT_FILE,
+                                    e
+                                ))
+                                .hint("fix the directory, then --resume continues from the checkpoint"),
+                                LocalRollback::Reverted(None) => Failure::output(format!(
+                                    "cannot write {}: {}; this run's parts were removed so the dataset stays as it was",
+                                    super::RESULT_FILE,
+                                    e
+                                ))
+                                .hint("fix the directory, then rerun"),
+                                LocalRollback::Preserved(_) => Failure::output(format!(
+                                    "cannot write {}: {}; the checkpoint could not be rolled back, so its parts were preserved",
+                                    super::RESULT_FILE,
+                                    e
+                                ))
+                                .hint("fix the directory, then --resume continues from the checkpoint"),
+                                LocalRollback::Inconsistent => Failure::output(format!(
+                                    "cannot write {}: {}; the checkpoint could not be rolled back and is unreadable",
+                                    super::RESULT_FILE,
+                                    e
+                                ))
+                                .hint("fix the directory, then list again into a new directory"),
+                            };
+                            state_from_rollback(rb, failure, false)
+                        }
+                        Ok(()) => {
+                            ops.close_wal_handle();
+                            match ops.remove_checkpoint(ctx.dir) {
+                                Ok(s3tl::checkpoint::WalRemoveOutcome::Removed) => {
+                                    return (committed_result, false);
+                                }
+                                Ok(s3tl::checkpoint::WalRemoveOutcome::RemovedSyncFailed(e)) => {
+                                    let warning = format!(
+                                        "checkpoint removed but syncing output directory failed ({e})"
+                                    );
+                                    let warned_state = LocalCommitState::Committed {
+                                        extra_warning: Some(warning),
+                                    };
+                                    let warned_result = project_result(
+                                        proj_input,
+                                        DatasetProjection::Local {
+                                            state: &warned_state,
+                                            files: ops.committed_files(ctx.dir),
+                                        },
+                                    );
+                                    let _ = ops.write_result(ctx.dir, &warned_result);
+                                    return (warned_result, false);
+                                }
+                                Err(e) => {
+                                    let rb = rollback_local(
+                                        ops,
+                                        ctx.dir,
+                                        &ctx.identity,
+                                        ctx.resumed,
+                                        &published,
+                                        &[],
+                                        true,
+                                    );
+                                    let failure = match &rb {
+                                        LocalRollback::Reverted(Some(_))
+                                        | LocalRollback::Preserved(_) => Failure::output(format!(
+                                            "the listing finished but its checkpoint could not be removed \
+                                             ({}); the dataset was left in a resumable state",
+                                            e
+                                        ))
+                                        .hint("--resume continues from the checkpoint"),
+                                        LocalRollback::Reverted(None) => Failure::output(format!(
+                                            "the listing finished but its checkpoint could not be \
+                                             removed ({}); this run's parts were rolled back so the \
+                                             dataset is not left inconsistent",
+                                            e
+                                        ))
+                                        .hint("rerun into an empty directory"),
+                                        LocalRollback::Inconsistent => Failure::output(format!(
+                                            "the listing finished but its checkpoint could not be \
+                                             removed ({}) and is unreadable; the dataset could not be \
+                                             rolled back",
+                                            e
+                                        ))
+                                        .hint("list again into a new directory"),
+                                    };
+                                    state_from_rollback(rb, failure, true)
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(run_failure) => {
+                    let saved = match ctx.progress {
+                        Some(progress) => {
+                            let fallback_seq = ctx.prior_seq.map_or(1, |s| s.saturating_add(1));
+                            let next_seq = ops.next_wal_seq(fallback_seq);
+                            ops.close_wal_handle();
+                            ops.save_checkpoint(
+                                ctx.dir,
+                                ctx.identity.clone(),
+                                progress.remaining,
+                                next_seq,
+                                ctx.cumulative_totals,
+                            )
+                        }
+                        None => Err("no resume progress was recorded".to_string()),
+                    };
+                    match saved {
+                        Ok(cp) => LocalCommitState::Resumable {
+                            checkpoint: Box::new(cp),
+                            files_source: ResumableFilesSource::CurrentRun,
+                            write_result_on_emit: true,
+                            failure: run_failure,
+                        },
+                        Err(e) => {
+                            let rb = rollback_local(
+                                ops,
+                                ctx.dir,
+                                &ctx.identity,
+                                ctx.resumed,
+                                &published,
+                                &[],
+                                false,
+                            );
+                            let failure = match &rb {
+                                LocalRollback::Reverted(Some(_)) => Failure::output(format!(
+                                    "the run stopped, and the checkpoint could not be saved ({}); \
+                                     this run's parts were removed so the dataset stays consistent",
+                                    e
+                                ))
+                                .hint("--resume continues from the previous checkpoint"),
+                                LocalRollback::Reverted(None) => Failure::output(format!(
+                                    "the run stopped, and the checkpoint could not be saved ({}); \
+                                     this run's parts were removed so the dataset stays consistent",
+                                    e
+                                ))
+                                .hint("rerun into an empty directory"),
+                                LocalRollback::Preserved(_) => Failure::output(format!(
+                                    "the run stopped, and the checkpoint could not be saved ({}); \
+                                     the existing checkpoint could not be rolled back, so its parts were preserved",
+                                    e
+                                ))
+                                .hint("--resume continues from the previous checkpoint"),
+                                LocalRollback::Inconsistent => Failure::output(format!(
+                                    "the run stopped, and the checkpoint could not be saved ({}); \
+                                     the existing checkpoint could not be rolled back and is unreadable",
+                                    e
+                                ))
+                                .hint("list again into a new directory"),
+                            };
+                            state_from_rollback(rb, failure, true)
+                        }
+                    }
+                }
+            },
+        }
+    };
+
+    let write_result_on_emit = matches!(
+        state,
+        LocalCommitState::Resumable {
+            write_result_on_emit: true,
+            ..
+        }
+    );
+    let result = project_result(
+        proj_input,
+        DatasetProjection::Local {
+            state: &state,
+            files: ops.committed_files(ctx.dir),
+        },
+    );
+    (result, write_result_on_emit)
 }
 
 /// The run's failure, if any: an output error, then a listing error, then
@@ -1203,7 +1929,7 @@ fn listing_finished(job: &Job, g_state: &core::GlobalState, listing: &Listing) -
 
 fn finish(
     mut job: Job,
-    mut result: RunResult,
+    result: RunResult,
     g_state: &core::GlobalState,
     signal_state: &InterruptState,
     listing: Listing,
@@ -1215,8 +1941,7 @@ fn finish(
     let data = &metrics.data;
     let interrupted = signal_state.interrupted.load(Ordering::SeqCst)
         && !listing_finished(&job, g_state, &listing);
-    let mut failure = run_failure(g_state, &metrics, interrupted);
-    let mut result_dir = None;
+    let initial_failure = run_failure(g_state, &metrics, interrupted);
 
     // Disarm 2nd-signal immediate `process::exit` while performing local
     // atomic rename/WAL/`_result.json` commits so a rapid double Ctrl-C cannot
@@ -1243,161 +1968,117 @@ fn finish(
         unverified: data.diff.as_ref().map_or(0, |d| d.unverified),
     };
     let cumulative_totals = prior_totals.saturating_add(run_totals);
-
-    // Commit (or discard) the dataset and the checkpoint.
-    let mut checkpoint_saved: Option<(String, usize)> = None;
-    let mut surviving_wal: Option<Checkpoint> = None;
-    let mut finished_parts: Option<Vec<PathBuf>> = None;
-    let mut output_kept = true;
-    if let Some(dir) = job.output.dir().map(Path::to_path_buf) {
-        let keep = match &failure {
-            None => true,
-            Some(f) => {
-                let stoppable = f.exit == ExitCode::Interrupted
-                    || matches!(f.exit, ExitCode::Retryable | ExitCode::Setup);
-                match job.mode {
-                    RunMode::List => {
-                        f.exit == ExitCode::Interrupted
-                            || (stoppable && data.objects + data.folders > 0)
-                    }
-                    RunMode::BiDir => {
-                        stoppable
-                            && listing.resume_slot.as_ref().is_some_and(|slot| {
-                                slot.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-                            })
-                    }
-                }
-            }
-        };
-        if keep {
-            match commit_parts(&dir, &data.parts, failure.is_none()) {
-                Err(e) => {
-                    failure = Some(Failure::output(e));
-                    let rolled_back = listing.wal.as_ref().is_none_or(|wal| wal.rollback());
-                    if rolled_back {
-                        cleanup_failed_output(&mut job, &data.parts);
-                        output_kept = false;
-                        if job.resume_from.is_some() {
-                            result_dir = Some(dir);
-                        }
-                    } else {
-                        remove_temp_parts(&dir, &data.parts);
-                        surviving_wal = Checkpoint::load(&dir, &job.identity()).ok();
-                        output_kept = false;
-                        result_dir = Some(dir);
-                    }
-                }
-                Ok(published) => {
-                    result_dir = Some(dir.clone());
-                    if failure.is_none() {
-                        finished_parts = Some(published);
-                    } else {
-                        let progress = listing
-                            .resume_slot
-                            .as_ref()
-                            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
-                        let saved = match progress {
-                            Some(progress) => {
-                                let remaining = progress.remaining.len();
-                                let next_seq = listing.wal.as_ref().map_or_else(
-                                    || {
-                                        job.resume_from
-                                            .as_ref()
-                                            .map_or(1, |prev| prev.seq.saturating_add(1))
-                                    },
-                                    |w| w.next_seq(),
-                                );
-                                if let Some(wal) = &listing.wal {
-                                    wal.close_wal_handle();
-                                }
-                                Checkpoint::new(job.identity(), progress.remaining)
-                                    .with_parts_of(&dir)
-                                    .with_seq(next_seq)
-                                    .with_totals(cumulative_totals)
-                                    .save(&dir)
-                                    .map(|()| remaining)
-                            }
-                            None => Err("no resume progress was recorded".to_string()),
-                        };
-                        match saved {
-                            Ok(remaining) => {
-                                checkpoint_saved =
-                                    Some((Checkpoint::path(&dir).display().to_string(), remaining))
-                            }
-                            Err(e) => {
-                                let rolled_back = rollback_and_unpublish(
-                                    &dir,
-                                    &job,
-                                    listing.wal.as_deref(),
-                                    &published,
-                                );
-                                if !rolled_back {
-                                    surviving_wal = Checkpoint::load(&dir, &job.identity()).ok();
-                                }
-                                output_kept = !rolled_back;
-                                let resumable = job.resume_from.is_some() || !rolled_back;
-                                if !resumable {
-                                    result_dir = None;
-                                    cleanup_failed_output(&mut job, &[]);
-                                }
-                                let f = Failure::output(format!(
-                                    "the run stopped, and the checkpoint could not be saved ({}); {}",
-                                    e,
-                                    if rolled_back {
-                                        "this run's parts were removed so the dataset stays consistent"
-                                    } else {
-                                        "the existing checkpoint could not be rolled back, so its parts were preserved"
-                                    }
-                                ));
-                                failure = Some(if resumable {
-                                    f.hint("--resume continues from the previous checkpoint")
-                                } else {
-                                    f.hint("rerun into an empty directory")
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let rolled_back = listing.wal.as_ref().is_none_or(|wal| wal.rollback());
-            if rolled_back {
-                cleanup_failed_output(&mut job, &data.parts);
-                output_kept = false;
-                // A failed resume leaves the earlier runs' parts and checkpoint.
-                if job.resume_from.is_some() {
-                    result_dir = Some(dir);
-                }
-            } else {
-                remove_temp_parts(&dir, &data.parts);
-                surviving_wal = Checkpoint::load(&dir, &job.identity()).ok();
-                output_kept = false;
-                result_dir = Some(dir);
-            }
-        }
-    }
-
-    let checkpoint_left = checkpoint_saved.clone().or_else(|| {
-        let dir = job.output.dir()?;
-        failure.as_ref()?;
-        let cp = surviving_wal.as_ref().or(job.resume_from.as_ref())?;
-        let cp_path = Checkpoint::path(dir);
-        cp_path
-            .exists()
-            .then(|| (cp_path.display().to_string(), cp.remaining.len()))
+    let window = s3tl::window::aggregate_stats(&listing.windows);
+    let refused_heads = listing.refused_heads.as_ref().map_or(0, |n| {
+        s3tl::checksum::refused_head_count(n.load(Ordering::Acquire))
     });
 
-    // An S3 dataset commits only a fully successful run.
-    let mut s3_committed: Option<Vec<CommittedObject>> = None;
-    if let Some(out) = &listing.s3_output {
-        if failure.is_none() {
+    let dir_buf = job.output.dir().map(Path::to_path_buf);
+    let proj_input = RunProjectionInput {
+        base_result: &result,
+        job_mode: job.mode.clone(),
+        output_info: job.output_info(),
+        dir: dir_buf.as_deref(),
+        is_s3_output: matches!(job.output, Output::S3(_)),
+        resumed: job.resume_from.is_some(),
+        prior_totals,
+        run_totals,
+        rows_written: data.rows_written,
+        first_part: job.first_part,
+        has_diff_data: data.diff.is_some(),
+        elapsed_secs: (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        throttled: metrics.throttled_responses + window.probes_throttled as usize,
+        timeouts: metrics.s3_client_timeouts + metrics.stream_timeouts,
+        top_prefixes: &data.top_prefixes,
+        window: &window,
+        segments_started: g_state.segments_started(),
+        refused_heads,
+    };
+
+    let (final_result, result_dir) = if let Some(dir) = dir_buf.as_deref() {
+        let progress = listing
+            .resume_slot
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let identity = job.identity();
+        let prior_seq = job.resume_from.as_ref().map(|cp| cp.seq);
+        let creates_dir = job.creates_dir;
+        let mut ops = RealLocalCommitOps {
+            wal: listing.wal.as_deref(),
+            creates_dir,
+            dir_lock: &mut job.dir_lock,
+        };
+        let (final_result, write_on_emit) = finalize_local(
+            &mut ops,
+            LocalFinalizeContext {
+                dir,
+                identity,
+                job_mode: job.mode,
+                resumed: job.resume_from.is_some(),
+                prior_seq,
+                cumulative_totals,
+                objects_plus_folders: data.objects + data.folders,
+                parts: &data.parts,
+                progress,
+            },
+            &proj_input,
+            initial_failure,
+        );
+        (final_result, write_on_emit.then(|| dir.to_path_buf()))
+    } else if let Some(out) = &listing.s3_output {
+        if initial_failure.is_none() {
             out.enter_commit();
             match rt.block_on(out.commit(&data.parts)) {
-                Ok(objects) => s3_committed = Some(objects),
-                Err(e) => {
-                    failure = Some(Failure::output(e));
-                    output_kept = false;
+                Ok(objects) => {
+                    let committed = project_result(
+                        &proj_input,
+                        DatasetProjection::Plain {
+                            output_kept: true,
+                            s3_objects: Some(&objects),
+                            failure: None,
+                        },
+                    );
+                    // `_result.json` is the last object of a committed S3 dataset;
+                    // without it the dataset is taken back.
+                    let body = format!("{}\n", committed.to_json()).into_bytes();
+                    let stored = match rt.block_on(out.put_result(body)) {
+                        Ok(()) => Ok(()),
+                        Err(e) => match rt.block_on(out.result_exists()) {
+                            Some(true) => Ok(()),
+                            _ => Err(e),
+                        },
+                    };
+                    match stored {
+                        Ok(()) => (committed, None),
+                        Err(e) => {
+                            rt.block_on(out.remove_result());
+                            rt.block_on(out.unpublish(&objects));
+                            let reverted = project_result(
+                                &proj_input,
+                                DatasetProjection::Plain {
+                                    output_kept: false,
+                                    s3_objects: None,
+                                    failure: Some(Failure::output(format!(
+                                        "{}; the committed parts were removed",
+                                        e
+                                    ))),
+                                },
+                            );
+                            (reverted, None)
+                        }
+                    }
                 }
+                Err(e) => (
+                    project_result(
+                        &proj_input,
+                        DatasetProjection::Plain {
+                            output_kept: false,
+                            s3_objects: None,
+                            failure: Some(Failure::output(e)),
+                        },
+                    ),
+                    None,
+                ),
             }
         } else {
             // `abort_all()` is strictly bounded (15 s); temporarily disarm
@@ -1406,370 +2087,34 @@ fn finish(
             signal_state.can_force_exit.store(false, Ordering::Release);
             rt.block_on(out.abort_all());
             signal_state.can_force_exit.store(true, Ordering::Release);
-            output_kept = false;
+            (
+                project_result(
+                    &proj_input,
+                    DatasetProjection::Plain {
+                        output_kept: false,
+                        s3_objects: None,
+                        failure: initial_failure,
+                    },
+                ),
+                None,
+            )
         }
-    }
-
-    let mut output = job.output_info();
-    if let Some(surviving) = &surviving_wal {
-        let (files, rows) = filter_surviving_wal_files(output.files, surviving, job.first_part);
-        output.files = files;
-        output.rows = rows;
-    } else if output_kept {
-        output.rows = data.rows_written;
     } else {
-        output.rows = 0;
-    }
-    if let Some(objects) = &s3_committed {
-        output.files = objects
-            .iter()
-            .map(|o| FileInfo {
-                path: o.url.clone(),
-                rows: o.rows,
-                bytes: o.bytes,
-            })
-            .collect();
-    }
-    result.output = Some(output);
-    let window = s3tl::window::aggregate_stats(&listing.windows);
-    let reported_totals = if let Some(cp) = &surviving_wal {
-        cp.totals
-    } else if !output_kept && job.resume_from.is_some() {
-        prior_totals
-    } else {
-        cumulative_totals
-    };
-    result.stats = Some(Stats {
-        objects: reported_totals.objects,
-        folders: reported_totals.folders,
-        bytes: reported_totals.bytes,
-        elapsed_secs: (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-        throttled: metrics.throttled_responses + window.probes_throttled as usize,
-        timeouts: metrics.s3_client_timeouts + metrics.stream_timeouts,
-        top_prefixes: data.top_prefixes.clone(),
-        requests: window.list_requests,
-        probes: window.probes,
-        hedged: window.hedged,
-        head_requests: window.head_requests,
-        segments: g_state.segments_started(),
-        avg_concurrency: (window.avg_concurrency * 10.0).round() / 10.0,
-        peak_concurrency: window.peak_concurrency,
-    });
-    let emit_diff = data.diff.is_some()
-        || (job.mode == RunMode::BiDir && (job.resume_from.is_some() || surviving_wal.is_some()));
-    result.diff = emit_diff.then_some(s3tl::core::DiffCounts {
-        left_only: reported_totals.left_only,
-        right_only: reported_totals.right_only,
-        changed: reported_totals.changed,
-        equal: reported_totals.equal,
-        verified_equal: reported_totals.verified_equal,
-        unverified: reported_totals.unverified,
-    });
-    let refused = listing
-        .refused_heads
-        .as_ref()
-        .map_or(0, |n| n.load(Ordering::Relaxed));
-    let refused_warning = (refused > 0
-        && output_kept
-        && run_totals.unverified > 0
-        && failure
-            .as_ref()
-            .is_none_or(|f| f.error.code != "auth.access_denied"))
-    .then(|| {
-        format!(
-            "--compare checksum: HeadObject was refused for {} object(s) whose bucket the \
-             credentials can list (an object ACL, a policy on its prefix, SSE-C); \
-             their pairs are counted in diff.unverified",
-            refused
+        (
+            project_result(
+                &proj_input,
+                DatasetProjection::Plain {
+                    output_kept: true,
+                    s3_objects: None,
+                    failure: initial_failure,
+                },
+            ),
+            None,
         )
-    });
-    if let Some(ref w) = refused_warning {
-        result.warnings.push(w.clone());
-    }
-    if job.output.dir().is_some() {
-        let resumed = job.resume_from.is_some();
-        result.resume = Some(match &checkpoint_left {
-            Some((path, remaining)) => ResumeInfo {
-                resumed,
-                checkpoint: Some(path.clone()),
-                remaining_ranges: *remaining,
-            },
-            None => ResumeInfo {
-                resumed,
-                checkpoint: None,
-                remaining_ranges: 0,
-            },
-        });
-    }
-    if let Some(mut f) = failure {
-        if f.exit != ExitCode::Interrupted
-            && let Some((_, remaining)) = &checkpoint_left
-            && !f
-                .error
-                .hint
-                .as_deref()
-                .is_some_and(|h| h.contains("--resume"))
-        {
-            let then = format!(
-                "then rerun the same command with --resume ({} key range(s) left)",
-                remaining
-            );
-            let hint = match f.error.hint.take() {
-                Some(fix) => format!("{}; {}", fix, then),
-                None => then,
-            };
-            f = f.hint(hint);
-        }
-        if f.exit == ExitCode::Interrupted {
-            f = match &checkpoint_left {
-                Some((_, remaining)) => Failure::interrupted(format!(
-                    "interrupted; {} key range(s) left: rerun with --resume",
-                    remaining
-                ))
-                .hint("rerun the same command with --resume"),
-                None if job.output.dir().is_some() => {
-                    Failure::interrupted("interrupted; no checkpoint was saved")
-                }
-                None if matches!(job.output, Output::S3(_)) => {
-                    Failure::interrupted("interrupted; nothing was written to the S3 output")
-                        .hint("rerun the command (an S3 output is not resumable)")
-                }
-                None => Failure::interrupted("interrupted; the output is partial"),
-            };
-        }
-        result.fail(f);
-    }
-    if let (Some(published), Some(dir)) = (
-        finished_parts.take(),
-        job.output.dir().map(Path::to_path_buf),
-    ) {
-        match super::write_result_file(&dir, &result) {
-            Err(e) => {
-                let rolled_back =
-                    rollback_and_unpublish(&dir, &job, listing.wal.as_deref(), &published);
-                let had_resume = job.resume_from.is_some();
-                if rolled_back {
-                    if !had_resume {
-                        cleanup_failed_output(&mut job, &[]);
-                    }
-                    if let Some(ref w) = refused_warning {
-                        result.warnings.retain(|x| x != w);
-                    }
-                    if let Some(output) = result.output.as_mut() {
-                        output
-                            .files
-                            .retain(|f| !published.iter().any(|p| p.ends_with(&f.path)));
-                        output.rows = 0;
-                    }
-                    if let Some(cp) = job.resume_from.as_ref() {
-                        apply_wal_totals(&mut result, cp.totals, emit_diff);
-                        result.resume = Some(ResumeInfo {
-                            resumed: true,
-                            checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
-                            remaining_ranges: cp.remaining.len(),
-                        });
-                    }
-                } else if !reconcile_surviving_wal(&dir, &job, &mut result, emit_diff)
-                    && let Some(cp) = job.resume_from.as_ref()
-                {
-                    result.resume = Some(ResumeInfo {
-                        resumed: true,
-                        checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
-                        remaining_ranges: cp.remaining.len(),
-                    });
-                }
-                result_dir = None;
-                result.fail(
-                    Failure::output(format!(
-                        "cannot write {}: {}; {}",
-                        super::RESULT_FILE,
-                        e,
-                        if rolled_back {
-                            "this run's parts were removed so the dataset stays as it was"
-                        } else {
-                            "the checkpoint could not be rolled back, so its parts were preserved"
-                        }
-                    ))
-                    .hint(if had_resume || !rolled_back {
-                        "fix the directory, then --resume continues from the checkpoint"
-                    } else {
-                        "fix the directory, then rerun"
-                    }),
-                );
-            }
-            Ok(()) => {
-                result_dir = None;
-                // Close any open WAL file handle before removing `_checkpoint.wal`.
-                if let Some(wal) = &listing.wal {
-                    wal.close_wal_handle();
-                }
-                match Checkpoint::remove(&dir) {
-                    Ok(s3tl::checkpoint::WalRemoveOutcome::Removed) => {}
-                    Ok(s3tl::checkpoint::WalRemoveOutcome::RemovedSyncFailed(e)) => {
-                        result.warnings.push(format!(
-                            "checkpoint removed but syncing output directory failed ({e})"
-                        ));
-                        let _ = super::write_result_file(&dir, &result);
-                    }
-                    Err(e) => {
-                        if let Some(cp) = job.resume_from.as_ref() {
-                            let rolled_back = rollback_and_unpublish(
-                                &dir,
-                                &job,
-                                listing.wal.as_deref(),
-                                &published,
-                            );
-                            if rolled_back {
-                                if let Some(ref w) = refused_warning {
-                                    result.warnings.retain(|x| x != w);
-                                }
-                                if let Some(output) = result.output.as_mut() {
-                                    output.files.retain(|f| {
-                                        !published.iter().any(|p| p.ends_with(&f.path))
-                                    });
-                                    output.rows = 0;
-                                }
-                                apply_wal_totals(&mut result, cp.totals, emit_diff);
-                                result.resume = Some(ResumeInfo {
-                                    resumed: true,
-                                    checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
-                                    remaining_ranges: cp.remaining.len(),
-                                });
-                            } else if !reconcile_surviving_wal(&dir, &job, &mut result, emit_diff) {
-                                result.resume = Some(ResumeInfo {
-                                    resumed: true,
-                                    checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
-                                    remaining_ranges: cp.remaining.len(),
-                                });
-                            }
-                            result.fail(
-                                Failure::output(format!(
-                                    "the listing finished but its checkpoint could not be removed \
-                                     ({}); the dataset was left in a resumable state",
-                                    e
-                                ))
-                                .hint("--resume continues from the checkpoint"),
-                            );
-                            result_dir = Some(dir);
-                        } else if let Ok(surviving) = Checkpoint::load(&dir, &job.identity()) {
-                            // Fresh run whose mid-run WAL could not be removed:
-                            // preserve only WAL-committed parts so `--resume` stays valid
-                            // without leaving unaccounted final parts on disk.
-                            let saved_names: std::collections::HashSet<&str> = surviving
-                                .parts
-                                .as_deref()
-                                .unwrap_or(&[])
-                                .iter()
-                                .map(String::as_str)
-                                .collect();
-                            let extra_published: Vec<PathBuf> = published
-                                .iter()
-                                .filter(|p| {
-                                    p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_none_or(|name| !saved_names.contains(name))
-                                })
-                                .cloned()
-                                .collect();
-                            unpublish(&dir, &extra_published);
-                            if let Some(output) = result.output.as_mut() {
-                                output.files.retain(|f| {
-                                    Path::new(&f.path)
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(|name| saved_names.contains(name))
-                                });
-                                output.rows = output.files.iter().map(|f| f.rows).sum();
-                            }
-                            apply_wal_totals(&mut result, surviving.totals, emit_diff);
-                            result.resume = Some(ResumeInfo {
-                                resumed: false,
-                                checkpoint: Some(Checkpoint::path(&dir).display().to_string()),
-                                remaining_ranges: surviving.remaining.len(),
-                            });
-                            result.fail(
-                                Failure::output(format!(
-                                    "the listing finished but its checkpoint could not be removed \
-                                     ({}); the dataset was left in a resumable state",
-                                    e
-                                ))
-                                .hint("--resume continues from the checkpoint"),
-                            );
-                            result_dir = Some(dir);
-                        } else {
-                            let rolled_back = rollback_and_unpublish(
-                                &dir,
-                                &job,
-                                listing.wal.as_deref(),
-                                &published,
-                            );
-                            let _ = std::fs::remove_file(dir.join(super::RESULT_FILE));
-                            if rolled_back {
-                                cleanup_failed_output(&mut job, &[]);
-                                if let Some(ref w) = refused_warning {
-                                    result.warnings.retain(|x| x != w);
-                                }
-                                if let Some(output) = result.output.as_mut() {
-                                    output.files.retain(|f| {
-                                        !published.iter().any(|p| p.ends_with(&f.path))
-                                    });
-                                    output.rows = 0;
-                                }
-                                result.fail(
-                                    Failure::output(format!(
-                                        "the listing finished but its checkpoint could not be \
-                                         removed ({}); this run's parts were rolled back so the \
-                                         dataset is not left inconsistent",
-                                        e
-                                    ))
-                                    .hint("rerun into an empty directory"),
-                                );
-                            } else {
-                                result.fail(
-                                    Failure::output(format!(
-                                        "the listing finished but its checkpoint could not be \
-                                         removed ({}) and is unreadable; the dataset could not be \
-                                         rolled back",
-                                        e
-                                    ))
-                                    .hint("list again into a new directory"),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // `_result.json` is the last object of a committed S3 dataset; without
-    // it the dataset is taken back.
-    if let (Some(out), Some(objects)) = (&listing.s3_output, &s3_committed) {
-        let body = format!("{}\n", result.to_json()).into_bytes();
-        let stored = match rt.block_on(out.put_result(body)) {
-            Ok(()) => Ok(()),
-            Err(e) => match rt.block_on(out.result_exists()) {
-                Some(true) => Ok(()),
-                _ => Err(e),
-            },
-        };
-        if let Err(e) = stored {
-            rt.block_on(out.remove_result());
-            rt.block_on(out.unpublish(objects));
-            if let Some(ref w) = refused_warning {
-                result.warnings.retain(|x| x != w);
-            }
-            if let Some(output) = result.output.as_mut() {
-                output.files.clear();
-                output.rows = 0;
-            }
-            result.fail(Failure::output(format!(
-                "{}; the committed parts were removed",
-                e
-            )));
-        }
-    }
+    };
+
     Outcome {
-        result,
+        result: final_result,
         stdout_is_data,
         result_dir,
         stored: None,
@@ -1830,5 +2175,514 @@ mod tests {
         assert!(published2.is_empty());
         assert!(!dir2.path().join(data_map::part_file_name(0)).exists());
         assert!(!data_map::tmp_part_path(dir2.path(), 0).exists());
+    }
+
+    // ── Deterministic Fault-Injection Matrix for Local Dataset Commit State Machine ──
+
+    struct FaultyCommitOps {
+        commit_err: Option<String>,
+        save_cp_err: Option<String>,
+        write_result_err: Option<String>,
+        remove_cp_outcome: Result<s3tl::checkpoint::WalRemoveOutcome, String>,
+        rollback_outcome: s3tl::checkpoint::RollbackOutcome,
+        surviving_cp: Option<Checkpoint>,
+        prior_files: Vec<FileInfo>,
+        new_files: Vec<FileInfo>,
+        // Observable side effects
+        published: Vec<PathBuf>,
+        unpublished: Vec<PathBuf>,
+        result_writes: usize,
+        result_removed: bool,
+        dir_cleaned: bool,
+        temp_removed: bool,
+        wal_closed: bool,
+    }
+
+    impl FaultyCommitOps {
+        fn new(prior_files: Vec<FileInfo>, new_files: Vec<FileInfo>) -> Self {
+            Self {
+                commit_err: None,
+                save_cp_err: None,
+                write_result_err: None,
+                remove_cp_outcome: Ok(s3tl::checkpoint::WalRemoveOutcome::Removed),
+                rollback_outcome: s3tl::checkpoint::RollbackOutcome::Reverted,
+                surviving_cp: None,
+                prior_files,
+                new_files,
+                published: Vec::new(),
+                unpublished: Vec::new(),
+                result_writes: 0,
+                result_removed: false,
+                dir_cleaned: false,
+                temp_removed: false,
+                wal_closed: false,
+            }
+        }
+    }
+
+    impl LocalCommitOps for FaultyCommitOps {
+        fn commit_parts(
+            &mut self,
+            dir: &Path,
+            parts: &[core::OutputPart],
+            _allow_empty_part: bool,
+        ) -> Result<Vec<PathBuf>, String> {
+            if let Some(e) = &self.commit_err {
+                return Err(e.clone());
+            }
+            let paths: Vec<PathBuf> = parts
+                .iter()
+                .map(|p| dir.join(data_map::part_file_name(p.index)))
+                .collect();
+            self.published = paths.clone();
+            Ok(paths)
+        }
+
+        fn unpublish(&mut self, _dir: &Path, published: &[PathBuf]) {
+            self.unpublished.extend(published.iter().cloned());
+        }
+
+        fn rollback_wal(&mut self) -> s3tl::checkpoint::RollbackOutcome {
+            self.rollback_outcome
+        }
+
+        fn close_wal_handle(&mut self) {
+            self.wal_closed = true;
+        }
+
+        fn next_wal_seq(&self, fallback: u64) -> u64 {
+            fallback
+        }
+
+        fn load_checkpoint(
+            &self,
+            _dir: &Path,
+            _identity: &s3tl::checkpoint::CheckpointIdentity,
+        ) -> Option<Checkpoint> {
+            self.surviving_cp.clone()
+        }
+
+        fn save_checkpoint(
+            &mut self,
+            _dir: &Path,
+            identity: s3tl::checkpoint::CheckpointIdentity,
+            remaining: Vec<s3tl::checkpoint::ResumeRange>,
+            seq: u64,
+            totals: s3tl::checkpoint::WalTotals,
+        ) -> Result<Checkpoint, String> {
+            if let Some(e) = &self.save_cp_err {
+                return Err(e.clone());
+            }
+            let mut names: Vec<String> = self
+                .prior_files
+                .iter()
+                .chain(&self.new_files)
+                .filter_map(|f| {
+                    Path::new(&f.path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            names.sort();
+            let mut cp = Checkpoint::new(identity, remaining)
+                .with_seq(seq)
+                .with_totals(totals);
+            cp.parts = Some(names);
+            Ok(cp)
+        }
+
+        fn remove_checkpoint(
+            &mut self,
+            _dir: &Path,
+        ) -> Result<s3tl::checkpoint::WalRemoveOutcome, String> {
+            self.remove_cp_outcome.clone()
+        }
+
+        fn write_result(&mut self, _dir: &Path, _result: &RunResult) -> Result<(), String> {
+            if let Some(e) = &self.write_result_err {
+                return Err(e.clone());
+            }
+            self.result_writes += 1;
+            Ok(())
+        }
+
+        fn remove_result_file(&mut self, _dir: &Path) {
+            self.result_removed = true;
+        }
+
+        fn remove_temp_parts(&mut self, _dir: &Path, _parts: &[core::OutputPart]) {
+            self.temp_removed = true;
+        }
+
+        fn cleanup_empty_created_dir(&mut self, _dir: &Path) {
+            self.dir_cleaned = true;
+        }
+
+        fn committed_files(&self, _dir: &Path) -> Vec<FileInfo> {
+            let unpub: std::collections::HashSet<&Path> =
+                self.unpublished.iter().map(PathBuf::as_path).collect();
+            self.prior_files
+                .iter()
+                .chain(if self.published.is_empty() {
+                    &[][..]
+                } else {
+                    &self.new_files[..]
+                })
+                .filter(|f| !unpub.contains(Path::new(&f.path)))
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn test_identity() -> s3tl::checkpoint::CheckpointIdentity {
+        s3tl::checkpoint::CheckpointIdentity {
+            bucket: "b".into(),
+            prefix: String::new(),
+            endpoint_url: None,
+            delimiter: String::new(),
+            max_keys: None,
+            versions: false,
+            target: None,
+            compare: None,
+        }
+    }
+
+    fn make_cp(parts: &[&str], totals: s3tl::checkpoint::WalTotals, ranges: usize) -> Checkpoint {
+        let mut cp = Checkpoint::new(
+            test_identity(),
+            (0..ranges)
+                .map(|i| s3tl::checkpoint::ResumeRange {
+                    start_after: format!("k{i}"),
+                    end: None,
+                    prefix: None,
+                    end_exclusive: false,
+                })
+                .collect(),
+        )
+        .with_seq(2)
+        .with_totals(totals);
+        cp.parts = Some(parts.iter().map(|s| (*s).to_string()).collect());
+        cp
+    }
+
+    fn assert_result_invariants(
+        res: &RunResult,
+        expect_resumable: bool,
+        expect_refused_warn: bool,
+    ) {
+        assert_eq!(res.ok, res.error.is_none());
+        let resume = res
+            .resume
+            .as_ref()
+            .expect("local dir always has resume info");
+        assert_eq!(
+            resume.checkpoint.is_some(),
+            expect_resumable,
+            "checkpoint presence mismatch: {:?}",
+            res
+        );
+        if expect_resumable {
+            assert!(resume.remaining_ranges > 0);
+            let hint = res
+                .error
+                .as_ref()
+                .and_then(|e| e.hint.as_deref())
+                .unwrap_or("");
+            assert!(
+                hint.contains("--resume"),
+                "resumable failure must advertise --resume in hint: {hint:?}"
+            );
+        } else {
+            assert_eq!(resume.remaining_ranges, 0);
+            if let Some(hint) = res.error.as_ref().and_then(|e| e.hint.as_deref()) {
+                assert!(
+                    !hint.contains("--resume"),
+                    "non-resumable failure must NEVER advertise --resume in hint: {hint:?}"
+                );
+            }
+        }
+        let has_refused_warn = res
+            .warnings
+            .iter()
+            .any(|w| w.contains("HeadObject was refused"));
+        assert_eq!(
+            has_refused_warn, expect_refused_warn,
+            "refused HeadObject warning mismatch: warnings={:?}, error={:?}",
+            res.warnings, res.error
+        );
+    }
+
+    #[test]
+    fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
+        use s3tl::checkpoint::{RollbackOutcome, WalRemoveOutcome, WalTotals};
+
+        let dir = Path::new("/tmp/s3tl-fault-matrix");
+        let base_result = RunResult::new("diff");
+        let window = s3tl::window::WindowStats::default();
+        let prior_totals = WalTotals {
+            objects: 100,
+            bytes: 1000,
+            equal: 90,
+            unverified: 2,
+            ..Default::default()
+        };
+        let run_totals = WalTotals {
+            objects: 50,
+            bytes: 500,
+            equal: 40,
+            changed: 5,
+            unverified: 3,
+            ..Default::default()
+        };
+        let mid_wal_totals = WalTotals {
+            objects: 120,
+            bytes: 1200,
+            equal: 105,
+            changed: 2,
+            unverified: 4,
+            ..Default::default()
+        };
+        let prior_file = FileInfo {
+            path: dir.join("part-00000.parquet").display().to_string(),
+            rows: 10,
+            bytes: 100,
+        };
+        let new_file_1 = FileInfo {
+            path: dir.join("part-00001.parquet").display().to_string(),
+            rows: 5,
+            bytes: 50,
+        };
+        let new_file_2 = FileInfo {
+            path: dir.join("part-00002.parquet").display().to_string(),
+            rows: 7,
+            bytes: 70,
+        };
+
+        let run_case = |resumed: bool,
+                        refused_heads: usize,
+                        initial_failure: Option<Failure>,
+                        ops: &mut FaultyCommitOps|
+         -> (RunResult, bool) {
+            let p_totals = if resumed {
+                prior_totals
+            } else {
+                WalTotals::default()
+            };
+            let first_part = if resumed { 1 } else { 0 };
+            let parts = if resumed {
+                vec![part(1, 5), part(2, 7)]
+            } else {
+                vec![part(0, 5), part(1, 7)]
+            };
+            let proj = RunProjectionInput {
+                base_result: &base_result,
+                job_mode: RunMode::BiDir,
+                output_info: OutputInfo {
+                    format: "parquet",
+                    path: Some(dir.display().to_string()),
+                    files: Vec::new(),
+                    rows: 0,
+                },
+                dir: Some(dir),
+                is_s3_output: false,
+                resumed,
+                prior_totals: p_totals,
+                run_totals,
+                rows_written: 12,
+                first_part,
+                has_diff_data: true,
+                elapsed_secs: 1.0,
+                throttled: 0,
+                timeouts: 0,
+                top_prefixes: &[],
+                window: &window,
+                segments_started: 2,
+                refused_heads,
+            };
+            let ctx = LocalFinalizeContext {
+                dir,
+                identity: test_identity(),
+                job_mode: RunMode::BiDir,
+                resumed,
+                prior_seq: resumed.then_some(1),
+                cumulative_totals: p_totals.saturating_add(run_totals),
+                objects_plus_folders: 50,
+                parts: &parts,
+                progress: Some(ResumeProgress {
+                    remaining: vec![s3tl::checkpoint::ResumeRange {
+                        start_after: "m".into(),
+                        end: None,
+                        prefix: None,
+                        end_exclusive: false,
+                    }],
+                    ranges_with_progress: 1,
+                }),
+            };
+            finalize_local(ops, ctx, &proj, initial_failure)
+        };
+
+        // 1) Happy path (fresh & resumed), including RemovedSyncFailed warning sync.
+        for resumed in [false, true] {
+            let mut ops = FaultyCommitOps::new(
+                if resumed {
+                    vec![prior_file.clone()]
+                } else {
+                    vec![]
+                },
+                vec![new_file_1.clone(), new_file_2.clone()],
+            );
+            let (res, write_on_emit) = run_case(resumed, 3, None, &mut ops);
+            assert!(res.ok);
+            assert!(!write_on_emit);
+            assert_eq!(ops.result_writes, 1);
+            assert!(ops.wal_closed);
+            assert_eq!(res.output.as_ref().unwrap().rows, 12);
+            assert_result_invariants(&res, false, true);
+
+            let mut sync_ops = FaultyCommitOps::new(
+                if resumed {
+                    vec![prior_file.clone()]
+                } else {
+                    vec![]
+                },
+                vec![new_file_1.clone(), new_file_2.clone()],
+            );
+            sync_ops.remove_cp_outcome = Ok(WalRemoveOutcome::RemovedSyncFailed("EIO".to_string()));
+            let (res2, write_on_emit2) = run_case(resumed, 0, None, &mut sync_ops);
+            assert!(res2.ok);
+            assert!(!write_on_emit2);
+            assert_eq!(
+                sync_ops.result_writes, 2,
+                "must rewrite _result.json with sync warning"
+            );
+            assert!(res2.warnings.iter().any(|w| w.contains("EIO")));
+            assert_result_invariants(&res2, false, false);
+        }
+
+        // 2) write_result_file failure across all 4 rollback outcomes × {fresh, resumed}.
+        for resumed in [false, true] {
+            for (rb, has_cp, expect_resumable, expect_refused_warn) in [
+                (RollbackOutcome::Reverted, resumed, resumed, false),
+                (RollbackOutcome::PreservedWal, true, true, true),
+                (RollbackOutcome::PreservedWal, false, false, false),
+                (RollbackOutcome::Inconsistent, false, false, false),
+            ] {
+                let mut ops = FaultyCommitOps::new(
+                    if resumed {
+                        vec![prior_file.clone()]
+                    } else {
+                        vec![]
+                    },
+                    vec![new_file_1.clone(), new_file_2.clone()],
+                );
+                ops.write_result_err = Some("ENOSPC".into());
+                ops.rollback_outcome = rb;
+                if has_cp {
+                    ops.surviving_cp = Some(if rb == RollbackOutcome::PreservedWal {
+                        let kept_parts: &[&str] = if resumed {
+                            &["part-00000.parquet", "part-00001.parquet"]
+                        } else {
+                            &["part-00000.parquet"]
+                        };
+                        make_cp(kept_parts, mid_wal_totals, 2)
+                    } else {
+                        make_cp(&["part-00000.parquet"], prior_totals, 1)
+                    });
+                }
+                let (res, write_on_emit) = run_case(resumed, 3, None, &mut ops);
+                assert!(!res.ok);
+                assert!(
+                    !write_on_emit,
+                    "must not retry _result.json right after write failure"
+                );
+                assert_result_invariants(&res, expect_resumable, expect_refused_warn);
+                if !expect_resumable {
+                    assert_eq!(res.output.as_ref().unwrap().rows, 0);
+                }
+                if !resumed && rb == RollbackOutcome::Reverted {
+                    assert!(
+                        ops.dir_cleaned,
+                        "fresh reverted run must clean empty created dir"
+                    );
+                }
+                if rb == RollbackOutcome::PreservedWal && has_cp {
+                    // The final part outside the surviving WAL must be unpublished.
+                    let extra_part = if resumed {
+                        "part-00002.parquet"
+                    } else {
+                        "part-00001.parquet"
+                    };
+                    assert!(
+                        ops.unpublished.iter().any(|p| p.ends_with(extra_part)),
+                        "expected {extra_part} to be unpublished, got {:?}",
+                        ops.unpublished
+                    );
+                    assert_eq!(res.stats.as_ref().unwrap().objects, mid_wal_totals.objects);
+                }
+            }
+        }
+
+        // 3) Checkpoint::remove failure across all rollback outcomes × {fresh, resumed}.
+        for resumed in [false, true] {
+            for (rb, has_cp, expect_resumable, expect_result_removed) in [
+                (RollbackOutcome::Reverted, resumed, resumed, !resumed),
+                (RollbackOutcome::PreservedWal, true, true, false),
+                (RollbackOutcome::PreservedWal, false, false, true),
+                (RollbackOutcome::Inconsistent, false, false, true),
+            ] {
+                let mut ops = FaultyCommitOps::new(
+                    if resumed {
+                        vec![prior_file.clone()]
+                    } else {
+                        vec![]
+                    },
+                    vec![new_file_1.clone(), new_file_2.clone()],
+                );
+                ops.remove_cp_outcome = Err("EACCES".into());
+                ops.rollback_outcome = rb;
+                if has_cp {
+                    ops.surviving_cp = Some(if rb == RollbackOutcome::PreservedWal {
+                        make_cp(
+                            &["part-00000.parquet", "part-00001.parquet"],
+                            mid_wal_totals,
+                            2,
+                        )
+                    } else {
+                        make_cp(&["part-00000.parquet"], prior_totals, 1)
+                    });
+                }
+                let expect_warn = rb == RollbackOutcome::PreservedWal && has_cp;
+                let (res, write_on_emit) = run_case(resumed, 3, None, &mut ops);
+                assert!(!res.ok);
+                assert_eq!(write_on_emit, expect_resumable);
+                assert_eq!(ops.result_removed, expect_result_removed);
+                assert_result_invariants(&res, expect_resumable, expect_warn);
+            }
+        }
+
+        // 4) Interrupted run with Checkpoint::save failure & access_denied suppression of refused_warning.
+        {
+            let mut ops = FaultyCommitOps::new(vec![], vec![new_file_1.clone()]);
+            ops.save_cp_err = Some("EIO".into());
+            ops.rollback_outcome = RollbackOutcome::Inconsistent;
+            let (res, write_on_emit) =
+                run_case(false, 4, Some(Failure::interrupted("ctrl-c")), &mut ops);
+            assert!(!res.ok);
+            assert!(!write_on_emit);
+            assert_result_invariants(&res, false, false);
+        }
+        {
+            let mut ops = FaultyCommitOps::new(vec![], vec![new_file_1]);
+            let access_denied = Failure::from_error_kind(
+                s3tl::error::ErrorKind::AccessDenied,
+                "cannot HeadObject bucket",
+            );
+            let (res, _) = run_case(false, 5, Some(access_denied), &mut ops);
+            assert!(!res.ok);
+            assert_eq!(res.error.as_ref().unwrap().code, "auth.access_denied");
+            // Even with refused_heads > 0 and checkpoint kept, auth.access_denied must suppress warning.
+            assert_result_invariants(&res, true, false);
+        }
     }
 }

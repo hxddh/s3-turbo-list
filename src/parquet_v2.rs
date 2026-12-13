@@ -3018,4 +3018,191 @@ mod tests {
             "tiny <=64B dict+values chunk must skip Zstd and report Uncompressed"
         );
     }
+
+    #[tokio::test]
+    async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds() {
+        use crate::core::{
+            DiffColumnBatch, ObjectPage, ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
+        };
+        use bytes::Bytes;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use parquet::record::RowAccessor;
+
+        let splitmix = |s: &mut u64| -> u64 {
+            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let row_counts = [0usize, 1, 2, 7, 16, 63, 128, 129, 257, 300];
+        let storage_classes = ["STANDARD", "GLACIER", "DEEP_ARCHIVE", "CUSTOM_CLASS_A", ""];
+
+        for seed_idx in 0..40u64 {
+            let mut rng = 0xD1FF_0000_0000_0001u64 ^ seed_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let n = row_counts[(seed_idx as usize) % row_counts.len()];
+            let is_versions = seed_idx % 3 == 1;
+            let layout = if is_versions {
+                Layout::ListVersions
+            } else {
+                Layout::List
+            };
+
+            let mut page = ObjectPage::with_capacity(n, n * 24);
+            let mut expected_keys = Vec::with_capacity(n);
+            let mut expected_sizes = Vec::with_capacity(n);
+            let mut expected_lms = Vec::with_capacity(n);
+            let mut expected_md5s = Vec::with_capacity(n);
+            let mut expected_parts = Vec::with_capacity(n);
+            let mut expected_others = Vec::with_capacity(n);
+
+            for i in 0..n {
+                let kind = splitmix(&mut rng) % 6;
+                let key = if kind == 5 {
+                    format!("dir/utf8-中文-{seed_idx}-{i:04}/file")
+                } else {
+                    format!("p{:02}/k-{i:05}", splitmix(&mut rng) % 8)
+                };
+                if !is_versions && kind == 0 {
+                    let folder = format!("{key}/");
+                    page.push_common_prefix(&folder);
+                    expected_keys.push(folder);
+                    expected_sizes.push(0u64);
+                    expected_lms.push(None);
+                    expected_md5s.push(None);
+                    expected_parts.push(0u16);
+                    expected_others.push(None);
+                    continue;
+                }
+                let size = match splitmix(&mut rng) % 4 {
+                    0 => 0,
+                    1 => u64::MAX / 4,
+                    _ => splitmix(&mut rng) % 10_000_000,
+                };
+                let mut md5 = [0u8; 16];
+                let mut props =
+                    ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, size, md5);
+                let lm = if splitmix(&mut rng) % 3 == 0 {
+                    0
+                } else {
+                    1_700_000_000_000 + (splitmix(&mut rng) % 10_000_000)
+                };
+                props.set_last_modified_millis(lm);
+                let (exp_md5, exp_parts, exp_other) = match splitmix(&mut rng) % 5 {
+                    0 => {
+                        props.set_etag("\"00000000000000000000000000000000\"");
+                        (Some([0u8; 16]), 0u16, None)
+                    }
+                    1 => {
+                        md5[..8].copy_from_slice(&splitmix(&mut rng).to_le_bytes());
+                        md5[8..].copy_from_slice(&splitmix(&mut rng).to_le_bytes());
+                        let hex = hex::encode(md5);
+                        let parts = ((splitmix(&mut rng) % 500) + 1) as u16;
+                        props.set_etag(&format!("\"{hex}-{parts}\""));
+                        (Some(md5), parts, None)
+                    }
+                    2 => {
+                        let o = format!("opaque-etag-{seed_idx}-{i}");
+                        props.set_etag(&format!("\"{o}\""));
+                        (None, 0u16, Some(o))
+                    }
+                    3 => (None, 0u16, None),
+                    _ => {
+                        md5 = [((seed_idx + i as u64) & 0xFF) as u8; 16];
+                        if md5 == [0; 16] {
+                            md5[0] = 1;
+                        }
+                        let hex = hex::encode(md5);
+                        props.set_etag(&format!("\"{hex}\""));
+                        (Some(md5), 0u16, None)
+                    }
+                };
+                let sc = storage_classes[(splitmix(&mut rng) as usize) % storage_classes.len()];
+                if !sc.is_empty() {
+                    props.set_storage_class(sc);
+                }
+                if is_versions {
+                    let is_dm = splitmix(&mut rng) % 4 == 0;
+                    props.set_version(Some(format!("v-{i}")), i % 2 == 0, is_dm);
+                }
+                page.push(&key, props);
+                expected_keys.push(key);
+                expected_sizes.push(size);
+                expected_lms.push((lm != 0).then_some(lm as i64));
+                expected_md5s.push(exp_md5);
+                expected_parts.push(exp_parts);
+                expected_others.push(exp_other);
+            }
+
+            let mut buf: Vec<u8> = Vec::new();
+            let mut writer = crate::utils::AsyncParquetOutput::new(&mut buf, layout);
+            if n > 0 {
+                writer.write_list_page(page).await.unwrap();
+            }
+            writer.close().await.unwrap();
+            let reader = SerializedFileReader::new(Bytes::from(buf)).unwrap();
+            assert_eq!(reader.metadata().file_metadata().num_rows() as usize, n);
+            let rows: Vec<_> = reader
+                .get_row_iter(None)
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(rows.len(), n);
+            for i in 0..n {
+                assert_eq!(rows[i].get_string(0).unwrap(), &expected_keys[i]);
+                assert_eq!(rows[i].get_ulong(1).unwrap(), expected_sizes[i]);
+                assert_eq!(rows[i].get_timestamp_millis(2).ok(), expected_lms[i]);
+                assert_eq!(
+                    rows[i].get_bytes(3).ok().map(|b| b.data()),
+                    expected_md5s[i].as_ref().map(|m| m.as_slice())
+                );
+                assert_eq!(rows[i].get_ushort(4).unwrap(), expected_parts[i]);
+                assert_eq!(rows[i].get_string(5).ok().cloned(), expected_others[i]);
+            }
+
+            // Also verify DiffColumnBatch round-trip for every 4th seed.
+            if seed_idx % 4 == 2 && n > 0 {
+                let mut lp = ObjectPage::with_capacity(n, n * 16);
+                let mut rp = ObjectPage::with_capacity(n, n * 16);
+                let mut diff = DiffColumnBatch::with_capacity(n, n * 16);
+                let mut statuses = Vec::with_capacity(n);
+                for i in 0..n {
+                    let k = format!("dk-{i:05}");
+                    let mut p1 = ObjectProps::new_open(0, (i as u64) * 10, [1; 16]);
+                    p1.set_etag("\"11111111111111111111111111111111\"");
+                    p1.set_last_modified_millis(1_700_000_000_000 + i as u64);
+                    let mut p2 = ObjectProps::new_open(0, (i as u64) * 20, [2; 16]);
+                    p2.set_etag("\"22222222222222222222222222222222-2\"");
+                    lp.push(&k, p1);
+                    rp.push(&k, p2);
+                    match splitmix(&mut rng) % 3 {
+                        0 => {
+                            diff.push_left_only(&lp, i, &k);
+                            statuses.push("left_only");
+                        }
+                        1 => {
+                            diff.push_right_only(&rp, i, &k);
+                            statuses.push("right_only");
+                        }
+                        _ => {
+                            diff.push_changed(&lp, i, &rp, i, &k);
+                            statuses.push("changed");
+                        }
+                    }
+                }
+                let mut dbuf: Vec<u8> = Vec::new();
+                let mut dw = crate::utils::AsyncParquetOutput::new(&mut dbuf, Layout::Diff);
+                dw.write_diff_batch(diff).await.unwrap();
+                dw.close().await.unwrap();
+                let dr = SerializedFileReader::new(Bytes::from(dbuf)).unwrap();
+                let drows: Vec<_> = dr.get_row_iter(None).unwrap().map(|r| r.unwrap()).collect();
+                assert_eq!(drows.len(), n);
+                for (i, &st) in statuses.iter().enumerate() {
+                    assert_eq!(drows[i].get_string(0).unwrap(), &format!("dk-{i:05}"));
+                    assert_eq!(drows[i].get_string(1).unwrap(), st);
+                }
+            }
+        }
+    }
 }
