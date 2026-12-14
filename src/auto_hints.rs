@@ -80,19 +80,26 @@ pub struct TailRun {
     /// tail partitioning can use O(1)-RTT `partition_flat_runs_emitting`
     /// instead of multi-RTT open-ended bisection.
     pub scale_sample: Option<(String, String, usize)>,
+    /// Pre-resolved `RunScale` inferred across ALL Page-1 `CommonPrefixes`
+    /// (unioning character families so hex/base36 pages whose endpoints happen
+    /// to be all digits like `0000/`..`0200/` are not misclassified as decimal).
+    pub(crate) scale: Option<crate::flat_cut::RunScale>,
 }
 
 /// Detect a full truncated page of numeric/hex CommonPrefixes (`>= 500`
-/// entries whose first and last prefixes share a [`crate::flat_cut::RunScale`],
-/// such as `0000/`..`03e7/` of a 65,536-prefix hex bucket).
-fn wide_prefix_scale_sample(parent: &str, prefixes: &[String]) -> Option<(String, String, usize)> {
+/// entries whose Page-1 prefixes share a [`crate::flat_cut::RunScale`],
+/// such as `0000/`..`03e7/` or `0000/`..`0200/` of a hex bucket).
+fn wide_prefix_scale_sample(
+    parent: &str,
+    prefixes: &[String],
+) -> Option<((String, String, usize), crate::flat_cut::RunScale)> {
     if prefixes.len() < 500 {
         return None;
     }
     let first = prefixes.first()?;
     let last = prefixes.last()?;
-    crate::flat_cut::RunScale::new(first, last, parent)?;
-    Some((first.clone(), last.clone(), prefixes.len()))
+    let scale = crate::flat_cut::RunScale::from_samples(prefixes, parent)?;
+    Some(((first.clone(), last.clone(), prefixes.len()), scale))
 }
 
 /// One page of a flat run of keys, as startup discovery saw it.
@@ -566,9 +573,10 @@ where
                     // entry was never seen.
                     let mut wide_scale_root = false;
                     if page.truncated && !page.prefixes.is_empty() {
-                        let scale_sample = (level_len == 1 && page.keys <= 4)
+                        let (scale_sample, scale) = (level_len == 1 && page.keys <= 4)
                             .then(|| wide_prefix_scale_sample(parent, &page.prefixes))
-                            .flatten();
+                            .flatten()
+                            .map_or((None, None), |(s, sc)| (Some(s), Some(sc)));
                         let last_prefix = page.prefixes.iter().max();
                         let after = match (last_prefix, page.last_key.as_ref()) {
                             (Some(p), Some(k)) => p.max(k).clone(),
@@ -584,6 +592,7 @@ where
                                 prefix: parent.clone(),
                                 after,
                                 scale_sample,
+                                scale,
                             });
                         }
                     }
@@ -1485,20 +1494,48 @@ where
     Fut: Future<Output = Result<Option<String>, String>>,
     E: Fn(&[String]),
 {
-    if budget == 0 {
-        return Vec::new();
-    }
     let Some(scale) = crate::flat_cut::RunScale::new(first_prefix, last_prefix, prefix) else {
         return Vec::new();
     };
+    partition_wide_prefix_tail_with_scale_emitting(
+        prefix,
+        first_prefix,
+        last_prefix,
+        page_prefixes,
+        &scale,
+        budget,
+        probe,
+        emit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn partition_wide_prefix_tail_with_scale_emitting<F, Fut, E>(
+    prefix: &str,
+    first_prefix: &str,
+    last_prefix: &str,
+    page_prefixes: usize,
+    scale: &crate::flat_cut::RunScale,
+    budget: usize,
+    probe: F,
+    emit: E,
+) -> Vec<String>
+where
+    F: Fn(Option<String>) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+    E: Fn(&[String]),
+{
+    if budget == 0 {
+        return Vec::new();
+    }
     let scoped = |sa: String| probe(Some(sa));
-    let dense =
-        match crate::flat_cut::size_run_pages_dense(first_prefix, last_prefix, prefix, &scoped)
-            .await
-        {
-            Ok(Some(d)) => d,
-            _ => return Vec::new(),
-        };
+    let dense = match crate::flat_cut::size_run_pages_dense_with_scale(scale, first_prefix, &scoped)
+        .await
+    {
+        Ok(Some(d)) => d,
+        _ => return Vec::new(),
+    };
     let last_hit = match dense.last_hit_key {
         Some(k) => k,
         None if dense.reached == 1 => last_prefix.to_string(),
@@ -1506,7 +1543,7 @@ where
     };
     // Accept both full-linearity (`dense.contiguous`, reached >= 4) and short
     // dense prefix series (1,001–4,000 prefixes, 1 <= reached < 4) whose last
-    // hit lands linearly on the scale so `refine_contiguous_tail_fractional`
+    // hit lands linearly on the scale so `refine_contiguous_tail_fractional_with_scale`
     // can resolve spans inside `(1, 4)` page multiples without bypassing the
     // contiguity check on gapped runs with `reached >= 4`.
     let last_hit_pos = match scale.spans_to(&last_hit) {
@@ -1526,10 +1563,9 @@ where
     let past_ceiling = scale.past_ceiling_key();
     let refine_fut = async {
         if dense.next > dense.reached {
-            crate::flat_cut::refine_contiguous_tail_fractional(
+            crate::flat_cut::refine_contiguous_tail_fractional_with_scale(
+                scale,
                 first_prefix,
-                last_prefix,
-                prefix,
                 dense.reached,
                 dense.next,
                 &scoped,
@@ -1568,17 +1604,15 @@ where
     let tail_span = (end_pos - 1.0).max(0.0);
     let step = (tail_span / (scale_share as f64)).max(min_step);
 
-    let mut cuts = crate::flat_cut::synthesize_scale_cuts_step(
+    let mut cuts = crate::flat_cut::synthesize_scale_cuts_step_with_scale(
+        scale,
         first_prefix,
-        last_prefix,
-        prefix,
         1.0,
         end_pos,
         step,
         scale_share.saturating_sub(1),
         Some(end_key.as_str()),
-    )
-    .unwrap_or_default();
+    );
     if end_key.as_str() > last_prefix && cuts.last().is_none_or(|c| c.as_str() < end_key.as_str()) {
         cuts.push(end_key);
     }
@@ -2043,6 +2077,7 @@ mod tests {
                 prefix: String::new(),
                 after: "b/".into(),
                 scale_sample: None,
+                scale: None,
             }]
         );
     }
@@ -3188,6 +3223,80 @@ mod tests {
         assert!(
             !small_c.exact_leaf_prefixes,
             "small explicit -c must not force 1,000 exact-leaf segments"
+        );
+    }
+
+    #[tokio::test]
+    async fn wide_prefix_scale_sample_detects_hex_and_base36_from_full_page1_prefixes() {
+        // 1) Page 1 has 513 hex prefixes `0000/`..`0200/`: endpoints are all digits,
+        //    but middle entries contain `000a/`..`01ff/`. Full-page scan must infer hex!
+        let hex_page1: Vec<String> = (0u32..=0x0200).map(|i| format!("{i:04x}/")).collect();
+        assert_eq!(hex_page1.first().unwrap(), "0000/");
+        assert_eq!(hex_page1.last().unwrap(), "0200/");
+        let ((first, last, count), scale) = wide_prefix_scale_sample("", &hex_page1)
+            .expect("0000/..0200/ hex page must resolve RunScale");
+        assert_eq!(
+            (first.as_str(), last.as_str(), count),
+            ("0000/", "0200/", 513)
+        );
+        // Hex past_ceiling_key is past `ffff`, NOT decimal `9999`!
+        let past = scale.past_ceiling_key().unwrap();
+        assert!(
+            past.as_str() > "ffff/",
+            "expected hex ceiling past ffff/, got {past}"
+        );
+
+        // Verify partition_wide_prefix_tail_with_scale_emitting covers all of 0000/..ffff/!
+        let cuts = partition_wide_prefix_tail_with_scale_emitting(
+            "",
+            &first,
+            &last,
+            count,
+            &scale,
+            32,
+            |sa| async move {
+                let Some(s) = sa else {
+                    return Ok(Some("0000/obj".to_string()));
+                };
+                if s.as_str() >= "ffff/" {
+                    return Ok(None);
+                }
+                let raw = s.trim_end_matches('/');
+                let v = u32::from_str_radix(raw, 16)
+                    .map(|n| n.saturating_add(1).min(0xffff))
+                    .unwrap_or(0xffff);
+                let cand = format!("{v:04x}/obj");
+                Ok((cand.as_str() > s.as_str()).then_some(cand))
+            },
+            |_| {},
+        )
+        .await;
+        assert!(
+            cuts.iter().any(|c| c.as_str() >= "a000"),
+            "hex tail partitioning must cover a000..ffff, got {cuts:?}"
+        );
+
+        // 2) Prefixed decimal `d0000/`..`d0999/`: literal stem `d` stays in scope, stays decimal.
+        let dec_page1: Vec<String> = (0u32..1000).map(|i| format!("d{i:04}/")).collect();
+        let (_, dec_scale) = wide_prefix_scale_sample("", &dec_page1).unwrap();
+        assert_eq!(dec_scale.scope, "d");
+        let dec_past = dec_scale.past_ceiling_key().unwrap();
+        assert!(
+            dec_past.as_str() > "d9999" && dec_past.as_str() < "da000",
+            "d0000/..d0999/ must stay decimal with scope 'd', got ceiling {dec_past}"
+        );
+
+        // 3) Base36 page whose endpoints are hex-looking (`0000/`..`03e7/`) but middle has `000g/`..`000z/`.
+        let mut b36_page1: Vec<String> = (0u32..999).map(|i| format!("{i:04x}/")).collect();
+        b36_page1[10] = "000g/".to_string();
+        b36_page1[11] = "000z/".to_string();
+        b36_page1.push("03e7/".to_string());
+        b36_page1.sort();
+        let (_, b36_scale) = wide_prefix_scale_sample("", &b36_page1).unwrap();
+        let b36_past = b36_scale.past_ceiling_key().unwrap();
+        assert!(
+            b36_past.as_str() > "zzzz",
+            "base36 page must infer alphabet through 'z', got ceiling {b36_past}"
         );
     }
 }

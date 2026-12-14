@@ -214,6 +214,28 @@ pub async fn resolve_local_region() -> Option<String> {
         .filter(|r| super::endpoint::validate_region(r).is_ok())
 }
 
+/// Synchronous wrapper around [`resolve_local_region`] for offline CLI
+/// validation and `--dry-run` planning (pure local env + `~/.aws/config` reads,
+/// zero network I/O).
+pub fn resolve_local_region_blocking() -> Option<String> {
+    for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+        if let Ok(val) = std::env::var(var) {
+            if val.bytes().all(|b| b == b' ' || b == b'\t') {
+                continue;
+            }
+            let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
+            if super::endpoint::validate_region(trimmed).is_ok() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()
+        .and_then(|rt| rt.block_on(resolve_local_region()))
+}
+
 impl S3Shared {
     /// Load AWS credentials and local default region from the standard
     /// `aws-config` provider chain (`env`, `~/.aws/credentials`, SSO,

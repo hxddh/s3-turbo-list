@@ -716,6 +716,15 @@ impl ObjectPage {
         etag_other: Option<&str>,
         version_id: Option<&str>,
     ) {
+        assert!(
+            !self.is_summary(),
+            "cannot push full row into summary ObjectPage"
+        );
+        let (etag_md5, etag_parts) = if has_md5 {
+            (etag_md5, etag_parts)
+        } else {
+            ([0u8; 16], 0)
+        };
         let idx = self.sizes.len();
         let lm = last_modified.max(0);
         self.key_data.extend_from_slice(key.as_bytes());
@@ -828,6 +837,10 @@ impl ObjectPage {
 
     #[inline]
     pub(crate) fn commit_summary_row(&mut self, size: u64) {
+        assert!(
+            self.is_summary(),
+            "cannot commit summary row into full ObjectPage"
+        );
         self.key_offsets
             .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
         self.sizes.push(size);
@@ -849,6 +862,15 @@ impl ObjectPage {
         etag_other: Option<&str>,
         version_id: Option<&str>,
     ) {
+        assert!(
+            !self.is_summary(),
+            "cannot commit full columns into summary ObjectPage"
+        );
+        let (etag_md5, etag_parts) = if has_md5 {
+            (etag_md5, etag_parts)
+        } else {
+            ([0u8; 16], 0)
+        };
         let idx = self.sizes.len();
         let lm = last_modified.max(0);
         self.key_offsets
@@ -1030,12 +1052,30 @@ impl ObjectPage {
         }
     }
 
+    /// Empty all rows while preserving this page's summary/full layout identity
+    /// (`PAGE_HINT_SUMMARY`) so recycled pages keep their SoA allocation contract.
+    pub fn clear(&mut self) {
+        self.key_data.clear();
+        self.key_offsets.truncate(1);
+        self.sizes.clear();
+        self.last_modified.clear();
+        self.etag_md5.clear();
+        self.etag_parts.clear();
+        self.storage_class.clear();
+        self.row_flags.clear();
+        self.etag_other = None;
+        self.version_id = None;
+        self.zero_md5_rows = None;
+        self.versioned = false;
+        self.page_hints &= PAGE_HINT_SUMMARY;
+    }
+
     pub fn append(&mut self, other: &mut ObjectPage) {
         if other.is_empty() {
             return;
         }
         let was_empty = self.is_empty();
-        debug_assert!(
+        assert!(
             was_empty || ((self.page_hints ^ other.page_hints) & PAGE_HINT_SUMMARY == 0),
             "cannot append summary ObjectPage to full ObjectPage"
         );
@@ -1087,20 +1127,19 @@ impl ObjectPage {
                 .get_or_insert_with(SparseRowSet::default)
                 .append(&src, row_offset);
         }
-        other.key_data.clear();
-        other.key_offsets.truncate(1);
-        other.sizes.clear();
-        other.last_modified.clear();
-        other.etag_md5.clear();
-        other.etag_parts.clear();
-        other.storage_class.clear();
-        other.row_flags.clear();
-        other.page_hints = 0;
+        other.clear();
     }
 
     pub fn split_off(&mut self, at: usize) -> ObjectPage {
         if at >= self.sizes.len() {
-            return ObjectPage::new();
+            let mut empty = if self.is_summary() {
+                ObjectPage::with_summary_capacity(0, 0)
+            } else {
+                ObjectPage::new()
+            };
+            empty.versioned = self.versioned;
+            empty.segment_id = self.segment_id;
+            return empty;
         }
         let tail_sizes = self.sizes.split_off(at);
         let tail_lm = if self.last_modified.len() > at {
@@ -4078,5 +4117,72 @@ mod tests {
             page.debug_assert_invariants();
             assert_eq!(page.len(), keep);
         }
+    }
+
+    #[test]
+    fn summary_page_clear_append_and_empty_split_off_preserve_layout_and_zero_absent_md5() {
+        // 1) clear() and empty split_off() preserve PAGE_HINT_SUMMARY.
+        let mut s1 = ObjectPage::with_summary_capacity(4, 32);
+        s1.key_buf_mut().extend_from_slice(b"a");
+        s1.commit_summary_row(10);
+        let empty_tail = s1.split_off(1);
+        assert!(empty_tail.is_summary());
+        assert!(empty_tail.is_empty());
+
+        let mut s2 = ObjectPage::with_summary_capacity(4, 32);
+        s2.key_buf_mut().extend_from_slice(b"b");
+        s2.commit_summary_row(20);
+        s1.append(&mut s2);
+        assert_eq!(s1.len(), 2);
+        assert!(s1.is_summary());
+        assert!(s2.is_summary(), "emptied source must keep summary identity");
+        s2.key_buf_mut().extend_from_slice(b"c");
+        s2.commit_summary_row(30);
+        s2.debug_assert_invariants();
+        s2.clear();
+        assert!(s2.is_summary());
+        assert!(s2.is_empty());
+
+        // 2) Defense-in-depth: !has_md5 zeroes any stale non-zero etag_md5/etag_parts.
+        let mut full = ObjectPage::with_capacity(2, 16);
+        full.push_columns_with_md5("k1", 5, 100, [0xAA; 16], 3, false, 0, 0, None, None);
+        assert!(!full.has_etag_md5_at(0));
+        assert_eq!(full.etag_md5_at(0), &[0u8; 16]);
+        assert_eq!(full.etag_parts_at(0), 0);
+        let mut etag_buf = [0u8; 43];
+        assert_eq!(full.etag_text_at(0, &mut etag_buf), None);
+        full.key_buf_mut().extend_from_slice(b"k2");
+        full.commit_columns(6, 200, [0xBB; 16], 7, false, 0, 0, None, None);
+        assert!(!full.has_etag_md5_at(1));
+        assert_eq!(full.etag_md5_at(1), &[0u8; 16]);
+        assert_eq!(full.etag_parts_at(1), 0);
+        full.debug_assert_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot push full row into summary ObjectPage")]
+    fn pushing_full_row_into_summary_page_panics() {
+        let mut s = ObjectPage::with_summary_capacity(2, 16);
+        let props = ObjectProps::new_open(0, 10, [1; 16]);
+        s.push("k", props);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot commit summary row into full ObjectPage")]
+    fn committing_summary_row_into_full_page_panics() {
+        let mut full = ObjectPage::with_capacity(2, 16);
+        full.key_buf_mut().extend_from_slice(b"k");
+        full.commit_summary_row(10);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot append summary ObjectPage to full ObjectPage")]
+    fn appending_mismatched_non_empty_pages_panics() {
+        let mut full = ObjectPage::with_capacity(2, 16);
+        full.push("a", ObjectProps::new_open(0, 10, [1; 16]));
+        let mut summary = ObjectPage::with_summary_capacity(2, 16);
+        summary.key_buf_mut().extend_from_slice(b"b");
+        summary.commit_summary_row(20);
+        full.append(&mut summary);
     }
 }

@@ -142,8 +142,12 @@ fn usage_error(err: clap::Error) -> i32 {
     if command == "list" && output_is_stdout(&args) {
         // `list -o -`: stdout carries rows only, the result is the last
         // line of stderr — also when the rest of the command line is wrong.
-        write_stderr_line(&serde_json::to_string(&result).unwrap_or_else(|_| result.to_json()));
-        ExitCode::Usage.code()
+        let json = serde_json::to_string(&result).unwrap_or_else(|_| result.to_json());
+        if write_stderr_line_checked(&json).is_err() {
+            ExitCode::Output.code()
+        } else {
+            ExitCode::Usage.code()
+        }
     } else if let Err(e) = write_stdout_line(&result.to_json()) {
         report_stdout_write_failure(&e, &mut result)
     } else {
@@ -310,6 +314,15 @@ fn write_stderr_line(line: &str) {
     let _ = writeln!(stderr, "{}", line);
 }
 
+/// Checked write + flush to stderr for the required `s3tl.result/1` JSON
+/// document emitted in `-o -` mode (never swallows `ENOSPC` / `EPIPE`).
+fn write_stderr_line_checked(line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    writeln!(stderr, "{}", line)?;
+    stderr.flush()
+}
+
 /// Report a failed stdout write (e.g. `/dev/full` or broken pipe) on stderr
 /// without panicking with exit code 101.
 fn report_stdout_write_failure(err: &std::io::Error, result: &mut RunResult) -> i32 {
@@ -342,8 +355,10 @@ fn emit(mut outcome: Outcome) -> i32 {
         }
         write_stderr_line("s3tl: the dataset is already complete; its result follows");
         if outcome.stdout_is_data {
-            write_stderr_line(stored);
-            return 0;
+            return match write_stderr_line_checked(stored) {
+                Ok(()) => 0,
+                Err(_) => ExitCode::Output.code(),
+            };
         }
         return match write_stdout_line(stored) {
             Ok(()) => 0,
@@ -390,10 +405,13 @@ fn emit(mut outcome: Outcome) -> i32 {
         ));
     }
     if outcome.stdout_is_data {
-        write_stderr_line(
-            &serde_json::to_string(&outcome.result).unwrap_or_else(|_| outcome.result.to_json()),
-        );
-        outcome.result.exit_code
+        let json =
+            serde_json::to_string(&outcome.result).unwrap_or_else(|_| outcome.result.to_json());
+        if write_stderr_line_checked(&json).is_err() {
+            ExitCode::Output.code()
+        } else {
+            outcome.result.exit_code
+        }
     } else if let Err(e) = write_stdout_line(&outcome.result.to_json()) {
         report_stdout_write_failure(&e, &mut outcome.result)
     } else {

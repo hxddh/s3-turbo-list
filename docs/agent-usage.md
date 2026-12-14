@@ -71,7 +71,7 @@ capabilities: {start_after, versions}}`. `check --dry-run` is strictly offline
 | `usage.no_checkpoint` | 2 | No resumable WAL and no matching completed dataset. |
 | `usage.checkpoint_mismatch` | 2 | Checkpoint belongs to a different source/target/options. |
 | `usage.checkpoint_unreadable` | 2 | Corrupt or non-WAL `_checkpoint.wal`, or missing referenced part file. |
-| `usage.invalid_trace` | 2 | `--trace` is empty or conflicts with stdout result stream (including aliases/symlinks). |
+| `usage.invalid_trace` | 2 | `--trace` is empty or conflicts with stdout result stream (including aliases/symlinks; `/dev/null` is allowed when stdout is also `/dev/null`). |
 | `auth.missing_credentials` | 3 | No credentials found in AWS chain. |
 | `auth.credentials_error` | 3 | Credential provider failed (SSO/process/profile/IMDS configuration error). |
 | `auth.expired_token` | 3 | Session token expired or invalid. |
@@ -92,7 +92,7 @@ capabilities: {start_after, versions}}`. `check --dry-run` is strictly offline
 | `net.timeout` | 4 | Requests timed out past retry budget. |
 | `net.unavailable` | 4 | Repeated 5xx server errors. |
 | `net.error` | 4 | Other transient transport, service, or credential-refresh failure. |
-| `output.write_failed` | 5 | Local file, stdout result/pipe write, or S3 multipart upload failed. |
+| `output.write_failed` | 5 | Local file, result JSON (`stdout` or `-o -` `stderr`)/pipe write, or S3 multipart upload failed. |
 | `internal.error`, `internal.panic` | 1 | Unexpected internal failure. |
 | `interrupted` | 130 | Stopped by `SIGINT` / `SIGTERM`. |
 

@@ -3,6 +3,34 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.5] - 2026-12-14
+
+Structural hardening, single-source-of-truth convergence, and automated property/differential oracle release: closes 13 verified edge cases across columnar `ObjectPage` invariants, O(N) bounded streaming XML parsing, RFC 3986 URI redaction, AWS link-local proxy routing, offline profile region alignment, H2 cold/hot send recovery, single-flight credential refreshes, `-o -` stderr result error propagation, `/dev/null` trace handling, full-page wide-prefix character-family inference, and serialized CI-gated releases with MSRV checks.
+
+### Fixed
+- **Columnar Summary Invariants & Bounded O(N) Streaming XML (`src/core.rs`, `src/s3/xml.rs`)**:
+  - Enforced runtime layout guards on `ObjectPage` summary vs full-column mutators and `append`, added `ObjectPage::clear()` preserving `PAGE_HINT_SUMMARY` (along with emptied `append` and empty `split_off`), and zeroed `etag_md5`/`etag_parts` whenever `has_md5` is false.
+  - Eliminated O(N²) cross-chunk rescanning of unclosed XML constructs (`<!--`, `<![CDATA[`, `<?`, start/end tags) via `PendingConstruct` incremental progress cursors, bounded `carry`/`text_buf`/`depth` and `CompleteMultipartUpload` non-whitespace XML payload (256 KiB; arbitrary keepalive whitespace still supported), replaced the 32 B `&` lookback window with `text_unescaped_prefix` so arbitrarily long zero-padded numeric character entities after CDATA are chunk-split invariant, and zeroed `etag_md5` / reset `is_latest` in `ListVersionsSink::on_empty`.
+- **Single-Source-of-Truth URI Redaction, Proxy Exemption & Offline Region Resolution (`src/redact.rs`, `src/s3/endpoint.rs`, `src/s3/pool.rs`, `src/s3/client.rs`, `src/app/check.rs`, `src/app/job.rs`, `src/app/run.rs`)**:
+  - Removed fragile heuristic branches in `redact_url`; unified on strict RFC 3986 `redact_uri_strict` + `is_valid_http_authority` + `http::Uri` with fail-closed `<scheme>://<redacted>` for rejected endpoints containing post-authority `@`.
+  - Unified `proxy_for_origin`, `send_uri`, and `proxy_display_for_url` on a single `resolve_proxy_intercept` decision function so AWS link-local metadata endpoints (`169.254.0.0/16`, `fd00:ec2::254`, `fd00:ec2::23`) bypass proxies consistently in both `s3tl check` and runtime transport.
+  - Aligned offline `AWS_CONFIG_FILE` profile / env region resolution across `check --dry-run`, `list --dry-run`, and `diff --dry-run` via `resolve_local_region_blocking()` without bypassing live AWS S3 `HeadBucket` auto-region discovery.
+- **Transport H2 Recovery & Credential Single-Flight (`src/s3/pool.rs`, `src/s3/credentials.rs`)**:
+  - Converged hot, cold-start, and `dial_and_send` HTTP/2 sends onto `send_h2_with_recovery` with strict attempt (`H2_MAX_ATTEMPTS = 3`) and cold-recovery (`H2_MAX_COLD_RECOVERIES = 1`) caps so `StaleRetry::PreSend` (`REFUSED_STREAM`) and idempotent `PostSend` (`GOAWAY`) recover cleanly on cold bursts too.
+  - Replaced `CredentialsCache`'s mutex-serialized refresh loop with single-flight wave sharing (`watch` channel + cancellation-safe leader guard) so 64–256 concurrent workers hitting `ExpiredToken` during transient provider outages share one provider call instead of storming STS/IMDS serially.
+- **CLI Result Stream, `/dev/null` Trace Exemption & Full-Page Character-Family Inference (`src/app/mod.rs`, `src/app/job.rs`, `src/flat_cut.rs`, `src/auto_hints.rs`, `src/startup.rs`)**:
+  - Propagated write/flush errors on the required `s3tl.result/1` stderr line in `-o -` mode as exit 5 (`output.write_failed`) while keeping human stderr diagnostics best-effort.
+  - Exempted the exact `/dev/null` character device in `is_stdout_trace_target` while still rejecting stdout aliases/symlinks, files, pipes, and terminals.
+  - Scanned all Page-1 `CommonPrefixes` in `wide_prefix_scale_sample` via `RunScale::from_samples` so hex/base36 buckets whose endpoints are all digits (e.g. `0000/`..`0200/`) infer the full character family on Page 1.
+- **CI & Release Gate Serialization (`.github/workflows/release-tag.yml`, `.github/workflows/release-assets.yml`, `.github/workflows/ci.yml`)**:
+  - Serialized `release-tag.yml` behind main `CI` completion via `workflow_run` (with `ci.yml` check gating on the `schedule` backstop), and added dynamic `Cargo.toml` `rust-version` MSRV validation in `release-assets.yml` and `ci.yml`.
+
+### Testing
+- Added three deterministic, zero-wall-clock-sleep property/differential Oracle suites (scalable via `S3TL_ORACLE_SEEDS`):
+  - **Oracle 1** (`s3::xml::tests::oracle1_streaming_xml_chunk_split_invariance_and_bounded_work`): streaming XML chunk-split invariance (1 B, mid-entity, 33+ B, CDATA, long numeric entities, duplicate `<ETag>`/`<ETag/>`, keepalive whitespace) and O(N) bounded-work/memory checks.
+  - **Oracle 2** (`oracle2_interrupt_resume_equivalence_across_list_and_diff_modes` in `tests/s3_mock_integration.rs`): end-to-end multi-stage interrupt/part-rotation + `--resume` equivalence across `list` and `diff` (`size`, `etag`, `checksum`; `all_equal`, `sparse`, `dense`).
+  - **Oracle 3** (`redact::tests::oracle3_uri_redaction_property_matrix` & `s3::pool::tests::oracle3_proxy_exemption_and_routing_consistency`): URI redaction non-leakage/non-corruption and `check` vs `S3Transport` proxy routing consistency.
+
 ## [3.3.4] - 2026-12-13
 
 Pure convergence & structural stabilization release: consolidates error classification, local dataset commit/rollback projection, `ObjectPage` layout invariants, single-atomic checksum refusal tracking, and `DenseProbeOutcome` typing across the engine; fixes 18 verified correctness/scheduling bugs; and adds deterministic fault-injection, differential oracle, and zero-test-module suites.

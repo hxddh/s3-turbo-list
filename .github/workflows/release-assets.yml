@@ -64,8 +64,38 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
+  validate-msrv:
+    name: Validate release MSRV (rust-version in Cargo.toml)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Read MSRV from Cargo.toml
+        id: msrv
+        run: |
+          MSRV="$(grep '^rust-version' Cargo.toml | head -1 | cut -d'"' -f2)"
+          if [ -z "$MSRV" ]; then
+            echo "::error::rust-version not found in Cargo.toml"
+            exit 1
+          fi
+          echo "version=${MSRV}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+
+      - name: cargo check (MSRV)
+        run: cargo check --all-targets --locked
+
   build:
-    needs: validate
+    needs: [validate, validate-msrv]
     timeout-minutes: 45
     strategy:
       matrix:
