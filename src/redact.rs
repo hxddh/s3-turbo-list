@@ -83,29 +83,60 @@ fn is_valid_http_authority(auth: &str) -> bool {
     true
 }
 
+/// True iff `bucket` contains only valid S3 bucket-name characters (ASCII
+/// alphanumeric plus `-`, `_`, `.`; rejecting empty, `.`, `..`, credentials
+/// with `:`/`@`, whitespace, and query/fragment delimiters).
+#[inline]
+pub fn is_valid_s3_bucket(bucket: &str) -> bool {
+    !bucket.is_empty()
+        && bucket != "."
+        && bucket != ".."
+        && bucket
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Zero-overhead `Display`/`Debug` wrapper that formats an untrusted URI via
+/// [`redact_url`], preventing accidental raw-URL echoing in error messages.
+#[derive(Clone, Copy)]
+pub struct RedactedUri<'a>(pub &'a str);
+
+impl std::fmt::Display for RedactedUri<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&redact_url(self.0))
+    }
+}
+
+impl std::fmt::Debug for RedactedUri<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&redact_url(self.0), f)
+    }
+}
+
 /// Redact an untrusted endpoint or URL for error messages and diagnostics.
 ///
 /// - Valid RFC 3986 `http(s)://` URIs (accepted by `http::Uri` with a valid
-///   `host[:port]` authority) and `s3://` URLs delegate directly to
-///   [`redact_uri_strict`] so hostnames and paths containing `@` are never
-///   corrupted.
-/// - Rejected/invalid endpoints (unsupported schemes such as `ftp://`, or
-///   unparseable `http::Uri` / invalid-port authorities such as unencoded `/`,
-///   `?`, or `#` inside a password) still redact authority credentials via
-///   [`redact_uri_strict`], and fail closed to `<scheme>://<redacted>` if `@`
-///   appears past the authority delimiter so raw password fragments can never
-///   leak into error output.
+///   `host[:port]` authority) and `s3://` URLs with a valid bucket authority
+///   delegate directly to [`redact_uri_strict`] so hostnames and paths
+///   containing `@` are never corrupted.
+/// - Rejected/invalid endpoints (unsupported schemes such as `ftp://`,
+///   credential-bearing `s3://user:pass@host`, or unparseable `http::Uri` /
+///   invalid-port authorities such as unencoded `/`, `?`, or `#` inside a
+///   password) still redact authority credentials via [`redact_uri_strict`],
+///   and fail closed to `<scheme>://<redacted>` if `@` appears past the
+///   authority delimiter so raw password fragments can never leak into error
+///   output.
 pub fn redact_url(url: &str) -> String {
     let trimmed = url.trim();
     let Some(scheme_end) = trimmed.find("://").map(|i| i + 3) else {
         return redact_uri_strict(trimmed);
     };
     let scheme = &trimmed[..scheme_end - 3];
-    if scheme.eq_ignore_ascii_case("s3") {
-        return redact_uri_strict(trimmed);
-    }
     let rest = &trimmed[scheme_end..];
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if scheme.eq_ignore_ascii_case("s3") && is_valid_s3_bucket(&rest[..auth_end]) {
+        return redact_uri_strict(trimmed);
+    }
     let http_like = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
     if http_like
         && is_valid_http_authority(&rest[..auth_end])
@@ -351,6 +382,71 @@ mod tests {
                 strict(&ftp_url),
                 expected_ftp,
                 "round={i} ftp_url={ftp_url}"
+            );
+
+            // 5) `s3://` scheme property matrix: valid bucket names preserve `@`-bearing
+            //    object paths while stripping presigned query tokens; credential-bearing
+            //    `s3://` URLs never leak passwords or tokens (failing closed on raw `/`/`?`/`#`).
+            let s3_schemes = ["s3", "S3"];
+            let valid_buckets = ["b", "my-bucket", "a.b.c", "My_Bucket.123", "-bad"];
+            let s3_scheme = s3_schemes[(splitmix64(&mut rng) as usize) % s3_schemes.len()];
+            let bucket = valid_buckets[(splitmix64(&mut rng) as usize) % valid_buckets.len()];
+            let presigned = "?X-Amz-Security-Token=STSTOKEN88&X-Amz-Signature=SIGHEX77";
+            let valid_s3 = format!("{s3_scheme}://{bucket}{path}{presigned}");
+            let expected_s3 = format!("{s3_scheme}://{bucket}{path}");
+            assert_eq!(r(&valid_s3), expected_s3, "round={i} valid_s3={valid_s3}");
+            assert_eq!(
+                format!("{}", super::RedactedUri(&valid_s3)),
+                expected_s3,
+                "round={i} RedactedUri Display mismatch"
+            );
+
+            let bad_s3_raw = format!("{s3_scheme}://{ru}:{rpw}@{host}{port}{path}{presigned}");
+            let out_bad_s3 = r(&bad_s3_raw);
+            assert_eq!(
+                out_bad_s3,
+                format!("{s3_scheme}://<redacted>"),
+                "round={i} bad_s3_raw={bad_s3_raw}"
+            );
+            for secret in ["RawSecret", rpw, "STSTOKEN88", "SIGHEX77"] {
+                assert!(
+                    !out_bad_s3.contains(secret),
+                    "round={i} bad_s3_raw leaked '{secret}': {out_bad_s3}"
+                );
+            }
+
+            let bad_s3_auth = format!("{s3_scheme}://{u}:{pw}@{bucket}/prefix{presigned}");
+            let out_s3_auth = r(&bad_s3_auth);
+            for secret in [pw, "STSTOKEN88", "SIGHEX77"] {
+                assert!(
+                    !out_s3_auth.contains(secret),
+                    "round={i} bad_s3_auth leaked '{secret}': {out_s3_auth}"
+                );
+            }
+            assert!(
+                out_s3_auth.starts_with(&format!("{s3_scheme}://<redacted>")),
+                "round={i} bad_s3_auth={bad_s3_auth} -> {out_s3_auth}"
+            );
+        }
+
+        // Direct `is_valid_s3_bucket` invariants.
+        for ok in ["b", "my-bucket", "a.b.c", "My_Bucket.123", "-bad", "bad-"] {
+            assert!(super::is_valid_s3_bucket(ok), "expected valid bucket: {ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "user:pass@bucket",
+            "admin:Super",
+            "bucket?tok=1",
+            "bucket#frag",
+            "bad bucket",
+            "a/b",
+        ] {
+            assert!(
+                !super::is_valid_s3_bucket(bad),
+                "expected invalid bucket: {bad}"
             );
         }
     }

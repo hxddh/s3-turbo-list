@@ -3,6 +3,32 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.6] - 2026-12-14
+
+Data-lake partitioning, WAN slow-tail & diff head-of-line scheduling, exact streaming XML byte accounting, `s3://` credential redaction, zero-allocation L1 `PrefixStats`, bounded 16-core Parquet scaling, and high-cohesion module decoupling (`src/core/`, `src/data_map/`, `src/s3/pool/`) with expanded deterministic Oracles 1–3.
+
+### Fixed
+- **Data-Lake Partitioning & WAN Tail/Diff Scheduling (`src/flat_cut.rs`, `src/auto_hints.rs`, `src/tasks_s3/split.rs`, `src/tasks_s3/reactor.rs`)**:
+  - Preserved full startup cut budgets when flat run sizing detects `post_scope_key` past a representable space ceiling (such as RFC 9562 UUIDv7 65.5s windows), extended coarse `size_run_pages` to probe `past_ceiling_key()` in parallel, added format-agnostic two-segment radix interpolation across shared structural separators (`-`, `/`, `_`, `:`), and capped single-segment `radix_fraction` against separator overshoot (reducing UUIDv7 probes >10×).
+  - Added format-agnostic sample-resolution validation (`RunScale::has_sample_resolution`) to `RunScale::from_samples` so multi-level date/partition prefixes (e.g. `dt=YYYY-MM-DD/`, `dt=YYYY-MM-DD-HH/`) reject coarse single-token integer fits and fall back cleanly to exact pagination without bisection storms or severe skew.
+  - Decoupled normal vs `deep_tail` empty-`local_cuts` backoff, added bounded zero-RTT same-directory midpoint halving in healthy endgame tails, and concentrated diff runtime split budget (with bounded `hol_max_spawned` headroom) on blocking `merge_head` segments.
+- **Exact Control-Plane XML Accounting & `s3://` Credential Redaction (`src/s3/xml.rs`, `src/redact.rs`, `src/app/cli.rs`, `src/s3/endpoint.rs`)**:
+  - Moved `CompleteMultipartStreamParser` 256 KiB payload accounting inside `XmlState` via compile-time monomorphized `XmlSink::MAX_XML_BYTES`, making arbitrary-length depth-0 keepalive whitespace (even across split BOM/XML-decl/comments) 100% chunk-split invariant while closing leading-space bypasses.
+  - Added `is_valid_s3_bucket` and `RedactedUri<'a>` display wrapper, gated `redact_url`'s `s3://` passthrough on bucket validity so malformed `s3://user:pass@host` fails closed, and redacted all `S3Url::parse` CLI error echoes (including presigned query tokens).
+
+### Performance & Architecture
+- **Data-Plane Throughput & Bounded Memory (`src/data_map/`, `src/parquet_v2.rs`, `src/utils.rs`, `src/s3_output.rs`, `src/s3/xml.rs`)**:
+  - Replaced `PrefixStats`'s `HashMap<String, u16>` with a 2 KiB L1-resident open-addressed hash table, 1-slot MRU cache, backward-shift deletion, and in-place `String` reuse (1.45× faster on 1M-prefix eviction storms, 1.92× faster on clustered prefixes).
+  - Scaled parallel Parquet row-group encoding to `available_parallelism().clamp(2, 16)` with byte-bounded caps (`MAX_IN_FLIGHT_INPUT_BYTES = 256 MiB`, `MAX_PENDING_KEY_BYTES = 32 MiB`, `DIFF_SINK_MAX_KEY_BYTES = 2 MiB`), `IOV_MAX`-safe chunked `DirectLocalFileWriter` vectored writes, runtime summary-page guards on Parquet writers, and single-pass SWAR XML leaf validation.
+- **High-Cohesion Module Decoupling (`src/data_map/`, `src/core/`, `src/s3/pool/`)**:
+  - Split `src/data_map.rs`, `src/core.rs`, and `src/s3/pool.rs` into focused submodules (`prefix_stats`, `ndjson`, `diff`; `page`, `diff_batch`, `props`, `state`; `dns`, `proxy`) with 100% preserved `lib.rs` public re-exports.
+
+### Testing
+- Expanded all three deterministic property/differential Oracle suites:
+  - **Oracle 1**: >256 KiB depth-0 keepalive whitespace with split BOM/XML-decl/comments + leading-space limit bypass & exact `MAX`/`MAX+1` checks.
+  - **Oracle 2**: `auto-hints` + runtime `split` (UUIDv7 & Hive `dt=2025-MM-DD/`) and `list --versions` multi-stage interrupt + `--resume` equivalence.
+  - **Oracle 3**: `s3://` credentials, `S3Url::parse` errors, and presigned query token redaction assertions.
+
 ## [3.3.5] - 2026-12-14
 
 Structural hardening, single-source-of-truth convergence, and automated property/differential oracle release: closes 13 verified edge cases across columnar `ObjectPage` invariants, O(N) bounded streaming XML parsing, RFC 3986 URI redaction, AWS link-local proxy routing, offline profile region alignment, H2 cold/hot send recovery, single-flight credential refreshes, `-o -` stderr result error propagation, `/dev/null` trace handling, full-page wide-prefix character-family inference, and serialized CI-gated releases with MSRV checks.

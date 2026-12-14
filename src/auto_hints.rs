@@ -883,6 +883,8 @@ where
         let budget = |i: usize| {
             if remaining <= n * (FLAT_CUTS_PER_RANGE + 1) {
                 even + usize::from(i < extra)
+            } else if n == 1 && remaining > FLAT_CUTS_PER_RANGE * (FLAT_CUTS_PER_RANGE + 1) {
+                remaining.min(15)
             } else {
                 FLAT_CUTS_PER_RANGE
             }
@@ -1010,13 +1012,19 @@ where
     let use_dense = runs.len() == 1;
     enum RunSpan {
         Dense(crate::flat_cut::DenseRunSizing),
-        Coarse(u64, u64),
+        Coarse(crate::flat_cut::CoarseRunSizing),
     }
     impl RunSpan {
         fn bounds(&self) -> (u64, u64) {
             match self {
                 Self::Dense(d) => (d.reached, d.next),
-                Self::Coarse(r, n) => (*r, *n),
+                Self::Coarse(c) => (c.reached, c.next),
+            }
+        }
+        fn post_scope_key(&self) -> Option<&str> {
+            match self {
+                Self::Dense(d) => d.post_scope_key.as_deref(),
+                Self::Coarse(c) => c.post_scope_key.as_deref(),
             }
         }
     }
@@ -1048,7 +1056,7 @@ where
                 )
                 .await
                 {
-                    Ok(Some((r, n))) => Some(RunSpan::Coarse(r, n)),
+                    Ok(Some(c)) => Some(RunSpan::Coarse(c)),
                     Ok(None) => None,
                     Err(e) => {
                         log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
@@ -1071,9 +1079,16 @@ where
         .iter()
         .zip(&spans)
         .map(|(run, span)| {
-            span.as_ref().map(|s| {
+            span.as_ref().and_then(|s| {
+                // When an out-of-scope follow-on key was observed past this
+                // scale's ceiling (e.g. hyphenated UUIDv7 advancing into its
+                // next 65.5s window, or `2026-*` after `2025-*`), the first
+                // scope's page count does not upper-bound the full run.
+                if s.post_scope_key().is_some() {
+                    return None;
+                }
                 let (reached, next) = s.bounds();
-                (run.keys.max(1) as f64 * ((reached * next) as f64).sqrt()) as u64
+                Some((run.keys.max(1) as f64 * ((reached * next) as f64).sqrt()) as u64)
             })
         })
         .collect();
@@ -1096,6 +1111,45 @@ where
                 let (probe, emit) = (&probe, &emit);
                 let scoped = scoped(run);
                 async move {
+                    // When an out-of-scope follow-on key exists past the first
+                    // scale's ceiling, cap the first scope's cut budget to what
+                    // its own estimated page span warrants (preventing sliver
+                    // storms in tiny first windows such as UUIDv7's initial
+                    // 65.5s block) and route the rest to the follow-on space.
+                    let (scope_budget, post_share) = if let Some(ref s) = span
+                        && s.post_scope_key().is_some()
+                    {
+                        let (reached, next) = s.bounds();
+                        let scope_pages = ((reached as f64) * (next as f64)).sqrt().ceil() as usize;
+                        let scope_max_cuts =
+                            scope_pages.div_ceil(MIN_SEGMENT_PAGES).saturating_sub(1);
+                        let sb = scope_max_cuts.min(share / 2);
+                        (sb, share.saturating_sub(sb))
+                    } else {
+                        (share, 0)
+                    };
+                    if let Some(post_first) = span.as_ref().and_then(RunSpan::post_scope_key)
+                        && scope_budget == 0
+                        && post_share > 0
+                    {
+                        let mut cuts = vec![post_first.to_string()];
+                        emit(std::slice::from_ref(&cuts[0]));
+                        if post_share > 1 {
+                            let post_cuts = discover_flat_boundaries_emitting(
+                                &run.prefix,
+                                post_share.saturating_sub(1),
+                                Some(post_first.to_string()),
+                                |sa| probe(run.prefix.clone(), sa),
+                                emit,
+                            )
+                            .await;
+                            cuts.extend(post_cuts);
+                        }
+                        cuts.sort();
+                        cuts.dedup();
+                        return cuts;
+                    }
+
                     // Breakthrough 1: Zero-RTT Integer-Page-Aligned Synthetic
                     // Scale Cuts for proven contiguous numeric/hex/UUID runs.
                     // Aligning segment widths to whole page multiples avoids
@@ -1108,13 +1162,7 @@ where
                         let reached_f = dense.reached as f64;
                         let next_f = dense.next as f64;
                         let total_segs = share.saturating_add(1).max(2);
-                        let has_post_family = dense.post_scope_key.is_some() && share >= 2;
-                        let post_share = if has_post_family {
-                            (share / 2).max(1)
-                        } else {
-                            0
-                        };
-                        let main_budget = share.saturating_sub(post_share).max(1);
+                        let main_budget = scope_budget.max(1);
                         // Estimate upper-bound pages/segment and snap to an integer
                         // page step so main segments never spill onto an extra RTT.
                         let est_main_segs =
@@ -1296,16 +1344,8 @@ where
                     // probe-verified scale rounds, then bisection.
                     if let Some(ref s) = span {
                         let (reached, upto) = s.bounds();
-                        let post_scope_key = match s {
-                            RunSpan::Dense(d) => d.post_scope_key.clone(),
-                            RunSpan::Coarse(_, _) => None,
-                        };
-                        let post_share = if post_scope_key.is_some() && share >= 2 {
-                            (share / 2).max(1)
-                        } else {
-                            0
-                        };
-                        let scale_budget = share.saturating_sub(post_share).max(1);
+                        let post_scope_key = s.post_scope_key().map(str::to_string);
+                        let scale_budget = scope_budget.max(1);
                         // A scale round returns at most about
                         // `MAX_SCALE_CANDIDATES` cuts: a larger share is
                         // judged against that.
@@ -1593,7 +1633,7 @@ where
     };
 
     let post_share = if post_key.is_some() && budget >= 2 {
-        (budget / 4).clamp(1, 32).min(budget / 2)
+        (budget / 4).max(1).min(budget / 2)
     } else {
         0
     };
@@ -1606,7 +1646,7 @@ where
 
     let mut cuts = crate::flat_cut::synthesize_scale_cuts_step_with_scale(
         scale,
-        first_prefix,
+        last_prefix,
         1.0,
         end_pos,
         step,
@@ -1615,6 +1655,13 @@ where
     );
     if end_key.as_str() > last_prefix && cuts.last().is_none_or(|c| c.as_str() < end_key.as_str()) {
         cuts.push(end_key);
+    }
+    // Defense-in-depth: if a wide tail spans many prefixes past Page 1 yet the
+    // modeled scale produced very few distinct cuts (e.g. coarse integer token
+    // passed directly), return empty so startup falls back to open bisection.
+    let achievable = scale_share.min((tail_span * (page_prefixes.max(1) as f64)).floor() as usize);
+    if post_key.is_none() && achievable >= 4 && cuts.len() < achievable / 4 {
+        return Vec::new();
     }
     if !cuts.is_empty() {
         emit(&cuts);
@@ -3297,6 +3344,290 @@ mod tests {
         assert!(
             b36_past.as_str() > "zzzz",
             "base36 page must infer alphabet through 'z', got ceiling {b36_past}"
+        );
+    }
+
+    #[tokio::test]
+    async fn uuidv7_flat_run_preserves_budget_and_achieves_low_skew() {
+        // 100,000 RFC 9562 UUIDv7 keys (~53 minutes at 32 ms/key); Page 1
+        // (1,000 keys) sits entirely inside the first 65.536s window `0193c5a0-`.
+        let keys: Vec<String> = (0..100_000usize)
+            .map(|i| {
+                let ts_ms: u64 = 0x0193_c5a0_0000 + (i as u64) * 32;
+                let hi = (ts_ms >> 16) as u32;
+                let lo = (ts_ms & 0xffff) as u16;
+                format!("{hi:08x}-{lo:04x}-7000-8000-{i:012x}")
+            })
+            .collect();
+        let keys = std::sync::Arc::new(keys);
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let run = FlatRun {
+            prefix: String::new(),
+            first_key: keys[0].clone(),
+            last_key: keys[999].clone(),
+            keys: 1000,
+        };
+        let k_ref = keys.clone();
+        let p_ref = probes.clone();
+        let cuts = partition_flat_runs(std::slice::from_ref(&run), 63, move |_pfx, sa| {
+            let k_ref = k_ref.clone();
+            let p_ref = p_ref.clone();
+            async move {
+                p_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let next = match sa {
+                    None => k_ref.first().cloned(),
+                    Some(after) => {
+                        let idx = k_ref.partition_point(|k| k.as_str() <= after.as_str());
+                        k_ref.get(idx).cloned()
+                    }
+                };
+                Ok::<Option<String>, String>(next)
+            }
+        })
+        .await;
+
+        assert!(
+            cuts.len() >= 55,
+            "UUIDv7 must preserve full cut budget instead of collapsing to 1 segment, got {} cuts",
+            cuts.len()
+        );
+        // Compute exact segment key counts and verify max/mean skew <= 2.5x.
+        let mut prev_idx = 0usize;
+        let mut seg_sizes = Vec::with_capacity(cuts.len() + 1);
+        for cut in &cuts {
+            let idx = keys.partition_point(|k| k.as_str() <= cut.as_str());
+            seg_sizes.push(idx.saturating_sub(prev_idx));
+            prev_idx = idx;
+        }
+        seg_sizes.push(keys.len().saturating_sub(prev_idx));
+        let max_seg = *seg_sizes.iter().max().unwrap_or(&0);
+        let mean_seg = keys.len() as f64 / seg_sizes.len() as f64;
+        let skew = max_seg as f64 / mean_seg;
+        assert!(
+            skew <= 2.5,
+            "UUIDv7 segment skew too high: max={max_seg}, mean={mean_seg:.1}, skew={skew:.2}x, probes={}",
+            probes.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(
+            probes.load(std::sync::atomic::Ordering::Relaxed) <= 120,
+            "UUIDv7 partitioning spent too many probes: {}",
+            probes.load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        // Multi-run (Coarse sizing) UUIDv7 directory alongside a normal directory.
+        let run_a = FlatRun {
+            prefix: "events/".to_string(),
+            first_key: format!("events/{}", keys[0]),
+            last_key: format!("events/{}", keys[999]),
+            keys: 1000,
+        };
+        let run_b = FlatRun {
+            prefix: "static/".to_string(),
+            first_key: "static/obj-000000".to_string(),
+            last_key: "static/obj-000999".to_string(),
+            keys: 1000,
+        };
+        let k_ref = keys.clone();
+        let multi_cuts = partition_flat_runs(&[run_a, run_b], 32, move |pfx, sa| {
+            let k_ref = k_ref.clone();
+            async move {
+                if pfx == "events/" {
+                    let next = match sa {
+                        None => k_ref.first().map(|k| format!("events/{k}")),
+                        Some(after) => {
+                            let rel = after.strip_prefix("events/").unwrap_or("");
+                            let idx = k_ref.partition_point(|k| k.as_str() <= rel);
+                            k_ref.get(idx).map(|k| format!("events/{k}"))
+                        }
+                    };
+                    Ok::<Option<String>, String>(next)
+                } else {
+                    let after_n = sa
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("static/obj-"))
+                        .and_then(|d| d.parse::<usize>().ok())
+                        .map(|n| n + 1)
+                        .unwrap_or(0);
+                    Ok((after_n < 20_000).then(|| format!("static/obj-{after_n:06}")))
+                }
+            }
+        })
+        .await;
+        let event_cuts = multi_cuts
+            .iter()
+            .filter(|c| c.starts_with("events/"))
+            .count();
+        assert!(
+            event_cuts >= 10,
+            "multi-run UUIDv7 directory must not starve under coarse sizing, got {event_cuts} cuts"
+        );
+    }
+
+    #[tokio::test]
+    async fn hive_daily_and_hourly_date_prefixes_avoid_coarse_scale_short_circuit() {
+        // 1) Hive daily: 2,555 partitions `dt=2020-01-01/`..`dt=2026-12-31/`.
+        let days_in_month = [31u32, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let mut daily = Vec::with_capacity(2555);
+        for year in 2020u32..=2026 {
+            for (m_idx, &days) in days_in_month.iter().enumerate() {
+                for day in 1..=days {
+                    daily.push(format!("dt={year:04}-{:02}-{day:02}/", m_idx + 1));
+                }
+            }
+        }
+        assert!(
+            wide_prefix_scale_sample("", &daily[..1000]).is_none(),
+            "Hive daily Page 1 must reject coarse year-only RunScale fit"
+        );
+        let daily_arc = std::sync::Arc::new(daily.clone());
+        let no_first_key = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+        let daily_disc = discover_with_paged_probe(
+            "",
+            &|| 64,
+            &|_| {},
+            move |p, max_pages| {
+                let daily_arc = daily_arc.clone();
+                async move {
+                    if !p.is_empty() {
+                        return Ok::<ProbePage, String>(ProbePage {
+                            prefixes: Vec::new(),
+                            truncated: false,
+                            keys: 0,
+                            first_key: None,
+                            last_key: None,
+                        });
+                    }
+                    let mut collected = Vec::new();
+                    let mut start_idx = 0usize;
+                    let mut truncated = false;
+                    for page_num in 1..=max_pages {
+                        let end_idx = (start_idx + 1000).min(daily_arc.len());
+                        let page_slice = &daily_arc[start_idx..end_idx];
+                        truncated = end_idx < daily_arc.len();
+                        let wide_scale_page1 = page_num == 1
+                            && truncated
+                            && wide_prefix_scale_sample("", page_slice).is_some();
+                        collected.extend(page_slice.iter().cloned());
+                        start_idx = end_idx;
+                        if !truncated || wide_scale_page1 {
+                            break;
+                        }
+                    }
+                    Ok(ProbePage {
+                        prefixes: collected,
+                        truncated,
+                        keys: 0,
+                        first_key: None,
+                        last_key: None,
+                    })
+                }
+            },
+            Some(&no_first_key),
+        )
+        .await;
+        // Root pagination reads all 3 pages (2,555 <= 8*1,000) with zero tail run
+        // and picks 64 evenly-spread real date prefixes across all 7 years.
+        assert!(
+            daily_disc.tails.is_empty(),
+            "2,555 Hive daily prefixes must paginate completely instead of short-circuiting at Page 1"
+        );
+        assert_eq!(daily_disc.boundaries.len(), 64);
+        assert!(
+            daily_disc
+                .boundaries
+                .last()
+                .is_some_and(|b| b.starts_with("dt=2026-")),
+            "daily boundaries must reach 2026, got last {:?}",
+            daily_disc.boundaries.last()
+        );
+        // Check segment skew across the 2,555 prefixes is near 1.0x.
+        let mut prev = 0usize;
+        let mut max_span = 0usize;
+        for b in &daily_disc.boundaries {
+            let idx = daily.partition_point(|k| k.as_str() < b.as_str());
+            max_span = max_span.max(idx.saturating_sub(prev));
+            prev = idx;
+        }
+        max_span = max_span.max(daily.len().saturating_sub(prev));
+        let mean_span = daily.len() as f64 / (daily_disc.boundaries.len() + 1) as f64;
+        assert!(
+            (max_span as f64) / mean_span <= 1.25,
+            "Hive daily boundary skew too high: max={max_span}, mean={mean_span:.1}"
+        );
+
+        // 2) Hive hourly: 8,760 partitions `dt=2025-01-01-00/`..`dt=2025-12-31-23/`.
+        let mut hourly = Vec::with_capacity(8760);
+        for (m_idx, &days) in days_in_month.iter().enumerate() {
+            for day in 1..=days {
+                for hour in 0u32..24 {
+                    hourly.push(format!("dt=2025-{:02}-{day:02}-{hour:02}/", m_idx + 1));
+                }
+            }
+        }
+        assert!(
+            wide_prefix_scale_sample("", &hourly[..1000]).is_none(),
+            "Hive hourly Page 1 must reject coarse month-only RunScale fit"
+        );
+        let hourly_arc = std::sync::Arc::new(hourly.clone());
+        let hourly_disc = discover_with_paged_probe(
+            "",
+            &|| 64,
+            &|_| {},
+            move |p, max_pages| {
+                let hourly_arc = hourly_arc.clone();
+                async move {
+                    if !p.is_empty() {
+                        return Ok::<ProbePage, String>(ProbePage {
+                            prefixes: Vec::new(),
+                            truncated: false,
+                            keys: 0,
+                            first_key: None,
+                            last_key: None,
+                        });
+                    }
+                    let mut collected = Vec::new();
+                    let mut start_idx = 0usize;
+                    let mut truncated = false;
+                    for page_num in 1..=max_pages {
+                        let end_idx = (start_idx + 1000).min(hourly_arc.len());
+                        let page_slice = &hourly_arc[start_idx..end_idx];
+                        truncated = end_idx < hourly_arc.len();
+                        let wide_scale_page1 = page_num == 1
+                            && truncated
+                            && wide_prefix_scale_sample("", page_slice).is_some();
+                        collected.extend(page_slice.iter().cloned());
+                        start_idx = end_idx;
+                        if !truncated || wide_scale_page1 {
+                            break;
+                        }
+                    }
+                    Ok(ProbePage {
+                        prefixes: collected,
+                        truncated,
+                        keys: 0,
+                        first_key: None,
+                        last_key: None,
+                    })
+                }
+            },
+            Some(&no_first_key),
+        )
+        .await;
+        // Paginates 8 root pages (8,000 of 8,760 prefixes, covering Jan..Nov!)
+        // and leaves only a tiny 760-prefix Dec tail run without scale misfit.
+        assert_eq!(hourly_disc.boundaries.len(), 64);
+        assert!(
+            hourly_disc
+                .boundaries
+                .last()
+                .is_some_and(|b| b.as_str() >= "dt=2025-11-"),
+            "hourly discovery must paginate past Page 1 (Jan-Feb) into Nov, got last {:?}",
+            hourly_disc.boundaries.last()
+        );
+        assert_eq!(hourly_disc.tails.len(), 1);
+        assert!(
+            hourly_disc.tails[0].scale.is_none(),
+            "Hive hourly tail run must not carry a mis-fitted coarse scale"
         );
     }
 }

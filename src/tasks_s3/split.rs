@@ -158,6 +158,10 @@ pub(super) struct SegmentControl {
     /// Page count the segment must reach before its next probe.  Pushed ahead
     /// after a failed probe, so retries back off with the segment's progress.
     next_probe_page: AtomicU32,
+    /// `true` when a zero-RTT `local_cuts` check returned empty at the normal
+    /// `SPLIT_CHILD_MIN_SPAN_PAGES` threshold (2 pages/child), so entering
+    /// `deep_tail` (1 page/child) can immediately re-evaluate on the same page.
+    local_short_normal: AtomicBool,
     /// Consecutive probes that failed (as opposed to finding no boundary).
     probe_failures: AtomicU32,
     /// Waiting for room in its output: a list segment whose channel is
@@ -252,6 +256,7 @@ impl SegmentControl {
             self.record_too_short();
             return 0;
         }
+        self.local_short_normal.store(false, Ordering::Relaxed);
         self.splitting.store(false, Ordering::Release);
         for mut child in children {
             child.parent = index;
@@ -285,6 +290,7 @@ impl SegmentControl {
             reserved: AtomicU32::new(0),
             unsplittable: AtomicBool::new(false),
             next_probe_page: AtomicU32::new(min_pages),
+            local_short_normal: AtomicBool::new(false),
             probe_failures: AtomicU32::new(0),
             waiting: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -364,6 +370,7 @@ impl SegmentControl {
     /// A probe errored or timed out.  Retry later rather than retiring the
     /// segment — until failures repeat, which is a reason to stop probing.
     fn record_probe_failure(&self) {
+        self.local_short_normal.store(false, Ordering::Relaxed);
         let failures = self.probe_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if failures >= SPLIT_PROBE_MAX_FAILURES {
             self.unsplittable.store(true, Ordering::Release);
@@ -378,10 +385,27 @@ impl SegmentControl {
     /// The remaining range is too short to cut: look again only after
     /// `SPLIT_MIN_PAGES` more pages.
     fn record_too_short(&self) {
+        self.local_short_normal.store(false, Ordering::Relaxed);
         let pages = self.pages.load(Ordering::Relaxed);
         self.next_probe_page
             .store(pages.saturating_add(SPLIT_MIN_PAGES), Ordering::Release);
         self.splitting.store(false, Ordering::Release);
+    }
+
+    /// Zero-RTT `local_cuts` returned empty: at normal `min_span = 2.0`, only
+    /// defer by 1 page and mark `local_short_normal` so `deep_tail` (`1.0`)
+    /// can split immediately on the same page; in `deep_tail`, defer normally
+    /// so we never spin on a <2-page tail.
+    fn record_local_too_short(&self, deep_tail: bool) {
+        if deep_tail {
+            self.record_too_short();
+        } else {
+            let pages = self.pages.load(Ordering::Relaxed);
+            self.local_short_normal.store(true, Ordering::Release);
+            self.next_probe_page
+                .store(pages.saturating_add(1), Ordering::Release);
+            self.splitting.store(false, Ordering::Release);
+        }
     }
 
     pub(super) fn current_end(&self) -> Option<String> {
@@ -399,6 +423,7 @@ impl SegmentControl {
         inner.cursor.clear();
         inner.cursor.push_str(cursor);
         drop(inner);
+        self.local_short_normal.store(false, Ordering::Relaxed);
         self.pages.fetch_add(1, Ordering::Release);
     }
 
@@ -450,23 +475,51 @@ impl SegmentControl {
         Some((cursor, right_end))
     }
 
+    #[cfg(test)]
     fn is_split_candidate(&self) -> bool {
-        !self.finished.load(Ordering::Acquire)
-            && self.pages.load(Ordering::Acquire) >= self.next_probe_page.load(Ordering::Acquire)
-            && !self.splitting.load(Ordering::Acquire)
-            && !self.unsplittable.load(Ordering::Acquire)
-            && !self.is_waiting()
+        self.is_split_candidate_for(false, false)
+    }
+
+    fn is_split_candidate_for(&self, deep_tail: bool, is_head_blocking: bool) -> bool {
+        if self.finished.load(Ordering::Acquire)
+            || self.splitting.load(Ordering::Acquire)
+            || self.unsplittable.load(Ordering::Acquire)
+            || self.is_waiting()
+        {
+            return false;
+        }
+        let pages = self.pages.load(Ordering::Acquire);
+        let next = self.next_probe_page.load(Ordering::Acquire);
+        if pages >= next {
+            return true;
+        }
+        if pages >= 1 && deep_tail && self.local_short_normal.load(Ordering::Acquire) {
+            return true;
+        }
+        if pages >= 1
+            && is_head_blocking
+            && next <= SPLIT_MIN_PAGES
+            && self.probe_failures.load(Ordering::Relaxed) == 0
+        {
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn is_right_split_candidate(&self) -> bool {
+        self.is_right_split_candidate_for(false, false)
     }
 
     /// Whether this diff range's left side has finished while its right side
     /// (`twin`) still has a long tail eligible for runtime splitting.
-    fn is_right_split_candidate(&self) -> bool {
+    fn is_right_split_candidate_for(&self, deep_tail: bool, is_head_blocking: bool) -> bool {
         self.finished.load(Ordering::Acquire)
             && !self.is_waiting()
-            && self
-                .twin
-                .as_ref()
-                .is_some_and(|t| t.control.is_split_candidate())
+            && self.twin.as_ref().is_some_and(|t| {
+                t.control
+                    .is_split_candidate_for(deep_tail, is_head_blocking)
+            })
     }
 
     /// Apply external cuts (from startup discovery) directly under `shaping`
@@ -739,6 +792,7 @@ async fn probe_split_candidate(
     end: Option<&str>,
     flat_high: &FlatHigh,
     k: usize,
+    deep_tail: bool,
 ) -> SplitProbe {
     let all_dirs = ancestor_dirs(cursor, listing_prefix);
     // Prune ancestor rungs strictly above the first directory that encloses
@@ -886,7 +940,7 @@ async fn probe_split_candidate(
     }
 
     if let Some(run) = leaf {
-        return cut_flat_run(ctx, run, cursor, end, k).await;
+        return cut_flat_run(ctx, run, cursor, end, k, deep_tail).await;
     }
     probe_flat_cut(ctx, listing_prefix, cursor, end, flat_high, k).await
 }
@@ -970,6 +1024,7 @@ async fn cut_flat_run(
     cursor: &str,
     end: Option<&str>,
     k: usize,
+    deep_tail: bool,
 ) -> SplitProbe {
     let in_range = |c: &str| c > cursor && end.is_none_or(|e| c < e);
     let probe =
@@ -979,6 +1034,11 @@ async fn cut_flat_run(
         .as_ref()
         .zip(end)
         .and_then(|(scale, end)| scale.spans_to(end).map(|spans| (scale, spans)));
+    let min_span = if deep_tail {
+        1.0
+    } else {
+        SPLIT_CHILD_MIN_SPAN_PAGES
+    };
     let cuts: Vec<String> = match bounded {
         Some((scale, spans)) if spans.is_finite() && spans > 0.0 => {
             // When `--max-keys` is omitted, a truncated rung page's key count
@@ -989,7 +1049,7 @@ async fn cut_flat_run(
                 .filter(|m| *m > 0)
                 .map_or(run.keys.max(1), |m| m as usize) as f64;
             let pages = spans * run.keys as f64 / effective_page;
-            let children = (pages / SPLIT_CHILD_MIN_SPAN_PAGES).floor() as usize;
+            let children = (pages / min_span).floor() as usize;
             if children < 2 {
                 return SplitProbe::TooShort;
             }
@@ -1241,13 +1301,30 @@ fn unreserved_slots(controls: &HashMap<usize, Arc<SegmentControl>>, idle_capacit
 /// quarter as many ranges.
 const RANGE_PROBE_CUTS: usize = 4;
 
+/// Policy flags controlling runtime split target selection and zero-RTT cuts.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SplitProbePolicy {
+    pub(super) in_key_order: bool,
+    pub(super) deep_tail: bool,
+    pub(super) allow_network_probes: bool,
+    /// Current `merge_head` segment index blocking `SegmentOrder` in diff mode.
+    pub(super) priority_head: Option<usize>,
+    /// `true` in diff mode when ahead segments are already parked waiting on
+    /// `priority_head` (e.g. `DIFF_OUTPUT_BUDGET` saturated), so split budget
+    /// should concentrate directly on `priority_head`.
+    pub(super) head_blocking: bool,
+}
+
+fn same_parent_dir(a: &str, b: &str) -> bool {
+    a.rfind('/').map(|i| &a[..=i]) == b.rfind('/').map(|i| &b[..=i])
+}
+
 /// The segments to probe for cuts. A listing probes the busiest. A diff
 /// (`in_key_order`) probes its ranges lowest in key order, about
 /// `RANGE_PROBE_CUTS` cuts each: the writer reads the ranges' rows in key
-/// order, so the range it reads is cut first. (Busiest first was slower on
-/// a 5M-key diff at 200 ms: 4.14 s against 3.88. Sixteen cuts each, as a
-/// diff side read in key order took until 1.13, probed too few ranges at a
-/// time: a 1M-key diff at 200 ms took 2.5 s instead of 1.8.)
+/// order, so the range it reads is cut first. When `head_blocking` is true
+/// and `priority_head` is eligible, concentrates the full budget onto
+/// `priority_head` alone so it clears `DIFF_OUTPUT_BUDGET` immediately.
 #[cfg(test)]
 fn select_split_targets(
     controls: &HashMap<usize, Arc<SegmentControl>>,
@@ -1255,23 +1332,49 @@ fn select_split_targets(
     in_key_order: bool,
 ) -> Vec<usize> {
     let budget = unreserved_slots(controls, idle_capacity);
-    select_split_targets_with_budget(controls, budget, in_key_order)
+    select_split_targets_with_budget(
+        controls,
+        budget,
+        SplitProbePolicy {
+            in_key_order,
+            ..Default::default()
+        },
+    )
 }
 
 fn select_split_targets_with_budget(
     controls: &HashMap<usize, Arc<SegmentControl>>,
     budget: usize,
-    in_key_order: bool,
+    policy: SplitProbePolicy,
 ) -> Vec<usize> {
     if budget == 0 {
         return Vec::new();
     }
-    let candidates = controls.iter().filter(|(_, c)| c.is_split_candidate());
-    if in_key_order {
+    if policy.in_key_order
+        && policy.head_blocking
+        && let Some(head) = policy.priority_head
+        && controls
+            .get(&head)
+            .is_some_and(|c| c.is_split_candidate_for(policy.deep_tail, true))
+    {
+        return vec![head];
+    }
+    let candidates = controls.iter().filter(|(idx, c)| {
+        let is_head_blocking = policy.head_blocking && policy.priority_head == Some(**idx);
+        c.is_split_candidate_for(policy.deep_tail, is_head_blocking)
+    });
+    if policy.in_key_order {
         let mut lowest: Vec<(usize, String)> = candidates
             .map(|(index, c)| (*index, c.cursor_key()))
             .collect();
-        lowest.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        lowest.sort_by(|a, b| {
+            let a_head = policy.priority_head == Some(a.0);
+            let b_head = policy.priority_head == Some(b.0);
+            b_head
+                .cmp(&a_head)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         return lowest
             .into_iter()
             .take(budget.div_ceil(RANGE_PROBE_CUTS))
@@ -1306,14 +1409,13 @@ pub(super) fn maybe_start_split_probes(
     start_prefix: &str,
     controls: &HashMap<usize, Arc<SegmentControl>>,
     idle_capacity: usize,
-    in_key_order: bool,
-    deep_tail: bool,
+    policy: SplitProbePolicy,
     flat_high: &FlatHigh,
     split_tx: &SplitSender,
     probes: &mut tokio::task::JoinSet<()>,
 ) {
     let free = unreserved_slots(controls, idle_capacity);
-    let targets = select_split_targets_with_budget(controls, free, in_key_order);
+    let targets = select_split_targets_with_budget(controls, free, policy);
     if targets.is_empty() {
         return;
     }
@@ -1321,7 +1423,7 @@ pub(super) fn maybe_start_split_probes(
     // with 64 idle slots is cut into up to 65 pieces in one probe, instead of
     // doubling once per probe and page.
     let share = (free / targets.len().max(1)).clamp(1, SPLIT_MAX_CUTS);
-    let min_span_pages = if deep_tail {
+    let min_span_pages = if policy.deep_tail {
         1.0
     } else {
         SPLIT_CHILD_MIN_SPAN_PAGES
@@ -1341,6 +1443,7 @@ pub(super) fn maybe_start_split_probes(
         let seg_prefix = scoped.unwrap_or(start_prefix);
         // Breakthrough 5: evaluate zero-RTT `local_cuts` synchronously inline
         // before paying a tokio task spawn or waiting a reactor loop tick.
+        // Zero-probe cuts run even when the network probe budget is spent.
         if let Some(sample) = control.latest_sample()
             && let Some(end_ref) = end.as_deref()
             && let Some(cuts) = local_cuts_with_min_span(
@@ -1354,11 +1457,30 @@ pub(super) fn maybe_start_split_probes(
             )
         {
             if cuts.is_empty() {
-                control.record_too_short();
+                control.record_local_too_short(policy.deep_tail);
             } else if !ctx.is_quit() {
                 control.probe_failures.store(0, Ordering::Relaxed);
                 control.accept_split_now_into(index, cuts, split_tx);
             }
+            continue;
+        }
+        // Endgame bounded halving: when most concurrency slots are idle and a
+        // proven multi-page segment has an explicit upper bound in the same
+        // directory (e.g. non-numeric keys or cross-scope UUIDv7 boundaries),
+        // halve synthetically in 0 RTT without spending a network probe.
+        if policy.deep_tail
+            && control.pages.load(Ordering::Acquire) >= 2
+            && let Some(end_ref) = end.as_deref()
+            && same_parent_dir(&cursor, end_ref)
+            && let Some(mid) = crate::flat_cut::flat_cut_candidate(&cursor, seg_prefix, end_ref)
+        {
+            if !ctx.is_quit() {
+                control.probe_failures.store(0, Ordering::Relaxed);
+                control.accept_split_now_into(index, vec![mid], split_tx);
+            }
+            continue;
+        }
+        if !policy.allow_network_probes {
             continue;
         }
         control.reserved.store(share as u32, Ordering::Relaxed);
@@ -1373,6 +1495,7 @@ pub(super) fn maybe_start_split_probes(
             Arc::clone(flat_high)
         };
         let split_tx = split_tx.clone();
+        let deep_tail = policy.deep_tail;
         probes.spawn(async move {
             let found = probe_split_candidate(
                 &probe_ctx,
@@ -1381,6 +1504,7 @@ pub(super) fn maybe_start_split_probes(
                 end.as_deref(),
                 &flat_high,
                 share,
+                deep_tail,
             )
             .await;
             match found {
@@ -1437,7 +1561,7 @@ pub(super) fn maybe_start_right_split_probes(
     right_prefix: &str,
     controls: &HashMap<usize, Arc<SegmentControl>>,
     idle_capacity: usize,
-    deep_tail: bool,
+    policy: SplitProbePolicy,
     right_flat_high: &FlatHigh,
     split_tx: &SplitSender,
     probes: &mut tokio::task::JoinSet<()>,
@@ -1446,22 +1570,41 @@ pub(super) fn maybe_start_right_split_probes(
     if free == 0 {
         return;
     }
-    let mut lowest: Vec<(usize, String)> = controls
-        .iter()
-        .filter(|(_, c)| c.is_right_split_candidate())
-        .filter_map(|(index, c)| Some((*index, c.right_snapshot()?.0)))
-        .collect();
-    if lowest.is_empty() {
-        return;
-    }
-    lowest.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-    let targets: Vec<usize> = lowest
-        .into_iter()
-        .take(free.div_ceil(RANGE_PROBE_CUTS))
-        .map(|(index, _)| index)
-        .collect();
+    let targets: Vec<usize> = if policy.head_blocking
+        && let Some(head) = policy.priority_head
+        && controls
+            .get(&head)
+            .is_some_and(|c| c.is_right_split_candidate_for(policy.deep_tail, true))
+    {
+        vec![head]
+    } else {
+        let mut lowest: Vec<(usize, String)> = controls
+            .iter()
+            .filter(|(idx, c)| {
+                let is_head_blocking = policy.head_blocking && policy.priority_head == Some(**idx);
+                c.is_right_split_candidate_for(policy.deep_tail, is_head_blocking)
+            })
+            .filter_map(|(index, c)| Some((*index, c.right_snapshot()?.0)))
+            .collect();
+        if lowest.is_empty() {
+            return;
+        }
+        lowest.sort_by(|a, b| {
+            let a_head = policy.priority_head == Some(a.0);
+            let b_head = policy.priority_head == Some(b.0);
+            b_head
+                .cmp(&a_head)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        lowest
+            .into_iter()
+            .take(free.div_ceil(RANGE_PROBE_CUTS))
+            .map(|(index, _)| index)
+            .collect()
+    };
     let share = (free / targets.len().max(1)).clamp(1, SPLIT_MAX_CUTS);
-    let min_span_pages = if deep_tail {
+    let min_span_pages = if policy.deep_tail {
         1.0
     } else {
         SPLIT_CHILD_MIN_SPAN_PAGES
@@ -1499,11 +1642,26 @@ pub(super) fn maybe_start_right_split_probes(
             )
         {
             if cuts_right.is_empty() {
-                twin_control.record_too_short();
+                twin_control.record_local_too_short(policy.deep_tail);
             } else if !right_ctx.is_quit() {
                 twin_control.probe_failures.store(0, Ordering::Relaxed);
                 control.accept_right_split_now_into(index, cuts_right, false, split_tx);
             }
+            continue;
+        }
+        if policy.deep_tail
+            && twin_control.pages.load(Ordering::Acquire) >= 2
+            && let Some(end_ref) = end.as_deref()
+            && same_parent_dir(&cursor, end_ref)
+            && let Some(mid) = crate::flat_cut::flat_cut_candidate(&cursor, right_prefix, end_ref)
+        {
+            if !right_ctx.is_quit() {
+                twin_control.probe_failures.store(0, Ordering::Relaxed);
+                control.accept_right_split_now_into(index, vec![mid], false, split_tx);
+            }
+            continue;
+        }
+        if !policy.allow_network_probes {
             continue;
         }
         twin_control.reserved.store(share as u32, Ordering::Relaxed);
@@ -1512,6 +1670,7 @@ pub(super) fn maybe_start_right_split_probes(
         let listing_prefix = right_prefix.to_string();
         let flat_high = Arc::clone(right_flat_high);
         let split_tx = split_tx.clone();
+        let deep_tail = policy.deep_tail;
         probes.spawn(async move {
             let found = probe_split_candidate(
                 &probe_ctx,
@@ -1520,6 +1679,7 @@ pub(super) fn maybe_start_right_split_probes(
                 end.as_deref(),
                 &flat_high,
                 share,
+                deep_tail,
             )
             .await;
             match found {
@@ -2164,5 +2324,93 @@ mod tests {
         assert_eq!(left.current_end().as_deref(), Some("left/g0000"));
         assert_eq!(startup_children[0].start, "left/g0000");
         assert_eq!(startup_children[0].end.as_deref(), Some("left/m0000"));
+    }
+
+    #[test]
+    fn test_local_short_normal_unlocks_immediately_in_deep_tail_without_spinning() {
+        let control = SegmentControl::new(Some("obj-000004500".to_string())).starting_at("obj-0");
+        for i in 0..SPLIT_MIN_PAGES {
+            control.record_page(&format!("obj-000001{:03}", i));
+        }
+        assert!(control.is_split_candidate_for(false, false));
+
+        // At normal min_span = 2.0, empty local_cuts defers normal ticks by 1
+        // page while keeping deep_tail (min_span = 1.0) immediately eligible.
+        control.record_local_too_short(false);
+        assert!(!control.is_split_candidate_for(false, false));
+        assert!(control.is_split_candidate_for(true, false));
+
+        // Once deep_tail itself finds the tail too short (< 2 pages), it backs
+        // off normally so deep_tail never spins on the same page.
+        control.record_local_too_short(true);
+        assert!(!control.is_split_candidate_for(true, false));
+        assert!(!control.is_split_candidate_for(false, false));
+    }
+
+    #[test]
+    fn test_diff_head_blocking_concentrates_split_budget_on_merge_head_at_page_one() {
+        let mut controls: HashMap<usize, Arc<SegmentControl>> = HashMap::new();
+        // Segment 0 is merge_head with only 1 page so far (< SPLIT_MIN_PAGES = 4).
+        let head = Arc::new(SegmentControl::new(Some("k5000".to_string())).starting_at("k0000"));
+        head.record_page("k0100");
+        controls.insert(0, head);
+
+        // Segments 1 and 2 are ahead and already eligible on normal page counts.
+        let seg1 = Arc::new(SegmentControl::new(Some("k8000".to_string())).starting_at("k5000"));
+        for i in 0..SPLIT_MIN_PAGES {
+            seg1.record_page(&format!("k510{i}"));
+        }
+        controls.insert(1, seg1);
+
+        let seg2 = Arc::new(SegmentControl::new(Some("k9999".to_string())).starting_at("k8000"));
+        for i in 0..SPLIT_MIN_PAGES {
+            seg2.record_page(&format!("k810{i}"));
+        }
+        controls.insert(2, seg2);
+
+        // Without head_blocking, seg 0 is below SPLIT_MIN_PAGES so segs 1 & 2 are picked.
+        let normal = select_split_targets_with_budget(
+            &controls,
+            16,
+            SplitProbePolicy {
+                in_key_order: true,
+                deep_tail: false,
+                allow_network_probes: true,
+                priority_head: Some(0),
+                head_blocking: false,
+            },
+        );
+        assert_eq!(normal, vec![1, 2]);
+
+        // With head_blocking (ahead ranges parked on DIFF_OUTPUT_BUDGET), budget
+        // concentrates exclusively on merge_head (0) even at pages == 1.
+        let concentrated = select_split_targets_with_budget(
+            &controls,
+            16,
+            SplitProbePolicy {
+                in_key_order: true,
+                deep_tail: false,
+                allow_network_probes: true,
+                priority_head: Some(0),
+                head_blocking: true,
+            },
+        );
+        assert_eq!(concentrated, vec![0]);
+
+        // After TooShort backoff on head (next_probe_page > SPLIT_MIN_PAGES),
+        // head_blocking must respect backoff instead of spinning on head.
+        controls[&0].record_too_short();
+        let backed_off = select_split_targets_with_budget(
+            &controls,
+            16,
+            SplitProbePolicy {
+                in_key_order: true,
+                deep_tail: false,
+                allow_network_probes: true,
+                priority_head: Some(0),
+                head_blocking: true,
+            },
+        );
+        assert_eq!(backed_off, vec![1, 2]);
     }
 }

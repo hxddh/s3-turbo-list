@@ -35,10 +35,63 @@ const ABORT_ALL_DEADLINE: Duration = Duration::from_secs(10);
 /// Cap total RAM held across deferred 1-RTT `PutObject` small parts; parts
 /// completed after this budget is full stream via multipart upload instead.
 const MAX_SMALL_UPLOAD_BUFFER_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum `IoSlice` entries passed to a single `write_vectored` syscall
+/// (stays well below macOS/POSIX `IOV_MAX` = 1024 and avoids large stack arrays).
+const LOCAL_WRITE_MAX_IOV: usize = 64;
+
+fn write_all_vectored(file: &mut std::fs::File, chunks: &[Bytes]) -> std::io::Result<()> {
+    use std::io::{IoSlice, Write};
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(chunks.len().min(LOCAL_WRITE_MAX_IOV));
+    while idx < chunks.len() {
+        slices.clear();
+        if off < chunks[idx].len() {
+            slices.push(IoSlice::new(&chunks[idx][off..]));
+        }
+        let mut scan = idx + 1;
+        while scan < chunks.len() && slices.len() < LOCAL_WRITE_MAX_IOV {
+            if !chunks[scan].is_empty() {
+                slices.push(IoSlice::new(&chunks[scan]));
+            }
+            scan += 1;
+        }
+        if slices.is_empty() {
+            idx += 1;
+            off = 0;
+            continue;
+        }
+        match file.write_vectored(&slices) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole row group",
+                ));
+            }
+            Ok(mut n) => {
+                while idx < chunks.len() && n > 0 {
+                    let rem = chunks[idx].len() - off;
+                    if n >= rem {
+                        n -= rem;
+                        idx += 1;
+                        off = 0;
+                    } else {
+                        off += n;
+                        n = 0;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Direct local file writer: `ParallelRowGroups` already flushes whole
-/// multi-MiB contiguous row groups as `Bytes`, so writing directly to
-/// `std::fs::File` on a blocking thread eliminates an extra 8 MiB `BufWriter`
-/// allocation and copy per worker.
+/// compressed row groups as `Bytes`, so writing directly with `IOV_MAX`-safe
+/// `write_vectored` on `spawn_blocking` overlaps page-cache writes with Zstd
+/// encoding and frees compressed `Bytes` immediately without extra buffering.
 struct DirectLocalFileWriter {
     file: Option<std::fs::File>,
 }
@@ -53,6 +106,9 @@ impl AsyncByteSink for DirectLocalFileWriter {
     fn write(&mut self, bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             use std::io::Write;
+            if bs.is_empty() {
+                return Ok(());
+            }
             let mut file = self
                 .file
                 .take()
@@ -70,7 +126,6 @@ impl AsyncByteSink for DirectLocalFileWriter {
 
     fn write_chunks(&mut self, chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            use std::io::{IoSlice, Write};
             if chunks.is_empty() {
                 return Ok(());
             }
@@ -79,49 +134,7 @@ impl AsyncByteSink for DirectLocalFileWriter {
                 .take()
                 .ok_or_else(|| "local file writer already closed".to_string())?;
             let (file, res) = tokio::task::spawn_blocking(move || {
-                let res = (|| -> std::io::Result<()> {
-                    let mut idx = 0usize;
-                    let mut off = 0usize;
-                    let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(chunks.len());
-                    while idx < chunks.len() {
-                        slices.clear();
-                        if off < chunks[idx].len() {
-                            slices.push(IoSlice::new(&chunks[idx][off..]));
-                        }
-                        for c in &chunks[idx + 1..] {
-                            if !c.is_empty() {
-                                slices.push(IoSlice::new(c));
-                            }
-                        }
-                        if slices.is_empty() {
-                            break;
-                        }
-                        match file.write_vectored(&slices) {
-                            Ok(0) => {
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::WriteZero,
-                                    "failed to write whole row group",
-                                ));
-                            }
-                            Ok(mut n) => {
-                                while idx < chunks.len() && n > 0 {
-                                    let rem = chunks[idx].len() - off;
-                                    if n >= rem {
-                                        n -= rem;
-                                        idx += 1;
-                                        off = 0;
-                                    } else {
-                                        off += n;
-                                        n = 0;
-                                    }
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    Ok(())
-                })();
+                let res = write_all_vectored(&mut file, &chunks);
                 (file, res)
             })
             .await
@@ -1646,5 +1659,37 @@ mod tests {
             err3,
             OutputCallError::Interrupted { attempted: true }
         ));
+    }
+
+    #[tokio::test]
+    async fn direct_local_file_writer_chunks_iov_and_flushes_exact_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunked_iov.bin");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = DirectLocalFileWriter::new(file);
+
+        // Push >4 MiB across >64 slices (exercises LOCAL_WRITE_MAX_IOV = 64
+        // chunked write_vectored) plus a small header and tail.
+        let mut expected = Vec::new();
+        let header = Bytes::from_static(b"PAR1");
+        expected.extend_from_slice(&header);
+        writer.write(header).await.unwrap();
+
+        let mut chunks = Vec::new();
+        for i in 0..90u8 {
+            let chunk = vec![i.wrapping_mul(37).wrapping_add(1); 64 * 1024];
+            expected.extend_from_slice(&chunk);
+            chunks.push(Bytes::from(chunk));
+        }
+        writer.write_chunks(chunks).await.unwrap();
+
+        let tail = Bytes::from_static(b"FOOTER-PAR1");
+        expected.extend_from_slice(&tail);
+        writer.write(tail).await.unwrap();
+        writer.complete().await.unwrap();
+
+        let got = std::fs::read(&path).unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
     }
 }

@@ -148,7 +148,7 @@ impl S3Url {
         let rest = value.strip_prefix("s3://").ok_or_else(|| {
             format!(
                 "'{}' is not an S3 URL: expected s3://bucket[/prefix]",
-                value
+                s3tl::redact::RedactedUri(value)
             )
         })?;
         let (bucket, prefix) = match rest.split_once('/') {
@@ -158,7 +158,13 @@ impl S3Url {
         if bucket.is_empty() {
             return Err(format!(
                 "'{}' has no bucket: expected s3://bucket[/prefix]",
-                value
+                s3tl::redact::RedactedUri(value)
+            ));
+        }
+        if !s3tl::redact::is_valid_s3_bucket(bucket) {
+            return Err(format!(
+                "'{}' has an invalid bucket name: expected s3://bucket[/prefix]",
+                s3tl::redact::RedactedUri(value)
             ));
         }
         Ok(Self {
@@ -201,10 +207,33 @@ mod tests {
             "logs/2026/"
         );
         assert_eq!(S3Url::parse("s3://b/a//b").unwrap().prefix, "a//b");
+        assert_eq!(
+            S3Url::parse("s3://bucket/users/alice@example.com/file.parquet")
+                .unwrap()
+                .prefix,
+            "users/alice@example.com/file.parquet"
+        );
         assert!(S3Url::parse("b/x").is_err());
         assert!(S3Url::parse("s3:///x").is_err());
         assert_eq!(S3Url::parse("s3://b/p").unwrap().url(), "s3://b/p");
         assert_eq!(S3Url::parse("s3://b").unwrap().url(), "s3://b/");
+
+        // Credential-bearing and presigned URLs must be rejected without echoing secrets.
+        for bad in [
+            "https://alice:SuperSecret@s3.example.com/b?X-Amz-Security-Token=TOK999&X-Amz-Signature=SIG999",
+            "s3:///prefix?X-Amz-Security-Token=TOK999&X-Amz-Signature=SIG999",
+            "s3://alice:SuperSecret@bucket/prefix",
+            "s3://admin:Super/SecretPass@host/prefix",
+            "s3://bucket?X-Amz-Security-Token=TOK999",
+        ] {
+            let err = S3Url::parse(bad).unwrap_err();
+            for secret in ["SuperSecret", "SecretPass", "TOK999", "SIG999"] {
+                assert!(
+                    !err.contains(secret),
+                    "S3Url::parse error leaked '{secret}' for '{bad}': {err}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -229,6 +229,95 @@ fn radix_midpoint(lo_tail: &str, hi_tail: &str) -> Option<String> {
     radix_fraction(lo_tail, hi_tail, 1, 2)
 }
 
+/// Interpolate `num/den` across two adjacent alphanumeric segments separated by
+/// a shared structural delimiter (`-`, `/`, `_`, `:`), e.g. UUIDv7's
+/// `0193c5a1-0000`..`0193c5a2-0000` or `shard-01-0000`..`shard-02-0000`, when
+/// the leading segment alone is too narrow to resolve `den` steps.
+fn two_segment_radix_fraction(lo: &str, hi: &str, d: usize, num: u64, den: u64) -> Option<String> {
+    let lo_tail = &lo[d..];
+    let hi_tail = &hi[d..];
+    let (lo1, hi1) = (alnum_run(lo_tail), alnum_run(hi_tail));
+    let w1 = lo1.len();
+    if w1 == 0 || w1 != hi1.len() || w1 >= RADIX_MAX_POSITIONS {
+        return None;
+    }
+    let sep = *lo_tail.as_bytes().get(w1)?;
+    if hi_tail.as_bytes().get(w1) != Some(&sep) || !matches!(sep, b'-' | b'/' | b'_' | b':') {
+        return None;
+    }
+    let lo2 = alnum_run(&lo_tail[w1 + 1..]);
+    let hi2 = alnum_run(&hi_tail[w1 + 1..]);
+    if lo2.is_empty() || hi2.is_empty() {
+        return None;
+    }
+    let hex_case = hex_shaped(lo, d).filter(|u| hex_shaped(hi, d) == Some(*u));
+    // Require the second segment to look like a numeric/hex counter (not a
+    // literal word suffix) so text extensions keep existing subtree behavior.
+    let seg2_is_counter = hex_case.is_some()
+        || (lo2.bytes().any(|b| b.is_ascii_digit()) && hi2.bytes().any(|b| b.is_ascii_digit()));
+    if !seg2_is_counter {
+        return None;
+    }
+    let hex_alpha = |upper: bool| -> Vec<u8> {
+        if upper {
+            (b'0'..=b'9').chain(b'A'..=b'F').collect()
+        } else {
+            (b'0'..=b'9').chain(b'a'..=b'f').collect()
+        }
+    };
+    let alpha1 = match hex_case {
+        Some(upper) => hex_alpha(upper),
+        None => infer_alphabet(lo1, hi1),
+    };
+    let alpha2 = match hex_case {
+        Some(upper) => hex_alpha(upper),
+        None => infer_alphabet(lo2, hi2),
+    };
+    let (r1, r2) = (alpha1.len() as u128, alpha2.len() as u128);
+    if r1 < 2 || r2 < 2 {
+        return None;
+    }
+    let w2 = lo2.len().max(hi2.len()).min(RADIX_MAX_POSITIONS - w1);
+    let idx = |alpha: &[u8], b: u8| alpha.binary_search(&b).map_or(0, |i| i as u128);
+    let eval = |s1: &str, s2: &str| -> Option<u128> {
+        let mut acc = 0u128;
+        for b in s1.bytes() {
+            acc = acc.checked_mul(r1)?.checked_add(idx(&alpha1, b))?;
+        }
+        let mut d2 = s2
+            .bytes()
+            .map(|b| idx(&alpha2, b))
+            .chain(std::iter::repeat(0));
+        for _ in 0..w2 {
+            acc = acc.checked_mul(r2)?.checked_add(d2.next()?)?;
+        }
+        Some(acc)
+    };
+    let (a, b) = (eval(lo1, lo2)?, eval(hi1, hi2)?);
+    let den128 = u128::from(den);
+    let num128 = u128::from(num);
+    if b < a.saturating_add(den128) {
+        return None;
+    }
+    let mut mid = a + (b - a) / den128 * num128 + (b - a) % den128 * num128 / den128;
+    if mid <= a || mid >= b {
+        return None;
+    }
+    let mut out = vec![0u8; w1 + 1 + w2];
+    for slot in out[w1 + 1..].iter_mut().rev() {
+        *slot = alpha2[(mid % r2) as usize];
+        mid /= r2;
+    }
+    out[w1] = sep;
+    for slot in out[..w1].iter_mut().rev() {
+        *slot = alpha1[(mid % r1) as usize];
+        mid /= r1;
+    }
+    let tail = String::from_utf8(out).ok()?;
+    let candidate = format!("{}{}", &lo[..d], tail);
+    (candidate.as_str() > lo && candidate.as_str() < hi).then_some(candidate)
+}
+
 fn radix_fraction(lo_tail: &str, hi_tail: &str, num: u64, den: u64) -> Option<String> {
     let (lo_run, hi_run) = (alnum_run(lo_tail), alnum_run(hi_tail));
     if hi_run.is_empty() {
@@ -241,7 +330,19 @@ fn radix_fraction(lo_tail: &str, hi_tail: &str, num: u64, den: u64) -> Option<St
         let mut digits = run.bytes().map(index).chain(std::iter::repeat(0));
         (0..positions).fold(0u64, |acc, _| acc * radix + digits.next().unwrap_or(0))
     };
-    for positions in 1..=RADIX_MAX_POSITIONS {
+    // Do not pad alphanumeric digits past a trailing separator byte smaller than
+    // `alphabet[0]` (e.g. `-`, `/`, `.` are all `< '0'`): extending `1-0000` to
+    // `18` jumps past the entire `1-*` subtree.
+    let lo_sep_smaller = lo_tail
+        .as_bytes()
+        .get(lo_run.len())
+        .is_some_and(|&b| b < alphabet[0]);
+    let max_positions = if lo_sep_smaller {
+        lo_run.len().max(hi_run.len()).min(RADIX_MAX_POSITIONS)
+    } else {
+        RADIX_MAX_POSITIONS
+    };
+    for positions in 1..=max_positions {
         let (a, b) = (value(lo_run, positions), value(hi_run, positions));
         if b < a {
             return None;
@@ -372,6 +473,9 @@ fn fraction(lo: &str, hi: &str, num: u64, den: u64) -> Option<String> {
                 return Some(c);
             }
         }
+        if let Some(c) = two_segment_radix_fraction(lo, hi, d, num, den) {
+            return Some(c);
+        }
     }
     None
 }
@@ -424,6 +528,9 @@ fn midpoint(lo: &str, hi: &str) -> Option<String> {
             if inside(&candidate) {
                 return Some(candidate);
             }
+        }
+        if let Some(candidate) = two_segment_radix_fraction(lo, hi, d, 1, 2) {
+            return Some(candidate);
         }
     }
 
@@ -1025,7 +1132,8 @@ impl RunScale {
             if all_pure_digits {
                 let (lo_run, hi_run) = (digit_run(first, start), digit_run(last, start));
                 let width = lo_run.len().max(hi_run.len()).min(MAX_DIGITS);
-                return Self::with(first, start, lo_run, hi_run, width, (b'0'..=b'9').collect());
+                return Self::with(first, start, lo_run, hi_run, width, (b'0'..=b'9').collect())
+                    .filter(|scale| scale.has_sample_resolution(samples, start, true));
             }
         }
         if lo_b.is_ascii_alphanumeric() && hi_b.is_ascii_alphanumeric() {
@@ -1049,9 +1157,39 @@ impl RunScale {
             let width = (d - start + SIZE_EXTRA_POSITIONS)
                 .min(SIZE_MAX_POSITIONS)
                 .min(max_run_len);
-            return Self::with(first, start, lo_run, hi_run, width, alphabet);
+            return Self::with(first, start, lo_run, hi_run, width, alphabet)
+                .filter(|scale| scale.has_sample_resolution(samples, start, false));
         }
         None
+    }
+
+    /// Verify that the modeled single token at `start..` actually resolves the
+    /// sampled prefix series rather than collapsing many distinct entries onto
+    /// a coarse leading component (e.g. `dt=2020-01-01/`..`dt=2022-09-26/` or
+    /// `dt=2025-01-01-00/`..`dt=2025-02-11-15/` where subsequent hyphenated
+    /// sub-segments vary across prefixes).
+    fn has_sample_resolution(&self, samples: &[String], start: usize, pure_digits: bool) -> bool {
+        let min_span = ((samples.len() as u128) / 2).max(1);
+        if self.hi.saturating_sub(self.lo) < min_span {
+            return false;
+        }
+        fn token(s: &str, start: usize, width: usize, pure_digits: bool) -> &str {
+            let run = if pure_digits {
+                digit_run(s, start)
+            } else {
+                alnum_run(&s[start..])
+            };
+            &run[..run.len().min(width)]
+        }
+        let mut collisions = 0usize;
+        for pair in samples.windows(2) {
+            if token(&pair[0], start, self.width, pure_digits)
+                == token(&pair[1], start, self.width, pure_digits)
+            {
+                collisions += 1;
+            }
+        }
+        collisions * 10 <= samples.len()
     }
 
     fn with(
@@ -1210,24 +1348,36 @@ where
 {
     Ok(size_run_pages(first, last, floor, probe)
         .await?
-        .map(|(reached, next)| {
+        .map(|sized| {
             // The run ends between `reached` and `next`: take the middle,
             // geometrically.
-            let pages = ((reached * next) as f64).sqrt();
+            let pages = ((sized.reached * sized.next) as f64).sqrt();
             (page_keys.max(1) as f64 * pages) as u64
         }))
 }
 
+/// Empirical sizing result from coarse `size_run_pages`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoarseRunSizing {
+    pub(crate) reached: u64,
+    pub(crate) next: u64,
+    /// Earliest out-of-scope key (`> first`, `!k.starts_with(&scale.scope)`)
+    /// observed while sizing (e.g. a hyphenated UUIDv7 advancing into its next
+    /// 65.5s high-32-bit window, or a multi-family run).
+    pub(crate) post_scope_key: Option<String>,
+}
+
 /// How many page spans past `first` a flat run reaches: `(reached, next)`,
 /// the farthest point of `SIZE_POINTS` a probe still found the run at and
-/// the first one it did not (the run ends between them).  One concurrent
-/// round of probes; `None` when the keys have no numeric reading.
+/// the first one it did not (the run ends between them), plus any earliest
+/// out-of-scope `post_scope_key` observed past the scale's scope/ceiling.
+/// One concurrent round of probes; `None` when the keys have no numeric reading.
 pub(crate) async fn size_run_pages<F, Fut>(
     first: &str,
     last: &str,
     floor: &str,
     probe: &F,
-) -> Result<Option<(u64, u64)>, String>
+) -> Result<Option<CoarseRunSizing>, String>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
@@ -1235,38 +1385,71 @@ where
     let Some(scale) = RunScale::new(first, last, floor) else {
         return Ok(None);
     };
-    // The farthest of `points` the run still reaches (1 when none).
-    let farthest = |points: &'static [u64]| {
+    let mut post_scope_key: Option<String> = None;
+    let note_post_scope = |slot: &mut Option<String>, k: String| {
+        if slot.as_deref().is_none_or(|prev| k.as_str() < prev) {
+            *slot = Some(k);
+        }
+    };
+    // Probe a slice of scale points concurrently, optionally probing
+    // `past_ceiling_key()` in the same RTT when the near grid hits the
+    // representable space ceiling (e.g. UUIDv7 Group 2 overflowing `ffff`).
+    let farthest = |points: &'static [u64], probe_ceiling_if_short: bool| {
         let scale = &scale;
         async move {
-            // Points past the run's number system (a key cannot be written
-            // there) are not probed: the run cannot reach them.
-            let points: Vec<(u64, String)> = points
+            let pts: Vec<(u64, String)> = points
                 .iter()
                 .map_while(|&m| scale.at(m).map(|c| (m, c)))
                 .collect();
-            let found =
-                futures_util::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))).await;
+            let past_ceiling = (probe_ceiling_if_short && pts.len() < points.len())
+                .then(|| scale.past_ceiling_key())
+                .flatten();
+            let (found, ceiling_res) = tokio::join!(
+                futures_util::future::join_all(pts.iter().map(|(_, c)| probe(c.clone()))),
+                async {
+                    match past_ceiling {
+                        Some(c) => Some(probe(c).await),
+                        None => None,
+                    }
+                }
+            );
             let mut reached = 1u64;
-            for ((m, _), key) in points.iter().zip(found) {
+            let mut round_post: Option<String> = None;
+            for ((m, _), key) in pts.iter().zip(found) {
                 // A probe that failed or gave up says nothing: the run is
                 // sized by the points that answered (a failed probe must not
                 // hold back or void the round).
-                if key
-                    .ok()
-                    .flatten()
-                    .is_some_and(|k| k.as_str() > first && k.starts_with(&scale.scope))
+                if let Some(k) = key.ok().flatten()
+                    && k.as_str() > first
                 {
-                    reached = reached.max(*m);
+                    if k.starts_with(&scale.scope) {
+                        reached = reached.max(*m);
+                    } else if round_post.as_deref().is_none_or(|prev| k.as_str() < prev) {
+                        round_post = Some(k);
+                    }
                 }
             }
-            reached
+            if let Some(Ok(Some(k))) = ceiling_res
+                && k.as_str() > first
+                && !k.starts_with(&scale.scope)
+                && round_post.as_deref().is_none_or(|prev| k.as_str() < prev)
+            {
+                round_post = Some(k);
+            }
+            (reached, round_post)
         }
     };
-    let mut reached = farthest(&SIZE_POINTS).await;
+    let (mut reached, near_post) = farthest(&SIZE_POINTS, true).await;
+    if let Some(k) = near_post {
+        note_post_scope(&mut post_scope_key, k);
+    }
     let last_pt = SIZE_POINTS[SIZE_POINTS.len() - 1];
     if reached == last_pt {
-        reached = reached.max(farthest(&SIZE_FAR_POINTS).await);
+        let (far_reached, far_post) = farthest(&SIZE_FAR_POINTS, false).await;
+        reached = reached.max(far_reached);
+        if let Some(k) = far_post {
+            note_post_scope(&mut post_scope_key, k);
+        }
     }
     let next = SIZE_POINTS
         .iter()
@@ -1274,7 +1457,11 @@ where
         .copied()
         .find(|&m| m > reached)
         .unwrap_or(reached * 4);
-    Ok(Some((reached, next)))
+    Ok(Some(CoarseRunSizing {
+        reached,
+        next,
+        post_scope_key,
+    }))
 }
 
 /// Empirical sizing result from `size_run_pages_dense`.
@@ -2066,8 +2253,10 @@ mod tests {
         };
         let sized = size_run_pages("obj-000000000", "obj-000000999", "", &probe)
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(sized, Some((16384, 32768)));
+        assert_eq!((sized.reached, sized.next), (16384, 32768));
+        assert_eq!(sized.post_scope_key, None);
         // The last far point (about 1.05 billion keys) needs a tenth digit:
         // not probed.
         assert_eq!(
@@ -2085,8 +2274,10 @@ mod tests {
         };
         let sized = size_run_pages("obj-000000000", "obj-000000999", "", &small)
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(sized, Some((256, 512)));
+        assert_eq!((sized.reached, sized.next), (256, 512));
+        assert_eq!(sized.post_scope_key, None);
         assert_eq!(rounds.load(Ordering::Relaxed), SIZE_POINTS.len());
     }
 
@@ -2376,6 +2567,87 @@ mod candidate_tests {
             probes.load(std::sync::atomic::Ordering::Relaxed),
             0,
             "discover_high_key must fire 0 probes when lo >= end"
+        );
+    }
+
+    #[test]
+    fn test_run_scale_from_samples_rejects_coarse_multi_segment_prefixes() {
+        // Hive daily partitions spanning 2020..2022 (1,000 prefixes): leading
+        // year token only spans 3 values and 99.8% of adjacent entries collide.
+        let mut daily = Vec::with_capacity(1000);
+        let days_in_month = [31u32, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        'outer: for year in 2020u32..=2026 {
+            for (m_idx, &days) in days_in_month.iter().enumerate() {
+                for day in 1..=days {
+                    daily.push(format!("dt={year:04}-{:02}-{day:02}/", m_idx + 1));
+                    if daily.len() == 1000 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        assert!(
+            super::RunScale::from_samples(&daily, "").is_none(),
+            "Hive daily dt=YYYY-MM-DD/ prefixes must not mis-fit year as single token"
+        );
+
+        // Hive hourly partitions spanning ~41 days (1,000 prefixes): leading
+        // month token spans 2 values with ~99.9% adjacent collisions.
+        let mut hourly = Vec::with_capacity(1000);
+        'hourly_outer: for month in 1u32..=12 {
+            for day in 1u32..=28 {
+                for hour in 0u32..24 {
+                    hourly.push(format!("dt=2025-{month:02}-{day:02}-{hour:02}/"));
+                    if hourly.len() == 1000 {
+                        break 'hourly_outer;
+                    }
+                }
+            }
+        }
+        assert!(
+            super::RunScale::from_samples(&hourly, "").is_none(),
+            "Hive hourly dt=YYYY-MM-DD-HH/ prefixes must not mis-fit month as single token"
+        );
+
+        // Genuine 4-digit hex wide prefixes (0000/..03e7/) MUST still fit.
+        let hex_prefixes: Vec<String> = (0..1000u32).map(|i| format!("{i:04x}/")).collect();
+        let hex_scale = super::RunScale::from_samples(&hex_prefixes, "")
+            .expect("genuine hex prefix series must fit RunScale");
+        assert_eq!(hex_scale.alphabet.len(), 16);
+
+        // Genuine decimal wide prefixes (part-00000/..part-00999/) MUST still fit.
+        let dec_prefixes: Vec<String> = (0..1000u32).map(|i| format!("part-{i:05}/")).collect();
+        let dec_scale = super::RunScale::from_samples(&dec_prefixes, "")
+            .expect("genuine decimal prefix series must fit RunScale");
+        assert_eq!(dec_scale.alphabet.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn test_size_run_pages_detects_post_scope_key_on_uuidv7_ceiling() {
+        // Page 1 spans 0193c5a0-0000..0193c5a0-7ce0; next 65.5s window starts at 0193c5a1-.
+        let keys: Vec<String> = (0..5_000usize)
+            .map(|i| {
+                let ts_ms: u64 = 0x0193_c5a0_0000 + (i as u64) * 32;
+                let hi = (ts_ms >> 16) as u32;
+                let lo = (ts_ms & 0xffff) as u16;
+                format!("{hi:08x}-{lo:04x}-7000-8000-{i:012x}")
+            })
+            .collect();
+        let sized = super::size_run_pages(&keys[0], &keys[999], "", &|sa: String| {
+            let next = keys.iter().find(|k| k.as_str() > sa.as_str()).cloned();
+            std::future::ready(Ok::<Option<String>, String>(next))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(sized.reached, 2);
+        assert!(
+            sized
+                .post_scope_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("0193c5a1-")),
+            "expected post_scope_key in next UUIDv7 window, got {:?}",
+            sized.post_scope_key
         );
     }
 }

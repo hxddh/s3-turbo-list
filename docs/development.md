@@ -14,12 +14,13 @@ cargo test
 | Path | Responsibility |
 |---|---|
 | `src/app/` | CLI (`cli.rs`), validation (`job.rs`), execution (`run.rs`), `check`, result contract (`result.rs`). |
-| `src/s3/` | Direct HTTP/2 + HTTP/1.1 transport (`pool.rs`, `client.rs`), SigV4 (`sigv4.rs`), endpoint & credentials (`endpoint.rs`, `credentials.rs`), streaming SWAR XML parser (`xml.rs`). |
+| `src/s3/` | Direct HTTP/2 + HTTP/1.1 transport (`pool/`, `client.rs`), SigV4 (`sigv4.rs`), endpoint & credentials (`endpoint.rs`, `credentials.rs`), streaming SWAR XML parser (`xml.rs`). |
+| `src/core/` | Columnar `ObjectPage` & `DiffColumnBatch` buffers, run state, and metadata helpers. |
 | `src/tasks_s3/` | Listing & range-aligned diff reactor (`reactor.rs`), continuation chains (`chain.rs`), adaptive splitting (`split.rs`), error mapping (`sdk_error.rs`). |
 | `src/startup.rs`, `auto_hints.rs`, `flat_cut.rs` | Startup structural discovery, synthetic flat scale cuts, and wave bisection. |
 | `src/window.rs`, `hedge.rs`, `probe.rs` | Per-side adaptive congestion window and tail-latency hedging. |
 | `src/parquet_v2.rs`, `utils.rs` | Direct native Parquet v2 encoder (zero Arrow runtime deps). |
-| `src/data_map.rs`, `segment_order.rs`, `s3_output.rs` | Parquet/NDJSON pipelines, vectorized diff merge, S3 multipart output. |
+| `src/data_map/`, `segment_order.rs`, `s3_output.rs` | Parquet/NDJSON pipelines, vectorized diff merge, zero-alloc `PrefixStats`, S3 multipart output. |
 | `src/checkpoint.rs` | Single-file CRC32-framed crash-recovery WAL (`_checkpoint.wal`). |
 
 ## Test Suites

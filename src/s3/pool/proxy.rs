@@ -1,0 +1,270 @@
+//! HTTP/HTTPS proxy routing, `NO_PROXY` / AWS link-local exemption, and `CONNECT` tunneling.
+
+use super::{RawResponse, TransportError};
+use http::Uri;
+use hyper_util::client::proxy::matcher::{Intercept, Matcher as ProxyMatcher};
+use std::net::{IpAddr, Ipv6Addr};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub(super) fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Returns `true` for AWS instance/container link-local metadata endpoints
+/// (`169.254.0.0/16` — EC2 IMDSv2, ECS, EKS Pod Identity — plus IPv6 EC2 IMDS
+/// `fd00:ec2::254` and IPv6 EKS Pod Identity `fd00:ec2::23`), which must never
+/// be forwarded through an HTTP proxy.
+#[inline]
+pub(super) fn is_aws_link_local_host(host: &str) -> bool {
+    const EC2_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+    const EKS_POD_ID_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023);
+    match strip_ipv6_brackets(host).parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(IpAddr::V6(v6)) => v6 == EC2_IMDS_V6 || v6 == EKS_POD_ID_V6,
+        Err(_) => false,
+    }
+}
+
+/// Single proxy-routing decision shared by `S3Transport::proxy_for_origin`,
+/// `S3Transport::send_uri`, and `S3Transport::proxy_display_for_url` (`s3tl check`).
+/// AWS link-local metadata endpoints and `NO_PROXY` matches always bypass proxies.
+pub(super) fn resolve_proxy_intercept(
+    proxy: &ProxyMatcher,
+    no_proxy_raw: &str,
+    uri: &Uri,
+) -> Option<Intercept> {
+    if uri
+        .host()
+        .is_some_and(|h| is_aws_link_local_host(strip_ipv6_brackets(h)))
+    {
+        return None;
+    }
+    if no_proxy_matches(no_proxy_raw, uri) {
+        return None;
+    }
+    proxy.intercept(uri)
+}
+
+pub(super) fn format_proxy_display(intercept: &Intercept) -> Option<String> {
+    let proxy = intercept.uri();
+    let host = proxy.host()?;
+    let scheme = proxy.scheme_str().unwrap_or("http");
+    Some(match proxy.port_u16() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// Snapshot `NO_PROXY` / `no_proxy` once at transport creation so hot-path
+/// proxy checks never acquire the process environment lock.
+pub(super) fn read_env_no_proxy() -> String {
+    std::env::var("NO_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("no_proxy")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn no_proxy_matches(raw: &str, uri: &Uri) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let Some(uri_host) = uri.host() else {
+        return false;
+    };
+    let target_host = strip_ipv6_brackets(uri_host);
+    let target_port = uri.port_u16().unwrap_or_else(|| {
+        if uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+        {
+            443
+        } else {
+            80
+        }
+    });
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if entry == "*" {
+            return true;
+        }
+        // Split optional `:port`, handling bracketed IPv6 `[::1]:port` cleanly.
+        // Skip malformed `:port` entries rather than treating them as wildcard ports.
+        let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((h, "")) => (h, None),
+                Some((h, after)) => match after.strip_prefix(':') {
+                    Some(p_str) => match p_str.parse::<u16>() {
+                        Ok(p) => (h, Some(p)),
+                        Err(_) => continue,
+                    },
+                    None => continue,
+                },
+                None => continue,
+            }
+        } else if entry.matches(':').count() == 1 {
+            match entry.split_once(':') {
+                Some((h, p_str)) => match p_str.parse::<u16>() {
+                    Ok(p) => (h, Some(p)),
+                    Err(_) => continue,
+                },
+                None => (entry, None),
+            }
+        } else {
+            (entry, None)
+        };
+        if let Some(p) = entry_port
+            && p != target_port
+        {
+            continue;
+        }
+        if entry_host.eq_ignore_ascii_case(target_host) {
+            return true;
+        }
+        // Also compare canonical IpAddr equality (e.g. `0:0:0:0:0:0:0:1` vs `::1`).
+        if let (Ok(a), Ok(b)) = (entry_host.parse::<IpAddr>(), target_host.parse::<IpAddr>())
+            && a == b
+        {
+            return true;
+        }
+        // Domain-suffix matching (handles `.s3.internal:9000` and `s3.internal:9000`
+        // matching virtual-hosted `bucket.s3.internal:9000`, which hyper-util's
+        // NoProxy misses when `:port` is present). Never suffix-match IP literals.
+        let suffix = entry_host.strip_prefix('.').unwrap_or(entry_host);
+        if !suffix.is_empty()
+            && suffix.parse::<IpAddr>().is_err()
+            && target_host.parse::<IpAddr>().is_err()
+        {
+            let target_len = target_host.len();
+            let suffix_len = suffix.len();
+            if target_len == suffix_len && target_host.eq_ignore_ascii_case(suffix) {
+                return true;
+            }
+            if target_len > suffix_len
+                && target_host.as_bytes()[target_len - suffix_len - 1] == b'.'
+                && target_host[target_len - suffix_len..].eq_ignore_ascii_case(suffix)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn parse_proxy_target(
+    intercept: &Intercept,
+) -> Result<(&'static str, &str, u16), TransportError> {
+    let proxy_uri = intercept.uri();
+    let scheme = match proxy_uri.scheme_str() {
+        None => "http",
+        Some(s) if s.eq_ignore_ascii_case("http") => "http",
+        Some(s) if s.eq_ignore_ascii_case("https") => "https",
+        Some(other) => {
+            return Err(TransportError::ProxyConfig(format!(
+                "unsupported proxy scheme '{other}' (only http:// and https:// proxies are supported)"
+            )));
+        }
+    };
+    let host = proxy_uri
+        .host()
+        .map(strip_ipv6_brackets)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| TransportError::ProxyConfig("proxy URI missing host".into()))?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = proxy_uri.port_u16().unwrap_or(default_port);
+    Ok((scheme, host, port))
+}
+
+/// Issue an HTTP `CONNECT` tunnel handshake over `stream`, reading strictly up
+/// to `\r\n\r\n` (never consuming subsequent TLS bytes from `stream`).
+pub(super) async fn perform_http_connect<S>(
+    stream: &mut S,
+    intercept: &Intercept,
+    target_host: &str,
+    target_port: u16,
+    deadline: tokio::time::Instant,
+) -> Result<(), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let authority = if target_host.contains(':') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = intercept.basic_auth()
+        && let Ok(auth_str) = auth.to_str()
+    {
+        req.push_str("Proxy-Authorization: ");
+        req.push_str(auth_str);
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout_at(deadline, async {
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(TransportError::Connect)?;
+        stream.flush().await.map_err(TransportError::Connect)?;
+
+        // Read 1 byte at a time so zero post-header TLS bytes are over-read.
+        let mut resp = Vec::with_capacity(128);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream
+                .read(&mut byte)
+                .await
+                .map_err(TransportError::Connect)?;
+            if n == 0 {
+                return Err(TransportError::Proxy(
+                    "proxy closed connection during CONNECT".into(),
+                ));
+            }
+            resp.push(byte[0]);
+            if resp.len() >= 4 && &resp[resp.len() - 4..] == b"\r\n\r\n" {
+                break;
+            }
+            if resp.len() > 16 * 1024 {
+                return Err(TransportError::Proxy(
+                    "proxy CONNECT response headers exceeded 16 KiB".into(),
+                ));
+            }
+        }
+        let status_line = resp.split(|&b| b == b'\n').next().unwrap_or_default();
+        let status_str = String::from_utf8_lossy(status_line);
+        let code = status_str
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if !(200..300).contains(&code) {
+            let msg = format!(
+                "proxy CONNECT rejected with status {code}: {}",
+                status_str.trim()
+            );
+            if matches!(code, 401 | 403 | 407) {
+                return Err(TransportError::ProxyConfig(msg));
+            }
+            return Err(TransportError::Proxy(msg));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| TransportError::ConnectTimeout("proxy CONNECT timed out".into()))?
+}
+
+pub(super) fn check_http_proxy_response(resp: RawResponse) -> Result<RawResponse, TransportError> {
+    if resp.status == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        return Err(TransportError::ProxyConfig(
+            "HTTP proxy requires authentication (HTTP 407)".to_string(),
+        ));
+    }
+    Ok(resp)
+}
