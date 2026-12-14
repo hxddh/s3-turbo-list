@@ -10353,13 +10353,14 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
         let large_equal = is_diff && (pattern == "all_equal" || pattern == "sparse");
         let all_equal_checksum =
             large_equal && compare_mode == "checksum" && pattern == "all_equal";
-        // For `all_equal` + `checksum`, `verify_tx` buffers up to `CHECKSUM_VERIFY_AHEAD_BATCHES` (8)
-        // batches plus 1 in `writer` and 1 in `issuer` (= 10 in-flight batches). Placing 1 multipart
-        // key per 4,096-key progress batch across 12 batches (50,000 keys, 50 pages at max-keys=1000)
-        // and waiting for HEAD #22 (Batch 11) mathematically proves Batch 1+2 settled `finished_batch()`
-        // before 503 with zero sleeps and zero CI timing flakes.
+        // For `all_equal` + `checksum`, place 2,100 multipart keys in `0..2100` so
+        // `emit_ranges` flushes TWO full `DIFF_RANGE_FLUSH_ROWS` (1,024) batches
+        // (4,096 HEADs total) strictly before `c1 = 2_200` without needing range EOF.
+        // Waiting for `min_heads = 2_400` (Batch 1's 2,048 HEADs + 352 HEADs into
+        // Batch 2) guarantees Batch 1 settled `finished_batch()` before 503 with
+        // zero sleeps and zero deadlock regardless of runtime splitting.
         let n_keys = if all_equal_checksum {
-            50_000usize
+            2_500usize
         } else if large_equal {
             9_500usize
         } else if is_diff {
@@ -10368,7 +10369,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
             95usize
         };
         let max_keys_str = if all_equal_checksum {
-            "1000"
+            "200"
         } else if is_diff {
             "500"
         } else {
@@ -10390,7 +10391,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
                     false,
                     false,
                     if all_equal_checksum {
-                        i % 4_096 == 500
+                        i < 2_100
                     } else if large_equal {
                         matches!(i, 500 | 1500 | 5000)
                     } else {
@@ -10472,7 +10473,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
         // - part-rotating runs (`list`, `dense` diff, `checksum/sparse` diff)
         //   yield until `_checkpoint.wal` grows past `prev_wal_len` before 503;
         // - `checksum/all_equal` diffs yield until `min_heads` HeadObjects run
-        //   (past the bounded verify-ahead pipeline depth);
+        //   (well into Batch 2 after Batch 1's 2,048 HEADs);
         // - `size/sparse` diffs return 503 immediately and commit on shutdown.
         let cut_state: Arc<Mutex<Option<(String, u64, usize)>>> = Arc::new(Mutex::new(None));
         let head_count = Arc::new(AtomicUsize::new(0));
@@ -10512,7 +10513,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
                         .map(String::as_str)
                         .unwrap_or("");
                     if cursor >= limit.as_str() {
-                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
                         if wait_wal {
                             while std::fs::metadata(&wal_srv).map(|m| m.len()).unwrap_or(0)
                                 <= prev_wal_len
@@ -10538,6 +10539,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
             ("S3TL_MAX_ATTEMPTS", "1"),
             ("S3TL_BACKOFF_SECS", "0"),
             ("S3TL_WAL_PART_ROWS", "17"),
+            ("S3TL_TIMEOUT_SECS", "15"),
         ];
 
         let make_args = |out_dir: &Path, resume: bool| {
@@ -10553,7 +10555,9 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
                     out_dir.to_str().unwrap(),
                 ]
             } else {
-                let conc = if large_equal && compare_mode == "checksum" {
+                let conc = if all_equal_checksum {
+                    "16"
+                } else if large_equal && compare_mode == "checksum" {
                     "4"
                 } else {
                     "1"
@@ -10587,7 +10591,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
 
         // 2) Multi-stage interrupted + `--resume` run (1-2 deterministic mid-run cuts, then finish).
         let cuts: Vec<Option<String>> = if all_equal_checksum {
-            let c1 = 47_500 + (splitmix64(&mut rng) as usize % 500);
+            let c1 = 2_150 + (splitmix64(&mut rng) as usize % 150);
             vec![Some(format!("k/{c1:05}")), None]
         } else if large_equal {
             let c1 = 8_400 + (splitmix64(&mut rng) as usize % 300);
@@ -10603,7 +10607,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
         };
         let mut resumed_flag = false;
         let mut final_res = None;
-        let min_heads = if all_equal_checksum { 22 } else { 0 };
+        let min_heads = if all_equal_checksum { 2_400 } else { 0 };
         for limit in cuts {
             head_count.store(0, Ordering::SeqCst);
             let prev_wal_len = std::fs::metadata(&wal_file).map(|m| m.len()).unwrap_or(0);
