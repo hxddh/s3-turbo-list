@@ -2,15 +2,14 @@ name: Release Tag
 
 # Creates the annotated release tag and kicks off the release-assets build.
 #
-# Two triggers:
-#  - workflow_dispatch: one manual dispatch releases the version prepared
-#    on main (tag defaults to the Cargo.toml version).
-#  - push to main touching Cargo.toml, and a daily schedule backstop:
-#    release-on-version-bump, explicitly authorized by the maintainer.
-#    When Cargo.toml's version has a dated CHANGELOG section but no tag
-#    yet, the tag is created and the asset build is dispatched.
-#    Idempotent — existing tags are a no-op, so both triggers are normally
-#    no-ops.
+# Two automated paths + one manual escape hatch:
+#  - workflow_run ("CI" completed with conclusion == success on push to main):
+#    creates the annotated tag on the exact CI-validated head_sha and dispatches
+#    release-assets.yml only after Ubuntu, MSRV, and macOS CI all pass.
+#  - schedule (daily backstop): verifies main CI succeeded for TARGET before
+#    tagging, in case a workflow_run event was ever missed.
+#  - workflow_dispatch: manual release escape hatch.
+#  Idempotent — existing tags are a no-op.
 
 on:
   workflow_dispatch:
@@ -21,9 +20,9 @@ on:
       sha:
         description: 'Commit SHA to tag (defaults to main HEAD)'
         required: false
-  push:
-    branches: [main]
-    paths: ['Cargo.toml']
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
   schedule:
     - cron: '17 3 * * *'
 
@@ -38,18 +37,30 @@ concurrency:
 env:
   INPUT_TAG: ${{ inputs.tag }}
   INPUT_SHA: ${{ inputs.sha }}
+  WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
 
 jobs:
   tag:
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || 'main' }}
           fetch-depth: 0
 
       - name: Resolve target commit and tag
         run: |
           TARGET="$INPUT_SHA"
+          if [ -z "$TARGET" ] && [ -n "$WORKFLOW_RUN_HEAD_SHA" ]; then
+            TARGET="$WORKFLOW_RUN_HEAD_SHA"
+          fi
           if [ -z "$TARGET" ]; then
             TARGET="$(git rev-parse HEAD)"
           fi
@@ -88,6 +99,18 @@ jobs:
             echo "CHANGELOG has no dated section for ${VERSION} — not releasing"
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi
+
+      - name: Verify main CI passed for target commit (schedule backstop)
+        if: env.SKIP != '1' && github.event_name == 'schedule'
+        run: |
+          PASSED="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${TARGET}&event=push&status=completed" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
+          if [ "${PASSED:-0}" -lt 1 ]; then
+            echo "Main CI has not passed for ${TARGET} yet — skipping scheduled tag"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Create and push annotated tag
         if: env.SKIP != '1'

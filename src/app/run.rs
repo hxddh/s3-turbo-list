@@ -24,8 +24,18 @@ type ResumeSlot = Arc<Mutex<Option<ResumeProgress>>>;
 /// The `--dry-run` result: the job as it would run.
 pub fn plan(job: &Job, result: &mut RunResult) {
     result.status = Status::Planned;
-    result.source = Some(job.describe_source(job.source.region.as_deref()));
-    result.target = job.target.as_ref().map(|t| t.describe(t.region.as_deref()));
+    let local_region =
+        if job.source.region.is_none() || job.target.as_ref().is_some_and(|t| t.region.is_none()) {
+            s3tl::s3::resolve_local_region_blocking()
+        } else {
+            None
+        };
+    let source_region = job.source.region.as_deref().or(local_region.as_deref());
+    result.source = Some(job.describe_source(source_region));
+    result.target = job.target.as_ref().map(|t| {
+        let target_region = t.region.as_deref().or(local_region.as_deref());
+        t.describe(target_region)
+    });
     result.versions = job.target.is_none().then_some(job.versions);
     result.compare = job
         .target

@@ -852,6 +852,17 @@ impl StaleRetry {
     }
 }
 
+/// Hard ceiling on HTTP/2 send attempts per request inside `send_h2_with_recovery`.
+const H2_MAX_ATTEMPTS: usize = 3;
+/// Hard ceiling on post-failure `cold_dial_lock` recovery passes per request.
+const H2_MAX_COLD_RECOVERIES: usize = 1;
+
+enum H2Outcome {
+    Response(RawResponse),
+    /// Origin negotiated `http/1.1` (`PROTO_H1_ONLY`) inside `cold_dial_lock`.
+    FallbackH1,
+}
+
 /// Shared HTTP/1.1 + HTTP/2 transport for an entire `s3tl` run.
 #[derive(Clone)]
 pub struct S3Transport {
@@ -980,13 +991,7 @@ impl S3Transport {
             .cloned()
             .unwrap_or_else(|| PathAndQuery::from_static("/"));
         let pool = self.origin_pool(scheme, host, port);
-        // Never route AWS link-local metadata endpoints (EC2 IMDSv2 / ECS / EKS)
-        // through HTTP_PROXY even when the user omitted them from NO_PROXY.
-        let proxy_intercept = if is_aws_link_local_host(host) {
-            None
-        } else {
-            self.proxy_for_origin(scheme, &default_host_header)
-        };
+        let proxy_intercept = self.proxy_for_origin(scheme, &default_host_header);
         self.send_on_pool(
             &pool,
             proxy_intercept.as_ref(),
@@ -1016,32 +1021,15 @@ impl S3Transport {
     /// transport would route `url` through, for `s3tl check`.
     pub fn proxy_display_for_url(url: &str) -> Option<String> {
         let uri: Uri = url.parse().ok()?;
-        if uri
-            .host()
-            .is_some_and(|h| is_aws_link_local_host(strip_ipv6_brackets(h)))
-        {
-            return None;
-        }
-        if no_proxy_matches(&read_env_no_proxy(), &uri) {
-            return None;
-        }
-        let intercept = ProxyMatcher::from_env().intercept(&uri)?;
-        let proxy = intercept.uri();
-        let host = proxy.host()?;
-        let scheme = proxy.scheme_str().unwrap_or("http");
-        Some(match proxy.port_u16() {
-            Some(port) => format!("{scheme}://{host}:{port}"),
-            None => format!("{scheme}://{host}"),
-        })
+        let intercept =
+            resolve_proxy_intercept(&ProxyMatcher::from_env(), &read_env_no_proxy(), &uri)?;
+        format_proxy_display(&intercept)
     }
 
     /// Pre-resolve the proxy decision for an origin once per `S3Client`.
     pub fn proxy_for_origin(&self, scheme: &'static str, host_header: &str) -> Option<Intercept> {
         let probe_uri: Uri = format!("{scheme}://{host_header}/").parse().ok()?;
-        if no_proxy_matches(&self.inner.no_proxy_raw, &probe_uri) {
-            return None;
-        }
-        self.inner.proxy.intercept(&probe_uri)
+        resolve_proxy_intercept(&self.inner.proxy, &self.inner.no_proxy_raw, &probe_uri)
     }
 
     /// Fetch or create the per-origin pool once per `S3Client` (avoids per-request
@@ -1098,6 +1086,7 @@ impl S3Transport {
     /// (`>= H2_MAX_STREAMS_PER_CONN`) has parallel scale-out dials in flight
     /// so burst fan-outs distribute across new connections instead of pinning
     /// hundreds of requests behind Connection #0's `MAX_CONCURRENT_STREAMS`.
+    #[cfg(test)]
     async fn pick_h2_balanced(
         &self,
         pool: &Arc<OriginPool>,
@@ -1182,61 +1171,31 @@ impl S3Transport {
 
         let can_retry_post_send = is_idempotent(&method);
         let proto = pool.protocol.load(Ordering::Acquire);
-        let mut failed_h2_first: Option<Arc<H2Conn>> = None;
-        let mut failed_h2_second: Option<Arc<H2Conn>> = None;
 
-        // 1. Fast path: existing HTTP/2 pool (skipped completely on HTTP and H1-only origins!).
+        // 1. Unified HTTPS HTTP/2 path (hot pool + single-flight cold dial + bounded
+        //    StaleRetry recovery). Skips H1 idle mutex completely on H2 origins; only
+        //    falls through to H1 if ALPN negotiates `http/1.1` (`PROTO_H1_ONLY`).
         if scheme == "https" && proto != PROTO_H1_ONLY {
-            if let Some(h2) = self
-                .pick_h2_balanced(pool, host, port, proxy_intercept)
-                .await
+            match Box::pin(self.send_h2_with_recovery(
+                pool,
+                proxy_intercept,
+                scheme,
+                uri_scheme,
+                authority,
+                host,
+                port,
+                host_header_value,
+                method.clone(),
+                path_and_query,
+                headers,
+                body.clone(),
+                None,
+                H2_MAX_ATTEMPTS,
+            ))
+            .await?
             {
-                let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                match send_on_h2(&h2, pool, &method, &abs_uri, headers, body.clone()).await {
-                    Ok(resp) => return Ok(resp),
-                    Err((e, retry_kind))
-                        if retry_kind.allowed(can_retry_post_send)
-                            || (can_retry_post_send && h2.is_unavailable()) =>
-                    {
-                        if h2.is_unavailable() {
-                            pool.prune_closed_h2();
-                        }
-                        log::debug!("H2 stream/conn reset ({e}); retrying");
-                        // Try a *different* healthy pooled H2 connection before falling
-                        // through to single-flight step 3.
-                        if let (Some(h2_alt), _) = pool.pick_h2_excluding(&[&h2]) {
-                            match send_on_h2(
-                                &h2_alt,
-                                pool,
-                                &method,
-                                &abs_uri,
-                                headers,
-                                body.clone(),
-                            )
-                            .await
-                            {
-                                Ok(resp) => return Ok(resp),
-                                Err((err, alt_retry))
-                                    if alt_retry.allowed(can_retry_post_send)
-                                        || (can_retry_post_send && h2_alt.is_unavailable()) =>
-                                {
-                                    if h2_alt.is_unavailable() {
-                                        pool.prune_closed_h2();
-                                    }
-                                    log::debug!(
-                                        "alternate H2 conn also reset ({err}); redialing single-flight"
-                                    );
-                                    failed_h2_second = Some(h2_alt);
-                                }
-                                Err((err, _)) => return Err(err),
-                            }
-                        }
-                        failed_h2_first = Some(h2);
-                        // Fall through to step 3 (`cold_dial_lock`) so a server GOAWAY/restart
-                        // across all pooled H2 sockets collapses into a single fresh dial.
-                    }
-                    Err((e, _)) => return Err(e),
-                }
+                H2Outcome::Response(resp) => return Ok(resp),
+                H2Outcome::FallbackH1 => {}
             }
         }
 
@@ -1278,79 +1237,7 @@ impl S3Transport {
             }
         }
 
-        // 3. Single-flight dial for unknown HTTPS origins OR empty H2 pools
-        // (after server GOAWAY/restart) so N concurrent workers don't stampede
-        // N simultaneous TLS+H2 handshakes.
-        if scheme == "https" && pool.protocol.load(Ordering::Acquire) != PROTO_H1_ONLY {
-            let _cold_guard = pool.cold_dial_lock.lock().await;
-            let p_after = pool.protocol.load(Ordering::Acquire);
-            if p_after == PROTO_H2 {
-                let mut excluded_buf: Vec<&Arc<H2Conn>> = Vec::with_capacity(2);
-                if let Some(ref c) = failed_h2_first {
-                    excluded_buf.push(c);
-                }
-                if let Some(ref c) = failed_h2_second {
-                    excluded_buf.push(c);
-                }
-                let (maybe_h2, should_scale) = pool.pick_h2_excluding(&excluded_buf);
-                if let Some(h2) = maybe_h2 {
-                    drop(_cold_guard);
-                    if should_scale {
-                        self.maybe_spawn_h2_scale_out(pool, host, port, proxy_intercept);
-                    }
-                    let h2 = if h2.in_flight.load(Ordering::Relaxed) >= H2_MAX_STREAMS_PER_CONN {
-                        self.pick_h2_balanced_excluding(
-                            pool,
-                            host,
-                            port,
-                            proxy_intercept,
-                            &excluded_buf,
-                        )
-                        .await
-                        .unwrap_or(h2)
-                    } else {
-                        h2
-                    };
-                    let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                    return send_on_h2(&h2, pool, &method, &abs_uri, headers, body)
-                        .await
-                        .map_err(|(e, _)| e);
-                }
-            }
-            if p_after != PROTO_H1_ONLY {
-                let conn =
-                    Box::pin(self.connect_origin(scheme, host, port, proxy_intercept)).await?;
-                match conn {
-                    EstablishedConn::H2(h2) => {
-                        pool.add_h2(Arc::clone(&h2));
-                        drop(_cold_guard);
-                        let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                        return send_on_h2(&h2, pool, &method, &abs_uri, headers, body)
-                            .await
-                            .map_err(|(e, _)| e);
-                    }
-                    EstablishedConn::H1(h1) => {
-                        pool.protocol.store(PROTO_H1_ONLY, Ordering::Release);
-                        drop(_cold_guard);
-                        let target_uri = build_origin_uri(path_and_query)?;
-                        return send_on_h1(
-                            h1,
-                            &method,
-                            &target_uri,
-                            host_header_value,
-                            None,
-                            headers,
-                            body,
-                            Arc::clone(pool),
-                        )
-                        .await
-                        .map_err(|(e, _)| e);
-                    }
-                }
-            }
-        }
-
-        // 4. Establish a fresh connection.
+        // 3. Establish a fresh connection (HTTP, H1-only HTTPS, or FallbackH1).
         Box::pin(self.dial_and_send(
             pool,
             proxy_intercept,
@@ -1366,6 +1253,159 @@ impl S3Transport {
             body,
         ))
         .await
+    }
+
+    /// Bounded HTTP/2 send + connection-recovery loop shared by hot pool sends,
+    /// cold-start first-dial/waiter paths, and `dial_and_send`'s H2 branch.
+    ///
+    /// Guarantees:
+    /// - At most `max_attempts` (`<= H2_MAX_ATTEMPTS = 3`) sends per request.
+    /// - At most `H2_MAX_COLD_RECOVERIES` (`1`) post-failure `cold_dial_lock`
+    ///   recovery passes per request, preventing dial loops on broken endpoints.
+    /// - Every unavailable H2 connection is pruned immediately on error.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_h2_with_recovery(
+        &self,
+        pool: &Arc<OriginPool>,
+        proxy_intercept: Option<&Intercept>,
+        scheme: &'static str,
+        uri_scheme: &Scheme,
+        authority: &Authority,
+        host: &str,
+        port: u16,
+        host_header_value: &HeaderValue,
+        method: Method,
+        path_and_query: &PathAndQuery,
+        headers: &[(HeaderName, HeaderValue)],
+        body: Bytes,
+        initial_conn: Option<Arc<H2Conn>>,
+        max_attempts: usize,
+    ) -> Result<H2Outcome, TransportError> {
+        let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
+        let can_retry_post_send = is_idempotent(&method);
+        let mut attempts = 0usize;
+        let mut cold_recoveries = 0usize;
+        let mut next_conn = initial_conn;
+        let mut excluded: [Option<Arc<H2Conn>>; H2_MAX_ATTEMPTS - 1] = [None, None];
+        let mut excluded_len = 0usize;
+        let mut last_err: Option<TransportError> = None;
+
+        while attempts < max_attempts {
+            let h2 = if let Some(c) = next_conn.take() {
+                c
+            } else {
+                let excluded_slice: &[&Arc<H2Conn>] = match (&excluded[0], &excluded[1]) {
+                    (Some(a), Some(b)) => &[a, b],
+                    (Some(a), None) => &[a],
+                    _ => &[],
+                };
+                if let Some(c) = self
+                    .pick_h2_balanced_excluding(pool, host, port, proxy_intercept, excluded_slice)
+                    .await
+                {
+                    c
+                } else {
+                    if attempts > 0 && cold_recoveries >= H2_MAX_COLD_RECOVERIES {
+                        break;
+                    }
+                    let mut cold_guard = Some(pool.cold_dial_lock.lock().await);
+                    if attempts > 0 {
+                        cold_recoveries += 1;
+                    }
+                    let p_after = pool.protocol.load(Ordering::Acquire);
+                    if p_after == PROTO_H1_ONLY {
+                        cold_guard.take();
+                        return Ok(H2Outcome::FallbackH1);
+                    }
+                    let picked = if p_after == PROTO_H2 {
+                        let (maybe_h2, should_scale) = pool.pick_h2_excluding(excluded_slice);
+                        if let Some(h2) = maybe_h2 {
+                            cold_guard.take();
+                            if should_scale {
+                                self.maybe_spawn_h2_scale_out(pool, host, port, proxy_intercept);
+                            }
+                            let h2 = if h2.in_flight.load(Ordering::Relaxed)
+                                >= H2_MAX_STREAMS_PER_CONN
+                            {
+                                self.pick_h2_balanced_excluding(
+                                    pool,
+                                    host,
+                                    port,
+                                    proxy_intercept,
+                                    excluded_slice,
+                                )
+                                .await
+                                .unwrap_or(h2)
+                            } else {
+                                h2
+                            };
+                            Some(h2)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match picked {
+                        Some(h2) => h2,
+                        None => {
+                            match Box::pin(self.connect_origin(scheme, host, port, proxy_intercept))
+                                .await?
+                            {
+                                EstablishedConn::H2(h2) => {
+                                    pool.add_h2(Arc::clone(&h2));
+                                    cold_guard.take();
+                                    h2
+                                }
+                                EstablishedConn::H1(h1) => {
+                                    pool.protocol.store(PROTO_H1_ONLY, Ordering::Release);
+                                    cold_guard.take();
+                                    let target_uri = build_origin_uri(path_and_query)?;
+                                    let resp = send_on_h1(
+                                        h1,
+                                        &method,
+                                        &target_uri,
+                                        host_header_value,
+                                        None,
+                                        headers,
+                                        body,
+                                        Arc::clone(pool),
+                                    )
+                                    .await
+                                    .map_err(|(e, _)| e)?;
+                                    return Ok(H2Outcome::Response(resp));
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            attempts += 1;
+            match send_on_h2(&h2, pool, &method, &abs_uri, headers, body.clone()).await {
+                Ok(resp) => return Ok(H2Outcome::Response(resp)),
+                Err((err, retry_kind)) => {
+                    if h2.is_unavailable() {
+                        pool.prune_closed_h2();
+                    }
+                    let retryable = retry_kind.allowed(can_retry_post_send)
+                        || (can_retry_post_send && h2.is_unavailable());
+                    if !retryable || attempts >= max_attempts {
+                        return Err(err);
+                    }
+                    log::debug!(
+                        "H2 stream/conn reset ({err}); retrying (attempt {attempts}/{max_attempts})"
+                    );
+                    if excluded_len < excluded.len() {
+                        excluded[excluded_len] = Some(h2);
+                        excluded_len += 1;
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        Err(last_err.expect("send_h2_with_recovery attempts at least once"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1390,10 +1430,55 @@ impl S3Transport {
         {
             EstablishedConn::H2(h2) => {
                 pool.add_h2(Arc::clone(&h2));
-                let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                send_on_h2(&h2, pool, &method, &abs_uri, headers, body)
-                    .await
-                    .map_err(|(e, _)| e)
+                match Box::pin(self.send_h2_with_recovery(
+                    pool,
+                    proxy_intercept,
+                    scheme,
+                    uri_scheme,
+                    authority,
+                    host,
+                    port,
+                    host_header_value,
+                    method.clone(),
+                    path_and_query,
+                    headers,
+                    body.clone(),
+                    Some(h2),
+                    2,
+                ))
+                .await?
+                {
+                    H2Outcome::Response(resp) => Ok(resp),
+                    H2Outcome::FallbackH1 => {
+                        match self
+                            .connect_origin(scheme, host, port, proxy_intercept)
+                            .await?
+                        {
+                            EstablishedConn::H1(h1) => {
+                                let target_uri = build_origin_uri(path_and_query)?;
+                                send_on_h1(
+                                    h1,
+                                    &method,
+                                    &target_uri,
+                                    host_header_value,
+                                    None,
+                                    headers,
+                                    body,
+                                    Arc::clone(pool),
+                                )
+                                .await
+                                .map_err(|(e, _)| e)
+                            }
+                            EstablishedConn::H2(h2_again) => {
+                                pool.add_h2(Arc::clone(&h2_again));
+                                let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
+                                send_on_h2(&h2_again, pool, &method, &abs_uri, headers, body)
+                                    .await
+                                    .map_err(|(e, _)| e)
+                            }
+                        }
+                    }
+                }
             }
             EstablishedConn::H1(h1) => {
                 if scheme == "https" {
@@ -1713,6 +1798,36 @@ fn is_aws_link_local_host(host: &str) -> bool {
         Ok(IpAddr::V6(v6)) => v6 == EC2_IMDS_V6 || v6 == EKS_POD_ID_V6,
         Err(_) => false,
     }
+}
+
+/// Single proxy-routing decision shared by `S3Transport::proxy_for_origin`,
+/// `S3Transport::send_uri`, and `S3Transport::proxy_display_for_url` (`s3tl check`).
+/// AWS link-local metadata endpoints and `NO_PROXY` matches always bypass proxies.
+fn resolve_proxy_intercept(
+    proxy: &ProxyMatcher,
+    no_proxy_raw: &str,
+    uri: &Uri,
+) -> Option<Intercept> {
+    if uri
+        .host()
+        .is_some_and(|h| is_aws_link_local_host(strip_ipv6_brackets(h)))
+    {
+        return None;
+    }
+    if no_proxy_matches(no_proxy_raw, uri) {
+        return None;
+    }
+    proxy.intercept(uri)
+}
+
+fn format_proxy_display(intercept: &Intercept) -> Option<String> {
+    let proxy = intercept.uri();
+    let host = proxy.host()?;
+    let scheme = proxy.scheme_str().unwrap_or("http");
+    Some(match proxy.port_u16() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 /// Snapshot `NO_PROXY` / `no_proxy` once at transport creation so hot-path
@@ -2721,5 +2836,247 @@ mod tests {
         assert!(no_proxy_matches(np, &u("http://10.0.0.1:8080/bucket")));
         assert!(!no_proxy_matches(np, &u("http://10.0.0.1:8081/bucket")));
         assert!(!no_proxy_matches(np, &u("http://110.0.0.1:8080/bucket")));
+    }
+
+    /// Oracle 3 (part 2 — proxy exemption & routing consistency): verifies that
+    /// `S3Transport::proxy_for_origin` / `send_uri` and `proxy_display_for_url`
+    /// (`s3tl check`) produce 100% identical proxy decisions across randomized
+    /// schemes, hosts (including AWS link-local IPv4/IPv6), ports, paths, and
+    /// `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` combinations.
+    #[test]
+    fn oracle3_proxy_exemption_and_routing_consistency() {
+        fn splitmix64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        let rounds = std::env::var("S3TL_ORACLE_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(400);
+
+        let configs: &[(&str, &str, &str)] = &[
+            ("http://proxy.corp:8080", "http://sproxy.corp:8443", ""),
+            (
+                "http://proxy.corp:8080",
+                "http://sproxy.corp:8443",
+                "localhost,127.0.0.1,.internal.local:9000",
+            ),
+            (
+                "http://user:pass@proxy.corp:3128",
+                "http://user:pass@proxy.corp:3128",
+                "*",
+            ),
+            ("", "http://only-https.corp:8443", ".amazonaws.com"),
+        ];
+        let schemes = ["http", "https"];
+        let hosts = [
+            "s3.amazonaws.com",
+            "minio-gw",
+            "gw.internal.local",
+            "127.0.0.1",
+            "169.254.169.254",
+            "169.254.170.23",
+            "169.254.42.7",
+            "[::1]",
+            "[fd00:ec2::254]",
+            "[fd00:ec2::23]",
+        ];
+        let ports = ["", ":80", ":443", ":9000"];
+        let paths = ["", "/bucket", "/tenant@org.example/s3"];
+
+        let mut rng = 0x5052_4F58_5933_0001u64;
+        for i in 0..rounds {
+            let (hp, sp, np) = configs[(splitmix64(&mut rng) as usize) % configs.len()];
+            let mut builder = ProxyMatcher::builder();
+            if !hp.is_empty() {
+                builder = builder.http(hp.to_string());
+            }
+            if !sp.is_empty() {
+                builder = builder.https(sp.to_string());
+            }
+            let matcher = builder.build();
+
+            let scheme = schemes[(splitmix64(&mut rng) as usize) % schemes.len()];
+            let host = hosts[(splitmix64(&mut rng) as usize) % hosts.len()];
+            let port = ports[(splitmix64(&mut rng) as usize) % ports.len()];
+            let path = paths[(splitmix64(&mut rng) as usize) % paths.len()];
+
+            let host_header = format!("{host}{port}");
+            let full_url = format!("{scheme}://{host_header}{path}");
+            let origin_uri: Uri = format!("{scheme}://{host_header}/").parse().unwrap();
+            let check_uri: Uri = full_url.parse().unwrap();
+
+            let origin_decision = resolve_proxy_intercept(&matcher, np, &origin_uri)
+                .and_then(|ic| format_proxy_display(&ic));
+            let check_decision = resolve_proxy_intercept(&matcher, np, &check_uri)
+                .and_then(|ic| format_proxy_display(&ic));
+
+            assert_eq!(
+                origin_decision, check_decision,
+                "round={i} proxy routing mismatch for {full_url} (no_proxy={np:?})"
+            );
+            if is_aws_link_local_host(host) {
+                assert!(
+                    origin_decision.is_none(),
+                    "round={i} AWS link-local host {host} must ALWAYS bypass proxy, got {origin_decision:?}"
+                );
+            }
+            if let Some(ref disp) = check_decision {
+                assert!(
+                    !disp.contains("pass") && !disp.contains('@'),
+                    "round={i} proxy display leaked credentials: {disp}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_recovery_handles_refused_stream_on_post_and_goaway_with_strict_cap() {
+        async fn spawn_h2_duplex(mode: &'static str) -> (Arc<H2Conn>, tokio::task::JoinHandle<()>) {
+            let (client_io, server_io) = tokio::io::duplex(32 * 1024);
+            let server = tokio::spawn(async move {
+                let mut h2_srv = h2::server::handshake(server_io).await.unwrap();
+                match mode {
+                    "refused" => {
+                        while let Some(Ok((_req, mut respond))) = h2_srv.accept().await {
+                            respond.send_reset(h2::Reason::REFUSED_STREAM);
+                        }
+                    }
+                    "goaway" => {
+                        if let Some(Ok((_req, mut respond))) = h2_srv.accept().await {
+                            h2_srv.graceful_shutdown();
+                            respond.send_reset(h2::Reason::CANCEL);
+                            while h2_srv.accept().await.is_some() {}
+                        }
+                    }
+                    "ok" => {
+                        while let Some(Ok((_req, mut respond))) = h2_srv.accept().await {
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(())
+                                .unwrap();
+                            let _ = respond.send_response(resp, true);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+                .handshake::<_, Full<Bytes>>(TokioIo::new(client_io))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            (
+                Arc::new(H2Conn {
+                    sender,
+                    in_flight: AtomicUsize::new(0),
+                    draining: AtomicBool::new(false),
+                }),
+                server,
+            )
+        }
+
+        let transport = S3Transport::new(Duration::from_secs(2));
+        let uri_scheme = Scheme::HTTPS;
+        let authority = Authority::from_static("127.0.0.1:443");
+        let host_hv = HeaderValue::from_static("127.0.0.1");
+        let pq = PathAndQuery::from_static("/bucket/key?uploads=");
+
+        // 1) Non-idempotent POST hitting REFUSED_STREAM (StaleRetry::PreSend) on initial_conn
+        //    (simulating cold-start first-dial or dial_and_send) transparently recovers on conn1!
+        {
+            let pool = Arc::new(OriginPool::new());
+            let (c_bad, _s0) = spawn_h2_duplex("refused").await;
+            let (c_ok, _s1) = spawn_h2_duplex("ok").await;
+            pool.add_h2(Arc::clone(&c_bad));
+            pool.add_h2(Arc::clone(&c_ok));
+            let outcome = transport
+                .send_h2_with_recovery(
+                    &pool,
+                    None,
+                    "https",
+                    &uri_scheme,
+                    &authority,
+                    "127.0.0.1",
+                    443,
+                    &host_hv,
+                    Method::POST,
+                    &pq,
+                    &[],
+                    Bytes::new(),
+                    Some(c_bad),
+                    H2_MAX_ATTEMPTS,
+                )
+                .await
+                .expect("POST with PreSend REFUSED_STREAM must recover on healthy H2 conn");
+            assert!(matches!(outcome, H2Outcome::Response(r) if r.status == StatusCode::OK));
+        }
+
+        // 2) Idempotent GET hitting GOAWAY/reset on initial_conn prunes dead conn and recovers on conn1.
+        {
+            let pool = Arc::new(OriginPool::new());
+            let (c_goaway, _s0) = spawn_h2_duplex("goaway").await;
+            let (c_ok, _s1) = spawn_h2_duplex("ok").await;
+            pool.add_h2(Arc::clone(&c_goaway));
+            pool.add_h2(Arc::clone(&c_ok));
+            let outcome = transport
+                .send_h2_with_recovery(
+                    &pool,
+                    None,
+                    "https",
+                    &uri_scheme,
+                    &authority,
+                    "127.0.0.1",
+                    443,
+                    &host_hv,
+                    Method::GET,
+                    &pq,
+                    &[],
+                    Bytes::new(),
+                    Some(Arc::clone(&c_goaway)),
+                    H2_MAX_ATTEMPTS,
+                )
+                .await
+                .expect("GET with PostSend GOAWAY must recover on healthy H2 conn");
+            assert!(matches!(outcome, H2Outcome::Response(r) if r.status == StatusCode::OK));
+            assert!(c_goaway.is_unavailable());
+        }
+
+        // 3) Broken endpoint where all 3 pooled H2 conns return REFUSED_STREAM terminates cleanly
+        //    at H2_MAX_ATTEMPTS with zero infinite retry loop.
+        {
+            let pool = Arc::new(OriginPool::new());
+            let (c0, _s0) = spawn_h2_duplex("refused").await;
+            let (c1, _s1) = spawn_h2_duplex("refused").await;
+            let (c2, _s2) = spawn_h2_duplex("refused").await;
+            pool.add_h2(Arc::clone(&c0));
+            pool.add_h2(Arc::clone(&c1));
+            pool.add_h2(Arc::clone(&c2));
+            let err = transport
+                .send_h2_with_recovery(
+                    &pool,
+                    None,
+                    "https",
+                    &uri_scheme,
+                    &authority,
+                    "127.0.0.1",
+                    443,
+                    &host_hv,
+                    Method::POST,
+                    &pq,
+                    &[],
+                    Bytes::new(),
+                    Some(c0),
+                    H2_MAX_ATTEMPTS,
+                )
+                .await;
+            assert!(err.is_err(), "exhausted H2_MAX_ATTEMPTS must return Err");
+        }
     }
 }

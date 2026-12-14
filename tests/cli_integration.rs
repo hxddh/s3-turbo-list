@@ -516,7 +516,7 @@ fn list_dry_run_plans_without_touching_anything() {
             "url": "s3://b/logs/",
             "bucket": "b",
             "prefix": "logs/",
-            "region": null,
+            "region": "us-east-1",
             "endpoint_url": ENDPOINT,
             "path_style": true,
             "delimiter": "",
@@ -987,4 +987,65 @@ fn diff_rejects_stdout_output() {
         dir.path(),
         "usage.invalid_output",
     );
+}
+
+#[test]
+fn dry_run_profile_region_aligns_across_check_list_and_diff() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aws-config");
+    std::fs::write(&cfg, "[default]\nregion = ap-southeast-1\n").unwrap();
+    let cfg_str = cfg.to_str().unwrap();
+
+    for (args, check_target) in [
+        (&["check", "s3://b/", "--dry-run"][..], false),
+        (&["list", "s3://b/", "--dry-run"][..], false),
+        (&["diff", "s3://l/", "s3://r/", "--dry-run"][..], true),
+        (
+            &["check", "s3://b/", "--endpoint-url", ENDPOINT, "--dry-run"][..],
+            false,
+        ),
+        (
+            &["list", "s3://b/", "--endpoint-url", ENDPOINT, "--dry-run"][..],
+            false,
+        ),
+        (
+            &[
+                "diff",
+                "s3://l/",
+                "s3://r/",
+                "--endpoint-url",
+                ENDPOINT,
+                "--dry-run",
+            ][..],
+            true,
+        ),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_s3tl"))
+            .args(args)
+            .current_dir(dir.path())
+            .env_remove("AWS_REGION")
+            .env_remove("AWS_DEFAULT_REGION")
+            .env_remove("AWS_PROFILE")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_CONFIG_FILE", cfg_str)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            result["source"]["region"], "ap-southeast-1",
+            "{args:?}: {result}"
+        );
+        if check_target {
+            assert_eq!(
+                result["target"]["region"], "ap-southeast-1",
+                "{args:?}: {result}"
+            );
+        }
+    }
 }

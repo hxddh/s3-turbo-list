@@ -63,17 +63,11 @@ pub fn run(cli: &Cli) -> Outcome {
     let side = match super::job::side_for_check(url.clone(), cli) {
         Ok(side) => side,
         Err(f) => {
-            let fallback_region = cli.global.region.clone().or_else(|| {
-                std::env::var("AWS_REGION")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .or_else(|| {
-                        std::env::var("AWS_DEFAULT_REGION")
-                            .ok()
-                            .filter(|v| !v.trim().is_empty())
-                    })
-                    .map(|v| v.trim().to_string())
-            });
+            let fallback_region = cli
+                .global
+                .region
+                .clone()
+                .or_else(s3tl::s3::resolve_local_region_blocking);
             let fallback_endpoint = cli
                 .global
                 .endpoint_url
@@ -120,12 +114,7 @@ pub fn run(cli: &Cli) -> Outcome {
     };
     let env_region = || -> String {
         side.region.clone().unwrap_or_else(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .and_then(|rt| rt.block_on(s3tl::s3::resolve_local_region()))
-                .unwrap_or_else(|| "us-east-1".to_string())
+            s3tl::s3::resolve_local_region_blocking().unwrap_or_else(|| "us-east-1".to_string())
         })
     };
     let build_report_skeleton = |credentials: serde_json::Value, region: &str| {

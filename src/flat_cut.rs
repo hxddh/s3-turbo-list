@@ -92,13 +92,17 @@ fn alnum_run(s: &str) -> &str {
 /// `0-9a-f`, not the 62 alphanumerics, and a midpoint over it lands where
 /// such keys actually are (`0…`/`f…` splits at `7`, not at `K`).
 fn infer_alphabet(lo_run: &str, hi_run: &str) -> Vec<u8> {
-    let used = lo_run.bytes().chain(hi_run.bytes());
+    infer_alphabet_from_bytes(lo_run.bytes().chain(hi_run.bytes()))
+}
+
+fn infer_alphabet_from_bytes(used: impl Iterator<Item = u8>) -> Vec<u8> {
     let (mut digits, mut max_upper, mut max_lower) = (false, None::<u8>, None::<u8>);
     for b in used {
         match b {
             b'0'..=b'9' => digits = true,
             b'A'..=b'Z' => max_upper = max_upper.max(Some(b)),
-            _ => max_lower = max_lower.max(Some(b)),
+            b'a'..=b'z' => max_lower = max_lower.max(Some(b)),
+            _ => {}
         }
     }
     // Letters seen only up to `f` (or `F`), in one case: hex, whose
@@ -956,6 +960,100 @@ impl RunScale {
         None
     }
 
+    /// Infer a [`RunScale`] from a full sorted page of sample keys/prefixes
+    /// (up to 1,000 short strings), unioning the character family across every
+    /// entry so a hex/base36 bucket whose Page-1 endpoints happen to be all
+    /// digits (e.g. `0000/`..`0200/` with `000a/`..`01ff/` in between) is not
+    /// misclassified as decimal.
+    pub(crate) fn from_samples(samples: &[String], floor: &str) -> Option<RunScale> {
+        let first = samples.first()?;
+        let last = samples.last()?;
+        if last <= first || !first.starts_with(floor) || !last.starts_with(floor) {
+            return None;
+        }
+        let d = first
+            .bytes()
+            .zip(last.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let (lo_b, hi_b) = (*first.as_bytes().get(d)?, *last.as_bytes().get(d)?);
+        let lettered = |t: &str| alnum_run(t).bytes().any(|b| b.is_ascii_alphabetic());
+        let back = |pred: fn(&u8) -> bool| {
+            first.as_bytes()[floor.len()..d]
+                .iter()
+                .rev()
+                .take_while(|b| pred(b))
+                .count()
+        };
+        let uuid_hex = uuid_containing(first.as_bytes(), d).is_some()
+            && hex_shaped(first, d)
+                .filter(|upper| hex_shaped(last, d) == Some(*upper))
+                .is_some();
+        let endpoint_hex = if samples.len() < 16 || uuid_hex {
+            hex_shaped(first, d).filter(|upper| hex_shaped(last, d) == Some(*upper))
+        } else {
+            None
+        };
+        if lo_b.is_ascii_digit()
+            && hi_b.is_ascii_digit()
+            && endpoint_hex.is_none()
+            && !lettered(&first[d..])
+            && !lettered(&last[d..])
+        {
+            // Keep literal stems like `d` in `d0000/`..`d0999/` outside the token
+            // when every sampled entry is pure digits after the stem; if any
+            // entry in the page contains letters (e.g. `0000/`..`0200/` with
+            // `000a/`..`01ff/`, or `d0000/`..`d03e7/` with `d000a/`), fall
+            // through to the alphanumeric/hex branch below so leading hex chars
+            // also participate in carry.
+            let start = d - back(u8::is_ascii_digit);
+            let scope = &first[..start];
+            let mut all_pure_digits = true;
+            for s in samples {
+                if !s.starts_with(scope) {
+                    return None;
+                }
+                let run = alnum_run(&s[start..]);
+                if run.is_empty() {
+                    return None;
+                }
+                if run.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    all_pure_digits = false;
+                    break;
+                }
+            }
+            if all_pure_digits {
+                let (lo_run, hi_run) = (digit_run(first, start), digit_run(last, start));
+                let width = lo_run.len().max(hi_run.len()).min(MAX_DIGITS);
+                return Self::with(first, start, lo_run, hi_run, width, (b'0'..=b'9').collect());
+            }
+        }
+        if lo_b.is_ascii_alphanumeric() && hi_b.is_ascii_alphanumeric() {
+            let start = d - back(u8::is_ascii_alphanumeric).min(SIZE_MAX_POSITIONS / 2);
+            let scope = &first[..start];
+            let mut max_run_len = 0usize;
+            for s in samples {
+                if !s.starts_with(scope) {
+                    return None;
+                }
+                let run = alnum_run(&s[start..]);
+                if run.is_empty() {
+                    return None;
+                }
+                max_run_len = max_run_len.max(run.len());
+            }
+            let (lo_run, hi_run) = (alnum_run(&first[start..]), alnum_run(&last[start..]));
+            let alphabet = infer_alphabet_from_bytes(
+                samples.iter().flat_map(|s| alnum_run(&s[start..]).bytes()),
+            );
+            let width = (d - start + SIZE_EXTRA_POSITIONS)
+                .min(SIZE_MAX_POSITIONS)
+                .min(max_run_len);
+            return Self::with(first, start, lo_run, hi_run, width, alphabet);
+        }
+        None
+    }
+
     fn with(
         first: &str,
         start: usize,
@@ -1216,6 +1314,18 @@ where
     let Some(scale) = RunScale::new(first, last, floor) else {
         return Ok(None);
     };
+    size_run_pages_dense_with_scale(&scale, first, probe).await
+}
+
+pub(crate) async fn size_run_pages_dense_with_scale<F, Fut>(
+    scale: &RunScale,
+    first: &str,
+    probe: &F,
+) -> Result<Option<DenseRunSizing>, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, String>>,
+{
     #[derive(Debug)]
     enum DenseProbeOutcome {
         InScope(String),
@@ -1367,8 +1477,29 @@ pub(crate) fn synthesize_scale_cuts_step(
     upper_bound: Option<&str>,
 ) -> Option<Vec<String>> {
     let scale = RunScale::new(first, last, floor)?;
+    Some(synthesize_scale_cuts_step_with_scale(
+        &scale,
+        first,
+        from_spans,
+        to_spans,
+        step_pages,
+        max_cuts,
+        upper_bound,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthesize_scale_cuts_step_with_scale(
+    scale: &RunScale,
+    first: &str,
+    from_spans: f64,
+    to_spans: f64,
+    step_pages: f64,
+    max_cuts: usize,
+    upper_bound: Option<&str>,
+) -> Vec<String> {
     if max_cuts == 0 || to_spans <= from_spans || step_pages <= 0.0 {
-        return Some(Vec::new());
+        return Vec::new();
     }
     let mut cuts = Vec::with_capacity(max_cuts.min(1024));
     let mut k = 1usize;
@@ -1387,7 +1518,7 @@ pub(crate) fn synthesize_scale_cuts_step(
         }
         k += 1;
     }
-    Some(cuts)
+    cuts
 }
 
 /// Pinpoint the true end of a contiguous flat run inside `(reached, next)` with
@@ -1406,16 +1537,16 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
-    refine_contiguous_tail_inner(first, last, floor, reached, next, false, probe).await
+    let scale = RunScale::new(first, last, floor)?;
+    refine_contiguous_tail_inner(&scale, first, reached, next, false, probe).await
 }
 
 /// Like [`refine_contiguous_tail`], but also probes fractionally across a
 /// 1-span gap (`next - reached == 1`, used for wide-prefix series where a
 /// single span covers ~1,000 prefixes).
-pub(crate) async fn refine_contiguous_tail_fractional<F, Fut>(
+pub(crate) async fn refine_contiguous_tail_fractional_with_scale<F, Fut>(
+    scale: &RunScale,
     first: &str,
-    last: &str,
-    floor: &str,
     reached: u64,
     next: u64,
     probe: &F,
@@ -1424,13 +1555,12 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
-    refine_contiguous_tail_inner(first, last, floor, reached, next, true, probe).await
+    refine_contiguous_tail_inner(scale, first, reached, next, true, probe).await
 }
 
 async fn refine_contiguous_tail_inner<F, Fut>(
+    scale: &RunScale,
     first: &str,
-    last: &str,
-    floor: &str,
     reached: u64,
     next: u64,
     allow_fractional_unit_span: bool,
@@ -1440,7 +1570,6 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
-    let scale = RunScale::new(first, last, floor)?;
     let span_pages = next.saturating_sub(reached) as usize;
     if span_pages == 0 || (!allow_fractional_unit_span && span_pages <= 1) {
         return None;

@@ -12,7 +12,6 @@ use http::HeaderValue;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
-use tokio::sync::Mutex;
 
 /// Refresh temporary credentials this far ahead of their `expiry` timestamp
 /// so concurrent listing pages never hit a synchronous expiry cliff.
@@ -116,12 +115,67 @@ fn fingerprint_secret(secret: &str) -> u64 {
     u64::from_le_bytes(digest.as_ref()[..8].try_into().expect("sha256 >= 8 bytes"))
 }
 
-/// Lock-free credential cache with zero-allocation fast path and single-flight
-/// stale-while-revalidate refresh.
+type FlightOutcome = Result<Arc<CachedCredentials>, CredsError>;
+
+struct InFlightSlot {
+    id: u64,
+    rx: tokio::sync::watch::Receiver<Option<FlightOutcome>>,
+}
+
+#[derive(Default)]
+struct FlightState {
+    next_id: u64,
+    in_flight: Option<InFlightSlot>,
+}
+
+/// Cancellation-safe guard for the elected single-flight refresh leader.
+/// If the leader future is dropped/cancelled mid-refresh, `Drop` clears the
+/// active slot and drops `tx` so queued waiters wake up and elect a new leader.
+struct FlightLeaderGuard<'a> {
+    cache: &'a CredentialsCache,
+    id: u64,
+    tx: Option<tokio::sync::watch::Sender<Option<FlightOutcome>>>,
+}
+
+impl FlightLeaderGuard<'_> {
+    fn finish(mut self, outcome: FlightOutcome) {
+        {
+            let mut state = self
+                .cache
+                .flight_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.in_flight.as_ref().is_some_and(|s| s.id == self.id) {
+                state.in_flight = None;
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for FlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            let mut state = self
+                .cache
+                .flight_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.in_flight.as_ref().is_some_and(|s| s.id == self.id) {
+                state.in_flight = None;
+            }
+        }
+    }
+}
+
+/// Lock-free credential cache with zero-allocation fast path and true
+/// single-flight wave sharing for both proactive and post-expiry refreshes.
 pub struct CredentialsCache {
     provider: Option<SharedCredentialsProvider>,
     cached: ArcSwapOption<CachedCredentials>,
-    refresh_lock: Mutex<()>,
+    flight_state: std::sync::Mutex<FlightState>,
     bg_refreshing: AtomicBool,
     /// Monotonic millis since `epoch` until which soft background refreshes are suppressed.
     epoch: Instant,
@@ -160,7 +214,7 @@ impl CredentialsCache {
         Self {
             provider,
             cached: ArcSwapOption::empty(),
-            refresh_lock: Mutex::new(()),
+            flight_state: std::sync::Mutex::new(FlightState::default()),
             bg_refreshing: AtomicBool::new(false),
             epoch: Instant::now(),
             cooldown_until_ms: AtomicU64::new(0),
@@ -187,7 +241,7 @@ impl CredentialsCache {
         Self {
             provider: Some(SharedCredentialsProvider::new(creds.clone())),
             cached: ArcSwapOption::from_pointee(CachedCredentials::from_aws(creds)),
-            refresh_lock: Mutex::new(()),
+            flight_state: std::sync::Mutex::new(FlightState::default()),
             bg_refreshing: AtomicBool::new(false),
             epoch: Instant::now(),
             cooldown_until_ms: AtomicU64::new(0),
@@ -289,62 +343,140 @@ impl CredentialsCache {
         self.refresh().await
     }
 
-    async fn refresh(&self) -> Result<Arc<CachedCredentials>, CredsError> {
-        let _guard = self.refresh_lock.lock().await;
-        let now = SystemTime::now();
-        if let Some(c) = self.cached.load_full()
-            && (c.is_fresh(now)
-                || (c.is_valid(now) && self.in_cooldown())
-                || (!c.is_valid(now) && self.in_expired_cred_cooldown()))
-        {
-            return Ok(c);
+    #[inline]
+    fn same_creds(a: &CachedCredentials, b: &CachedCredentials) -> bool {
+        a.access_key_id == b.access_key_id
+            && a.secret_fingerprint == b.secret_fingerprint
+            && a.session_token == b.session_token
+    }
+
+    fn apply_fresh_creds(&self, fresh: &Arc<CachedCredentials>) {
+        let after = SystemTime::now();
+        if !fresh.is_valid(after) {
+            self.arm_expired_cred_cooldown();
+            self.cooldown_until_ms.store(0, Ordering::Release);
+        } else if !fresh.is_fresh(after) {
+            self.arm_cooldown();
+            self.expired_cred_cooldown_until_ms
+                .store(0, Ordering::Release);
+        } else {
+            self.cooldown_until_ms.store(0, Ordering::Release);
+            self.expired_cred_cooldown_until_ms
+                .store(0, Ordering::Release);
         }
-        let Some(provider) = &self.provider else {
-            return Err(CredsError::Missing(
-                crate::error::MISSING_CREDENTIALS_MESSAGE.to_string(),
-            ));
-        };
-        match provider.provide_credentials().await {
+        let prev = self.cached.load_full();
+        let changed = prev.as_ref().is_none_or(|p| !Self::same_creds(p, fresh));
+        if changed {
+            self.expiry_cooldown_until_ms.store(0, Ordering::Release);
+        }
+        self.cached.store(Some(Arc::clone(fresh)));
+    }
+
+    fn begin_leader_locked<'a>(&'a self, state: &mut FlightState) -> FlightLeaderGuard<'a> {
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        state.in_flight = Some(InFlightSlot { id, rx });
+        FlightLeaderGuard {
+            cache: self,
+            id,
+            tx: Some(tx),
+        }
+    }
+
+    async fn run_leader(
+        &self,
+        guard: FlightLeaderGuard<'_>,
+        provider: &SharedCredentialsProvider,
+        log_rejection: bool,
+    ) -> FlightOutcome {
+        let outcome = match provider.provide_credentials().await {
             Ok(creds) => {
-                let cached = Arc::new(CachedCredentials::from_aws(creds));
-                let after = SystemTime::now();
-                if !cached.is_valid(after) {
-                    self.arm_expired_cred_cooldown();
-                    self.cooldown_until_ms.store(0, Ordering::Release);
-                } else if !cached.is_fresh(after) {
-                    self.arm_cooldown();
-                    self.expired_cred_cooldown_until_ms
-                        .store(0, Ordering::Release);
-                } else {
-                    self.cooldown_until_ms.store(0, Ordering::Release);
-                    self.expired_cred_cooldown_until_ms
-                        .store(0, Ordering::Release);
-                }
-                let prev = self.cached.load_full();
-                let changed = prev.as_ref().is_none_or(|p| {
-                    p.access_key_id != cached.access_key_id
-                        || p.session_token != cached.session_token
-                        || p.secret_fingerprint != cached.secret_fingerprint
-                });
-                if changed {
-                    self.expiry_cooldown_until_ms.store(0, Ordering::Release);
-                }
-                self.cached.store(Some(Arc::clone(&cached)));
-                Ok(cached)
+                let fresh = Arc::new(CachedCredentials::from_aws(creds));
+                self.apply_fresh_creds(&fresh);
+                Ok(fresh)
             }
             Err(err) => {
-                let after = SystemTime::now();
-                if let Some(existing) = self.cached.load_full()
-                    && existing.is_valid(after)
-                {
-                    self.arm_cooldown();
-                    return Ok(existing);
+                if log_rejection {
+                    log::warn!(
+                        "credential refresh after rejection failed: {}",
+                        format_error_chain(&err)
+                    );
                 }
-                self.cooldown_until_ms.store(0, Ordering::Release);
-                self.expired_cred_cooldown_until_ms
-                    .store(0, Ordering::Release);
                 Err(classify_provider_error(&err))
             }
+        };
+        guard.finish(outcome.clone());
+        outcome
+    }
+
+    async fn await_flight(
+        mut rx: tokio::sync::watch::Receiver<Option<FlightOutcome>>,
+    ) -> Option<FlightOutcome> {
+        rx.wait_for(|v| v.is_some())
+            .await
+            .ok()
+            .and_then(|v| v.clone())
+    }
+
+    async fn refresh(&self) -> Result<Arc<CachedCredentials>, CredsError> {
+        loop {
+            enum Action<'a> {
+                Cached(Arc<CachedCredentials>),
+                Wait(tokio::sync::watch::Receiver<Option<FlightOutcome>>),
+                Lead(FlightLeaderGuard<'a>, SharedCredentialsProvider),
+                Missing,
+            }
+            let action = {
+                let mut state = self.flight_state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = SystemTime::now();
+                if let Some(c) = self.cached.load_full()
+                    && (c.is_fresh(now)
+                        || (c.is_valid(now) && self.in_cooldown())
+                        || (!c.is_valid(now) && self.in_expired_cred_cooldown()))
+                {
+                    Action::Cached(c)
+                } else if let Some(slot) = &state.in_flight {
+                    Action::Wait(slot.rx.clone())
+                } else if let Some(provider) = &self.provider {
+                    let guard = self.begin_leader_locked(&mut state);
+                    Action::Lead(guard, provider.clone())
+                } else {
+                    Action::Missing
+                }
+            };
+
+            let outcome = match action {
+                Action::Cached(c) => return Ok(c),
+                Action::Missing => {
+                    return Err(CredsError::Missing(
+                        crate::error::MISSING_CREDENTIALS_MESSAGE.to_string(),
+                    ));
+                }
+                Action::Lead(guard, provider) => self.run_leader(guard, &provider, false).await,
+                Action::Wait(rx) => match Self::await_flight(rx).await {
+                    Some(out) => out,
+                    // Leader was cancelled before finishing; loop to re-check/elect a new leader.
+                    None => continue,
+                },
+            };
+
+            return match outcome {
+                Ok(fresh) => Ok(fresh),
+                Err(ce) => {
+                    let after = SystemTime::now();
+                    if let Some(existing) = self.cached.load_full()
+                        && existing.is_valid(after)
+                    {
+                        self.arm_cooldown();
+                        return Ok(existing);
+                    }
+                    self.cooldown_until_ms.store(0, Ordering::Release);
+                    self.expired_cred_cooldown_until_ms
+                        .store(0, Ordering::Release);
+                    Err(ce)
+                }
+            };
         }
     }
 
@@ -372,73 +504,80 @@ impl CredentialsCache {
         rejected: &CachedCredentials,
         speculative_head: bool,
     ) -> Result<bool, CredsError> {
-        let _guard = self.refresh_lock.lock().await;
-        let same_creds = |a: &CachedCredentials, b: &CachedCredentials| {
-            a.access_key_id == b.access_key_id
-                && a.secret_fingerprint == b.secret_fingerprint
-                && a.session_token == b.session_token
-        };
-        if let Some(current) = self.cached.load_full()
-            && !same_creds(&current, rejected)
-        {
-            return Ok(true);
-        }
-        if speculative_head {
-            if self.in_head_expiry_cooldown() {
-                return Ok(false);
+        loop {
+            enum Action<'a> {
+                Done(bool),
+                Wait(tokio::sync::watch::Receiver<Option<FlightOutcome>>),
+                Lead(FlightLeaderGuard<'a>, SharedCredentialsProvider),
             }
-            // Arm unconditionally before calling the provider so even a
-            // rotating STS provider is queried at most once per cooldown window
-            // when `HeadObject` fails due to object ACLs (HTTP 403).
-            self.arm_head_expiry_cooldown();
-        } else if self.in_expiry_cooldown() {
-            return Ok(false);
-        }
-        let Some(provider) = &self.provider else {
-            return Ok(false);
-        };
-        match provider.provide_credentials().await {
-            Ok(creds) => {
-                let fresh = Arc::new(CachedCredentials::from_aws(creds));
-                if same_creds(&fresh, rejected) {
+            let action = {
+                let mut state = self.flight_state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(current) = self.cached.load_full()
+                    && !Self::same_creds(&current, rejected)
+                {
+                    Action::Done(true)
+                } else if let Some(slot) = &state.in_flight {
+                    // Join the active wave so 64–256 concurrent workers hitting
+                    // `ExpiredToken` during a transient STS/IMDS outage share one
+                    // provider call instead of queuing serially.
+                    Action::Wait(slot.rx.clone())
+                } else if speculative_head {
+                    if self.in_head_expiry_cooldown() {
+                        Action::Done(false)
+                    } else if let Some(provider) = &self.provider {
+                        // Arm unconditionally before calling the provider so even a
+                        // rotating STS provider is queried at most once per cooldown
+                        // window when `HeadObject` fails due to object ACLs (HTTP 403).
+                        self.arm_head_expiry_cooldown();
+                        let guard = self.begin_leader_locked(&mut state);
+                        Action::Lead(guard, provider.clone())
+                    } else {
+                        Action::Done(false)
+                    }
+                } else if self.in_expiry_cooldown() {
+                    Action::Done(false)
+                } else if let Some(provider) = &self.provider {
+                    let guard = self.begin_leader_locked(&mut state);
+                    Action::Lead(guard, provider.clone())
+                } else {
+                    Action::Done(false)
+                }
+            };
+
+            let outcome = match action {
+                Action::Done(refreshed) => return Ok(refreshed),
+                Action::Lead(guard, provider) => self.run_leader(guard, &provider, true).await,
+                Action::Wait(rx) => match Self::await_flight(rx).await {
+                    Some(out) => out,
+                    // Leader was cancelled before finishing; loop to re-check/elect a new leader.
+                    None => continue,
+                },
+            };
+
+            return match outcome {
+                Ok(fresh) => {
+                    if Self::same_creds(&fresh, rejected) {
+                        if !speculative_head {
+                            self.arm_expiry_cooldown();
+                        }
+                        Ok(false)
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Err(ce) => {
                     if !speculative_head {
+                        if matches!(ce, CredsError::Transient(_)) {
+                            // Do not arm `expiry_cooldown` or fatally abort with
+                            // `ExpiredToken` on a transient STS/IMDS outage: let
+                            // callers retry as `CredentialsTransient`.
+                            return Err(ce);
+                        }
                         self.arm_expiry_cooldown();
                     }
-                    return Ok(false);
+                    Ok(false)
                 }
-                let after = SystemTime::now();
-                if !fresh.is_valid(after) {
-                    self.arm_expired_cred_cooldown();
-                    self.cooldown_until_ms.store(0, Ordering::Release);
-                } else if !fresh.is_fresh(after) {
-                    self.arm_cooldown();
-                    self.expired_cred_cooldown_until_ms
-                        .store(0, Ordering::Release);
-                } else {
-                    self.cooldown_until_ms.store(0, Ordering::Release);
-                    self.expired_cred_cooldown_until_ms
-                        .store(0, Ordering::Release);
-                }
-                self.expiry_cooldown_until_ms.store(0, Ordering::Release);
-                self.cached.store(Some(fresh));
-                Ok(true)
-            }
-            Err(err) => {
-                log::warn!(
-                    "credential refresh after rejection failed: {}",
-                    format_error_chain(&err)
-                );
-                if !speculative_head {
-                    if let CredsError::Transient(msg) = classify_provider_error(&err) {
-                        // Do not arm `expiry_cooldown` or fatally abort with
-                        // `ExpiredToken` on a transient STS/IMDS outage: let
-                        // callers retry as `CredentialsTransient`.
-                        return Err(CredsError::Transient(msg));
-                    }
-                    self.arm_expiry_cooldown();
-                }
-                Ok(false)
-            }
+            };
         }
     }
 }
@@ -970,5 +1109,181 @@ mod tests {
             armed,
             "soft refresh returning identical credentials must preserve expiry_cooldown_until_ms"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_after_expiry_transient_failure_deduplicates_concurrent_wave_and_recovers() {
+        use aws_credential_types::provider::{error::CredentialsError, future};
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Debug)]
+        struct WaveProvider {
+            calls: Arc<AtomicUsize>,
+            fail_transient: Arc<AtomicBool>,
+        }
+        impl ProvideCredentials for WaveProvider {
+            fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                let calls = Arc::clone(&self.calls);
+                let fail = self.fail_transient.load(Ordering::Acquire);
+                future::ProvideCredentials::new(async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if fail {
+                        return Err(CredentialsError::provider_error(
+                            "STS returned HTTP 503 ServiceUnavailable",
+                        ));
+                    }
+                    Ok(Credentials::new(
+                        format!("TESTWAVE{n:012}"),
+                        format!("secret-{n}"),
+                        Some(format!("tok-{n}")),
+                        Some(SystemTime::now() + Duration::from_secs(3600)),
+                        "test",
+                    ))
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_transient = Arc::new(AtomicBool::new(false));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            WaveProvider {
+                calls: Arc::clone(&calls),
+                fail_transient: Arc::clone(&fail_transient),
+            },
+        ))));
+
+        // Seed initial valid credentials (call #1).
+        let first = cache.get().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Now simulate STS 503 outage and 64 concurrent workers hitting ExpiredToken.
+        fail_transient.store(true, Ordering::Release);
+        let mut handles = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let c = Arc::clone(&cache);
+            let f = Arc::clone(&first);
+            handles.push(tokio::spawn(
+                async move { c.refresh_after_expiry(&f).await },
+            ));
+        }
+        for h in handles {
+            let res = h.await.unwrap();
+            assert!(
+                matches!(res, Err(CredsError::Transient(_))),
+                "expected Transient, got {res:?}"
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "all 64 concurrent ExpiredToken workers must collapse into 1 provider call"
+        );
+        assert_eq!(
+            cache.expiry_cooldown_until_ms.load(Ordering::Acquire),
+            0,
+            "transient failure must not arm expiry cooldown"
+        );
+
+        // Immediate recovery succeeds on the very next call (call #3).
+        fail_transient.store(false, Ordering::Release);
+        assert!(cache.refresh_after_expiry(&first).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_cold_start_and_cancelled_leader_hand_over_cleanly() {
+        use aws_credential_types::provider::{error::CredentialsError, future};
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        // 1) 64 concurrent cold-start `get()` calls during 503 collapse into 1 call.
+        #[derive(Debug)]
+        struct ColdFailProvider(Arc<AtomicUsize>);
+        impl ProvideCredentials for ColdFailProvider {
+            fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                let calls = Arc::clone(&self.0);
+                future::ProvideCredentials::new(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(CredentialsError::provider_error("IMDS HTTP 503 timeout"))
+                })
+            }
+        }
+        let cold_calls = Arc::new(AtomicUsize::new(0));
+        let cold_cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            ColdFailProvider(Arc::clone(&cold_calls)),
+        ))));
+        let mut hs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let c = Arc::clone(&cold_cache);
+            hs.push(tokio::spawn(async move { c.get().await }));
+        }
+        for h in hs {
+            assert!(matches!(h.await.unwrap(), Err(CredsError::Transient(_))));
+        }
+        assert_eq!(cold_calls.load(Ordering::SeqCst), 1);
+
+        // 2) Leader future cancelled mid-flight hands over cleanly to waiting worker.
+        #[derive(Debug)]
+        struct CancelProvider {
+            calls: Arc<AtomicUsize>,
+            entered: Arc<Notify>,
+            gate: Arc<AtomicBool>,
+        }
+        impl ProvideCredentials for CancelProvider {
+            fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+            where
+                Self: 'a,
+            {
+                let calls = Arc::clone(&self.calls);
+                let entered = Arc::clone(&self.entered);
+                let gate = Arc::clone(&self.gate);
+                future::ProvideCredentials::new(async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    entered.notify_waiters();
+                    if n == 1 && !gate.load(Ordering::Acquire) {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(Credentials::new(
+                        format!("TESTHANDOVER{n:08}"),
+                        "secret-ok",
+                        Some("tok-ok".into()),
+                        Some(SystemTime::now() + Duration::from_secs(3600)),
+                        "test",
+                    ))
+                })
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(AtomicBool::new(false));
+        let cache = Arc::new(CredentialsCache::new(Some(SharedCredentialsProvider::new(
+            CancelProvider {
+                calls: Arc::clone(&calls),
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+            },
+        ))));
+
+        let leader_cache = Arc::clone(&cache);
+        let leader = tokio::spawn(async move { leader_cache.get().await });
+        entered.notified().await;
+
+        let waiter_cache = Arc::clone(&cache);
+        let waiter = tokio::spawn(async move { waiter_cache.get().await });
+        tokio::task::yield_now().await;
+
+        // Abort leader mid-provide_credentials(); waiter must elect itself and succeed.
+        leader.abort();
+        let creds = waiter.await.unwrap().unwrap();
+        assert_eq!(creds.access_key_id, "TESTHANDOVER00000002");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

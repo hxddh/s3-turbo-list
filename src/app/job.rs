@@ -274,7 +274,8 @@ fn resolve_and_validate_region(
             return Ok((None, trimmed.to_string()));
         }
     }
-    Ok((None, "us-east-1".to_string()))
+    let eff = s3tl::s3::resolve_local_region_blocking().unwrap_or_else(|| "us-east-1".to_string());
+    Ok((None, eff))
 }
 
 /// Path-style addressing is automatic for endpoints a virtual-hosted name
@@ -527,7 +528,7 @@ fn is_stdout_trace_target(path: &str) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
         // Resolve symlinks to `/dev/stdout` / `/dev/fd/1` and detect when the
         // trace path points to the exact same open file/pipe/TTY as fd 1
         // (e.g. `/dev//stdout`, symlinks, or `s3tl ... --trace out.jsonl > out.jsonl`).
@@ -547,7 +548,16 @@ fn is_stdout_trace_target(path: &str) -> bool {
             && sm.dev() == tm.dev()
             && sm.ino() == tm.ino()
         {
-            return true;
+            // Explicitly exempt the real `/dev/null` character black-hole device
+            // (`--trace /dev/null >/dev/null`), while still rejecting symlinks to
+            // `/dev/stdout` (which canonicalize to `/dev/null` when fd 1 is `/dev/null`)
+            // and all regular files, FIFOs, pipes, and TTYs.
+            let is_exact_dev_null = norm == Path::new("/dev/null")
+                && std::fs::symlink_metadata(path).is_ok_and(|lm| lm.file_type().is_char_device())
+                && std::fs::canonicalize(path).is_ok_and(|c| c == Path::new("/dev/null"));
+            if !is_exact_dev_null {
+                return true;
+            }
         }
     }
     false

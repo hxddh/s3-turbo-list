@@ -10116,3 +10116,554 @@ fn local_mock_check_and_trace_preserve_at_sign_in_endpoint_base_path() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_mock_ndjson_stderr_write_failure_exits_5_without_panic() {
+    let keys = sorted(vec!["a/1".into(), "a/2".into()]);
+    let server = MockS3Server::start(move |request, _| {
+        MockResponse::ok_xml(emulated_list(&keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket/", "-o", "-", "--no-auto-hints"],
+    );
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+    let output = mock_command(dir.path(), &[])
+        .args(&args)
+        .stderr(std::process::Stdio::from(dev_full))
+        .output()
+        .expect("run s3tl -o - with stderr=/dev/full");
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        code, 5,
+        "expected exit 5 when required s3tl.result/1 JSON cannot be written to stderr in -o - mode, got {code}"
+    );
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid NDJSON row on stdout"))
+        .collect();
+    assert_eq!(rows.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_mock_trace_dev_null_allowed_when_stdout_is_dev_null_while_symlink_rejected() {
+    let server = MockS3Server::start(|_, _| {
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None))
+    });
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1) `--trace /dev/null >/dev/null` must succeed (exit 0).
+    let args_ok = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/",
+            "--trace",
+            "/dev/null",
+            "--no-auto-hints",
+        ],
+    );
+    let dev_null_out = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    let out_ok = mock_command(dir.path(), &[])
+        .args(&args_ok)
+        .stdout(std::process::Stdio::from(dev_null_out))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "--trace /dev/null >/dev/null must succeed; stderr={}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+
+    // 2) `--trace stdout-link.jsonl >/dev/null` (symlink -> /dev/stdout) must STILL fail with exit 2.
+    let link_path = dir.path().join("stdout-link.jsonl");
+    std::os::unix::fs::symlink("/dev/stdout", &link_path).unwrap();
+    let args_bad = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/",
+            "--trace",
+            link_path.to_str().unwrap(),
+            "--no-auto-hints",
+        ],
+    );
+    let dev_null_out2 = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    let out_bad = mock_command(dir.path(), &[])
+        .args(&args_bad)
+        .stdout(std::process::Stdio::from(dev_null_out2))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_bad.status.code(),
+        Some(2),
+        "symlink to /dev/stdout must still be rejected even when stdout is /dev/null; stderr={}",
+        String::from_utf8_lossy(&out_bad.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_bad.stderr).contains("usage.invalid_trace"),
+        "expected usage.invalid_trace in stderr"
+    );
+}
+
+/// Oracle 2: End-to-end multi-stage Interrupt/Part-Rotation + `--resume`
+/// Equivalence Oracle across `list` and `diff` (`size`, `etag`, `checksum`,
+/// including all-equal, sparse-change, dense-change, and small WAL part
+/// rotation). Zero wall-clock sleeps: deterministic mock page-budget failures
+/// (`S3TL_MAX_ATTEMPTS=1`, `S3TL_BACKOFF_SECS=0`, `S3TL_WAL_PART_ROWS=17`).
+#[test]
+fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[derive(Clone)]
+    struct MockObj {
+        key: String,
+        size: u64,
+        etag: String,
+        sha256: String,
+    }
+
+    fn render_list_xml(objs: &[MockObj], q: &BTreeMap<String, String>) -> String {
+        let prefix = q.get("prefix").map(String::as_str).unwrap_or("");
+        let max_keys: usize = q
+            .get("max-keys")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000)
+            .max(1);
+        let cursor = q
+            .get("continuation-token")
+            .or_else(|| q.get("start-after"))
+            .map(String::as_str);
+        let matching: Vec<&MockObj> = objs
+            .iter()
+            .filter(|o| o.key.starts_with(prefix))
+            .filter(|o| cursor.is_none_or(|c| o.key.as_str() > c))
+            .collect();
+        let truncated = matching.len() > max_keys;
+        let page = &matching[..matching.len().min(max_keys)];
+        let next_tok = truncated.then(|| page.last().unwrap().key.clone());
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+        );
+        xml.push_str(&format!(
+            "<Name>mock</Name><Prefix>{prefix}</Prefix><MaxKeys>{max_keys}</MaxKeys>"
+        ));
+        xml.push_str(&format!("<KeyCount>{}</KeyCount>", page.len()));
+        xml.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
+        if let Some(tok) = next_tok {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{tok}</NextContinuationToken>"
+            ));
+        }
+        for o in page {
+            xml.push_str(&format!(
+                "<Contents><Key>{}</Key><LastModified>2026-05-17T00:00:00.000Z</LastModified><ETag>\"{}\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                o.key, o.etag, o.size
+            ));
+        }
+        xml.push_str("</ListBucketResult>");
+        xml
+    }
+
+    fn read_dataset_rows(dir: &Path) -> Vec<Vec<String>> {
+        let mut part_files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("part-") && n.ends_with(".parquet"))
+            })
+            .collect();
+        part_files.sort();
+        let mut rows = Vec::new();
+        for p in part_files {
+            let bytes = std::fs::read(&p).unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            for batch in reader {
+                let batch = batch.unwrap();
+                let key_col = batch
+                    .column_by_name("key")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let status_col = batch
+                    .column_by_name("status")
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+                for r in 0..batch.num_rows() {
+                    let mut row = vec![key_col.value(r).to_string()];
+                    if let Some(sc) = status_col {
+                        row.push(sc.value(r).to_string());
+                    }
+                    rows.push(row);
+                }
+            }
+        }
+        rows
+    }
+
+    // Scenarios cover list + diff (size / etag / checksum) × {all-equal, sparse, dense}.
+    // Extra seeds via S3TL_ORACLE_SEEDS multiply randomized scenarios locally.
+    let base_scenarios: &[(&str, &str, &str)] = &[
+        ("list", "", "dense"),
+        ("diff", "size", "sparse"),
+        ("diff", "etag", "dense"),
+        ("diff", "checksum", "all_equal"),
+        ("diff", "checksum", "sparse"),
+    ];
+    let total_runs = std::env::var("S3TL_ORACLE_SEEDS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(base_scenarios.len());
+
+    let mut rng = 0x4F52_4143_4C45_0002u64;
+    for run_idx in 0..total_runs {
+        let (cmd, compare_mode, pattern) = base_scenarios[run_idx % base_scenarios.len()];
+        // `all_equal` / `sparse` diffs need >= 4,096 equal keys before an interrupt
+        // to cross `DIFF_PROGRESS_MARKER_INTERVAL` and emit a progress-only WAL marker;
+        // `dense` / `list` use small pages + `S3TL_WAL_PART_ROWS=17` to force frequent
+        // multi-part rotations.
+        let is_diff = cmd == "diff";
+        let large_equal = is_diff && (pattern == "all_equal" || pattern == "sparse");
+        let all_equal_checksum =
+            large_equal && compare_mode == "checksum" && pattern == "all_equal";
+        // For `all_equal` + `checksum`, `verify_tx` buffers up to `CHECKSUM_VERIFY_AHEAD_BATCHES` (8)
+        // batches plus 1 in `writer` and 1 in `issuer` (= 10 in-flight batches). Placing 1 multipart
+        // key per 4,096-key progress batch across 12 batches (50,000 keys, 50 pages at max-keys=1000)
+        // and waiting for HEAD #22 (Batch 11) mathematically proves Batch 1+2 settled `finished_batch()`
+        // before 503 with zero sleeps and zero CI timing flakes.
+        let n_keys = if all_equal_checksum {
+            50_000usize
+        } else if large_equal {
+            9_500usize
+        } else if is_diff {
+            5_500usize
+        } else {
+            95usize
+        };
+        let max_keys_str = if all_equal_checksum {
+            "1000"
+        } else if is_diff {
+            "500"
+        } else {
+            "10"
+        };
+        let mut left_objs = Vec::with_capacity(n_keys);
+        let mut right_objs = Vec::with_capacity(n_keys);
+        for i in 0..n_keys {
+            let k = format!("k/{:05}", i);
+            let sz = 100 + (splitmix64(&mut rng) % 4096);
+            let md5_hex = format!("{:032x}", (run_idx as u128 + 1) * 100_000 + i as u128);
+            let sha_l = format!("sha-{run_idx}-{i}");
+            let r = splitmix64(&mut rng) % 100;
+            let (keep_l, keep_r, diff_sz, diff_etag, diff_sha, multipart_same_sha) = match pattern {
+                "all_equal" => (
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    if all_equal_checksum {
+                        i % 4_096 == 500
+                    } else if large_equal {
+                        matches!(i, 500 | 1500 | 5000)
+                    } else {
+                        i.is_multiple_of(5)
+                    },
+                ),
+                "sparse" => {
+                    let is_rare = if large_equal {
+                        (i < 800 && i.is_multiple_of(15)) || (i > 8_800 && i.is_multiple_of(100))
+                    } else {
+                        true
+                    };
+                    (
+                        !(is_rare && r.is_multiple_of(5)),
+                        !(is_rare && r % 5 == 1),
+                        is_rare && r % 5 == 2,
+                        is_rare && r % 5 == 3,
+                        is_rare && r % 5 == 4,
+                        if large_equal {
+                            matches!(i, 500 | 1500 | 5000)
+                        } else {
+                            i.is_multiple_of(7) && r > 10
+                        },
+                    )
+                }
+                _ => (
+                    r >= 10,
+                    r < 85,
+                    r.is_multiple_of(5),
+                    r.is_multiple_of(4),
+                    r.is_multiple_of(3),
+                    i.is_multiple_of(6),
+                ),
+            };
+            if keep_l {
+                let etag = if multipart_same_sha {
+                    format!("{md5_hex}-2")
+                } else {
+                    md5_hex.clone()
+                };
+                left_objs.push(MockObj {
+                    key: k.clone(),
+                    size: sz,
+                    etag,
+                    sha256: sha_l.clone(),
+                });
+            }
+            if keep_r {
+                let r_sz = if diff_sz { sz + 1 } else { sz };
+                let r_etag = if multipart_same_sha {
+                    format!("{:032x}-3", (run_idx as u128 + 99) * 100_000 + i as u128)
+                } else if diff_etag {
+                    format!("{:032x}", (run_idx as u128 + 55) * 100_000 + i as u128)
+                } else {
+                    md5_hex
+                };
+                let r_sha = if diff_sha {
+                    format!("sha-diff-{run_idx}-{i}")
+                } else {
+                    sha_l
+                };
+                right_objs.push(MockObj {
+                    key: k,
+                    size: r_sz,
+                    etag: r_etag,
+                    sha256: r_sha,
+                });
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().join("baseline");
+        let res_dir = dir.path().join("resumed");
+        let wal_file = checkpoint_path(&res_dir);
+
+        let left_arc = Arc::new(left_objs);
+        let right_arc = Arc::new(right_objs);
+        // Deterministic key threshold + barrier on the interrupted side:
+        // - part-rotating runs (`list`, `dense` diff, `checksum/sparse` diff)
+        //   yield until `_checkpoint.wal` grows past `prev_wal_len` before 503;
+        // - `checksum/all_equal` diffs yield until `min_heads` HeadObjects run
+        //   (past the bounded verify-ahead pipeline depth);
+        // - `size/sparse` diffs return 503 immediately and commit on shutdown.
+        let cut_state: Arc<Mutex<Option<(String, u64, usize)>>> = Arc::new(Mutex::new(None));
+        let head_count = Arc::new(AtomicUsize::new(0));
+        let cut_srv = Arc::clone(&cut_state);
+        let head_srv = Arc::clone(&head_count);
+        let wal_srv = wal_file.clone();
+        let l_srv = Arc::clone(&left_arc);
+        let r_srv = Arc::clone(&right_arc);
+        let fail_on_right = cmd == "diff";
+        let wait_wal = !large_equal || (compare_mode == "checksum" && pattern == "sparse");
+
+        let server = MockS3Server::start(move |req, _| {
+            let is_right = req.path.starts_with("/right");
+            let side = if is_right { &r_srv } else { &l_srv };
+            if req.method == "HEAD" {
+                let key = req
+                    .path
+                    .trim_start_matches("/left/")
+                    .trim_start_matches("/right/");
+                if let Ok(idx) = side.binary_search_by(|o| o.key.as_str().cmp(key)) {
+                    let obj = &side[idx];
+                    head_srv.fetch_add(1, Ordering::SeqCst);
+                    return MockResponse::empty_ok()
+                        .with_header("Content-Length", &obj.size.to_string())
+                        .with_header("ETag", &format!("\"{}\"", obj.etag))
+                        .with_header("x-amz-checksum-sha256", &obj.sha256);
+                }
+                return MockResponse::error(404, "NoSuchKey", "missing");
+            }
+            if is_right == fail_on_right {
+                let cut_opt = cut_srv.lock().unwrap().clone();
+                if let Some((limit, prev_wal_len, min_heads)) = cut_opt {
+                    let cursor = req
+                        .query
+                        .get("continuation-token")
+                        .or_else(|| req.query.get("start-after"))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if cursor >= limit.as_str() {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        if wait_wal {
+                            while std::fs::metadata(&wal_srv).map(|m| m.len()).unwrap_or(0)
+                                <= prev_wal_len
+                                && std::time::Instant::now() < deadline
+                            {
+                                thread::yield_now();
+                            }
+                        } else if min_heads > 0 {
+                            while head_srv.load(Ordering::SeqCst) < min_heads
+                                && std::time::Instant::now() < deadline
+                            {
+                                thread::yield_now();
+                            }
+                        }
+                        return MockResponse::error(503, "SlowDown", "injected oracle interrupt");
+                    }
+                }
+            }
+            MockResponse::ok_xml(render_list_xml(side, &req.query))
+        });
+
+        let fast_env = [
+            ("S3TL_MAX_ATTEMPTS", "1"),
+            ("S3TL_BACKOFF_SECS", "0"),
+            ("S3TL_WAL_PART_ROWS", "17"),
+        ];
+
+        let make_args = |out_dir: &Path, resume: bool| {
+            let mut extra: Vec<&str> = if cmd == "list" {
+                vec![
+                    "s3://left/k/",
+                    "--no-auto-hints",
+                    "--max-keys",
+                    max_keys_str,
+                    "-c",
+                    "1",
+                    "-o",
+                    out_dir.to_str().unwrap(),
+                ]
+            } else {
+                let conc = if large_equal && compare_mode == "checksum" {
+                    "4"
+                } else {
+                    "1"
+                };
+                vec![
+                    "s3://left/k/",
+                    "s3://right/k/",
+                    "--compare",
+                    compare_mode,
+                    "--no-auto-hints",
+                    "--max-keys",
+                    max_keys_str,
+                    "-c",
+                    conc,
+                    "-o",
+                    out_dir.to_str().unwrap(),
+                ]
+            };
+            if resume {
+                extra.push("--resume");
+            }
+            cli(&server, cmd, &extra)
+        };
+
+        // 1) Uninterrupted baseline run.
+        *cut_state.lock().unwrap() = None;
+        let (code, stdout, stderr) =
+            run_cli_with_env(&make_args(&base_dir, false), dir.path(), &fast_env);
+        let base_res = ok_result(code, &stdout, &stderr);
+        let base_rows = read_dataset_rows(&base_dir);
+
+        // 2) Multi-stage interrupted + `--resume` run (1-2 deterministic mid-run cuts, then finish).
+        let cuts: Vec<Option<String>> = if all_equal_checksum {
+            let c1 = 47_500 + (splitmix64(&mut rng) as usize % 500);
+            vec![Some(format!("k/{c1:05}")), None]
+        } else if large_equal {
+            let c1 = 8_400 + (splitmix64(&mut rng) as usize % 300);
+            vec![Some(format!("k/{c1:05}")), None]
+        } else if is_diff {
+            let c1 = 2_400 + (splitmix64(&mut rng) as usize % 200);
+            let c2 = 4_700 + (splitmix64(&mut rng) as usize % 200);
+            vec![Some(format!("k/{c1:05}")), Some(format!("k/{c2:05}")), None]
+        } else {
+            let c1 = 35 + (splitmix64(&mut rng) as usize % 15);
+            let c2 = 70 + (splitmix64(&mut rng) as usize % 15);
+            vec![Some(format!("k/{c1:05}")), Some(format!("k/{c2:05}")), None]
+        };
+        let mut resumed_flag = false;
+        let mut final_res = None;
+        let min_heads = if all_equal_checksum { 22 } else { 0 };
+        for limit in cuts {
+            head_count.store(0, Ordering::SeqCst);
+            let prev_wal_len = std::fs::metadata(&wal_file).map(|m| m.len()).unwrap_or(0);
+            *cut_state.lock().unwrap() = limit.map(|l| (l, prev_wal_len, min_heads));
+            let (c, so, se) =
+                run_cli_with_env(&make_args(&res_dir, resumed_flag), dir.path(), &fast_env);
+            if c == 0 {
+                final_res = Some(ok_result(c, &so, &se));
+                break;
+            }
+            let failed = failed_result(c, &so, &se, 4, "net.throttled");
+            assert!(
+                failed["resume"]["checkpoint"].is_string(),
+                "run={run_idx} ({cmd}/{compare_mode}/{pattern}) must save checkpoint on mid-run interrupt: {failed}"
+            );
+            resumed_flag = true;
+        }
+        assert!(
+            resumed_flag,
+            "run={run_idx} ({cmd}/{compare_mode}/{pattern}) must have resumed at least once"
+        );
+        let res_res = final_res.expect("oracle2 resumed run must complete");
+        let res_rows = read_dataset_rows(&res_dir);
+
+        // 3) Exact equivalence assertions on `_result.json` stats, diff counts, and Parquet rows.
+        let base_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base_dir.join("_result.json")).unwrap())
+                .unwrap();
+        let res_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(res_dir.join("_result.json")).unwrap())
+                .unwrap();
+        assert_eq!(base_res["stats"]["objects"], base_disk["stats"]["objects"]);
+
+        assert_eq!(
+            res_disk["stats"]["objects"], base_disk["stats"]["objects"],
+            "run={run_idx} ({cmd}/{compare_mode}/{pattern}) stats.objects mismatch"
+        );
+        assert_eq!(
+            res_disk["stats"]["bytes"], base_disk["stats"]["bytes"],
+            "run={run_idx} ({cmd}/{compare_mode}/{pattern}) stats.bytes mismatch"
+        );
+        assert_eq!(
+            res_disk["diff"], base_disk["diff"],
+            "run={run_idx} ({cmd}/{compare_mode}/{pattern}) diff counts mismatch"
+        );
+        if cmd == "diff" {
+            let eq = res_res["diff"]["equal"].as_u64().unwrap();
+            let veq = res_res["diff"]["verified_equal"].as_u64().unwrap();
+            assert!(
+                veq <= eq,
+                "run={run_idx} invariant verified_equal ({veq}) <= equal ({eq}) violated"
+            );
+        }
+        assert_eq!(
+            res_rows, base_rows,
+            "run={run_idx} ({cmd}/{compare_mode}/{pattern}) re-read Parquet rows mismatch"
+        );
+        assert!(
+            !checkpoint_path(&res_dir).exists(),
+            "completed resumed dataset must remove _checkpoint.wal"
+        );
+    }
+}

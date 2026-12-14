@@ -37,8 +37,21 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.94.1
+      - name: Read MSRV from Cargo.toml
+        id: msrv
+        run: |
+          MSRV="$(grep '^rust-version' Cargo.toml | head -1 | cut -d'"' -f2)"
+          if [ -z "$MSRV" ]; then
+            echo "::error::rust-version not found in Cargo.toml"
+            exit 1
+          fi
+          echo "version=${MSRV}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
       - run: cargo check --all-targets --locked
 
   macos-test:

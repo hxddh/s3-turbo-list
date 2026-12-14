@@ -131,27 +131,28 @@ impl BucketEndpoint {
         raw_ep: &str,
         force_path_style: bool,
     ) -> Result<Self, String> {
-        let safe_ep = crate::redact::redact_url(raw_ep);
+        let safe_ep = || crate::redact::redact_url(raw_ep);
         let uri: http::Uri = raw_ep
             .parse()
-            .map_err(|e| format!("invalid endpoint URL '{}': {}", safe_ep, e))?;
+            .map_err(|e| format!("invalid endpoint URL '{}': {}", safe_ep(), e))?;
         let (scheme, uri_scheme): (&'static str, http::uri::Scheme) = match uri.scheme_str() {
             Some(s) if s.eq_ignore_ascii_case("http") => ("http", http::uri::Scheme::HTTP),
             Some(s) if s.eq_ignore_ascii_case("https") => ("https", http::uri::Scheme::HTTPS),
             Some(other) => {
                 return Err(format!(
                     "unsupported endpoint scheme '{}' in '{}'",
-                    other, safe_ep
+                    other,
+                    safe_ep()
                 ));
             }
-            None => return Err(format!("endpoint URL '{}' is missing a scheme", safe_ep)),
+            None => return Err(format!("endpoint URL '{}' is missing a scheme", safe_ep())),
         };
         let authority = uri
             .authority()
-            .ok_or_else(|| format!("endpoint URL '{}' is missing a host", safe_ep))?;
+            .ok_or_else(|| format!("endpoint URL '{}' is missing a host", safe_ep()))?;
         let raw_host = authority.host();
         if raw_host.is_empty() {
-            return Err(format!("endpoint URL '{}' is missing a host", safe_ep));
+            return Err(format!("endpoint URL '{}' is missing a host", safe_ep()));
         }
         let is_ipv6 = raw_host.starts_with('[') && raw_host.ends_with(']');
         let host_unbracketed = if is_ipv6 {
@@ -189,10 +190,10 @@ impl BucketEndpoint {
             format!("{host_for_header}:{port}")
         };
         let host_header_value = HeaderValue::from_str(&host_header)
-            .map_err(|e| format!("invalid endpoint host in '{}': {}", safe_ep, e))?;
+            .map_err(|e| format!("invalid endpoint host in '{}': {}", safe_ep(), e))?;
         let uri_authority: http::uri::Authority = host_header
             .parse()
-            .map_err(|e| format!("invalid endpoint authority in '{}': {}", safe_ep, e))?;
+            .map_err(|e| format!("invalid endpoint authority in '{}': {}", safe_ep(), e))?;
         let request_url = if base_path.is_empty() {
             format!("{scheme}://{host_header}/")
         } else {
