@@ -98,7 +98,6 @@ const MAX_COMPLETE_MULTIPART_XML_BYTES: usize = 256 * 1024;
 pub struct CompleteMultipartStreamParser {
     sink: CompleteMultipartSink,
     xml: XmlState,
-    xml_budget_used: usize,
 }
 
 impl Default for CompleteMultipartStreamParser {
@@ -112,26 +111,10 @@ impl CompleteMultipartStreamParser {
         Self {
             sink: CompleteMultipartSink::default(),
             xml: XmlState::new(),
-            xml_budget_used: 0,
         }
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Result<(), String> {
-        let charge = if self.xml.is_top_level_idle() {
-            chunk
-                .iter()
-                .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                .count()
-        } else {
-            chunk.len()
-        };
-        self.xml_budget_used = self.xml_budget_used.saturating_add(charge);
-        if self.xml_budget_used > MAX_COMPLETE_MULTIPART_XML_BYTES {
-            return Err(format!(
-                "CompleteMultipartUpload XML response exceeded {} bytes",
-                MAX_COMPLETE_MULTIPART_XML_BYTES
-            ));
-        }
         self.xml.feed(chunk, &mut self.sink)
     }
 
@@ -223,6 +206,11 @@ fn local_name(name: &[u8]) -> &[u8] {
 }
 
 trait XmlSink {
+    /// Optional hard cap on total non-depth-0-whitespace XML bytes accepted by
+    /// this parser (compile-time `None` on hot `ListV2`/`ListVersions` sinks so
+    /// budget checks compile away completely).
+    const MAX_XML_BYTES: Option<usize> = None;
+
     /// Called on `<name ...>` (not self-closing). Return `true` if this
     /// element's text content should be collected for `on_text`.
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String>;
@@ -309,6 +297,8 @@ struct XmlState {
     pending: PendingConstruct,
     /// True once we've seen at least one root element.
     saw_root: bool,
+    /// Consumed non-depth-0-whitespace XML bytes (used when `S::MAX_XML_BYTES` is `Some`).
+    xml_bytes_charged: usize,
 }
 
 impl XmlState {
@@ -324,12 +314,18 @@ impl XmlState {
             text_unescaped_prefix: 0,
             pending: PendingConstruct::None,
             saw_root: false,
+            xml_bytes_charged: 0,
         }
     }
 
     #[inline]
-    fn is_top_level_idle(&self) -> bool {
-        self.depth == 0 && self.pending == PendingConstruct::None && self.carry.is_empty()
+    fn check_xml_budget<S: XmlSink>(&self, pending_bytes: usize) -> Result<(), String> {
+        if let Some(limit) = S::MAX_XML_BYTES
+            && self.xml_bytes_charged.saturating_add(pending_bytes) > limit
+        {
+            return Err(format!("XML response exceeded maximum of {limit} bytes"));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -470,7 +466,7 @@ impl XmlState {
         Ok(())
     }
 
-    fn feed(&mut self, chunk: &[u8], sink: &mut impl XmlSink) -> Result<(), String> {
+    fn feed<S: XmlSink>(&mut self, chunk: &[u8], sink: &mut S) -> Result<(), String> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -481,18 +477,36 @@ impl XmlState {
                 self.pending,
                 PendingConstruct::StartTag { .. } | PendingConstruct::EndTag { .. }
             ) {
-                let avail = MAX_XML_CARRY_BYTES.saturating_sub(self.carry.len());
+                let carry_cap = match S::MAX_XML_BYTES {
+                    Some(limit) => {
+                        MAX_XML_CARRY_BYTES.min(limit.saturating_sub(self.xml_bytes_charged))
+                    }
+                    None => MAX_XML_CARRY_BYTES,
+                };
+                let avail = carry_cap.saturating_sub(self.carry.len());
                 if chunk.len() > avail && memchr(b'>', &chunk[..avail]).is_none() {
-                    return Err(format!(
-                        "XML tag exceeded maximum of {MAX_XML_CARRY_BYTES} bytes"
-                    ));
+                    return Err(format!("XML tag exceeded maximum of {carry_cap} bytes"));
                 }
             }
-            // Stitch only enough of `chunk` to finish the split construct in `carry`
-            // (up to the next `>`), then parse the remainder of `chunk` zero-copy
-            // without copying whole 8-64 KiB socket buffers. Skip stitching while
+            // Stitch only enough of `chunk` to finish BOM detection or the split
+            // construct in `carry` (up to the next `>`), then parse the remainder
+            // zero-copy without copying whole socket buffers. Skip stitching while
             // resuming a `PendingConstruct` so we never double-scan `carry`.
-            if self.pending == PendingConstruct::None && self.saw_bom && chunk.len() > 256 {
+            if !self.saw_bom {
+                let need = 3usize.saturating_sub(self.carry.len()).min(chunk.len());
+                self.carry.extend_from_slice(&chunk[..need]);
+                rest = &chunk[need..];
+                if self.carry.len() < 3 {
+                    return Ok(());
+                }
+                self.saw_bom = true;
+                if self.carry.starts_with(b"\xEF\xBB\xBF") {
+                    self.carry.drain(..3);
+                }
+                if self.carry.is_empty() {
+                    // Pure 3-byte BOM resolved; fall through to parse `rest` zero-copy.
+                }
+            } else if self.pending == PendingConstruct::None && chunk.len() > 256 {
                 let stitch = match memchr(b'>', chunk) {
                     Some(gt) if gt < 256 => gt + 1,
                     _ => chunk.len(),
@@ -503,60 +517,60 @@ impl XmlState {
                 self.carry.extend_from_slice(chunk);
                 rest = &[];
             }
-            if !self.saw_bom {
-                if self.carry.len() < 3 {
+            if !self.carry.is_empty() {
+                let mut buf = std::mem::take(&mut self.carry);
+                let consumed = self.parse_available(&buf, false, sink)?;
+                if consumed < buf.len() {
+                    let rem = buf.len() - consumed;
+                    if rem > MAX_XML_CARRY_BYTES {
+                        return Err(format!(
+                            "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
+                        ));
+                    }
+                    self.check_xml_budget::<S>(rem)?;
+                    buf.copy_within(consumed.., 0);
+                    buf.truncate(rem);
+                    self.carry = buf;
+                    if !rest.is_empty() {
+                        if matches!(
+                            self.pending,
+                            PendingConstruct::StartTag { .. } | PendingConstruct::EndTag { .. }
+                        ) {
+                            let carry_cap = match S::MAX_XML_BYTES {
+                                Some(limit) => MAX_XML_CARRY_BYTES
+                                    .min(limit.saturating_sub(self.xml_bytes_charged)),
+                                None => MAX_XML_CARRY_BYTES,
+                            };
+                            let avail = carry_cap.saturating_sub(self.carry.len());
+                            if rest.len() > avail && memchr(b'>', &rest[..avail]).is_none() {
+                                return Err(format!(
+                                    "XML tag exceeded maximum of {carry_cap} bytes"
+                                ));
+                            }
+                        }
+                        self.carry.extend_from_slice(rest);
+                        let mut buf2 = std::mem::take(&mut self.carry);
+                        let consumed2 = self.parse_available(&buf2, false, sink)?;
+                        if consumed2 < buf2.len() {
+                            let rem2 = buf2.len() - consumed2;
+                            if rem2 > MAX_XML_CARRY_BYTES {
+                                return Err(format!(
+                                    "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
+                                ));
+                            }
+                            self.check_xml_budget::<S>(rem2)?;
+                            buf2.copy_within(consumed2.., 0);
+                            buf2.truncate(rem2);
+                        } else {
+                            buf2.clear();
+                        }
+                        self.carry = buf2;
+                    }
                     return Ok(());
                 }
-                self.saw_bom = true;
-                if self.carry.starts_with(b"\xEF\xBB\xBF") {
-                    self.carry.drain(..3);
-                }
-            }
-            let mut buf = std::mem::take(&mut self.carry);
-            let consumed = self.parse_available(&buf, false, sink)?;
-            if consumed < buf.len() {
-                let rem = buf.len() - consumed;
-                if rem > MAX_XML_CARRY_BYTES {
-                    return Err(format!(
-                        "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
-                    ));
-                }
-                buf.copy_within(consumed.., 0);
-                buf.truncate(rem);
+                buf.clear();
                 self.carry = buf;
-                if !rest.is_empty() {
-                    if matches!(
-                        self.pending,
-                        PendingConstruct::StartTag { .. } | PendingConstruct::EndTag { .. }
-                    ) {
-                        let avail = MAX_XML_CARRY_BYTES.saturating_sub(self.carry.len());
-                        if rest.len() > avail && memchr(b'>', &rest[..avail]).is_none() {
-                            return Err(format!(
-                                "XML tag exceeded maximum of {MAX_XML_CARRY_BYTES} bytes"
-                            ));
-                        }
-                    }
-                    self.carry.extend_from_slice(rest);
-                    let mut buf2 = std::mem::take(&mut self.carry);
-                    let consumed2 = self.parse_available(&buf2, false, sink)?;
-                    if consumed2 < buf2.len() {
-                        let rem2 = buf2.len() - consumed2;
-                        if rem2 > MAX_XML_CARRY_BYTES {
-                            return Err(format!(
-                                "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
-                            ));
-                        }
-                        buf2.copy_within(consumed2.., 0);
-                        buf2.truncate(rem2);
-                    } else {
-                        buf2.clear();
-                    }
-                    self.carry = buf2;
-                }
-                return Ok(());
             }
-            buf.clear();
-            self.carry = buf;
             if rest.is_empty() {
                 return Ok(());
             }
@@ -582,12 +596,13 @@ impl XmlState {
                     "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
                 ));
             }
+            self.check_xml_budget::<S>(rem)?;
             self.carry.extend_from_slice(&slice[consumed..]);
         }
         Ok(())
     }
 
-    fn finish(&mut self, sink: &mut impl XmlSink) -> Result<(), String> {
+    fn finish<S: XmlSink>(&mut self, sink: &mut S) -> Result<(), String> {
         if !self.saw_bom {
             self.saw_bom = true;
             if self.carry.starts_with(b"\xEF\xBB\xBF") {
@@ -616,12 +631,32 @@ impl XmlState {
     }
 
     /// Scan as many complete XML constructs from `data` as possible.
-    /// Returns the number of bytes consumed.
-    fn parse_available(
+    /// Returns the number of bytes consumed, charging all non-depth-0-whitespace
+    /// bytes against `S::MAX_XML_BYTES` when bounded.
+    fn parse_available<S: XmlSink>(
         &mut self,
         data: &[u8],
         eof: bool,
-        sink: &mut impl XmlSink,
+        sink: &mut S,
+    ) -> Result<usize, String> {
+        let mut top_level_ws = 0usize;
+        let consumed = self.parse_available_inner(data, eof, sink, &mut top_level_ws)?;
+        if let Some(limit) = S::MAX_XML_BYTES {
+            let charged = consumed.saturating_sub(top_level_ws);
+            self.xml_bytes_charged = self.xml_bytes_charged.saturating_add(charged);
+            if self.xml_bytes_charged > limit {
+                return Err(format!("XML response exceeded maximum of {limit} bytes"));
+            }
+        }
+        Ok(consumed)
+    }
+
+    fn parse_available_inner<S: XmlSink>(
+        &mut self,
+        data: &[u8],
+        eof: bool,
+        sink: &mut S,
+        top_level_ws: &mut usize,
     ) -> Result<usize, String> {
         let mut pos = 0usize;
         let len = data.len();
@@ -631,7 +666,15 @@ impl XmlState {
             match self.pending {
                 PendingConstruct::None => {}
                 PendingConstruct::Comment => {
-                    if let Some(end_rel) = memmem::find(data, b"-->") {
+                    let scan_end = match S::MAX_XML_BYTES {
+                        Some(limit) => limit
+                            .saturating_sub(self.xml_bytes_charged)
+                            .saturating_add(1)
+                            .min(len),
+                        None => len,
+                    };
+                    if let Some(end_rel) = memmem::find(&data[..scan_end], b"-->") {
+                        self.check_xml_budget::<S>(end_rel + 3)?;
                         let comment_body = &data[..end_rel];
                         if memmem::find(comment_body, b"--").is_some() {
                             return Err("illegal '--' inside XML comment".to_string());
@@ -639,9 +682,12 @@ impl XmlState {
                         validate_xml_bytes(comment_body)?;
                         self.pending = PendingConstruct::None;
                         pos = end_rel + 3;
+                    } else if scan_end < len {
+                        return self.check_xml_budget::<S>(scan_end).map(|()| 0);
                     } else if eof {
                         return Err("unclosed XML comment".to_string());
                     } else {
+                        self.check_xml_budget::<S>(len)?;
                         let safe = safe_delim_flush_end(data, b'-', 2);
                         if safe > 0 {
                             let prefix = &data[..safe];
@@ -655,7 +701,15 @@ impl XmlState {
                 }
                 PendingConstruct::Cdata => {
                     let collecting = self.collect_depth == Some(self.depth);
-                    if let Some(end_rel) = memmem::find(data, b"]]>") {
+                    let scan_end = match S::MAX_XML_BYTES {
+                        Some(limit) => limit
+                            .saturating_sub(self.xml_bytes_charged)
+                            .saturating_add(1)
+                            .min(len),
+                        None => len,
+                    };
+                    if let Some(end_rel) = memmem::find(&data[..scan_end], b"]]>") {
+                        self.check_xml_budget::<S>(end_rel + 3)?;
                         let cdata = &data[..end_rel];
                         validate_xml_bytes(cdata)?;
                         if collecting {
@@ -664,9 +718,12 @@ impl XmlState {
                         }
                         self.pending = PendingConstruct::None;
                         pos = end_rel + 3;
+                    } else if scan_end < len {
+                        return self.check_xml_budget::<S>(scan_end).map(|()| 0);
                     } else if eof {
                         return Err("unclosed XML CDATA section".to_string());
                     } else {
+                        self.check_xml_budget::<S>(len)?;
                         let safe = safe_delim_flush_end(data, b']', 2);
                         if safe > 0 {
                             let prefix = &data[..safe];
@@ -680,13 +737,24 @@ impl XmlState {
                     }
                 }
                 PendingConstruct::Pi => {
-                    if let Some(end_rel) = memmem::find(data, b"?>") {
+                    let scan_end = match S::MAX_XML_BYTES {
+                        Some(limit) => limit
+                            .saturating_sub(self.xml_bytes_charged)
+                            .saturating_add(1)
+                            .min(len),
+                        None => len,
+                    };
+                    if let Some(end_rel) = memmem::find(&data[..scan_end], b"?>") {
+                        self.check_xml_budget::<S>(end_rel + 2)?;
                         validate_xml_bytes(&data[..end_rel])?;
                         self.pending = PendingConstruct::None;
                         pos = end_rel + 2;
+                    } else if scan_end < len {
+                        return self.check_xml_budget::<S>(scan_end).map(|()| 0);
                     } else if eof {
                         return Err("unclosed XML processing instruction".to_string());
                     } else {
+                        self.check_xml_budget::<S>(len)?;
                         let safe = safe_delim_flush_end(data, b'?', 1);
                         if safe > 0 {
                             validate_xml_bytes(&data[..safe])?;
@@ -698,6 +766,7 @@ impl XmlState {
                     let scan_limit = MAX_XML_CARRY_BYTES.min(len);
                     match find_tag_end_from(&data[..scan_limit], scan_pos.min(scan_limit), quote) {
                         Ok(gt) => {
+                            self.check_xml_budget::<S>(gt + 1)?;
                             self.pending = PendingConstruct::None;
                             self.finish_start_tag_slow(data, 0, gt, sink)?;
                             pos = gt + 1;
@@ -708,6 +777,7 @@ impl XmlState {
                                     "XML tag exceeded maximum of {MAX_XML_CARRY_BYTES} bytes"
                                 ));
                             }
+                            self.check_xml_budget::<S>(len)?;
                             if eof {
                                 return Err("unclosed XML start tag".to_string());
                             }
@@ -724,6 +794,7 @@ impl XmlState {
                     let start_from = scan_pos.min(scan_limit);
                     if let Some(rel) = memchr(b'>', &data[start_from..scan_limit]) {
                         let gt = start_from + rel;
+                        self.check_xml_budget::<S>(gt + 1)?;
                         self.pending = PendingConstruct::None;
                         self.finish_end_tag(data, 0, gt, sink)?;
                         pos = gt + 1;
@@ -731,9 +802,11 @@ impl XmlState {
                         return Err(format!(
                             "XML closing tag exceeded maximum of {MAX_XML_CARRY_BYTES} bytes"
                         ));
-                    } else if eof {
-                        return Err("unclosed XML closing tag".to_string());
                     } else {
+                        self.check_xml_budget::<S>(len)?;
+                        if eof {
+                            return Err("unclosed XML closing tag".to_string());
+                        }
                         self.pending = PendingConstruct::EndTag { scan_pos: len };
                         return Ok(0);
                     }
@@ -742,6 +815,7 @@ impl XmlState {
         }
 
         while pos < len {
+            self.check_xml_budget::<S>(pos.saturating_sub(*top_level_ws))?;
             let collecting = self.collect_depth == Some(self.depth);
 
             if data[pos] != b'<' {
@@ -762,6 +836,7 @@ impl XmlState {
                 };
                 let slice = &data[pos..end];
                 if collecting {
+                    self.check_xml_budget::<S>(end.saturating_sub(*top_level_ws))?;
                     // Validate `]]>` on every non-CDATA text chunk so CDATA
                     // elsewhere in the element cannot mask illegal `]]>`.
                     let _ = validate_xml_text_no_cdata_str(slice)?;
@@ -775,7 +850,11 @@ impl XmlState {
                             "unexpected non-whitespace text outside XML root element".to_string()
                         );
                     }
+                    if S::MAX_XML_BYTES.is_some() {
+                        *top_level_ws = top_level_ws.saturating_add(slice.len());
+                    }
                 } else {
+                    self.check_xml_budget::<S>(end.saturating_sub(*top_level_ws))?;
                     validate_xml_bytes_no_cdata(slice)?;
                 }
                 pos = end;
@@ -804,16 +883,37 @@ impl XmlState {
                         break;
                     };
                     let gt = pos + 2 + gt_rel;
+                    self.check_xml_budget::<S>((gt + 1).saturating_sub(*top_level_ws))?;
                     self.finish_end_tag(data, pos, gt, sink)?;
                     pos = gt + 1;
                 }
                 b'!' => {
                     if data[pos..].starts_with(b"<!--") {
                         let body = &data[pos + 4..];
-                        let Some(end_rel) = memmem::find(body, b"-->") else {
+                        let scan_end = match S::MAX_XML_BYTES {
+                            Some(limit) => {
+                                let already = self
+                                    .xml_bytes_charged
+                                    .saturating_add((pos + 4).saturating_sub(*top_level_ws));
+                                limit
+                                    .saturating_sub(already)
+                                    .saturating_add(1)
+                                    .min(body.len())
+                            }
+                            None => body.len(),
+                        };
+                        let Some(end_rel) = memmem::find(&body[..scan_end], b"-->") else {
+                            if scan_end < body.len() {
+                                return self
+                                    .check_xml_budget::<S>(
+                                        (pos + 4 + scan_end).saturating_sub(*top_level_ws),
+                                    )
+                                    .map(|()| 0);
+                            }
                             if eof {
                                 return Err("unclosed XML comment".to_string());
                             }
+                            self.check_xml_budget::<S>(len.saturating_sub(*top_level_ws))?;
                             let safe = safe_delim_flush_end(body, b'-', 2);
                             if safe > 0 {
                                 let prefix = &body[..safe];
@@ -826,18 +926,40 @@ impl XmlState {
                             pos = pos + 4 + safe;
                             break;
                         };
+                        let next_pos = pos + 4 + end_rel + 3;
+                        self.check_xml_budget::<S>(next_pos.saturating_sub(*top_level_ws))?;
                         let comment_body = &body[..end_rel];
                         if memmem::find(comment_body, b"--").is_some() {
                             return Err("illegal '--' inside XML comment".to_string());
                         }
                         validate_xml_bytes(comment_body)?;
-                        pos = pos + 4 + end_rel + 3;
+                        pos = next_pos;
                     } else if data[pos..].starts_with(b"<![CDATA[") {
                         let body = &data[pos + 9..];
-                        let Some(end_rel) = memmem::find(body, b"]]>") else {
+                        let scan_end = match S::MAX_XML_BYTES {
+                            Some(limit) => {
+                                let already = self
+                                    .xml_bytes_charged
+                                    .saturating_add((pos + 9).saturating_sub(*top_level_ws));
+                                limit
+                                    .saturating_sub(already)
+                                    .saturating_add(1)
+                                    .min(body.len())
+                            }
+                            None => body.len(),
+                        };
+                        let Some(end_rel) = memmem::find(&body[..scan_end], b"]]>") else {
+                            if scan_end < body.len() {
+                                return self
+                                    .check_xml_budget::<S>(
+                                        (pos + 9 + scan_end).saturating_sub(*top_level_ws),
+                                    )
+                                    .map(|()| 0);
+                            }
                             if eof {
                                 return Err("unclosed XML CDATA section".to_string());
                             }
+                            self.check_xml_budget::<S>(len.saturating_sub(*top_level_ws))?;
                             if collecting {
                                 self.unescape_raw_text_tail()?;
                             }
@@ -854,6 +976,8 @@ impl XmlState {
                             pos = pos + 9 + safe;
                             break;
                         };
+                        let next_pos = pos + 9 + end_rel + 3;
+                        self.check_xml_budget::<S>(next_pos.saturating_sub(*top_level_ws))?;
                         let cdata = &body[..end_rel];
                         validate_xml_bytes(cdata)?;
                         if collecting {
@@ -861,7 +985,7 @@ impl XmlState {
                             self.push_text_bytes(cdata)?;
                             self.text_unescaped_prefix = self.text_buf.len();
                         }
-                        pos = pos + 9 + end_rel + 3;
+                        pos = next_pos;
                     } else if pos + 9 > len && !eof {
                         break;
                     } else {
@@ -870,10 +994,30 @@ impl XmlState {
                 }
                 b'?' => {
                     let body = &data[pos + 2..];
-                    let Some(end_rel) = memmem::find(body, b"?>") else {
+                    let scan_end = match S::MAX_XML_BYTES {
+                        Some(limit) => {
+                            let already = self
+                                .xml_bytes_charged
+                                .saturating_add((pos + 2).saturating_sub(*top_level_ws));
+                            limit
+                                .saturating_sub(already)
+                                .saturating_add(1)
+                                .min(body.len())
+                        }
+                        None => body.len(),
+                    };
+                    let Some(end_rel) = memmem::find(&body[..scan_end], b"?>") else {
+                        if scan_end < body.len() {
+                            return self
+                                .check_xml_budget::<S>(
+                                    (pos + 2 + scan_end).saturating_sub(*top_level_ws),
+                                )
+                                .map(|()| 0);
+                        }
                         if eof {
                             return Err("unclosed XML processing instruction".to_string());
                         }
+                        self.check_xml_budget::<S>(len.saturating_sub(*top_level_ws))?;
                         let safe = safe_delim_flush_end(body, b'?', 1);
                         if safe > 0 {
                             validate_xml_bytes(&body[..safe])?;
@@ -882,8 +1026,10 @@ impl XmlState {
                         pos = pos + 2 + safe;
                         break;
                     };
+                    let next_pos = pos + 2 + end_rel + 2;
+                    self.check_xml_budget::<S>(next_pos.saturating_sub(*top_level_ws))?;
                     validate_xml_bytes(&body[..end_rel])?;
-                    pos = pos + 2 + end_rel + 2;
+                    pos = next_pos;
                 }
                 _ => {
                     // Single-pass fast path for plain ASCII `<TagName>` (99.9% of S3 tags).
@@ -950,12 +1096,13 @@ impl XmlState {
                     }
                     self.saw_root = true;
                     let next_depth = self.depth + 1;
+                    if next_depth > MAX_XML_DEPTH {
+                        return Err(format!(
+                            "XML nesting depth exceeded maximum of {MAX_XML_DEPTH}"
+                        ));
+                    }
                     if self_closing {
-                        if next_depth > MAX_XML_DEPTH {
-                            return Err(format!(
-                                "XML nesting depth exceeded maximum of {MAX_XML_DEPTH}"
-                            ));
-                        }
+                        self.check_xml_budget::<S>((gt + 1).saturating_sub(*top_level_ws))?;
                         sink.on_empty(next_depth, name)?;
                         pos = gt + 1;
                         continue;
@@ -976,6 +1123,9 @@ impl XmlState {
                                     && data[expect_gt] == b'>'
                                     && &data[close_start..expect_gt] == raw_name
                                 {
+                                    self.check_xml_budget::<S>(
+                                        (expect_gt + 1).saturating_sub(*top_level_ws),
+                                    )?;
                                     let raw_leaf = &data[body_start..lt];
                                     if let Some(res) =
                                         sink.on_inline_leaf_bytes(next_depth, name, raw_leaf)
@@ -991,6 +1141,7 @@ impl XmlState {
                                 }
                             }
                         }
+                        self.check_xml_budget::<S>(body_start.saturating_sub(*top_level_ws))?;
                         self.push_tag(raw_name)?;
                         self.depth = next_depth;
                         self.collect_depth = Some(next_depth);
@@ -1014,6 +1165,9 @@ impl XmlState {
                                 && data[expect_gt] == b'>'
                                 && &data[close_start..expect_gt] == raw_name
                             {
+                                self.check_xml_budget::<S>(
+                                    (expect_gt + 1).saturating_sub(*top_level_ws),
+                                )?;
                                 validate_xml_bytes_no_cdata(&data[body_start..lt])?;
                                 pos = expect_gt + 1;
                                 continue;
@@ -1021,6 +1175,7 @@ impl XmlState {
                         }
                     }
 
+                    self.check_xml_budget::<S>(body_start.saturating_sub(*top_level_ws))?;
                     self.push_tag(raw_name)?;
                     self.depth = next_depth;
                     pos = body_start;
@@ -1150,8 +1305,25 @@ fn validate_xml_bytes(bytes: &[u8]) -> Result<(), String> {
 
 #[inline]
 fn validate_xml_bytes_no_cdata(bytes: &[u8]) -> Result<(), String> {
-    if is_clean_ascii_32_127(bytes) {
-        if contains_cdata_end(bytes) {
+    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut non_clean = 0u64;
+    let mut rbracket = 0u64;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &ch in chunks {
+        let w = u64::from_ne_bytes(ch);
+        non_clean |= (w | w.wrapping_sub(0x2020_2020_2020_2020)) & HIGH_BITS;
+        let xr = w ^ 0x5d5d_5d5d_5d5d_5d5d;
+        rbracket |= xr.wrapping_sub(LOW_ONES) & !xr & HIGH_BITS;
+    }
+    let mut rem_non_clean = false;
+    let mut rem_rbracket = false;
+    for &b in remainder {
+        rem_non_clean |= !(0x20..0x80).contains(&b);
+        rem_rbracket |= b == b']';
+    }
+    if non_clean == 0 && !rem_non_clean {
+        if (rbracket != 0 || rem_rbracket) && contains_cdata_end(bytes) {
             return Err("unexpected ']]>' outside CDATA".to_string());
         }
         return Ok(());
@@ -2451,7 +2623,7 @@ impl XmlSink for ListVersionsSink {
                 Some(Ok(()))
             }
             b"VersionId" => {
-                let (text, has_amp, _) = match scan_leaf_key_no_cdata(raw) {
+                let (text, has_amp) = match scan_leaf_text_no_cdata(raw) {
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
@@ -2781,6 +2953,8 @@ struct CompleteMultipartSink {
 }
 
 impl XmlSink for CompleteMultipartSink {
+    const MAX_XML_BYTES: Option<usize> = Some(MAX_COMPLETE_MULTIPART_XML_BYTES);
+
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
         if depth == 1 {
             match name {
@@ -4135,37 +4309,152 @@ mod tests {
             }
             assert!(p.feed(deep.as_bytes()).is_err());
         }
-        //    (e) CompleteMultipartStreamParser tolerates 1 MiB keepalive whitespace at depth 0
-        //        both before & after `<?xml ...?>`, yet rejects >256 KiB non-whitespace/in-element XML.
+        //    (e) CompleteMultipartStreamParser exact chunk-split-invariant accounting:
+        //        - >256 KiB depth-0 keepalive whitespace MUST pass even when preceded by
+        //          split BOM, split 1-byte space, split `<?xml ...?>`, split `<!-- ... -->`,
+        //          split `<` carry, or trailing after `</CompleteMultipartUploadResult>`.
+        //        - Single-chunk leading-space bypass, repeated depth-0 comments/PIs, and
+        //          exact `MAX_COMPLETE_MULTIPART_XML_BYTES` vs `+1` MUST be chunk-split invariant.
         {
-            let mut p = CompleteMultipartStreamParser::new();
-            let ws_4k = vec![b' '; 4096];
-            for _ in 0..128 {
-                p.feed(&ws_4k).unwrap();
+            let ws_300k = vec![b' '; 300 * 1024];
+            let cases: Vec<(&str, Vec<&[u8]>)> = vec![
+                (
+                    "split BOM + 300k ws",
+                    vec![
+                        &b"\xEF"[..],
+                        &b"\xBB\xBF"[..],
+                        &ws_300k,
+                        b"<CompleteMultipartUploadResult/>",
+                    ],
+                ),
+                (
+                    "1B leading space + 300k ws",
+                    vec![
+                        &b" "[..],
+                        &b" "[..],
+                        &ws_300k,
+                        b"<CompleteMultipartUploadResult/>",
+                    ],
+                ),
+                (
+                    "split <?xml?> + 300k ws",
+                    vec![
+                        b"<?xml version=\"1.0\"",
+                        b" encoding=\"UTF-8\"?>",
+                        &ws_300k,
+                        b"<CompleteMultipartUploadResult/>",
+                    ],
+                ),
+                (
+                    "split comment + 300k ws",
+                    vec![
+                        b"<!-- keepalive",
+                        b" ok -->",
+                        &ws_300k,
+                        b"<CompleteMultipartUploadResult/>",
+                    ],
+                ),
+                (
+                    "split '<' carry + 300k ws",
+                    vec![
+                        b"   <",
+                        b"?xml version=\"1.0\"?>",
+                        &ws_300k,
+                        b"<CompleteMultipartUploadResult/>",
+                    ],
+                ),
+                (
+                    "post-root trailing 300k ws attached to close tag",
+                    vec![
+                        b"<CompleteMultipartUploadResult>",
+                        b"</CompleteMultipartUploadResult>",
+                        &ws_300k,
+                    ],
+                ),
+            ];
+            for (label, chunks) in cases {
+                let mut p = CompleteMultipartStreamParser::new();
+                for ch in chunks {
+                    p.feed(ch)
+                        .unwrap_or_else(|e| panic!("case '{label}' failed: {e}"));
+                }
+                assert_eq!(p.finish().unwrap(), CompleteMultipartOutcome::Ok, "{label}");
             }
-            p.feed(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
-                .unwrap();
-            for _ in 0..128 {
-                p.feed(&ws_4k).unwrap();
-            }
-            p.feed(b"<CompleteMultipartUploadResult/>").unwrap();
-            assert_eq!(p.finish().unwrap(), CompleteMultipartOutcome::Ok);
+
+            // Randomized chunk-split invariance on BOM + XML decl + comment + >256 KiB depth-0 ws
+            // both before and after the root element.
+            let mut full_keepalive = Vec::with_capacity(610 * 1024);
+            full_keepalive
+                .extend_from_slice(b"\xEF\xBB\xBF   <?xml version=\"1.0\"?>  <!-- c --> ");
+            full_keepalive.extend_from_slice(&ws_300k);
+            full_keepalive.extend_from_slice(b"<CompleteMultipartUploadResult/>");
+            full_keepalive.extend_from_slice(&ws_300k);
+            let mut rng = 0xC0DE_5335_0001u64;
+            let mut p_rand = CompleteMultipartStreamParser::new();
+            feed_random_chunks(&full_keepalive, &mut rng, |ch| p_rand.feed(ch)).unwrap();
+            assert_eq!(p_rand.finish().unwrap(), CompleteMultipartOutcome::Ok);
         }
         {
-            let mut p = CompleteMultipartStreamParser::new();
-            p.feed(b"<CompleteMultipartUploadResult>").unwrap();
-            let junk = vec![b' '; 4096];
-            let mut failed = false;
-            for _ in 0..100 {
-                if p.feed(&junk).is_err() {
-                    failed = true;
-                    break;
-                }
+            let mut rng = 0xC0DE_5335_0002u64;
+            // Single-chunk bypass attempts (with and without leading space) MUST fail.
+            for prefix in [&b" "[..], &b""[..]] {
+                let mut payload = Vec::with_capacity(300 * 1024);
+                payload.extend_from_slice(prefix);
+                payload.extend_from_slice(b"<CompleteMultipartUploadResult>");
+                payload.resize(payload.len() + 300 * 1024, b' ');
+                payload.extend_from_slice(b"</CompleteMultipartUploadResult>");
+                let mut p = CompleteMultipartStreamParser::new();
+                assert!(
+                    p.feed(&payload).is_err(),
+                    "single-chunk in-element >256 KiB payload must be rejected"
+                );
             }
-            assert!(
-                failed,
-                "CompleteMultipartStreamParser must bound in-element payload"
-            );
+
+            // Repeated depth-0 whitespace comments & PIs MUST NOT bypass 256 KiB budget.
+            for (open, close) in [(&b"<!--"[..], &b"-->"[..]), (&b"<?pi "[..], &b"?>"[..])] {
+                let mut chunk = Vec::with_capacity(64 * 1024 + 16);
+                chunk.extend_from_slice(open);
+                chunk.resize(chunk.len() + 64 * 1024, b' ');
+                chunk.extend_from_slice(close);
+                let mut p = CompleteMultipartStreamParser::new();
+                let mut failed = false;
+                for _ in 0..6 {
+                    if p.feed(&chunk).is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                assert!(failed, "repeated depth-0 comments/PIs must be bounded");
+            }
+
+            // Exact boundary: MAX_COMPLETE_MULTIPART_XML_BYTES passes under both 1-chunk and
+            // random-chunk feeds; MAX_COMPLETE_MULTIPART_XML_BYTES + 1 fails under BOTH.
+            let make_exact = |total_non_idle: usize| -> Vec<u8> {
+                let open = b"<CompleteMultipartUploadResult>";
+                let close = b"</CompleteMultipartUploadResult>";
+                let inner_len = total_non_idle - open.len() - close.len();
+                let mut out = Vec::with_capacity(total_non_idle + 600 * 1024);
+                out.extend_from_slice(b"\xEF\xBB\xBF");
+                out.resize(out.len() + 260 * 1024, b' ');
+                out.extend_from_slice(open);
+                out.resize(out.len() + inner_len, b' ');
+                out.extend_from_slice(close);
+                out.resize(out.len() + 260 * 1024, b'\n');
+                out
+            };
+            let ok_doc = make_exact(MAX_COMPLETE_MULTIPART_XML_BYTES);
+            let mut p1 = CompleteMultipartStreamParser::new();
+            p1.feed(&ok_doc).unwrap();
+            assert_eq!(p1.finish().unwrap(), CompleteMultipartOutcome::Ok);
+            let mut p2 = CompleteMultipartStreamParser::new();
+            feed_random_chunks(&ok_doc, &mut rng, |ch| p2.feed(ch)).unwrap();
+            assert_eq!(p2.finish().unwrap(), CompleteMultipartOutcome::Ok);
+
+            let over_doc = make_exact(MAX_COMPLETE_MULTIPART_XML_BYTES + 1);
+            let mut p3 = CompleteMultipartStreamParser::new();
+            assert!(p3.feed(&over_doc).is_err());
+            let mut p4 = CompleteMultipartStreamParser::new();
+            assert!(feed_random_chunks(&over_doc, &mut rng, |ch| p4.feed(ch)).is_err());
         }
     }
 }

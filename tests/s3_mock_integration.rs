@@ -10671,3 +10671,464 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
         );
     }
 }
+
+/// Oracle 2 extension: end-to-end interrupt + `--resume` equivalence WITH
+/// `auto-hints` and runtime dynamic `split` enabled across modern topologies
+/// (RFC 9562 UUIDv7 flat bucket, wide-prefix Hive `dt=YYYY-MM-DD/` bucket)
+/// AND `list --versions` (multi-version keys + delete markers). Zero wall-clock
+/// sleeps; deterministic request-count/WAL barriers.
+#[test]
+fn oracle2_auto_hints_split_and_versions_interrupt_resume_equivalence() {
+    fn render_v2_with_delimiter(
+        keys: &[(String, u64, String)],
+        q: &BTreeMap<String, String>,
+    ) -> String {
+        let prefix = q.get("prefix").map(String::as_str).unwrap_or("");
+        let delimiter = q.get("delimiter").map(String::as_str).unwrap_or("");
+        let max_keys: usize = q
+            .get("max-keys")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000)
+            .max(1);
+        let cursor = q
+            .get("continuation-token")
+            .or_else(|| q.get("start-after"))
+            .map(String::as_str);
+
+        let mut contents: Vec<&(String, u64, String)> = Vec::new();
+        let mut prefixes: Vec<String> = Vec::new();
+        let mut count = 0usize;
+        let mut truncated = false;
+        let mut last_token: Option<String> = None;
+
+        for item in keys {
+            let k = item.0.as_str();
+            if !k.starts_with(prefix) {
+                continue;
+            }
+            if let Some(c) = cursor
+                && k <= c
+            {
+                continue;
+            }
+            let rest = &k[prefix.len()..];
+            if !delimiter.is_empty()
+                && let Some(pos) = rest.find(delimiter)
+            {
+                let cp = format!("{}{}", prefix, &rest[..pos + delimiter.len()]);
+                if let Some(c) = cursor
+                    && cp.as_str() <= c
+                {
+                    continue;
+                }
+                if prefixes.last().is_some_and(|p| p == &cp) {
+                    continue;
+                }
+                if count >= max_keys {
+                    truncated = true;
+                    break;
+                }
+                last_token = Some(cp.clone());
+                prefixes.push(cp);
+                count += 1;
+            } else {
+                if count >= max_keys {
+                    truncated = true;
+                    break;
+                }
+                last_token = Some(item.0.clone());
+                contents.push(item);
+                count += 1;
+            }
+        }
+
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+        );
+        xml.push_str(&format!(
+            "<Name>mock</Name><Prefix>{prefix}</Prefix><MaxKeys>{max_keys}</MaxKeys><KeyCount>{count}</KeyCount><IsTruncated>{truncated}</IsTruncated>"
+        ));
+        if truncated && let Some(tok) = last_token {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{tok}</NextContinuationToken>"
+            ));
+        }
+        for (k, sz, etag) in contents {
+            xml.push_str(&format!(
+                "<Contents><Key>{k}</Key><LastModified>2026-05-17T00:00:00.000Z</LastModified><ETag>\"{etag}\"</ETag><Size>{sz}</Size><StorageClass>STANDARD</StorageClass></Contents>"
+            ));
+        }
+        for cp in prefixes {
+            xml.push_str(&format!(
+                "<CommonPrefixes><Prefix>{cp}</Prefix></CommonPrefixes>"
+            ));
+        }
+        xml.push_str("</ListBucketResult>");
+        xml
+    }
+
+    fn read_sorted_list_rows(dir: &Path, versions: bool) -> Vec<Vec<String>> {
+        let mut part_files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("part-") && n.ends_with(".parquet"))
+            })
+            .collect();
+        part_files.sort();
+        let mut rows = Vec::new();
+        for p in part_files {
+            let bytes = std::fs::read(&p).unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            for batch in reader {
+                let batch = batch.unwrap();
+                let key_col = batch
+                    .column_by_name("key")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                if versions {
+                    let ver_col = batch
+                        .column_by_name("version_id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    let latest_col = batch
+                        .column_by_name("is_latest")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<arrow::array::BooleanArray>()
+                        .unwrap();
+                    let del_col = batch
+                        .column_by_name("is_delete_marker")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<arrow::array::BooleanArray>()
+                        .unwrap();
+                    for r in 0..batch.num_rows() {
+                        rows.push(vec![
+                            key_col.value(r).to_string(),
+                            ver_col.value(r).to_string(),
+                            latest_col.value(r).to_string(),
+                            del_col.value(r).to_string(),
+                        ]);
+                    }
+                } else {
+                    let size_col = batch
+                        .column_by_name("size")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<arrow::array::UInt64Array>()
+                        .unwrap();
+                    for r in 0..batch.num_rows() {
+                        rows.push(vec![
+                            key_col.value(r).to_string(),
+                            size_col.value(r).to_string(),
+                        ]);
+                    }
+                }
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    let fast_env = [
+        ("S3TL_MAX_ATTEMPTS", "1"),
+        ("S3TL_BACKOFF_SECS", "0"),
+        ("S3TL_WAL_PART_ROWS", "17"),
+        ("S3TL_TIMEOUT_SECS", "15"),
+    ];
+
+    // 1) Auto-hints + runtime dynamic split topologies: UUIDv7 flat & Hive wide-prefix.
+    let uuidv7_keys: Vec<(String, u64, String)> = (0..320usize)
+        .map(|i| {
+            let ts_ms: u64 = 0x0193_c5a0_0000 + (i as u64) * 512;
+            let hi = (ts_ms >> 16) as u32;
+            let lo = (ts_ms & 0xffff) as u16;
+            (
+                format!("{hi:08x}-{lo:04x}-7000-8000-{i:012x}"),
+                100 + (i as u64 * 17) % 1024,
+                format!("{:032x}", i + 1),
+            )
+        })
+        .collect();
+
+    let mut hive_keys: Vec<(String, u64, String)> = Vec::with_capacity(300);
+    for day in 1..=60usize {
+        let month = 1 + (day - 1) / 28;
+        let dom = 1 + (day - 1) % 28;
+        for j in 0..5usize {
+            let idx = (day - 1) * 5 + j;
+            hive_keys.push((
+                format!("dt=2025-{month:02}-{dom:02}/part-{j:03}.parquet"),
+                200 + (idx as u64 * 31) % 2048,
+                format!("{:032x}", 10_000 + idx),
+            ));
+        }
+    }
+    hive_keys.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (label, dataset) in [
+        ("uuidv7_auto_split", uuidv7_keys),
+        ("hive_wide_auto_split", hive_keys),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let base_dir = dir.path().join("baseline");
+        let res_dir = dir.path().join("resumed");
+        let wal_file = checkpoint_path(&res_dir);
+
+        let data_arc = Arc::new(dataset);
+        // Trigger 503 on a non-delimiter, non-probe listing page once WAL grows
+        // past `prev_wal_len` and `fail_after_pages` listing pages have succeeded.
+        let inject: Arc<Mutex<Option<(usize, u64)>>> = Arc::new(Mutex::new(None));
+        let list_pages = Arc::new(AtomicUsize::new(0));
+        let d_srv = Arc::clone(&data_arc);
+        let inj_srv = Arc::clone(&inject);
+        let lp_srv = Arc::clone(&list_pages);
+        let wal_srv = wal_file.clone();
+
+        let server = MockS3Server::start(move |req, _| {
+            let is_probe = req.query.contains_key("delimiter")
+                || req.query.get("max-keys").map(String::as_str) == Some("1");
+            if !is_probe {
+                let n = lp_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let guard = *inj_srv.lock().unwrap();
+                if let Some((limit_pages, prev_wal_len)) = guard
+                    && n >= limit_pages
+                {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while std::fs::metadata(&wal_srv).map(|m| m.len()).unwrap_or(0) <= prev_wal_len
+                        && std::time::Instant::now() < deadline
+                    {
+                        thread::yield_now();
+                    }
+                    return MockResponse::error(503, "SlowDown", "injected auto-hints interrupt");
+                }
+            }
+            MockResponse::ok_xml(render_v2_with_delimiter(&d_srv, &req.query))
+        });
+
+        let make_args = |out_dir: &Path, resume: bool| {
+            let mut extra = vec![
+                "s3://mock-bucket/",
+                "--max-keys",
+                "15",
+                "-c",
+                "8",
+                "-o",
+                out_dir.to_str().unwrap(),
+            ];
+            if resume {
+                extra.push("--resume");
+            }
+            cli(&server, "list", &extra)
+        };
+
+        // Baseline uninterrupted run (with auto-hints + runtime splitting enabled).
+        *inject.lock().unwrap() = None;
+        let (code, stdout, stderr) =
+            run_cli_with_env(&make_args(&base_dir, false), dir.path(), &fast_env);
+        let _base_res = ok_result(code, &stdout, &stderr);
+        let base_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base_dir.join("_result.json")).unwrap())
+                .unwrap();
+        let base_rows = read_sorted_list_rows(&base_dir, false);
+        assert_eq!(
+            base_rows.len(),
+            data_arc.len(),
+            "{label} baseline row count"
+        );
+
+        // Multi-stage interrupted + resumed run (2 cuts then completion).
+        let mut resumed_flag = false;
+        let mut completed = false;
+        for cut_pages in [Some(5usize), Some(5usize), None] {
+            list_pages.store(0, Ordering::SeqCst);
+            let prev_wal = std::fs::metadata(&wal_file).map(|m| m.len()).unwrap_or(0);
+            *inject.lock().unwrap() = cut_pages.map(|p| (p, prev_wal));
+            let (c, so, se) =
+                run_cli_with_env(&make_args(&res_dir, resumed_flag), dir.path(), &fast_env);
+            if c == 0 {
+                ok_result(c, &so, &se);
+                completed = true;
+                break;
+            }
+            let failed = failed_result(c, &so, &se, 4, "net.throttled");
+            assert!(
+                failed["resume"]["checkpoint"].is_string(),
+                "{label} must preserve checkpoint on mid-run interrupt: {failed}"
+            );
+            resumed_flag = true;
+        }
+        assert!(resumed_flag, "{label} must have resumed at least once");
+        assert!(completed, "{label} resumed run must complete");
+
+        let res_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(res_dir.join("_result.json")).unwrap())
+                .unwrap();
+        let res_rows = read_sorted_list_rows(&res_dir, false);
+        assert_eq!(
+            res_disk["stats"]["objects"], base_disk["stats"]["objects"],
+            "{label} objects"
+        );
+        assert_eq!(
+            res_disk["stats"]["bytes"], base_disk["stats"]["bytes"],
+            "{label} bytes"
+        );
+        assert_eq!(res_rows, base_rows, "{label} re-read Parquet rows mismatch");
+        assert!(!checkpoint_path(&res_dir).exists());
+    }
+
+    // 2) `list --versions` multi-stage interrupt + `--resume` with auto-hints enabled.
+    let mut versions: Vec<GenVersion> = Vec::new();
+    for dir_idx in 0..6usize {
+        for key_idx in 0..18usize {
+            let key = format!("d{dir_idx:02}/k{key_idx:03}");
+            if key_idx % 5 == 0 {
+                versions.push(GenVersion {
+                    key: key.clone(),
+                    id: format!("dm-{dir_idx}-{key_idx}"),
+                    latest: true,
+                    delete_marker: true,
+                });
+                versions.push(GenVersion {
+                    key,
+                    id: format!("v1-{dir_idx}-{key_idx}"),
+                    latest: false,
+                    delete_marker: false,
+                });
+            } else {
+                versions.push(GenVersion {
+                    key: key.clone(),
+                    id: format!("v2-{dir_idx}-{key_idx}"),
+                    latest: true,
+                    delete_marker: false,
+                });
+                if key_idx % 2 == 0 {
+                    versions.push(GenVersion {
+                        key,
+                        id: format!("v1-{dir_idx}-{key_idx}"),
+                        latest: false,
+                        delete_marker: false,
+                    });
+                }
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base_dir = dir.path().join("ver_baseline");
+    let res_dir = dir.path().join("ver_resumed");
+    let wal_file = checkpoint_path(&res_dir);
+
+    let ver_arc = Arc::new(versions);
+    let inject: Arc<Mutex<Option<(usize, u64)>>> = Arc::new(Mutex::new(None));
+    let ver_pages = Arc::new(AtomicUsize::new(0));
+    let v_srv = Arc::clone(&ver_arc);
+    let inj_srv = Arc::clone(&inject);
+    let vp_srv = Arc::clone(&ver_pages);
+    let wal_srv = wal_file.clone();
+
+    let server = MockS3Server::start(move |req, _| {
+        let is_probe = req.query.contains_key("delimiter")
+            || req.query.get("max-keys").map(String::as_str) == Some("1");
+        if !is_probe {
+            let n = vp_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let guard = *inj_srv.lock().unwrap();
+            if let Some((limit_pages, prev_wal_len)) = guard
+                && n >= limit_pages
+            {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while std::fs::metadata(&wal_srv).map(|m| m.len()).unwrap_or(0) <= prev_wal_len
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::yield_now();
+                }
+                return MockResponse::error(503, "SlowDown", "injected versions interrupt");
+            }
+        }
+        MockResponse::ok_xml(emulated_versions_of(&v_srv, &req.query))
+    });
+
+    let make_ver_args = |out_dir: &Path, resume: bool| {
+        let mut extra = vec![
+            "s3://mock-bucket/",
+            "--versions",
+            "--max-keys",
+            "12",
+            "-c",
+            "4",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ];
+        if resume {
+            extra.push("--resume");
+        }
+        cli(&server, "list", &extra)
+    };
+
+    *inject.lock().unwrap() = None;
+    let (code, stdout, stderr) =
+        run_cli_with_env(&make_ver_args(&base_dir, false), dir.path(), &fast_env);
+    let _base_ver = ok_result(code, &stdout, &stderr);
+    let base_ver_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(base_dir.join("_result.json")).unwrap())
+            .unwrap();
+    let base_ver_rows = read_sorted_list_rows(&base_dir, true);
+    assert_eq!(base_ver_rows.len(), ver_arc.len());
+
+    let mut resumed_flag = false;
+    let mut completed = false;
+    for cut_pages in [Some(4usize), Some(4usize), None] {
+        ver_pages.store(0, Ordering::SeqCst);
+        let prev_wal = std::fs::metadata(&wal_file).map(|m| m.len()).unwrap_or(0);
+        *inject.lock().unwrap() = cut_pages.map(|p| (p, prev_wal));
+        let (c, so, se) = run_cli_with_env(
+            &make_ver_args(&res_dir, resumed_flag),
+            dir.path(),
+            &fast_env,
+        );
+        if c == 0 {
+            ok_result(c, &so, &se);
+            completed = true;
+            break;
+        }
+        let failed = failed_result(c, &so, &se, 4, "net.throttled");
+        assert!(
+            failed["resume"]["checkpoint"].is_string(),
+            "list --versions must save checkpoint on interrupt: {failed}"
+        );
+        resumed_flag = true;
+    }
+    assert!(
+        resumed_flag,
+        "list --versions must have resumed at least once"
+    );
+    assert!(completed, "list --versions resumed run must complete");
+
+    let res_ver_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(res_dir.join("_result.json")).unwrap())
+            .unwrap();
+    let res_ver_rows = read_sorted_list_rows(&res_dir, true);
+    assert_eq!(
+        res_ver_disk["stats"]["objects"],
+        base_ver_disk["stats"]["objects"]
+    );
+    assert_eq!(
+        res_ver_disk["stats"]["bytes"],
+        base_ver_disk["stats"]["bytes"]
+    );
+    assert_eq!(
+        res_ver_disk["stats"]["delete_markers"],
+        base_ver_disk["stats"]["delete_markers"]
+    );
+    assert_eq!(res_ver_rows, base_ver_rows);
+    assert!(!checkpoint_path(&res_dir).exists());
+}

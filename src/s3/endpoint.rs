@@ -72,6 +72,9 @@ impl BucketEndpoint {
         endpoint_url: Option<&str>,
         force_path_style: bool,
     ) -> Result<Self, String> {
+        if !crate::redact::is_valid_s3_bucket(bucket) {
+            return Err("invalid S3 bucket name".to_string());
+        }
         let region = if region.is_empty() {
             "us-east-1"
         } else {

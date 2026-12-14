@@ -46,13 +46,15 @@ concurrently and hands cuts to running and queued segments as they arrive.
    - Triggered immediately on segment completion and discovery completion (plus
      periodic fallback). Uses latency-adaptive split thresholds (2 pages on WAN
      `>= 50 ms`, 4 pages on LAN; 1 page for split children).
-   - Segments whose range ends inside a flat run emit zero-RTT local cuts
-     synchronously from their latest page sample before spawning probes.
-   - Structural splits race ancestor directory rungs concurrently via
-     `FuturesUnordered` for immediate early return.
-   - Single-page listings and `--delimiter` listings run as a single chain.
+    - Segments whose range ends inside a flat run emit zero-RTT local cuts
+      synchronously from their latest page sample before spawning probes; in
+      healthy endgame tails (`deep_tail`), bounded zero-RTT same-directory
+      midpoint halving splits slow tail ranges without blocking on probes.
+    - Structural splits race ancestor directory rungs concurrently via
+      `FuturesUnordered` for immediate early return.
+    - Single-page listings and `--delimiter` listings run as a single chain.
 
-## 2. Range-Aligned Diff (`src/tasks_s3/`, `src/data_map.rs`)
+## 2. Range-Aligned Diff (`src/tasks_s3/`, `src/data_map/`)
 
 - **Single-Primary Flat Diff Discovery**: both sides run root probes
   concurrently; when both are flat with overlapping key spans, flat
@@ -64,10 +66,14 @@ concurrently and hands cuts to running and queued segments as they arrive.
   `--compare etag` and `--compare size`) with a 1-row boundary lookahead so
   cross-batch duplicate keys deterministically keep the latest entry.
 - Both left-heavy and right-heavy ranges split dynamically at runtime (and
-  right-heavy discovery cuts delegate after the left twin finishes).
+  right-heavy discovery cuts delegate after the left twin finishes); when
+  ahead ranges block on `SegmentOrder`, split budget concentrates on the
+  head-of-line `merge_head` segment (with bounded spawn headroom) to break
+  serialization stalls.
 - Only differing rows enter `SegmentOrder` (`DIFF_RANGE_SIDE_CAP = 1`,
   `DIFF_OUTPUT_BUDGET = 512` slots, 1,024-row batches with write-side
-  coalescing) with bounded parallel Parquet writers (`available_parallelism().clamp(2, 6)`).
+  coalescing capped at 2 MiB key bytes) with bounded parallel Parquet writers
+  (`available_parallelism().clamp(2, 16)`).
 - `--compare checksum` issues `HeadObject` checksum checks only on same-size
   ETag mismatches, up to 1,024 concurrent pairs (or explicit `-c`, clamped
   `16..=4096`) with independent hedging and refusal verification.
@@ -99,7 +105,7 @@ concurrently and hands cuts to running and queued segments as they arrive.
   `max(4×p50, 2×p90, 100ms)` (up to 2 hedges, suppressed during throttling)
   with independent budgets for pages, probes, and `HeadObject` checks.
 
-## 4. Native Parquet v2 & Turbo NDJSON (`src/parquet_v2.rs`, `src/parquet_thrift.rs`, `src/data_map.rs`)
+## 4. Native Parquet v2 & Turbo NDJSON (`src/parquet_v2.rs`, `src/parquet_thrift.rs`, `src/data_map/`)
 
 - **Zero Arrow and zero Parquet crate runtime dependencies**: `s3tl` encodes
   Parquet v2 pages and Thrift Compact Protocol headers/footers directly from
@@ -120,13 +126,16 @@ concurrently and hands cuts to running and queued segments as they arrive.
   - O(1) all-null chunk short-circuit for sparse optional columns (`etag_parts`,
     `etag_other`, `version_id`)
 - **Multi-core scaling**: Parquet encodes row groups concurrently across
-  `available_parallelism().clamp(2, 6)` bounded in-flight workers
-  (`MAX_ROW_GROUPS_IN_FLIGHT = 6`) with single-hop vectored file writes and
-  cooperative `Drop` cancellation; NDJSON (`-o -`) parallelizes formatting
-  across cores with 4 MiB upfront-reserved buffer pooling, bounded 4,000-row
-  chunk coalescing, and a dedicated blocking stdout writer.
+  `available_parallelism().clamp(2, 16)` bounded in-flight workers
+  (`MAX_ROW_GROUPS_IN_FLIGHT = 16`, 256 MiB in-flight input byte cap, 32 MiB
+  pending key-byte flush cap) with `IOV_MAX`-chunked single-hop vectored file
+  writes and cooperative `Drop` cancellation; NDJSON (`-o -`) parallelizes
+  formatting across cores with 4 MiB upfront-reserved buffer pooling, bounded
+  4,000-row chunk coalescing, and a dedicated blocking stdout writer.
 - **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally, a 256-slot
-  indexed binary min-heap for `PrefixStats` (O(1) victim lookup, O(log 256)
-  eviction on sparse-leaf buckets), incremental WAL part rotation every 2M rows
+  L1-resident open-addressed hash table + 1-slot MRU cache + indexed binary
+  min-heap for `PrefixStats` (zero per-row heap allocation, O(1) victim lookup,
+  O(log 256) eviction with in-place string reuse on sparse-leaf buckets),
+  incremental WAL part rotation every 2M rows
   (`S3TL_WAL_PART_ROWS`), and S3 output part rotation every 10M rows
   (`S3TL_S3_PART_ROWS`).

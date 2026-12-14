@@ -2385,6 +2385,9 @@ pub(crate) fn encode_list_row_group(
     cancelled: &AtomicBool,
 ) -> Result<EncodedRowGroup, String> {
     check_cancelled(cancelled)?;
+    if pages.iter().any(ObjectPage::is_summary) {
+        return Err("cannot encode summary-only ObjectPage to Parquet".to_string());
+    }
     if pages.len() > 1 && !pages.is_sorted_by(|a, b| a.first_key() <= b.first_key()) {
         pages.sort_by(|a, b| a.first_key().cmp(&b.first_key()));
     }

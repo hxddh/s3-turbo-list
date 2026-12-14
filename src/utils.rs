@@ -150,8 +150,10 @@ pub struct AsyncParquetOutput<W: AsyncByteSink> {
     row_group_size: usize,
     pending_list: Vec<ObjectPage>,
     pending_list_rows: usize,
+    pending_list_key_bytes: usize,
     pending_diff: Vec<DiffColumnBatch>,
     pending_diff_rows: usize,
+    pending_diff_key_bytes: usize,
 }
 
 /// A Parquet file whose row groups are encoded natively on blocking threads in
@@ -163,19 +165,30 @@ struct ParallelRowGroups<W: AsyncByteSink> {
     file_offset: i64,
     total_rows: i64,
     row_groups: Vec<WrittenRowGroup>,
-    in_flight: std::collections::VecDeque<tokio::task::JoinHandle<Result<EncodedRowGroup, String>>>,
+    in_flight: std::collections::VecDeque<(
+        tokio::task::JoinHandle<Result<EncodedRowGroup, String>>,
+        usize,
+    )>,
+    in_flight_bytes: usize,
     max_in_flight: Arc<AtomicUsize>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// Row groups encoding at once (bounded at 6 to saturate CPU/I/O while keeping
-/// pinned row-group buffers and thread-local `ZSTD_CCtx` count compact).
-const MAX_ROW_GROUPS_IN_FLIGHT: usize = 6;
+/// Row groups encoding at once (scales with available cores up to 16, gated by
+/// `MAX_IN_FLIGHT_INPUT_BYTES` so worst-case 1 KiB UTF-8 keys stay RSS-bounded).
+const MAX_ROW_GROUPS_IN_FLIGHT: usize = 16;
+/// Byte ceiling for unencoded row-group inputs pinned in flight per writer.
+/// Always allows at least 2 in-flight row groups (when `max_in_flight >= 2`) so
+/// large row groups still overlap encoding without deadlocking.
+const MAX_IN_FLIGHT_INPUT_BYTES: usize = 256 * 1024 * 1024;
+/// Flush pending pages/batches early once accumulated key bytes reach 32 MiB so
+/// 1 KiB-key buckets never buffer 128 MiB before reaching `row_group_size`.
+const MAX_PENDING_KEY_BYTES: usize = 32 * 1024 * 1024;
 
 impl<W: AsyncByteSink> Drop for ParallelRowGroups<W> {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
-        for handle in self.in_flight.drain(..) {
+        for (handle, _) in self.in_flight.drain(..) {
             handle.abort();
         }
     }
@@ -199,6 +212,7 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
             total_rows: 0,
             row_groups: Vec::new(),
             in_flight: std::collections::VecDeque::new(),
+            in_flight_bytes: 0,
             max_in_flight: Arc::new(AtomicUsize::new(default_in_flight)),
             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -223,8 +237,10 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
     }
 
     async fn drain_ready_or_full(&mut self) -> Result<(), String> {
-        while self.in_flight.front().is_some_and(|h| h.is_finished())
-            || self.in_flight.len() >= self.current_max_in_flight()
+        let max = self.current_max_in_flight();
+        while self.in_flight.front().is_some_and(|(h, _)| h.is_finished())
+            || self.in_flight.len() >= max
+            || (self.in_flight.len() >= 2 && self.in_flight_bytes >= MAX_IN_FLIGHT_INPUT_BYTES)
         {
             self.append_oldest().await?;
         }
@@ -235,34 +251,46 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
         &mut self,
         pages: Vec<ObjectPage>,
         layout: Layout,
+        approx_input_bytes: usize,
     ) -> Result<(), String> {
         self.ensure_header().await?;
         self.drain_ready_or_full().await?;
         let compression = self.compression;
         let cancelled = Arc::clone(&self.cancelled);
-        self.in_flight
-            .push_back(tokio::task::spawn_blocking(move || {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(approx_input_bytes);
+        self.in_flight.push_back((
+            tokio::task::spawn_blocking(move || {
                 encode_list_row_group(pages, layout, compression, &cancelled)
-            }));
+            }),
+            approx_input_bytes,
+        ));
         Ok(())
     }
 
-    async fn encode_diff_batches(&mut self, batches: Vec<DiffColumnBatch>) -> Result<(), String> {
+    async fn encode_diff_batches(
+        &mut self,
+        batches: Vec<DiffColumnBatch>,
+        approx_input_bytes: usize,
+    ) -> Result<(), String> {
         self.ensure_header().await?;
         self.drain_ready_or_full().await?;
         let compression = self.compression;
         let cancelled = Arc::clone(&self.cancelled);
-        self.in_flight
-            .push_back(tokio::task::spawn_blocking(move || {
+        self.in_flight_bytes = self.in_flight_bytes.saturating_add(approx_input_bytes);
+        self.in_flight.push_back((
+            tokio::task::spawn_blocking(move || {
                 encode_diff_row_group(batches, compression, &cancelled)
-            }));
+            }),
+            approx_input_bytes,
+        ));
         Ok(())
     }
 
     async fn append_oldest(&mut self) -> Result<(), String> {
-        let Some(task) = self.in_flight.pop_front() else {
+        let Some((task, input_bytes)) = self.in_flight.pop_front() else {
             return Ok(());
         };
+        self.in_flight_bytes = self.in_flight_bytes.saturating_sub(input_bytes);
         let rg = task
             .await
             .map_err(|e| format!("Parquet write error: encoder failed: {}", e))??;
@@ -369,8 +397,10 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
             row_group_size: rg_rows,
             pending_list: Vec::new(),
             pending_list_rows: 0,
+            pending_list_key_bytes: 0,
             pending_diff: Vec::new(),
             pending_diff_rows: 0,
+            pending_diff_key_bytes: 0,
         }
     }
 
@@ -388,9 +418,12 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
     }
 
     /// Enqueue a full columnar `ObjectPage` with zero per-row copies on the
-    /// async thread; once `row_group_size` rows accumulate, offloads native
-    /// Parquet v2 encoding to `spawn_blocking`.
+    /// async thread; once `row_group_size` rows or `MAX_PENDING_KEY_BYTES`
+    /// accumulate, offloads native Parquet v2 encoding to `spawn_blocking`.
     pub async fn write_list_page(&mut self, mut page: ObjectPage) -> Result<usize, String> {
+        if page.is_summary() {
+            return Err("cannot write summary-only ObjectPage to Parquet".to_string());
+        }
         let count = page.len();
         if count == 0 {
             return Ok(0);
@@ -399,8 +432,11 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
             let room = self.row_group_size.saturating_sub(self.pending_list_rows);
             if page.len() <= room {
                 self.pending_list_rows += page.len();
+                self.pending_list_key_bytes += page.key_bytes_len();
                 self.pending_list.push(page);
-                if self.pending_list_rows >= self.row_group_size {
+                if self.pending_list_rows >= self.row_group_size
+                    || self.pending_list_key_bytes >= MAX_PENDING_KEY_BYTES
+                {
                     self.flush_list().await?;
                 }
                 break;
@@ -408,6 +444,7 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
             let tail = page.split_off(room);
             if !page.is_empty() {
                 self.pending_list_rows += page.len();
+                self.pending_list_key_bytes += page.key_bytes_len();
                 self.pending_list.push(page);
             }
             self.flush_list().await?;
@@ -417,8 +454,8 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
     }
 
     /// Enqueue a columnar `DiffColumnBatch` with zero per-row copies on the
-    /// async thread; once `row_group_size` rows accumulate, offloads native
-    /// Parquet v2 encoding to `spawn_blocking`.
+    /// async thread; once `row_group_size` rows or `MAX_PENDING_KEY_BYTES`
+    /// accumulate, offloads native Parquet v2 encoding to `spawn_blocking`.
     pub async fn write_diff_batch(&mut self, mut batch: DiffColumnBatch) -> Result<(), String> {
         const COALESCE_THRESHOLD: usize = 1024;
         if batch.is_empty() {
@@ -434,6 +471,7 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
             };
             if !chunk.is_empty() {
                 self.pending_diff_rows += chunk.len();
+                self.pending_diff_key_bytes += chunk.key_bytes_len();
                 if chunk.len() < COALESCE_THRESHOLD
                     && let Some(last) = self.pending_diff.last_mut()
                     && last.len() < COALESCE_THRESHOLD
@@ -443,7 +481,9 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
                     self.pending_diff.push(chunk);
                 }
             }
-            if self.pending_diff_rows >= self.row_group_size {
+            if self.pending_diff_rows >= self.row_group_size
+                || self.pending_diff_key_bytes >= MAX_PENDING_KEY_BYTES
+            {
                 self.flush_diff().await?;
             }
         }
@@ -456,7 +496,11 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
         }
         let pages = std::mem::take(&mut self.pending_list);
         let rows = std::mem::replace(&mut self.pending_list_rows, 0);
-        self.writer.encode_list_pages(pages, self.layout).await?;
+        let key_bytes = std::mem::replace(&mut self.pending_list_key_bytes, 0);
+        let approx_bytes = key_bytes.saturating_add(rows.saturating_mul(64));
+        self.writer
+            .encode_list_pages(pages, self.layout, approx_bytes)
+            .await?;
         self.total_rows += rows;
         Ok(())
     }
@@ -467,7 +511,11 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
         }
         let batches = std::mem::take(&mut self.pending_diff);
         let rows = std::mem::replace(&mut self.pending_diff_rows, 0);
-        self.writer.encode_diff_batches(batches).await?;
+        let key_bytes = std::mem::replace(&mut self.pending_diff_key_bytes, 0);
+        let approx_bytes = key_bytes.saturating_add(rows.saturating_mul(64));
+        self.writer
+            .encode_diff_batches(batches, approx_bytes)
+            .await?;
         self.total_rows += rows;
         Ok(())
     }
@@ -920,5 +968,21 @@ mod tests {
         let bad_path = dir.path().join("bad.parquet");
         std::fs::write(&bad_path, b"PAR1notvalid").unwrap();
         assert_eq!(super::read_parquet_num_rows(&bad_path), 0);
+    }
+
+    #[tokio::test]
+    async fn write_list_page_rejects_summary_page() {
+        let mut page = crate::core::ObjectPage::with_summary_capacity(4, 64);
+        page.key_buf_mut().extend_from_slice(b"a/key");
+        page.commit_summary_row(42);
+        assert!(page.is_summary());
+
+        let mut buf = Vec::new();
+        let mut out = super::AsyncParquetOutput::new(&mut buf, super::Layout::List);
+        let err = out
+            .write_list_page(page)
+            .await
+            .expect_err("summary-only page must be rejected before Parquet encoding");
+        assert!(err.contains("summary"), "unexpected error: {err}");
     }
 }

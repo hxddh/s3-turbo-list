@@ -895,26 +895,62 @@ fn diff_compare_mode_is_planned_and_validated() {
 #[test]
 fn invalid_endpoint_url_is_usage_error_and_redacts_credentials() {
     let dir = tempfile::tempdir().unwrap();
-    let bad = "https://alice:supersecret@:badport/path?token=leaked";
-    for args in [
-        &["list", "s3://b/", "--endpoint-url", bad, "--dry-run"][..],
-        &["check", "s3://b/", "--endpoint-url", bad, "--dry-run"][..],
+    for (bad, secrets) in [
+        (
+            "https://alice:supersecret@:badport/path?token=leaked",
+            &["supersecret", "leaked"][..],
+        ),
+        (
+            "s3://admin:Super/SecretPass@host",
+            &["Super", "SecretPass"][..],
+        ),
     ] {
-        let (code, stdout, stderr) = run_in(dir.path(), args, &[]);
-        assert_eq!(code, 2, "stderr={stderr}");
-        let result: Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(
-            result["error"]["code"], "usage.invalid_endpoint",
-            "{result}"
-        );
-        assert!(
-            !stdout.contains("supersecret") && !stderr.contains("supersecret"),
-            "password leaked: stdout={stdout} stderr={stderr}"
-        );
-        assert!(
-            !stdout.contains("leaked") && !stderr.contains("leaked"),
-            "query token leaked: stdout={stdout} stderr={stderr}"
-        );
+        for args in [
+            &["list", "s3://b/", "--endpoint-url", bad, "--dry-run"][..],
+            &["check", "s3://b/", "--endpoint-url", bad, "--dry-run"][..],
+        ] {
+            let (code, stdout, stderr) = run_in(dir.path(), args, &[]);
+            assert_eq!(code, 2, "stderr={stderr}");
+            let result: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(
+                result["error"]["code"], "usage.invalid_endpoint",
+                "{result}"
+            );
+            for secret in secrets {
+                assert!(
+                    !stdout.contains(secret) && !stderr.contains(secret),
+                    "secret '{secret}' leaked for '{bad}': stdout={stdout} stderr={stderr}"
+                );
+            }
+        }
+    }
+
+    // S3Url::parse error paths must redact credentials and presigned query tokens
+    // across `list`, `diff`, and `check`, and reject `s3://user:pass@bucket/prefix`.
+    for bad_url in [
+        "https://alice:SuperSecret@s3.example.com/b?X-Amz-Security-Token=TOK999&X-Amz-Signature=SIG999",
+        "s3:///prefix?X-Amz-Security-Token=TOK999&X-Amz-Signature=SIG999",
+        "s3://alice:SuperSecret@bucket/prefix",
+        "s3://admin:Super/SecretPass@host/prefix",
+        "s3://bucket?X-Amz-Security-Token=TOK999",
+    ] {
+        for args in [
+            &["list", bad_url, "--dry-run"][..],
+            &["diff", bad_url, "s3://right/", "--dry-run"][..],
+            &["diff", "s3://left/", bad_url, "--dry-run"][..],
+            &["check", bad_url, "--dry-run"][..],
+        ] {
+            let (code, stdout, stderr) = run_in(dir.path(), args, &[]);
+            assert_eq!(code, 2, "args={args:?} stderr={stderr}");
+            let result: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(result["error"]["code"], "usage.invalid_url", "{result}");
+            for secret in ["SuperSecret", "SecretPass", "TOK999", "SIG999"] {
+                assert!(
+                    !stdout.contains(secret) && !stderr.contains(secret),
+                    "secret '{secret}' leaked for args={args:?}: stdout={stdout} stderr={stderr}"
+                );
+            }
+        }
     }
 }
 

@@ -6,8 +6,8 @@
 
 use super::chain::flat_list_run_to_complete;
 use super::split::{
-    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitRange, SplitSender,
-    maybe_start_right_split_probes, maybe_start_split_probes,
+    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitProbePolicy, SplitRange,
+    SplitSender, maybe_start_right_split_probes, maybe_start_split_probes,
 };
 use super::{JoinFailure, classify_join_failure};
 use crate::core;
@@ -430,6 +430,17 @@ async fn flat_reactor_task(
     } else {
         flat_concurrency.max(1)
     };
+    // Bounded head-of-line headroom for diff mode: when ahead ranges park on
+    // `DIFF_OUTPUT_BUDGET` and hit `max_spawned` while `busy < spawn_cap`, allow
+    // splitting and spawning children strictly near `merge_head` so the blocking
+    // head range never serializes at 1 page/RTT.
+    let hol_max_spawned = if in_key_order {
+        max_spawned
+            .saturating_add(flat_concurrency)
+            .min(DIFF_RANGES_AHEAD.saturating_mul(2))
+    } else {
+        max_spawned
+    };
 
     let diff_combined_limit = |left: &crate::window::Window, right: &crate::window::Window| {
         let l_lim = left.limit();
@@ -455,9 +466,21 @@ async fn flat_reactor_task(
                 .clamp(1, DIFF_RANGES_AHEAD),
             None => window.limit().min(flat_concurrency).max(1),
         };
-        while busy(set.len(), &controls) < spawn_cap && set.len() < max_spawned && !ctx.is_quit() {
+        while busy(set.len(), &controls) < spawn_cap
+            && set.len() < hol_max_spawned
+            && !ctx.is_quit()
+        {
+            let hol_only = set.len() >= max_spawned;
+            let child_admit = |idx: usize| {
+                if hol_only {
+                    linked.within_reach(idx, spawn_cap)
+                } else {
+                    admit(idx)
+                }
+            };
             let (index, start, end, scoped_prefix, end_exclusive, from_hints, from_discovery) =
-                if let Some((index, child)) = next_child(&mut pending_children, in_key_order, admit)
+                if let Some((index, child)) =
+                    next_child(&mut pending_children, in_key_order, child_admit)
                 {
                     (
                         index,
@@ -468,7 +491,7 @@ async fn flat_reactor_task(
                         false,
                         child.from_discovery,
                     )
-                } else if let Some(pair) = held.take().or_else(|| hints.next()) {
+                } else if !hol_only && let Some(pair) = held.take().or_else(|| hints.next()) {
                     if !admit(pair.index) {
                         held = Some(pair);
                         break;
@@ -608,6 +631,7 @@ async fn flat_reactor_task(
 
         // Event-driven and timer-driven work stealing.
         let try_steal_work = |late_active: bool,
+                              head_id: Option<usize>,
                               controls: &HashMap<usize, Arc<SegmentControl>>,
                               set_len: usize,
                               pending_children: &[(usize, SplitRange)],
@@ -646,42 +670,74 @@ async fn flat_reactor_task(
                 })
             });
             let active = busy(set_len, controls);
+            let waiting_count = if in_key_order {
+                controls.values().filter(|c| c.is_waiting()).count()
+            } else {
+                0
+            };
+            let head_blocking = in_key_order && waiting_count > 0;
+            let effective_max_spawned = if head_blocking {
+                hol_max_spawned
+            } else {
+                max_spawned
+            };
+            let hol_only = set_len >= max_spawned;
             let has_ready_child = if in_key_order {
-                pending_children
-                    .last()
-                    .is_some_and(|(index, _)| admit(*index))
+                pending_children.last().is_some_and(|(index, _)| {
+                    if hol_only {
+                        linked.within_reach(*index, cap)
+                    } else {
+                        admit(*index)
+                    }
+                })
             } else {
                 !pending_children.is_empty()
             };
+            let can_steal_hol_at_cap =
+                hol_only && head_blocking && head_id.is_some_and(|h| controls.contains_key(&h));
             if allow_split
                 && !discovering
                 && active < cap
-                && set_len < max_spawned
+                && set_len < effective_max_spawned
                 && !has_ready_child
-                && (held_present || hints_empty)
+                && (held_present || hints_empty || can_steal_hol_at_cap)
             {
-                let idle = (cap - active).min(max_spawned - set_len);
-                let deep_tail = !in_key_order && active <= 8 && active.saturating_mul(8) < cap;
-                if within_left_budget {
-                    maybe_start_split_probes(
-                        ctx,
-                        start_prefix,
-                        controls,
-                        idle,
+                let idle = (cap - active).min(effective_max_spawned - set_len);
+                let healthy = !window.is_throttled()
+                    && !window.is_backing_off()
+                    && pairs.as_ref().is_none_or(|p| {
+                        !p.right.window.is_throttled() && !p.right.window.is_backing_off()
+                    });
+                let deep_tail = healthy && active <= 32 && active.saturating_mul(8) < cap;
+                maybe_start_split_probes(
+                    ctx,
+                    start_prefix,
+                    controls,
+                    idle,
+                    SplitProbePolicy {
                         in_key_order,
                         deep_tail,
-                        &flat_high,
-                        &split_tx,
-                        probes,
-                    );
-                }
-                if within_right_budget && let Some(pairs) = pairs.as_ref() {
+                        allow_network_probes: within_left_budget,
+                        priority_head: head_id,
+                        head_blocking,
+                    },
+                    &flat_high,
+                    &split_tx,
+                    probes,
+                );
+                if let Some(pairs) = pairs.as_ref() {
                     maybe_start_right_split_probes(
                         &pairs.right,
                         &pairs.right_prefix,
                         controls,
                         idle,
-                        false,
+                        SplitProbePolicy {
+                            in_key_order: true,
+                            deep_tail,
+                            allow_network_probes: within_right_budget,
+                            priority_head: head_id,
+                            head_blocking,
+                        },
                         &right_flat_high,
                         &split_tx,
                         probes,
@@ -691,7 +747,7 @@ async fn flat_reactor_task(
         };
 
         let has_queued = !pending_children.is_empty() || !hints.is_empty() || held.is_some();
-        if has_queued && !ctx.is_quit() && set.len() < max_spawned {
+        if has_queued && !ctx.is_quit() && set.len() < hol_max_spawned {
             let cur_cap = match pairs.as_ref() {
                 Some(p) => diff_combined_limit(window, &p.right.window)
                     .min(flat_concurrency)
@@ -745,8 +801,10 @@ async fn flat_reactor_task(
                     // Event-driven work stealing: a slot just freed up, so steal from
                     // the busiest active segment immediately without waiting for the timer.
                     if outcome.completed && !ctx.is_quit() {
+                        let head_id = merge_head.as_ref().map(|h| *h.borrow());
                         try_steal_work(
                             late.is_some(),
+                            head_id,
                             &controls,
                             set.len(),
                             &pending_children,
@@ -857,8 +915,10 @@ async fn flat_reactor_task(
                 link_children_batch(drained, &mut pending_children);
                 // Discovery just finished: if slots are still idle, steal immediately.
                 if finished_discovery && !ctx.is_quit() {
+                    let head_id = merge_head.as_ref().map(|h| *h.borrow());
                     try_steal_work(
                         false,
+                        head_id,
                         &controls,
                         set.len(),
                         &pending_children,
@@ -884,8 +944,10 @@ async fn flat_reactor_task(
                     last_heartbeat = tokio::time::Instant::now();
                 }
                 if !ctx.is_quit() {
+                    let head_id = merge_head.as_ref().map(|h| *h.borrow());
                     try_steal_work(
                         late.is_some(),
+                        head_id,
                         &controls,
                         set.len(),
                         &pending_children,
