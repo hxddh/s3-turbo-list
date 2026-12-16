@@ -158,6 +158,11 @@ pub(super) struct SegmentControl {
     /// Page count the segment must reach before its next probe.  Pushed ahead
     /// after a failed probe, so retries back off with the segment's progress.
     next_probe_page: AtomicU32,
+    /// Page count at which a runtime split last shrank this segment's range.
+    /// Updated atomically under `shaping` alongside `end_before`, guaranteeing
+    /// that neither `deep_tail` 0-RTT synthetic halving nor `head_blocking`
+    /// ticks can re-split the same frozen cursor before real page progress.
+    last_runtime_split_page: AtomicU32,
     /// `true` when a zero-RTT `local_cuts` check returned empty at the normal
     /// `SPLIT_CHILD_MIN_SPAN_PAGES` threshold (2 pages/child), so entering
     /// `deep_tail` (1 page/child) can immediately re-evaluate on the same page.
@@ -234,9 +239,11 @@ impl SegmentControl {
     /// children are sent onto `split_tx` BEFORE releasing `shaping` so every
     /// split of a parent enters the single FIFO channel in strict descending
     /// order of `start` (matching `SegmentOrder::insert_after`'s LIFO invariant).
-    /// When no proposed cut falls inside the remaining range, advances
-    /// `next_probe_page` atomically BEFORE releasing `splitting` so no newer
-    /// probe's `splitting` flag can ever be clobbered.
+    /// Atomically records `last_runtime_split_page` and advances `next_probe_page`
+    /// past the current page when cuts are accepted so the frozen cursor is never
+    /// re-split before making real page progress; when no proposed cut falls inside
+    /// the remaining range, advances `next_probe_page` via `record_too_short`
+    /// atomically BEFORE releasing `splitting`.
     pub(super) fn accept_split_now_into(
         &self,
         index: usize,
@@ -256,6 +263,11 @@ impl SegmentControl {
             self.record_too_short();
             return 0;
         }
+        let cur_pages = self.pages.load(Ordering::Acquire);
+        self.last_runtime_split_page
+            .store(cur_pages, Ordering::Release);
+        self.next_probe_page
+            .fetch_max(cur_pages.saturating_add(1), Ordering::Release);
         self.local_short_normal.store(false, Ordering::Relaxed);
         self.splitting.store(false, Ordering::Release);
         for mut child in children {
@@ -290,6 +302,7 @@ impl SegmentControl {
             reserved: AtomicU32::new(0),
             unsplittable: AtomicBool::new(false),
             next_probe_page: AtomicU32::new(min_pages),
+            last_runtime_split_page: AtomicU32::new(0),
             local_short_normal: AtomicBool::new(false),
             probe_failures: AtomicU32::new(0),
             waiting: AtomicBool::new(false),
@@ -489,6 +502,9 @@ impl SegmentControl {
             return false;
         }
         let pages = self.pages.load(Ordering::Acquire);
+        if pages <= self.last_runtime_split_page.load(Ordering::Acquire) {
+            return false;
+        }
         let next = self.next_probe_page.load(Ordering::Acquire);
         if pages >= next {
             return true;
@@ -706,6 +722,16 @@ impl SegmentControl {
             return 0;
         };
         if !from_discovery {
+            let cur_pages = twin.control.pages.load(Ordering::Acquire);
+            twin.control
+                .last_runtime_split_page
+                .store(cur_pages, Ordering::Release);
+            twin.control
+                .next_probe_page
+                .fetch_max(cur_pages.saturating_add(1), Ordering::Release);
+            twin.control
+                .local_short_normal
+                .store(false, Ordering::Relaxed);
             twin.control.splitting.store(false, Ordering::Release);
         }
         let first_left = twin.keys.to_left(&first_right);
@@ -1245,6 +1271,7 @@ async fn probe_flat_cut(
         end,
         known_high.as_deref(),
         k.max(1),
+        true,
         &probe,
     )
     .await
@@ -2412,5 +2439,60 @@ mod tests {
             },
         );
         assert_eq!(backed_off, vec![1, 2]);
+    }
+
+    #[test]
+    fn test_runtime_split_blocks_repeat_halving_until_page_progress() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Segment has completed SPLIT_MIN_PAGES pages and is now stalled waiting
+        // on a slow in-flight page response (cursor & pages stay frozen).
+        let control =
+            Arc::new(SegmentControl::new(Some("dir/zzzz".to_string())).starting_at("dir/aaaa"));
+        for i in 0..SPLIT_MIN_PAGES {
+            control.record_page(&format!("dir/b00{i}"));
+        }
+        assert!(control.is_split_candidate_for(true, false));
+        assert!(control.is_split_candidate_for(true, true));
+
+        // First 0-RTT synthetic halving succeeds and shrinks end_before.
+        let mid = crate::flat_cut::flat_cut_candidate("dir/b003", "", "dir/zzzz").unwrap();
+        assert_eq!(control.accept_split_now_into(0, vec![mid.clone()], &tx), 1);
+        let child = rx.try_recv().unwrap();
+        assert_eq!(child.start, mid);
+        assert_eq!(control.current_end().as_deref(), Some(mid.as_str()));
+
+        // While the slow page is still in flight (pages unchanged), neither
+        // deep_tail ticks nor head_blocking priority may select this segment again.
+        assert!(!control.is_split_candidate_for(true, false));
+        assert!(!control.is_split_candidate_for(true, true));
+        assert!(!control.is_split_candidate_for(false, true));
+
+        // Same invariant holds for a right-heavy diff tail whose left side finished.
+        let right =
+            Arc::new(SegmentControl::new(Some("r/dir/zzzz".to_string())).starting_at("r/dir/aaaa"));
+        for i in 0..SPLIT_MIN_PAGES {
+            right.record_page(&format!("r/dir/b00{i}"));
+        }
+        let left = Arc::new(
+            SegmentControl::new(Some("l/dir/zzzz".to_string()))
+                .starting_at("l/dir/aaaa")
+                .with_twin(Arc::clone(&right), KeyMap::new("l/", "r/")),
+        );
+        left.record_page("l/dir/b001");
+        left.mark_finished();
+        assert!(left.is_right_split_candidate_for(true, true));
+        let r_mid = crate::flat_cut::flat_cut_candidate("r/dir/b003", "r/", "r/dir/zzzz").unwrap();
+        assert_eq!(
+            left.accept_right_split_now_into(1, vec![r_mid], false, &tx),
+            1
+        );
+        assert!(!left.is_right_split_candidate_for(true, false));
+        assert!(!left.is_right_split_candidate_for(true, true));
+
+        // Once real page progress arrives, both segments unlock immediately.
+        control.record_page("dir/c000");
+        assert!(control.is_split_candidate_for(true, false));
+        right.record_page("r/dir/c000");
+        assert!(left.is_right_split_candidate_for(true, false));
     }
 }

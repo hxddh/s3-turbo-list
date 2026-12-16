@@ -353,19 +353,247 @@ impl DiffSideStream {
     }
 }
 
-/// Buffered streaming row sink: differing rows accumulate in a columnar
-/// `DiffColumnBatch` in merge (key) order and flush as columnar batches.
-pub(super) struct DiffRowSink {
-    buf: DiffColumnBatch,
-    pub(super) tally: DiffTally,
-    /// Rows a flushed batch holds.
-    flush_rows: usize,
-    /// Equal keys counted after the last differing row pushed into `buf` (or
-    /// after the last emitted batch/progress marker). Folded into
-    /// `buf.equal_count` on the next differing row, or emitted on a progress
-    /// marker / end-of-range marker.
-    trailing_equal: usize,
+/// Private module enforcing compile-time encapsulation of `DiffRowSink`'s
+/// columnar buffer, row flush threshold, and trailing-equal counter so merge
+/// loops can never bypass `DIFF_SINK_MAX_KEY_BYTES`.
+mod sink {
+    use super::{
+        DIFF_RANGE_FLUSH_ROWS, DIFF_SINK_FLUSH_ROWS, DIFF_SINK_MAX_KEY_BYTES, DiffTally, RowOut,
+    };
+    use crate::core::{self, DiffColumnBatch, ObjectPage};
+
+    /// Buffered streaming row sink: differing rows accumulate in a columnar
+    /// `DiffColumnBatch` in merge (key) order and flush as columnar batches.
+    pub(in crate::data_map) struct DiffRowSink {
+        buf: DiffColumnBatch,
+        pub(in crate::data_map) tally: DiffTally,
+        /// Rows a flushed batch holds.
+        flush_rows: usize,
+        /// Equal keys counted after the last differing row pushed into `buf` (or
+        /// after the last emitted batch/progress marker). Folded into
+        /// `buf.equal_count` on the next differing row, or emitted on a progress
+        /// marker / end-of-range marker.
+        trailing_equal: usize,
+    }
+
+    impl DiffRowSink {
+        pub(in crate::data_map) fn for_compare(compare: core::CompareMode) -> Self {
+            Self::with_flush_rows(compare, DIFF_SINK_FLUSH_ROWS)
+        }
+
+        pub(in crate::data_map) fn for_range(compare: core::CompareMode) -> Self {
+            Self::with_flush_rows(compare, DIFF_RANGE_FLUSH_ROWS)
+        }
+
+        fn with_flush_rows(compare: core::CompareMode, flush_rows: usize) -> Self {
+            Self {
+                buf: DiffColumnBatch::new_for(compare == core::CompareMode::Checksum),
+                tally: DiffTally::default(),
+                flush_rows,
+                trailing_equal: 0,
+            }
+        }
+
+        #[inline(always)]
+        fn ensure_reserved(&mut self) {
+            if self.buf.is_empty() && self.buf.status.capacity() == 0 {
+                let init = self.flush_rows.min(256);
+                self.buf.reserve_rows(init, init * 48);
+            }
+        }
+
+        /// Fold equal keys strictly before a newly pushed differing row into
+        /// `buf` so committing `buf` (and advancing `resume_after` to
+        /// `buf.last_key()`) accounts for them in lockstep.
+        #[inline(always)]
+        fn claim_equal_for_diff(&mut self) {
+            if self.trailing_equal > 0 {
+                self.buf.equal_count += self.trailing_equal;
+                self.trailing_equal = 0;
+            }
+        }
+
+        /// Prepare the sink once before a contiguous one-sided drain loop so
+        /// the inner loop touches only the columnar arena.
+        #[inline(always)]
+        pub(super) fn prepare_diff_drain(&mut self) {
+            self.ensure_reserved();
+            self.claim_equal_for_diff();
+        }
+
+        /// Amortized page-boundary row budget for a tight merge loop:
+        /// - Short-key fast path (99.9% of workloads): when adding the entire
+        ///   incoming page's key bytes stays below `DIFF_SINK_MAX_KEY_BYTES`,
+        ///   returns the full remaining row headroom so the inner loop checks
+        ///   only a single register counter with zero per-row byte overhead.
+        /// - Long-key path: caps the chunk stride conservatively so `buf`
+        ///   flushes cleanly at `~DIFF_SINK_MAX_KEY_BYTES` (`2 MiB`) instead of
+        ///   accumulating `8 MiB` before `flush_rows`.
+        #[inline(always)]
+        pub(super) fn row_budget_for_page(&self, page_rows: usize, page_key_bytes: usize) -> usize {
+            let rem_rows = self.flush_rows.saturating_sub(self.buf.len());
+            if rem_rows == 0 {
+                return 0;
+            }
+            let cur_bytes = self.buf.key_bytes_len();
+            if cur_bytes.saturating_add(page_key_bytes) < DIFF_SINK_MAX_KEY_BYTES {
+                return rem_rows;
+            }
+            let rem_bytes = DIFF_SINK_MAX_KEY_BYTES.saturating_sub(cur_bytes);
+            if rem_bytes == 0 {
+                return 0;
+            }
+            let avg_key = (page_key_bytes / page_rows.max(1)).max(1);
+            (rem_bytes / avg_key).clamp(1, 256).min(rem_rows)
+        }
+
+        /// Push a left-only row inside a pre-prepared one-sided drain loop.
+        #[inline(always)]
+        pub(super) fn push_left_only_prepared(&mut self, page: &ObjectPage, idx: usize, rel: &str) {
+            self.tally.plus += 1;
+            self.buf.push_left_only(page, idx, rel);
+        }
+
+        /// Push a right-only row inside a pre-prepared one-sided drain loop.
+        #[inline(always)]
+        pub(super) fn push_right_only_prepared(
+            &mut self,
+            page: &ObjectPage,
+            idx: usize,
+            rel: &str,
+        ) {
+            self.tally.minus += 1;
+            self.buf.push_right_only(page, idx, rel);
+        }
+
+        /// Push a left-only row from a two-sided merge loop.
+        #[inline(always)]
+        pub(super) fn push_left_only(&mut self, page: &ObjectPage, idx: usize, rel: &str) {
+            self.ensure_reserved();
+            self.claim_equal_for_diff();
+            self.tally.plus += 1;
+            self.buf.push_left_only(page, idx, rel);
+        }
+
+        /// Push a right-only row from a two-sided merge loop.
+        #[inline(always)]
+        pub(super) fn push_right_only(&mut self, page: &ObjectPage, idx: usize, rel: &str) {
+            self.ensure_reserved();
+            self.claim_equal_for_diff();
+            self.tally.minus += 1;
+            self.buf.push_right_only(page, idx, rel);
+        }
+
+        /// Push a changed (`*`) row from a two-sided merge loop.
+        #[inline(always)]
+        pub(super) fn push_changed(
+            &mut self,
+            left: &ObjectPage,
+            li: usize,
+            right: &ObjectPage,
+            ri: usize,
+            rel: &str,
+        ) {
+            self.ensure_reserved();
+            self.claim_equal_for_diff();
+            self.tally.astrisk += 1;
+            self.buf.push_changed(left, li, right, ri, rel);
+        }
+
+        /// Count an equal key; it is never written.
+        #[inline(always)]
+        pub(super) fn push_equal(&mut self) {
+            self.tally.equal += 1;
+            self.trailing_equal += 1;
+        }
+
+        /// Count `n` consecutive equal keys; they are never written.
+        #[inline(always)]
+        pub(super) fn push_equal_n(&mut self, n: usize) {
+            self.tally.equal += n;
+            self.trailing_equal += n;
+        }
+
+        #[inline(always)]
+        pub(super) fn has_trailing_equal(&self) -> bool {
+            self.trailing_equal > 0
+        }
+
+        #[inline(always)]
+        pub(super) fn should_flush(&self) -> bool {
+            self.buf.len() >= self.flush_rows || self.buf.key_bytes_len() >= DIFF_SINK_MAX_KEY_BYTES
+        }
+
+        /// Flush buffered diff rows when either the row or key-byte ceiling is
+        /// reached; returns `Ok(true)` iff a batch was emitted.
+        #[inline]
+        pub(super) async fn maybe_flush(
+            &mut self,
+            writer_tx: &mut impl RowOut,
+        ) -> Result<bool, String> {
+            if self.should_flush() {
+                let track_checksum = self.buf.track_checksum;
+                // Swap in a 0-byte empty batch before awaiting `writer_tx.send`:
+                // parked diff ranges waiting on `DIFF_OUTPUT_BUDGET` hold zero
+                // pre-allocated buffer memory until they actually resume pushing.
+                let batch =
+                    std::mem::replace(&mut self.buf, DiffColumnBatch::new_for(track_checksum));
+                writer_tx.send(batch).await?;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        /// Flush any pending diff rows, then emit a checkpoint progress marker
+        /// carrying any trailing equal count past the last flushed diff row.
+        pub(super) async fn flush_progress(
+            &mut self,
+            writer_tx: &mut impl RowOut,
+            last_equal_rel: String,
+        ) -> Result<(), String> {
+            self.flush_all(writer_tx).await?;
+            if self.trailing_equal > 0 {
+                let eq = std::mem::take(&mut self.trailing_equal);
+                writer_tx
+                    .send(DiffColumnBatch::progress_marker_with_equal(
+                        last_equal_rel,
+                        eq,
+                    ))
+                    .await?;
+            }
+            Ok(())
+        }
+
+        /// Flush all remaining rows for a range, followed by an equal-only
+        /// sentinel if equal keys trailed the final differing row.
+        pub(super) async fn finish_range(
+            &mut self,
+            writer_tx: &mut impl RowOut,
+        ) -> Result<(), String> {
+            self.flush_all(writer_tx).await?;
+            if self.trailing_equal > 0 {
+                let eq = std::mem::take(&mut self.trailing_equal);
+                writer_tx.send(DiffColumnBatch::equal_only(eq)).await?;
+            }
+            Ok(())
+        }
+
+        pub(in crate::data_map) async fn flush_all(
+            &mut self,
+            writer_tx: &mut impl RowOut,
+        ) -> Result<(), String> {
+            if !self.buf.is_empty() {
+                let track_checksum = self.buf.track_checksum;
+                let batch =
+                    std::mem::replace(&mut self.buf, DiffColumnBatch::new_for(track_checksum));
+                writer_tx.send(batch).await?;
+            }
+            Ok(())
+        }
+    }
 }
+
+pub(super) use sink::DiffRowSink;
 
 /// What a merge classified (and received), summed over a diff's ranges.
 #[derive(Debug, Default, Clone, Copy)]
@@ -423,77 +651,6 @@ const DIFF_WRITE_PIPELINE_CAP: usize = 4;
 /// A flushed columnar diff batch on its way to the Parquet writer loop.
 type DiffWriteBatch = DiffColumnBatch;
 
-impl DiffRowSink {
-    pub(super) fn for_compare(compare: core::CompareMode) -> Self {
-        Self {
-            buf: DiffColumnBatch::new_for(compare == core::CompareMode::Checksum),
-            tally: DiffTally::default(),
-            flush_rows: DIFF_SINK_FLUSH_ROWS,
-            trailing_equal: 0,
-        }
-    }
-
-    #[inline]
-    fn ensure_reserved(&mut self) {
-        if self.buf.is_empty() && self.buf.status.capacity() == 0 {
-            let init = self.flush_rows.min(256);
-            self.buf.reserve_rows(init, init * 48);
-        }
-    }
-
-    /// Count an equal key; it is never written.
-    #[inline]
-    fn push_equal(&mut self) {
-        self.tally.equal += 1;
-        self.trailing_equal += 1;
-    }
-
-    /// Count `n` consecutive equal keys; they are never written.
-    #[inline]
-    fn push_equal_n(&mut self, n: usize) {
-        self.tally.equal += n;
-        self.trailing_equal += n;
-    }
-
-    /// Fold equal keys strictly before a newly pushed differing row into `buf`
-    /// so committing `buf` (and advancing `resume_after` to `buf.last_key()`)
-    /// accounts for them in lockstep.
-    #[inline]
-    fn claim_equal_for_diff(&mut self) {
-        if self.trailing_equal > 0 {
-            self.buf.equal_count += self.trailing_equal;
-            self.trailing_equal = 0;
-        }
-    }
-
-    #[inline]
-    fn should_flush(&self) -> bool {
-        self.buf.len() >= self.flush_rows || self.buf.key_bytes_len() >= DIFF_SINK_MAX_KEY_BYTES
-    }
-
-    #[inline]
-    async fn maybe_flush(&mut self, writer_tx: &mut impl RowOut) -> Result<(), String> {
-        if self.should_flush() {
-            let track_checksum = self.buf.track_checksum;
-            // Swap in a 0-byte empty batch before awaiting `writer_tx.send`:
-            // parked diff ranges waiting on `DIFF_OUTPUT_BUDGET` hold zero
-            // pre-allocated buffer memory until they actually resume pushing.
-            let batch = std::mem::replace(&mut self.buf, DiffColumnBatch::new_for(track_checksum));
-            writer_tx.send(batch).await?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn flush_all(&mut self, writer_tx: &mut impl RowOut) -> Result<(), String> {
-        if !self.buf.is_empty() {
-            let track_checksum = self.buf.track_checksum;
-            let batch = std::mem::replace(&mut self.buf, DiffColumnBatch::new_for(track_checksum));
-            writer_tx.send(batch).await?;
-        }
-        Ok(())
-    }
-}
-
 /// Hand a flushed batch to the Parquet writer loop.
 async fn send_to_writer(
     writer_tx: &tokio::sync::mpsc::Sender<DiffWriteBatch>,
@@ -547,57 +704,54 @@ pub(super) async fn merge_diff_streams(
             (true, false) => {
                 let mut li = left.cursor;
                 let l_len = left.safe_len();
-                if li < l_len {
-                    sink.ensure_reserved();
-                    sink.claim_equal_for_diff();
+                let budget = sink.row_budget_for_page(l_len - li, left.buf.key_bytes_len());
+                let end = li + (l_len - li).min(budget);
+                if li < end {
+                    sink.prepare_diff_drain();
                 }
-                while li < l_len && sink.buf.len() < sink.flush_rows {
+                while li < end {
                     let rel = if no_strip {
                         left.buf.key(li)
                     } else {
                         relative(left.buf.key(li), strip.0)
                     };
-                    sink.tally.plus += 1;
-                    sink.buf.push_left_only(&left.buf, li, rel);
+                    sink.push_left_only_prepared(&left.buf, li, rel);
                     li += 1;
                 }
                 left.cursor = li;
-                if sink.buf.len() >= sink.flush_rows {
+                if sink.maybe_flush(writer_tx).await? && !sink.has_trailing_equal() {
                     equal_since_progress = 0;
                     last_equal_rel = None;
                 }
-                sink.maybe_flush(writer_tx).await?;
             }
             (false, true) => {
                 let mut ri = right.cursor;
                 let r_len = right.safe_len();
-                if ri < r_len {
-                    sink.ensure_reserved();
-                    sink.claim_equal_for_diff();
+                let budget = sink.row_budget_for_page(r_len - ri, right.buf.key_bytes_len());
+                let end = ri + (r_len - ri).min(budget);
+                if ri < end {
+                    sink.prepare_diff_drain();
                 }
-                while ri < r_len && sink.buf.len() < sink.flush_rows {
+                while ri < end {
                     let rel = if no_strip {
                         right.buf.key(ri)
                     } else {
                         relative(right.buf.key(ri), strip.1)
                     };
-                    sink.tally.minus += 1;
-                    sink.buf.push_right_only(&right.buf, ri, rel);
+                    sink.push_right_only_prepared(&right.buf, ri, rel);
                     ri += 1;
                 }
                 right.cursor = ri;
-                if sink.buf.len() >= sink.flush_rows {
+                if sink.maybe_flush(writer_tx).await? && !sink.has_trailing_equal() {
                     equal_since_progress = 0;
                     last_equal_rel = None;
                 }
-                sink.maybe_flush(writer_tx).await?;
             }
             (true, true) => {
                 let mut li = left.cursor;
                 let mut ri = right.cursor;
                 let l_len = left.safe_len();
                 let r_len = right.safe_len();
-                let flush_at = sink.flush_rows;
                 let fast_md5 = compare != core::CompareMode::Size
                     && left.buf.has_fast_md5()
                     && right.buf.has_fast_md5();
@@ -627,17 +781,7 @@ pub(super) async fn merge_diff_streams(
                         left.cursor = l_len;
                         right.cursor = r_len;
                         if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
-                            if !sink.buf.is_empty() {
-                                sink.flush_all(writer_tx).await?;
-                            }
-                            if sink.trailing_equal > 0 {
-                                writer_tx
-                                    .send(DiffColumnBatch::progress_marker_with_equal(
-                                        tail_k.to_string(),
-                                        std::mem::take(&mut sink.trailing_equal),
-                                    ))
-                                    .await?;
-                            }
+                            sink.flush_progress(writer_tx, tail_k.to_string()).await?;
                             equal_since_progress = 0;
                             last_equal_rel = None;
                         } else {
@@ -666,17 +810,7 @@ pub(super) async fn merge_diff_streams(
                         left.cursor = l_len;
                         right.cursor = r_len;
                         if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
-                            if !sink.buf.is_empty() {
-                                sink.flush_all(writer_tx).await?;
-                            }
-                            if sink.trailing_equal > 0 {
-                                writer_tx
-                                    .send(DiffColumnBatch::progress_marker_with_equal(
-                                        tail_k.to_string(),
-                                        std::mem::take(&mut sink.trailing_equal),
-                                    ))
-                                    .await?;
-                            }
+                            sink.flush_progress(writer_tx, tail_k.to_string()).await?;
                             equal_since_progress = 0;
                             last_equal_rel = None;
                         } else {
@@ -698,36 +832,38 @@ pub(super) async fn merge_diff_streams(
                         let lp = &left.buf.etag_parts;
                         let rp = &right.buf.etag_parts;
                         let size_only = compare == core::CompareMode::Size;
+                        let mut budget =
+                            sink.row_budget_for_page(l_len - li, left.buf.key_bytes_len());
                         let mut iter_equal = 0usize;
                         let mut iter_last_eq_idx: Option<usize> = None;
-                        while li < l_len {
-                            let same = if size_only {
-                                ls[li] == rs[li]
-                            } else {
-                                ls[li] == rs[li]
-                                    && lp[li] == rp[li]
-                                    && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(li)
-                            };
-                            if same {
-                                sink.push_equal();
-                                iter_equal += 1;
-                                iter_last_eq_idx = Some(li);
-                            } else {
-                                sink.ensure_reserved();
-                                sink.claim_equal_for_diff();
-                                sink.tally.astrisk += 1;
-                                let k = if no_strip {
-                                    left.buf.key(li)
+                        if budget > 0 {
+                            while li < l_len {
+                                let same = if size_only {
+                                    ls[li] == rs[li]
                                 } else {
-                                    relative(left.buf.key(li), strip.0)
+                                    ls[li] == rs[li]
+                                        && lp[li] == rp[li]
+                                        && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(li)
                                 };
-                                sink.buf.push_changed(&left.buf, li, &right.buf, li, k);
-                                if sink.buf.len() >= flush_at {
-                                    li += 1;
-                                    break;
+                                if same {
+                                    sink.push_equal();
+                                    iter_equal += 1;
+                                    iter_last_eq_idx = Some(li);
+                                } else {
+                                    let k = if no_strip {
+                                        left.buf.key(li)
+                                    } else {
+                                        relative(left.buf.key(li), strip.0)
+                                    };
+                                    sink.push_changed(&left.buf, li, &right.buf, li, k);
+                                    budget -= 1;
+                                    if budget == 0 {
+                                        li += 1;
+                                        break;
+                                    }
                                 }
+                                li += 1;
                             }
-                            li += 1;
                         }
                         left.cursor = li;
                         right.cursor = li;
@@ -746,52 +882,43 @@ pub(super) async fn merge_diff_streams(
                                 None => last_equal_rel = Some(k.to_string()),
                             }
                         }
-                        if sink.buf.len() >= flush_at {
+                        if sink.maybe_flush(writer_tx).await? && !sink.has_trailing_equal() {
                             equal_since_progress = 0;
                             last_equal_rel = None;
-                            sink.maybe_flush(writer_tx).await?;
-                        } else if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
-                            if !sink.buf.is_empty() {
+                        }
+                        if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
+                            if let Some(k) = last_equal_rel.take() {
+                                sink.flush_progress(writer_tx, k).await?;
+                            } else {
                                 sink.flush_all(writer_tx).await?;
                             }
-                            if sink.trailing_equal > 0
-                                && let Some(k) = last_equal_rel.take()
-                            {
-                                writer_tx
-                                    .send(DiffColumnBatch::progress_marker_with_equal(
-                                        k,
-                                        std::mem::take(&mut sink.trailing_equal),
-                                    ))
-                                    .await?;
-                            }
                             equal_since_progress = 0;
-                            last_equal_rel = None;
                         }
                         continue;
                     }
                 }
 
+                let mut budget = sink.row_budget_for_page(
+                    (l_len - li).max(r_len - ri),
+                    left.buf.key_bytes_len().max(right.buf.key_bytes_len()),
+                );
                 let mut iter_equal = 0usize;
                 let mut iter_last_eq_idx: Option<usize> = None;
                 if same_prefix && fast_md5 {
-                    while li < l_len && ri < r_len && sink.buf.len() < flush_at {
+                    while li < l_len && ri < r_len && budget > 0 {
                         let lk = left.buf.key(li);
                         let rk = right.buf.key(ri);
                         match lk.cmp(rk) {
                             std::cmp::Ordering::Less => {
-                                sink.ensure_reserved();
-                                sink.claim_equal_for_diff();
-                                sink.tally.plus += 1;
                                 let rel = if no_strip { lk } else { relative(lk, strip.0) };
-                                sink.buf.push_left_only(&left.buf, li, rel);
+                                sink.push_left_only(&left.buf, li, rel);
+                                budget -= 1;
                                 li += 1;
                             }
                             std::cmp::Ordering::Greater => {
-                                sink.ensure_reserved();
-                                sink.claim_equal_for_diff();
-                                sink.tally.minus += 1;
                                 let rel = if no_strip { rk } else { relative(rk, strip.1) };
-                                sink.buf.push_right_only(&right.buf, ri, rel);
+                                sink.push_right_only(&right.buf, ri, rel);
+                                budget -= 1;
                                 ri += 1;
                             }
                             std::cmp::Ordering::Equal => {
@@ -803,11 +930,9 @@ pub(super) async fn merge_diff_streams(
                                     iter_equal += 1;
                                     iter_last_eq_idx = Some(li);
                                 } else {
-                                    sink.ensure_reserved();
-                                    sink.claim_equal_for_diff();
-                                    sink.tally.astrisk += 1;
                                     let rel = if no_strip { lk } else { relative(lk, strip.0) };
-                                    sink.buf.push_changed(&left.buf, li, &right.buf, ri, rel);
+                                    sink.push_changed(&left.buf, li, &right.buf, ri, rel);
+                                    budget -= 1;
                                 }
                                 li += 1;
                                 ri += 1;
@@ -815,7 +940,7 @@ pub(super) async fn merge_diff_streams(
                         }
                     }
                 } else {
-                    while li < l_len && ri < r_len && sink.buf.len() < flush_at {
+                    while li < l_len && ri < r_len && budget > 0 {
                         let lk = if no_strip {
                             left.buf.key(li)
                         } else {
@@ -828,17 +953,13 @@ pub(super) async fn merge_diff_streams(
                         };
                         match lk.cmp(rk) {
                             std::cmp::Ordering::Less => {
-                                sink.ensure_reserved();
-                                sink.claim_equal_for_diff();
-                                sink.tally.plus += 1;
-                                sink.buf.push_left_only(&left.buf, li, lk);
+                                sink.push_left_only(&left.buf, li, lk);
+                                budget -= 1;
                                 li += 1;
                             }
                             std::cmp::Ordering::Greater => {
-                                sink.ensure_reserved();
-                                sink.claim_equal_for_diff();
-                                sink.tally.minus += 1;
-                                sink.buf.push_right_only(&right.buf, ri, rk);
+                                sink.push_right_only(&right.buf, ri, rk);
+                                budget -= 1;
                                 ri += 1;
                             }
                             std::cmp::Ordering::Equal => {
@@ -856,10 +977,8 @@ pub(super) async fn merge_diff_streams(
                                     iter_equal += 1;
                                     iter_last_eq_idx = Some(li);
                                 } else {
-                                    sink.ensure_reserved();
-                                    sink.claim_equal_for_diff();
-                                    sink.tally.astrisk += 1;
-                                    sink.buf.push_changed(&left.buf, li, &right.buf, ri, lk);
+                                    sink.push_changed(&left.buf, li, &right.buf, ri, lk);
+                                    budget -= 1;
                                 }
                                 li += 1;
                                 ri += 1;
@@ -884,26 +1003,17 @@ pub(super) async fn merge_diff_streams(
                         None => last_equal_rel = Some(k.to_string()),
                     }
                 }
-                if sink.buf.len() >= flush_at {
+                if sink.maybe_flush(writer_tx).await? && !sink.has_trailing_equal() {
                     equal_since_progress = 0;
                     last_equal_rel = None;
-                    sink.maybe_flush(writer_tx).await?;
-                } else if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
-                    if !sink.buf.is_empty() {
+                }
+                if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
+                    if let Some(k) = last_equal_rel.take() {
+                        sink.flush_progress(writer_tx, k).await?;
+                    } else {
                         sink.flush_all(writer_tx).await?;
                     }
-                    if sink.trailing_equal > 0
-                        && let Some(k) = last_equal_rel.take()
-                    {
-                        writer_tx
-                            .send(DiffColumnBatch::progress_marker_with_equal(
-                                k,
-                                std::mem::take(&mut sink.trailing_equal),
-                            ))
-                            .await?;
-                    }
                     equal_since_progress = 0;
-                    last_equal_rel = None;
                 }
             }
         }
@@ -2126,8 +2236,7 @@ pub async fn merge_range(
 ) -> Result<DiffTally, String> {
     let mut left = DiffSideStream::of_range(left, "left");
     let mut right = DiffSideStream::of_range(right, "right");
-    let mut sink = DiffRowSink::for_compare(compare);
-    sink.flush_rows = DIFF_RANGE_FLUSH_ROWS;
+    let mut sink = DiffRowSink::for_range(compare);
     let merged = match merge_diff_streams(
         &mut left,
         &mut right,
@@ -2140,17 +2249,7 @@ pub async fn merge_range(
     )
     .await
     {
-        Ok(()) => {
-            let flushed = sink.flush_all(out).await;
-            if flushed.is_ok() && sink.trailing_equal > 0 {
-                out.send(DiffColumnBatch::equal_only(std::mem::take(
-                    &mut sink.trailing_equal,
-                )))
-                .await
-            } else {
-                flushed
-            }
-        }
+        Ok(()) => sink.finish_range(out).await,
         Err(e) => Err(e),
     };
     if let Err(e) = &merged {
@@ -2476,5 +2575,87 @@ mod verify_tests {
         assert_eq!((proven, unverified), (2, 1));
         assert_eq!(kept.len(), 1);
         assert_eq!(kept.key(0), "disjoint");
+    }
+
+    #[tokio::test]
+    async fn merge_diff_streams_enforces_2mib_key_byte_cap_on_long_keys() {
+        // Test both (a) identical-key metadata diff (SoA fast path) and
+        // (b) general interleaved merge with 1 KiB keys (6,000 differing rows =
+        // ~6 MiB < 8,192 rows). Without amortized key-byte enforcement, all 6,000
+        // rows would sit in a single ~6 MiB batch instead of flushing at ~2 MiB.
+        for identical_keys in [true, false] {
+            let (ltx, lrx) = tokio::sync::mpsc::channel::<ObjectPage>(16);
+            let (rtx, rrx) = tokio::sync::mpsc::channel::<ObjectPage>(16);
+            let pad = "x".repeat(1000);
+            let total_rows = 6_000usize;
+            for chunk in 0..6usize {
+                let mut lp = ObjectPage::with_capacity(1000, 1000 * 1024);
+                let mut rp = ObjectPage::with_capacity(1000, 1000 * 1024);
+                for j in 0..1000usize {
+                    let idx = chunk * 1000 + j;
+                    let k = format!("{pad}/{idx:08}");
+                    lp.push(&k, ObjectProps::new_open(0, 10, [1u8; 16]));
+                    if identical_keys {
+                        rp.push(&k, ObjectProps::new_open(0, 20, [2u8; 16]));
+                    } else {
+                        let rk = format!("{pad}/{idx:08}-r");
+                        rp.push(&rk, ObjectProps::new_open(0, 20, [2u8; 16]));
+                    }
+                }
+                ltx.send(lp).await.unwrap();
+                rtx.send(rp).await.unwrap();
+            }
+            drop(ltx);
+            drop(rtx);
+
+            let mut left = DiffSideStream::of_range(lrx, "left");
+            let mut right = DiffSideStream::of_range(rrx, "right");
+            let mut sink = DiffRowSink::for_compare(crate::core::CompareMode::Etag);
+            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<DiffWriteBatch>(64);
+            let mut out_tx_mut = out_tx;
+
+            merge_diff_streams(
+                &mut left,
+                &mut right,
+                (0, 0),
+                true,
+                crate::core::CompareMode::Etag,
+                &mut out_tx_mut,
+                &mut sink,
+                &|| false,
+            )
+            .await
+            .unwrap();
+            sink.flush_all(&mut out_tx_mut).await.unwrap();
+            drop(out_tx_mut);
+
+            let mut batches = Vec::new();
+            while let Some(b) = out_rx.recv().await {
+                batches.push(b);
+            }
+            assert!(
+                batches.len() >= 3,
+                "identical_keys={identical_keys}: expected >= 3 flushed batches for >= 6 MiB of 1 KiB keys, got {}",
+                batches.len()
+            );
+            let max_batch_bytes = batches
+                .iter()
+                .map(DiffColumnBatch::key_bytes_len)
+                .max()
+                .unwrap();
+            // Amortized check flushes cleanly right around DIFF_SINK_MAX_KEY_BYTES (2 MiB),
+            // never accumulating anywhere near 8 MiB.
+            assert!(
+                max_batch_bytes <= DIFF_SINK_MAX_KEY_BYTES + 256 * 1024,
+                "identical_keys={identical_keys}: max batch key bytes {max_batch_bytes} exceeded bound"
+            );
+            let emitted_rows: usize = batches.iter().map(DiffColumnBatch::len).sum();
+            let expected_rows = if identical_keys {
+                total_rows
+            } else {
+                total_rows * 2
+            };
+            assert_eq!(emitted_rows, expected_rows);
+        }
     }
 }

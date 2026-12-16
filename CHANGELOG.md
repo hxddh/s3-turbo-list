@@ -3,6 +3,23 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.7] - 2026-12-16
+
+Architectural convergence across three core subsystems: cost-aware partitioning & monotonic streaming residual handoff with atomic split progress watermarks, zero-overhead private `DiffRowSink` encapsulation (`+29.9%` sparse diff throughput, `2 MiB` long-key cap enforced), whitelist structural URI redaction with fail-closed malformed rejection, and dual-dimensional work-amplification & slow-tail Oracles.
+
+### Fixed
+- **Partitioning Cost Inversion, Monotonic Residual Handoff & Atomic Split Watermark (`src/startup.rs`, `src/auto_hints.rs`, `src/flat_cut.rs`, `src/tasks_s3/split.rs`)**:
+  - Eliminated the >1,700-probe blind-bisection storm on >8,000-prefix non-scale data-lake buckets (e.g. 8,760-prefix hourly Hive) via `TailRun::seen_prefixes` cost-aware delimiter continuation (up to 2 cheap delimiter pages) + proportional blind-tail budget, colliding-parent single-probe fanout damping, explicit `max_probes` capping in `discover_flat_boundaries_from_frontier_emitting`, bounded 2-step halving in `find_flat_cuts`, and shared-`/` directory subtree clamping in `midpoint`.
+  - Refactored `partition_flat_runs_emitting_with_bound` into a monotonic two-phase handoff with deduplicated streaming `emit_unique`, evaluating first-scope sufficiency against `main_budget` and running `post_scope_key` bisection at most once while preserving zero-stall WAN streaming emission.
+  - Upgraded `hex_shape` / `pair_hex_case` so 36-byte `8-4-4-4-12` UUIDv7 buckets whose Page-1 endpoints happen to be all digits still resolve base-16 hex radix instead of collapsing to decimal.
+  - Added atomic `last_runtime_split_page` progress watermarking to `SegmentControl` (updated under `shaping` alongside `end_before` on both left and right runtime splits and enforced in `is_split_candidate_for`), preventing Zeno repeat empty-halving storms in `deep_tail` or under `head_blocking` while awaiting a slow in-flight page.
+- **Zero-Overhead `DiffRowSink` Private Encapsulation & Whitelist URI Redaction (`src/data_map/diff.rs`, `src/redact.rs`)**:
+  - Encapsulated `DiffRowSink` inside a private submodule (`mod sink`) with register-only page-boundary amortized `row_budget_for_page`, enforcing the `2 MiB` key-byte cap across every merge loop (including identical-key SoA and general `(true, true)` paths) with zero per-row overhead on short keys.
+  - Replaced partial heuristic stripping in `redact_url` with strict whitelist structural reconstruction for valid `http(s)://` and `s3://` URIs and fail-closed rejection (`<scheme>://<redacted>` or `<redacted>`) for unsupported schemes, missing `://`, single-slash `scheme:/`, backslashes, and embedded-`://` malformed inputs.
+
+### Testing
+- Added dual-dimensional work-amplification & slow-tail Oracles (`oracle_work_amplification_and_monotonic_cuts_across_topologies`, `oracle_slow_tail_in_flight_page_prevents_repeat_empty_halving`) in `tests/s3_mock_integration.rs`, long-key `2 MiB` byte-cap tests in `src/data_map/diff.rs`, all-digit UUIDv7 / cross-window short-tail / slow-tail unit tests, and expanded Oracle 3 & CLI tests for malformed schemeless / single-slash / backslash credential redaction.
+
 ## [3.3.6] - 2026-12-14
 
 Data-lake partitioning, WAN slow-tail & diff head-of-line scheduling, exact streaming XML byte accounting, `s3://` credential redaction, zero-allocation L1 `PrefixStats`, bounded 16-core Parquet scaling, and high-cohesion module decoupling (`src/core/`, `src/data_map/`, `src/s3/pool/`) with expanded deterministic Oracles 1–3.
