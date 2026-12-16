@@ -75,6 +75,8 @@ pub struct StartupDiscovery {
 pub struct TailRun {
     pub prefix: String,
     pub after: String,
+    /// Number of CommonPrefixes already discovered under `prefix` before truncation.
+    pub(crate) seen_prefixes: usize,
     /// When a full truncated prefix page (`>= 500` CommonPrefixes) follows a
     /// numeric/hex `RunScale`, retain `(first_prefix, last_prefix, count)` so
     /// tail partitioning can use O(1)-RTT `partition_flat_runs_emitting`
@@ -591,6 +593,7 @@ where
                             tails.push(TailRun {
                                 prefix: parent.clone(),
                                 after,
+                                seen_prefixes: page.prefixes.len(),
                                 scale_sample,
                                 scale,
                             });
@@ -757,7 +760,7 @@ fn spread<T>(mut items: Vec<T>, n: usize) -> Vec<T> {
 /// 64,000 segments).  Every segment costs at least one page request, and its
 /// last page is mostly keys past its end, so keep `target` of them, evenly
 /// spaced.  Any subset of real boundaries is still a valid partition.
-fn cap_boundaries(boundaries: Vec<String>, target: usize) -> Vec<String> {
+pub(crate) fn cap_boundaries(boundaries: Vec<String>, target: usize) -> Vec<String> {
     let n = boundaries.len();
     if target == 0 || n <= target {
         return boundaries;
@@ -840,15 +843,6 @@ where
     if target_boundaries == 0 {
         return Vec::new();
     }
-    let permits = tokio::sync::Semaphore::new(FLAT_BISECT_MAX_IN_FLIGHT);
-    let probe = |start_after: Option<String>| {
-        let request = probe(start_after);
-        let permits = &permits;
-        async move {
-            let _permit = permits.acquire().await.ok();
-            request.await
-        }
-    };
     // Anchor on the first real key (discovery's page already returned it, when
     // the caller has it); an empty range yields no boundaries.
     let first = match first_key {
@@ -858,15 +852,68 @@ where
             _ => return Vec::new(),
         },
     };
+    discover_flat_boundaries_from_frontier_emitting(
+        prefix,
+        target_boundaries,
+        vec![(first, None)],
+        probe,
+        emit,
+    )
+    .await
+}
+
+/// Wave-bisect an arbitrary set of disjoint residual `(start, end)` intervals,
+/// streaming each wave's newly found boundaries to `emit` and enforcing an
+/// explicit probe-spend budget so pathological collision/calendar gaps stop
+/// early instead of amplifying into thousands of probes.
+async fn discover_flat_boundaries_from_frontier_emitting<F, Fut, E>(
+    prefix: &str,
+    target_boundaries: usize,
+    initial_frontier: Vec<(String, Option<String>)>,
+    probe: F,
+    emit: E,
+) -> Vec<String>
+where
+    F: Fn(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+    E: Fn(&[String]),
+{
+    if target_boundaries == 0 || initial_frontier.is_empty() {
+        return Vec::new();
+    }
+    let permits = tokio::sync::Semaphore::new(FLAT_BISECT_MAX_IN_FLIGHT);
+    let probes_spent = std::sync::atomic::AtomicUsize::new(0);
+    // Hard asymptotic cap on total single-key probes for this bisection call:
+    // normal 64-cut flat runs spend ~80–120 probes, while unguarded calendar
+    // gaps could otherwise burn >1,700 probes chasing empty sub-intervals.
+    let max_probes = target_boundaries.saturating_mul(6).max(96);
+    let probe = |start_after: Option<String>| {
+        probes_spent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let request = probe(start_after);
+        let permits = &permits;
+        async move {
+            let _permit = permits.acquire().await.ok();
+            request.await
+        }
+    };
     let cut_probe = |start_after: String| probe(Some(start_after));
 
     let mut boundaries: BTreeSet<String> = BTreeSet::new();
     // Near-maximal real key of the namespace, once estimated.
     let mut known_high: Option<String> = None;
-    // Ranges still to bisect: (start_key, end_boundary). start_key is a real
-    // observed key; end is an exclusive upper bound (None = open to the tail).
-    let mut frontier: Vec<(String, Option<String>)> = vec![(first, None)];
-    while boundaries.len() < target_boundaries && !frontier.is_empty() {
+    // Ranges still to bisect: (start_key, end_boundary, collided_parent).
+    // `collided_parent` is true when the parent wave requested `k >= 2` spread
+    // probes and received fewer than `k` distinct keys (proving sparse gaps or
+    // a tiny tail); children of a colliding parent probe once at their midpoint
+    // without multi-probe fanout or bounded high-key fallback.
+    let mut frontier: Vec<(String, Option<String>, bool)> = initial_frontier
+        .into_iter()
+        .map(|(s, e)| (s, e, false))
+        .collect();
+    while boundaries.len() < target_boundaries
+        && !frontier.is_empty()
+        && probes_spent.load(std::sync::atomic::Ordering::Relaxed) < max_probes
+    {
         // Each successful cut adds one boundary, so ranges beyond the
         // remaining budget are dropped — the same early-stop the serial
         // walk applied, decided before the wave instead of during it.
@@ -880,30 +927,40 @@ where
         // target; a range whose probes find fewer distinct keys than asked
         // (adjacent keys) leaves the rest to the next wave.
         let (even, extra) = (remaining / n, remaining % n);
-        let budget = |i: usize| {
-            if remaining <= n * (FLAT_CUTS_PER_RANGE + 1) {
-                even + usize::from(i < extra)
-            } else if n == 1 && remaining > FLAT_CUTS_PER_RANGE * (FLAT_CUTS_PER_RANGE + 1) {
-                remaining.min(15)
-            } else {
-                FLAT_CUTS_PER_RANGE
-            }
-        };
-        let cuts =
-            futures_util::future::join_all(frontier.iter().enumerate().map(|(i, (start, end))| {
+        let asked_for: Vec<usize> = frontier
+            .iter()
+            .enumerate()
+            .map(|(i, (_, end, collided_parent))| {
+                if *collided_parent && end.is_some() {
+                    1
+                } else if remaining <= n * (FLAT_CUTS_PER_RANGE + 1) {
+                    even + usize::from(i < extra)
+                } else if n == 1 && remaining > FLAT_CUTS_PER_RANGE * (FLAT_CUTS_PER_RANGE + 1) {
+                    remaining.min(15)
+                } else {
+                    FLAT_CUTS_PER_RANGE
+                }
+            })
+            .collect();
+        let cuts = futures_util::future::join_all(frontier.iter().enumerate().map(
+            |(i, (start, end, collided_parent))| {
+                let k = asked_for[i];
+                let allow_bounded_fallback = !*collided_parent;
                 crate::flat_cut::find_flat_cuts(
                     prefix,
                     start,
                     end.as_deref(),
                     known_high.as_deref(),
-                    budget(i),
+                    k,
+                    allow_bounded_fallback,
                     &cut_probe,
                 )
-            }))
-            .await;
-        let mut next: Vec<(String, Option<String>)> = Vec::new();
+            },
+        ))
+        .await;
+        let mut next: Vec<(String, Option<String>, bool)> = Vec::new();
         let mut wave_added: Vec<String> = Vec::new();
-        for ((start, end), found) in frontier.drain(..).zip(cuts) {
+        for (((start, end, _), asked), found) in frontier.drain(..).zip(asked_for).zip(cuts) {
             let (found, high) = match found {
                 Ok(found) => found,
                 Err(e) => {
@@ -916,21 +973,25 @@ where
                     known_high = Some(high);
                 }
             }
+            let collided = asked >= 2 && found.len() < asked;
             let mut lo = start.clone();
             for cut in found {
                 if cut > lo && end.as_ref().is_none_or(|e| cut < *e) {
                     if boundaries.insert(cut.clone()) {
                         wave_added.push(cut.clone());
                     }
-                    next.push((lo, Some(cut.clone())));
+                    next.push((lo, Some(cut.clone()), collided));
                     lo = cut;
                 }
             }
             if lo != start {
-                next.push((lo, end));
+                next.push((lo, end, collided));
             }
         }
-        if !wave_added.is_empty() && boundaries.len() < target_boundaries && !next.is_empty() {
+        if wave_added.is_empty() {
+            break;
+        }
+        if boundaries.len() < target_boundaries && !next.is_empty() {
             wave_added.sort();
             wave_added.dedup();
             emit(&wave_added);
@@ -1111,13 +1172,38 @@ where
                 let (probe, emit) = (&probe, &emit);
                 let scoped = scoped(run);
                 async move {
+                    // Deduplicated monotonic emitter: every streamed cut is
+                    // forwarded to the reactor immediately (preserving 0-stall
+                    // WAN streaming) and recorded so no fallback path can ever
+                    // re-emit the same boundary.
+                    let emitted_set = std::sync::Mutex::new(BTreeSet::<String>::new());
+                    let emit_unique = |cuts: &[String]| {
+                        let mut fresh = Vec::new();
+                        {
+                            let mut seen = emitted_set.lock().unwrap();
+                            for c in cuts {
+                                if seen.insert(c.clone()) {
+                                    fresh.push(c.clone());
+                                }
+                            }
+                        }
+                        if !fresh.is_empty() {
+                            fresh.sort();
+                            emit(&fresh);
+                        }
+                    };
+
                     // When an out-of-scope follow-on key exists past the first
                     // scale's ceiling, cap the first scope's cut budget to what
                     // its own estimated page span warrants (preventing sliver
                     // storms in tiny first windows such as UUIDv7's initial
                     // 65.5s block) and route the rest to the follow-on space.
+                    let post_scope_key: Option<String> = span
+                        .as_ref()
+                        .and_then(RunSpan::post_scope_key)
+                        .map(str::to_string);
                     let (scope_budget, post_share) = if let Some(ref s) = span
-                        && s.post_scope_key().is_some()
+                        && post_scope_key.is_some()
                     {
                         let (reached, next) = s.bounds();
                         let scope_pages = ((reached as f64) * (next as f64)).sqrt().ceil() as usize;
@@ -1128,43 +1214,21 @@ where
                     } else {
                         (share, 0)
                     };
-                    if let Some(post_first) = span.as_ref().and_then(RunSpan::post_scope_key)
-                        && scope_budget == 0
-                        && post_share > 0
-                    {
-                        let mut cuts = vec![post_first.to_string()];
-                        emit(std::slice::from_ref(&cuts[0]));
-                        if post_share > 1 {
-                            let post_cuts = discover_flat_boundaries_emitting(
-                                &run.prefix,
-                                post_share.saturating_sub(1),
-                                Some(post_first.to_string()),
-                                |sa| probe(run.prefix.clone(), sa),
-                                emit,
-                            )
-                            .await;
-                            cuts.extend(post_cuts);
-                        }
-                        cuts.sort();
-                        cuts.dedup();
-                        return cuts;
-                    }
 
-                    // Breakthrough 1: Zero-RTT Integer-Page-Aligned Synthetic
-                    // Scale Cuts for proven contiguous numeric/hex/UUID runs.
-                    // Aligning segment widths to whole page multiples avoids
-                    // fractional-page overshoot (e.g. 5.07 pages/segment paying
-                    // 6 RTTs + 1 wasted overshoot request per segment).
-                    if let Some(RunSpan::Dense(ref dense)) = span
+                    // ── Phase A: First Scope (budget = scope_budget, upper = post_scope_key) ──
+                    let mut cuts_acc: Vec<String> = Vec::new();
+                    let mut first_done = scope_budget == 0;
+
+                    // Path 1: Zero-RTT Integer-Page-Aligned Synthetic Scale Cuts
+                    // for proven contiguous numeric/hex/UUID runs.
+                    if !first_done
+                        && let Some(RunSpan::Dense(ref dense)) = span
                         && dense.contiguous
                         && let Some(ref last_hit) = dense.last_hit_key
                     {
                         let reached_f = dense.reached as f64;
                         let next_f = dense.next as f64;
-                        let total_segs = share.saturating_add(1).max(2);
                         let main_budget = scope_budget.max(1);
-                        // Estimate upper-bound pages/segment and snap to an integer
-                        // page step so main segments never spill onto an extra RTT.
                         let est_main_segs =
                             ((main_budget as f64) * reached_f / next_f).floor().max(1.0);
                         let mut main_step = (reached_f / est_main_segs).floor().max(1.0);
@@ -1200,7 +1264,7 @@ where
                                 main_cuts.push(last_hit.clone());
                             }
                             if !main_cuts.is_empty() && share > 1 {
-                                emit(&main_cuts);
+                                emit_unique(&main_cuts);
                             }
                             let mut all = main_cuts;
                             let tail_added_budget = main_budget.saturating_sub(all.len());
@@ -1225,9 +1289,6 @@ where
                                 && tail_added_budget > 0
                             {
                                 let tail_span = (tail_pos - last_hit_pos).max(0.0);
-                                // Tail segments launch 1 RTT after main segments:
-                                // prefer `main_step - 1` pages/segment when it fits
-                                // the remaining budget so main and tail finish together.
                                 let min_tail_step =
                                     (tail_span / (tail_added_budget as f64)).ceil().max(1.0);
                                 let sync_step = (main_step - 1.0).max(1.0);
@@ -1249,10 +1310,6 @@ where
                                     all.extend(tc);
                                 }
                             }
-                            // If the true end sat close to `reached`, fill any
-                            // remaining budget across true interval spans while
-                            // keeping every extra cut aligned to whole pages so
-                            // subdivided segments never spill onto an extra RTT.
                             let extra_need = main_budget.saturating_sub(all.len());
                             if extra_need > 0 && !all.is_empty() && main_step >= 2.0 {
                                 let main_end = all.len().saturating_sub(tail_used).max(1);
@@ -1307,48 +1364,32 @@ where
                             }
                             all.sort();
                             all.dedup();
-                            if let Some(post_first) = dense.post_scope_key.as_ref()
-                                && post_share > 0
-                                && all.last().is_none_or(|c| c.as_str() < post_first.as_str())
-                            {
-                                all.push(post_first.clone());
-                                emit(std::slice::from_ref(post_first));
-                                if post_share > 1 {
-                                    let post_cuts = discover_flat_boundaries_emitting(
-                                        &run.prefix,
-                                        post_share.saturating_sub(1),
-                                        Some(post_first.clone()),
-                                        |sa| probe(run.prefix.clone(), sa),
-                                        emit,
-                                    )
-                                    .await;
-                                    all.extend(post_cuts);
-                                }
+                            if all.len() > main_budget {
+                                all.truncate(main_budget);
                             }
-                            all.sort();
-                            all.dedup();
-                            if all.len() > share {
-                                all.truncate(share);
-                            }
-                            let min_needed = (total_segs / 4)
+                            // Judge first-scope sufficiency strictly against
+                            // `main_budget` (not full `share + 1`) so a bounded
+                            // first window with a short post-scope tail never
+                            // falls through to re-probe the first scope.
+                            let first_min_needed = (main_budget.saturating_add(1) / 4)
                                 .max(1)
                                 .min(dense.reached as usize)
                                 .min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
-                            if all.len() >= min_needed {
-                                return all;
+                            cuts_acc = all;
+                            if cuts_acc.len() >= first_min_needed {
+                                first_done = true;
                             }
                         }
                     }
 
-                    // Fallback for sparse, gapped, or non-uniform runs:
-                    // probe-verified scale rounds, then bisection.
-                    if let Some(ref s) = span {
+                    // Path 2: Probe-verified scale rounds (only if Path 1 did
+                    // not already emit synthetic cuts for this scope).
+                    if !first_done
+                        && cuts_acc.is_empty()
+                        && let Some(ref s) = span
+                    {
                         let (reached, upto) = s.bounds();
-                        let post_scope_key = s.post_scope_key().map(str::to_string);
                         let scale_budget = scope_budget.max(1);
-                        // A scale round returns at most about
-                        // `MAX_SCALE_CANDIDATES` cuts: a larger share is
-                        // judged against that.
                         let enough = scale_budget.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
                         let first_round = crate::flat_cut::scale_candidates(scale_budget);
                         let scale_round = |upto: u64, candidates: usize| {
@@ -1363,10 +1404,6 @@ where
                             )
                         };
                         let mut cuts = scale_round(upto, first_round).await;
-                        // Short of the share: the run ends before sizing's
-                        // upper bound, and the farthest candidate that hit
-                        // says where (even when intermediate candidates fell
-                        // in a sparse gap).
                         if let Ok(Some((found, farthest_pos))) = &cuts
                             && !found.is_empty()
                             && found.len() < scale_budget
@@ -1376,14 +1413,7 @@ where
                             let extent = (upto * (hit_span + 1)).div_ceil(n + 1).max(reached);
                             let target_r2 = scale_budget.min(crate::flat_cut::MAX_SCALE_CANDIDATES);
                             if found.len() * 2 >= target_r2 && found.len() < target_r2 {
-                                // Round 1 already covered the run densely
-                                // (>= 50% of the scale cap). Emit Round-1 cuts
-                                // immediately and refine ONLY the missing
-                                // `need` slots by bisecting evenly spaced
-                                // Round-1 intervals at their midpoints: zero
-                                // beat-frequency slivers and 50%–95% fewer
-                                // Round-2 probes.
-                                emit(found);
+                                emit_unique(found);
                                 let need = target_r2 - found.len();
                                 let intervals = found.len();
                                 let mut mid_candidates: Vec<String> = Vec::with_capacity(need + 1);
@@ -1401,9 +1431,6 @@ where
                                         mid_candidates.push(c);
                                     }
                                 }
-                                // Also probe once into the tail past the last
-                                // Round-1 cut up to `extent` so tail coverage
-                                // stays >= 99%.
                                 if let Some(scale) = crate::flat_cut::RunScale::new(
                                     &run.first_key,
                                     &run.last_key,
@@ -1447,7 +1474,7 @@ where
                                     cuts = Ok(Some((merged, *farthest_pos)));
                                 }
                             } else if extent < upto {
-                                emit(found);
+                                emit_unique(found);
                                 if let Ok(Some((more, more_pos))) = scale_round(
                                     extent,
                                     crate::flat_cut::second_round_candidates(scale_budget),
@@ -1456,9 +1483,6 @@ where
                                     && more.len() > found.len()
                                     && more.last() >= found.iter().nth_back(1)
                                 {
-                                    // Merge with already-emitted Round-1 cuts
-                                    // cleanly instead of replacing them with
-                                    // offset cuts that create beat slivers.
                                     let mut merged = found.clone();
                                     merged.extend(more);
                                     merged.sort();
@@ -1467,42 +1491,88 @@ where
                                 }
                             }
                         }
-                        if let Ok(Some((mut cuts, _))) = cuts
-                            && cuts.len() * 2 >= enough
-                        {
-                            cuts.sort();
-                            cuts.dedup();
-                            if let Some(post_first) = post_scope_key.as_ref()
-                                && post_share > 0
-                                && cuts.last().is_none_or(|c| c.as_str() < post_first.as_str())
-                            {
-                                cuts.push(post_first.clone());
-                                emit(std::slice::from_ref(post_first));
-                                if post_share > 1 {
-                                    let post_cuts = discover_flat_boundaries_emitting(
-                                        &run.prefix,
-                                        post_share.saturating_sub(1),
-                                        Some(post_first.clone()),
-                                        |sa| probe(run.prefix.clone(), sa),
-                                        emit,
-                                    )
-                                    .await;
-                                    cuts.extend(post_cuts);
-                                }
-                                cuts.sort();
-                                cuts.dedup();
+                        if let Ok(Some((mut found_cuts, _))) = cuts {
+                            found_cuts.sort();
+                            found_cuts.dedup();
+                            if found_cuts.len() * 2 >= enough {
+                                cuts_acc = found_cuts;
+                                first_done = true;
+                            } else if !found_cuts.is_empty() {
+                                // Keep any already-emitted/verified cuts so
+                                // residual bisection refines only the gaps.
+                                cuts_acc = found_cuts;
                             }
-                            return cuts;
                         }
                     }
-                    discover_flat_boundaries_emitting(
-                        &run.prefix,
-                        share,
-                        Some(run.first_key.clone()),
-                        move |start_after| probe(run.prefix.clone(), start_after),
-                        emit,
-                    )
-                    .await
+
+                    // Path 3: Monotonic residual-range bisection for Phase A.
+                    // Never discards cuts already streamed to the reactor; seeds
+                    // the wave frontier exclusively from uncovered sub-intervals.
+                    if !first_done {
+                        let remaining = scope_budget.saturating_sub(cuts_acc.len());
+                        if remaining > 0 {
+                            cuts_acc.sort();
+                            cuts_acc.dedup();
+                            let mut frontier: Vec<(String, Option<String>)> = Vec::new();
+                            let mut lo = run.first_key.clone();
+                            for c in &cuts_acc {
+                                if c.as_str() > lo.as_str()
+                                    && post_scope_key.as_deref().is_none_or(|p| c.as_str() < p)
+                                {
+                                    frontier.push((lo, Some(c.clone())));
+                                    lo = c.clone();
+                                }
+                            }
+                            if post_scope_key.as_deref().is_none_or(|p| lo.as_str() < p) {
+                                frontier.push((lo, post_scope_key.clone()));
+                            }
+                            let residual = discover_flat_boundaries_from_frontier_emitting(
+                                &run.prefix,
+                                remaining,
+                                frontier,
+                                |start_after| probe(run.prefix.clone(), start_after),
+                                &emit_unique,
+                            )
+                            .await;
+                            cuts_acc.extend(residual);
+                        }
+                    }
+
+                    // ── Phase B: Post-Scope Tail (runs AT MOST ONCE) ──
+                    if let Some(post_first) = post_scope_key.as_ref()
+                        && post_share > 0
+                    {
+                        cuts_acc.sort();
+                        cuts_acc.dedup();
+                        if cuts_acc
+                            .last()
+                            .is_none_or(|c| c.as_str() < post_first.as_str())
+                        {
+                            emit_unique(std::slice::from_ref(post_first));
+                            cuts_acc.push(post_first.clone());
+                            if post_share > 1 {
+                                let post_cuts = discover_flat_boundaries_emitting(
+                                    &run.prefix,
+                                    post_share.saturating_sub(1),
+                                    Some(post_first.clone()),
+                                    |sa| probe(run.prefix.clone(), sa),
+                                    &emit_unique,
+                                )
+                                .await;
+                                cuts_acc.extend(post_cuts);
+                            }
+                        }
+                    }
+
+                    // Ensure every cut streamed to the reactor is present in the
+                    // returned sorted, deduplicated vector.
+                    {
+                        let seen = emitted_set.lock().unwrap();
+                        cuts_acc.extend(seen.iter().cloned());
+                    }
+                    cuts_acc.sort();
+                    cuts_acc.dedup();
+                    cuts_acc
                 }
             }),
     )
@@ -2123,6 +2193,7 @@ mod tests {
             vec![TailRun {
                 prefix: String::new(),
                 after: "b/".into(),
+                seen_prefixes: 2,
                 scale_sample: None,
                 scale: None,
             }]
@@ -3628,6 +3699,125 @@ mod tests {
         assert!(
             hourly_disc.tails[0].scale.is_none(),
             "Hive hourly tail run must not carry a mis-fitted coarse scale"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_window_short_tail_never_reprobes_or_reemits_duplicates() {
+        // First UUIDv7 window spans ~20 pages (`0193c5a0-0000-...`..`0193c5a0-ffff-...`),
+        // followed by a tiny 10-key post-window tail in `0193c5a1-`.
+        // Previously, `min_needed` judged against full `share + 1 = 64` instead of
+        // `scope_budget = 5`, causing Path 1 to fall through into Path 2 & Path 3,
+        // re-probing 100+ times and re-emitting `post_first` duplicates.
+        let mut keys: Vec<String> = (0..20_000usize)
+            .map(|i| {
+                let lo = ((i as u64) * 0x10000 / 20_000) as u16;
+                format!("0193c5a0-{lo:04x}-7000-8000-{i:012x}")
+            })
+            .collect();
+        for i in 0..10usize {
+            keys.push(format!("0193c5a1-{i:04x}-7000-8000-{i:012x}"));
+        }
+        keys.sort();
+
+        let run = FlatRun {
+            prefix: String::new(),
+            first_key: keys[0].clone(),
+            last_key: keys[999].clone(),
+            keys: 1000,
+        };
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let streamed = std::sync::Mutex::new(Vec::<String>::new());
+        let cuts = partition_flat_runs_emitting(
+            &[run],
+            63,
+            |_p: String, sa: Option<String>| {
+                probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let next = match sa {
+                    None => keys.first().cloned(),
+                    Some(after) => {
+                        let idx = keys.partition_point(|k| k.as_str() <= after.as_str());
+                        keys.get(idx).cloned()
+                    }
+                };
+                std::future::ready(Ok::<Option<String>, String>(next))
+            },
+            |batch| {
+                streamed.lock().unwrap().extend_from_slice(batch);
+            },
+        )
+        .await;
+
+        let streamed = streamed.into_inner().unwrap();
+        let unique_streamed: std::collections::BTreeSet<&String> = streamed.iter().collect();
+        assert_eq!(
+            streamed.len(),
+            unique_streamed.len(),
+            "streamed cuts must never contain duplicates: {streamed:?}"
+        );
+        assert!(
+            cuts.iter().any(|c| c.starts_with("0193c5a1-")),
+            "post-window boundary must be preserved"
+        );
+        let total_probes = probes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            total_probes <= 120,
+            "cross-window short-tail burned {total_probes} probes (expected <= 120)"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_digit_endpoint_uuidv7_flat_run_partitions_evenly() {
+        // 36-byte UUIDv7 keys whose Page-1 first & last keys happen to contain
+        // ONLY digits 0-9 while middle keys contain hex a-f.
+        let mut keys: Vec<String> = Vec::with_capacity(40_000);
+        for i in 0..40_000usize {
+            let ts_ms: u64 = 0x0193_1234_0000 + (i as u64) * 32;
+            let hi = (ts_ms >> 16) as u32;
+            let lo = (ts_ms & 0xffff) as u16;
+            // Make index 0 and index 999 strictly all-digit across all 36 bytes.
+            if i == 0 {
+                keys.push("01931234-0000-7000-8000-000000000000".to_string());
+            } else if i == 999 {
+                keys.push("01931234-7999-7000-8000-000000000999".to_string());
+            } else {
+                keys.push(format!("{hi:08x}-{lo:04x}-7000-8000-{i:012x}"));
+            }
+        }
+        keys.sort();
+        let run = FlatRun {
+            prefix: String::new(),
+            first_key: keys[0].clone(),
+            last_key: keys[999].clone(),
+            keys: 1000,
+        };
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let cuts = partition_flat_runs_emitting(
+            &[run],
+            63,
+            |_p: String, sa: Option<String>| {
+                probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let next = match sa {
+                    None => keys.first().cloned(),
+                    Some(after) => {
+                        let idx = keys.partition_point(|k| k.as_str() <= after.as_str());
+                        keys.get(idx).cloned()
+                    }
+                };
+                std::future::ready(Ok::<Option<String>, String>(next))
+            },
+            |_| {},
+        )
+        .await;
+        assert!(
+            cuts.len() >= 48,
+            "all-digit-endpoint UUIDv7 must not collapse cut count, got {}",
+            cuts.len()
+        );
+        let total_probes = probes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            total_probes <= 120,
+            "all-digit-endpoint UUIDv7 burned {total_probes} probes (expected <= 120)"
         );
     }
 }

@@ -11132,3 +11132,334 @@ fn oracle2_auto_hints_split_and_versions_interrupt_resume_equivalence() {
     assert_eq!(res_ver_rows, base_ver_rows);
     assert!(!checkpoint_path(&res_dir).exists());
 }
+
+/// Dual-dimensional Oracle (Functional + Work-Amplification Contract):
+/// verifies both 100% key equivalence AND tight asymptotic non-data probe
+/// bounds across four real-world data-lake topologies (8,760-prefix hourly Hive,
+/// all-digit-endpoint 36-byte UUIDv7, cross-window short-tail UUIDv7, and flat
+/// numeric), preventing >1,000-probe regressions from slipping past functional tests.
+#[test]
+fn oracle_work_amplification_and_monotonic_cuts_across_topologies() {
+    let days_in_month = [31u32, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+    // 1) 8,760-prefix 1-year hourly Hive bucket (exceeds 8-page root cap = 8,000).
+    let mut hive_hourly = Vec::with_capacity(8_760);
+    for (m_idx, &days) in days_in_month.iter().enumerate() {
+        for day in 1..=days {
+            for hour in 0u32..24 {
+                hive_hourly.push(format!(
+                    "dt=2025-{:02}-{day:02}-{hour:02}/part-0",
+                    m_idx + 1
+                ));
+            }
+        }
+    }
+    hive_hourly.sort();
+
+    // 2) 36-byte UUIDv7 whose Page-1 endpoints are all digits while middle keys have a-f.
+    let mut uuidv7_all_digit_ends = Vec::with_capacity(10_000);
+    for i in 0..10_000usize {
+        if i == 0 {
+            uuidv7_all_digit_ends.push("01931234-0000-7000-8000-000000000000".to_string());
+        } else if i == 999 {
+            uuidv7_all_digit_ends.push("01931234-7999-7000-8000-000000000999".to_string());
+        } else {
+            let ts_ms: u64 = 0x0193_1234_0000 + (i as u64) * 32;
+            let hi = (ts_ms >> 16) as u32;
+            let lo = (ts_ms & 0xffff) as u16;
+            uuidv7_all_digit_ends.push(format!("{hi:08x}-{lo:04x}-7000-8000-{i:012x}"));
+        }
+    }
+    uuidv7_all_digit_ends.sort();
+
+    // 3) Cross-window short-tail UUIDv7: 10,000 keys in first window + 10 keys in next.
+    let mut uuidv7_short_tail = Vec::with_capacity(10_010);
+    for i in 0..10_000usize {
+        let lo = ((i as u64) * 0x10000 / 10_000) as u16;
+        uuidv7_short_tail.push(format!("0193c5a0-{lo:04x}-7000-8000-{i:012x}"));
+    }
+    for i in 0..10usize {
+        uuidv7_short_tail.push(format!("0193c5a1-{i:04x}-7000-8000-{i:012x}"));
+    }
+    uuidv7_short_tail.sort();
+
+    // 4) Flat numeric bucket: 10,000 keys.
+    let flat_numeric: Vec<String> = (0..10_000usize)
+        .map(|i| format!("obj-{i:08}.parquet"))
+        .collect();
+
+    let cases: [(&str, Vec<String>, usize); 4] = [
+        ("hive_8760_hourly", hive_hourly, 20),
+        ("uuidv7_all_digit_endpoints", uuidv7_all_digit_ends, 180),
+        ("uuidv7_cross_window_short_tail", uuidv7_short_tail, 180),
+        ("flat_numeric_10k", flat_numeric, 64),
+    ];
+
+    fn standard_list_v2_xml(keys: &[String], req: &RecordedRequest) -> (String, usize) {
+        let delimiter = query(req, "delimiter").unwrap_or("");
+        let max_keys: usize = query(req, "max-keys")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1000);
+        let prefix = query(req, "prefix").unwrap_or("");
+        let cursor = query(req, "continuation-token").or_else(|| query(req, "start-after"));
+        let start = match cursor {
+            Some(c) => keys.partition_point(|k| k.as_str() <= c),
+            None => 0,
+        };
+        let mut contents: Vec<&str> = Vec::new();
+        let mut prefixes: Vec<String> = Vec::new();
+        let mut truncated = false;
+        let mut last_token: Option<String> = None;
+        let mut count = 0usize;
+        for k in &keys[start..] {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            let rest = &k[prefix.len()..];
+            if !delimiter.is_empty()
+                && let Some(pos) = rest.find(delimiter)
+            {
+                let cp = format!("{}{}", prefix, &rest[..pos + delimiter.len()]);
+                if cursor.is_some_and(|c| cp.as_str() <= c) {
+                    continue;
+                }
+                if prefixes.last().is_some_and(|p| p == &cp) {
+                    continue;
+                }
+                if count >= max_keys {
+                    truncated = true;
+                    break;
+                }
+                last_token = Some(cp.clone());
+                prefixes.push(cp);
+                count += 1;
+            } else {
+                if count >= max_keys {
+                    truncated = true;
+                    break;
+                }
+                last_token = Some(k.clone());
+                contents.push(k.as_str());
+                count += 1;
+            }
+        }
+        let pref_refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+        let xml = list_bucket_xml(
+            prefix,
+            max_keys as i32,
+            &contents,
+            &pref_refs,
+            truncated,
+            if truncated {
+                last_token.as_deref()
+            } else {
+                None
+            },
+        );
+        (xml, contents.len())
+    }
+
+    for (label, keys, max_non_data_probes) in cases {
+        let keys_arc = Arc::new(keys.clone());
+        let k_h = Arc::clone(&keys_arc);
+        let server = MockS3Server::start(move |req, _seq| {
+            let (xml, _) = standard_list_v2_xml(&k_h, &req);
+            MockResponse::ok_xml(xml)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let args = cli(
+            &server,
+            "list",
+            &["s3://mock-bucket", "-c", "64", "-o", out.to_str().unwrap()],
+        );
+        let (code, stdout, stderr) = run_cli(&args, dir.path());
+        let result = ok_result(code, &stdout, &stderr);
+        assert_eq!(
+            result["stats"]["objects"],
+            keys.len(),
+            "{label}: object count mismatch"
+        );
+        assert_eq!(
+            sorted(dataset_keys(&out)),
+            keys,
+            "{label}: exact key set mismatch"
+        );
+
+        let reqs = server.requests();
+        let delim_probes = reqs.iter().filter(|r| is_delimiter_probe(r)).count();
+        let single_key_probes = reqs.iter().filter(|r| is_single_key_probe(r)).count();
+        let non_data_probes = delim_probes + single_key_probes;
+        let data_pages = reqs.len() - non_data_probes;
+        eprintln!(
+            "[work-amp-oracle] {label}: keys={} total_reqs={} data_pages={} delim_probes={} single_key_probes={}",
+            keys.len(),
+            reqs.len(),
+            data_pages,
+            delim_probes,
+            single_key_probes
+        );
+        assert!(
+            non_data_probes <= max_non_data_probes,
+            "{label}: non-data probe amplification {non_data_probes} (delim={delim_probes}, single_key={single_key_probes}) exceeded cap {max_non_data_probes}"
+        );
+        if label == "hive_8760_hourly" {
+            assert_eq!(
+                single_key_probes, 0,
+                "8,760-prefix Hive hourly bucket must finish via cheap delimiter continuation with 0 blind single-key probes"
+            );
+        }
+    }
+}
+
+/// Slow-tail zero-repeat-halving Oracle: injects a controlled 260 ms delay on
+/// one in-flight tail page after 2 pages complete in a non-RunScale directory
+/// (so `deep_tail` is active across multiple 80 ms reactor ticks and instant
+/// child completions), asserting exact output and no Zeno empty-halving storm.
+#[test]
+fn oracle_slow_tail_in_flight_page_prevents_repeat_empty_halving() {
+    // Non-numeric random-word keys inside a single directory so `local_cuts`
+    // returns None and `deep_tail` exercises 0-RTT same-dir midpoint halving.
+    let words = [
+        "amber", "birch", "cedar", "delta", "ember", "frost", "grove", "haven", "ivory", "juniper",
+        "kelp", "larch", "maple", "nectar", "olive", "pine", "quartz", "river", "spruce", "thyme",
+    ];
+    let mut keys = Vec::with_capacity(400);
+    for &a in &words {
+        for &b in &words {
+            keys.push(format!("dir/{a}-{b}"));
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    let keys_arc = Arc::new(keys.clone());
+    let delayed_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let full_pages_seen = Arc::new(AtomicUsize::new(0));
+    let empty_data_pages = Arc::new(AtomicUsize::new(0));
+    let data_pages_total = Arc::new(AtomicUsize::new(0));
+
+    let k_handler = Arc::clone(&keys_arc);
+    let d_once = Arc::clone(&delayed_once);
+    let fp_seen = Arc::clone(&full_pages_seen);
+    let empty_cnt = Arc::clone(&empty_data_pages);
+    let data_cnt = Arc::clone(&data_pages_total);
+
+    let server = MockS3Server::start(move |req, _seq| {
+        let delimiter = query(&req, "delimiter").unwrap_or("");
+        let max_keys: usize = query(&req, "max-keys")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1000);
+        let prefix = query(&req, "prefix").unwrap_or("");
+        let cursor = query(&req, "continuation-token").or_else(|| query(&req, "start-after"));
+
+        let is_data_req = delimiter.is_empty() && max_keys > 1;
+        if is_data_req {
+            data_cnt.fetch_add(1, Ordering::SeqCst);
+            let n = fp_seen.fetch_add(1, Ordering::SeqCst);
+            // After 2 full pages have completed (`pages == 2`), stall the 3rd
+            // data page for 260 ms (> 3 × 80 ms split-check ticks) while the
+            // segment's cursor & pages stay frozen.
+            if n == 2 && !d_once.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(260));
+            }
+        }
+
+        let start = match cursor {
+            Some(c) => k_handler.partition_point(|k| k.as_str() <= c),
+            None => 0,
+        };
+        let mut contents: Vec<&str> = Vec::new();
+        let mut prefixes: Vec<String> = Vec::new();
+        let mut truncated = false;
+        let mut last_token: Option<String> = None;
+        let mut count = 0usize;
+        for k in &k_handler[start..] {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            let rest = &k[prefix.len()..];
+            if !delimiter.is_empty()
+                && let Some(pos) = rest.find(delimiter)
+            {
+                let cp = format!("{}{}", prefix, &rest[..pos + delimiter.len()]);
+                if cursor.is_some_and(|c| cp.as_str() <= c) {
+                    continue;
+                }
+                if prefixes.last().is_some_and(|p| p == &cp) {
+                    continue;
+                }
+                if count >= max_keys {
+                    truncated = true;
+                    break;
+                }
+                last_token = Some(cp.clone());
+                prefixes.push(cp);
+                count += 1;
+            } else {
+                if count >= max_keys {
+                    truncated = true;
+                    break;
+                }
+                last_token = Some(k.clone());
+                contents.push(k.as_str());
+                count += 1;
+            }
+        }
+        if is_data_req && contents.is_empty() {
+            empty_cnt.fetch_add(1, Ordering::SeqCst);
+        }
+        let pref_refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+        let xml = list_bucket_xml(
+            prefix,
+            max_keys as i32,
+            &contents,
+            &pref_refs,
+            truncated,
+            if truncated {
+                last_token.as_deref()
+            } else {
+                None
+            },
+        );
+        MockResponse::ok_xml(xml)
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/dir/",
+            "--max-keys",
+            "20",
+            "-c",
+            "32",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["stats"]["objects"], keys.len());
+    assert_eq!(sorted(dataset_keys(&out)), keys);
+    assert!(
+        delayed_once.load(Ordering::SeqCst),
+        "slow-page delay must have been exercised"
+    );
+    let empties = empty_data_pages.load(Ordering::SeqCst);
+    let total_data = data_pages_total.load(Ordering::SeqCst);
+    eprintln!(
+        "[slow-tail-oracle] keys={} total_data_pages={} empty_data_pages={}",
+        keys.len(),
+        total_data,
+        empties
+    );
+    // Without `last_runtime_split_page` gating, Zeno halving during a 260 ms
+    // stall spawns a cascade of empty children. With atomic progress gating,
+    // empty data pages stay tightly bounded (<= 4).
+    assert!(
+        empties <= 4,
+        "slow-tail stall triggered {empties} empty data pages (expected <= 4; total_data={total_data})"
+    );
+}

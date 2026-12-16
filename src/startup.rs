@@ -956,10 +956,84 @@ pub async fn bisect_tails(
                 return cuts;
             }
         }
-        auto_hints::discover_flat_boundaries_emitting(
+        // Cost-aware delimiter continuation for wide non-scale prefix tails
+        // (e.g. 8,760-prefix hourly Hive buckets after 8 root pages = 8,000
+        // prefixes): 1 delimiter page reads 1,000 prefixes for 1 HTTP request
+        // vs ~50+ single-key blind probes. Up to 2 cheap delimiter pages finish
+        // 8k..10k prefix buckets with ZERO blind probes; if still truncated,
+        // cap the remaining blind-bisection budget proportionally so an 8–20%
+        // tail never burns 1,000+ probes.
+        const TAIL_DELIM_MAX_PAGES: usize = 2;
+        let mut after = tail.after.clone();
+        let mut delim_cuts: Vec<String> = Vec::new();
+        if !versions && tail.seen_prefixes >= 1000 {
+            let mut extra_prefixes: Vec<String> = Vec::new();
+            let mut token: Option<String> = None;
+            let mut still_truncated = true;
+            for _ in 0..TAIL_DELIM_MAX_PAGES {
+                let start_after_ref = if token.is_none() {
+                    Some(after.as_str())
+                } else {
+                    None
+                };
+                let token_ref = token.as_deref();
+                let resp = crate::probe::send(window, timeout_secs, || {
+                    let client = client.clone();
+                    let req = crate::s3::ListObjectsV2Request {
+                        prefix: &tail.prefix,
+                        start_after: start_after_ref,
+                        continuation_token: token_ref,
+                        delimiter: Some("/"),
+                        max_keys: None,
+                        summary_only: true,
+                        want_trace_headers: false,
+                    };
+                    async move { client.list_objects_v2(&req).await }
+                })
+                .await;
+                let Ok(resp) = resp else {
+                    break;
+                };
+                let page = resp.page;
+                if page.common_prefixes.is_empty() {
+                    break;
+                }
+                if let Some(last) = page.common_prefixes.last()
+                    && last.as_str() > after.as_str()
+                {
+                    after = last.clone();
+                }
+                extra_prefixes.extend(page.common_prefixes);
+                still_truncated = page.is_truncated && page.next_continuation_token.is_some();
+                token = page.next_continuation_token;
+                if !still_truncated {
+                    break;
+                }
+            }
+            if !extra_prefixes.is_empty() {
+                let total_seen = tail.seen_prefixes + extra_prefixes.len();
+                let want = ((flat_target * extra_prefixes.len()) / total_seen.max(1))
+                    .max(1)
+                    .min(extra_prefixes.len())
+                    .min(share);
+                delim_cuts = auto_hints::cap_boundaries(extra_prefixes, want);
+                if !delim_cuts.is_empty() {
+                    emit(&delim_cuts);
+                }
+                if !still_truncated {
+                    return delim_cuts;
+                }
+            }
+        }
+        let blind_share = if tail.seen_prefixes >= 1000 {
+            share.min((flat_target / 4).clamp(8, 32))
+        } else {
+            share
+        };
+        let mut cuts = auto_hints::discover_flat_boundaries_emitting(
             &tail.prefix,
-            share,
-            Some(tail.after.clone()),
+            blind_share,
+            Some(after),
             |start_after| {
                 single_key_probe(
                     client,
@@ -973,7 +1047,13 @@ pub async fn bisect_tails(
             },
             emit,
         )
-        .await
+        .await;
+        if !delim_cuts.is_empty() {
+            cuts.extend(delim_cuts);
+            cuts.sort();
+            cuts.dedup();
+        }
+        cuts
     }))
     .await;
     boundaries.extend(found.into_iter().flatten());

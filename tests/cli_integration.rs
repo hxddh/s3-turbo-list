@@ -904,6 +904,22 @@ fn invalid_endpoint_url_is_usage_error_and_redacts_credentials() {
             "s3://admin:Super/SecretPass@host",
             &["Super", "SecretPass"][..],
         ),
+        (
+            "alice:SuperSecretPass99@127.0.0.1:9000",
+            &["alice", "SuperSecretPass99"][..],
+        ),
+        (
+            "https:/alice:SuperSecretPass99@s3.example.com/my-bucket",
+            &["alice", "SuperSecretPass99"][..],
+        ),
+        (
+            "https:\\\\alice:SuperSecretPass99@s3.example.com/my-bucket",
+            &["alice", "SuperSecretPass99"][..],
+        ),
+        (
+            "  alice:SuperSecretPass99@host/x?next=http://example.com",
+            &["alice", "SuperSecretPass99"][..],
+        ),
     ] {
         for args in [
             &["list", "s3://b/", "--endpoint-url", bad, "--dry-run"][..],
@@ -929,6 +945,9 @@ fn invalid_endpoint_url_is_usage_error_and_redacts_credentials() {
     // across `list`, `diff`, and `check`, and reject `s3://user:pass@bucket/prefix`.
     for bad_url in [
         "https://alice:SuperSecret@s3.example.com/b?X-Amz-Security-Token=TOK999&X-Amz-Signature=SIG999",
+        "https:/alice:SuperSecret@s3.example.com/b?X-Amz-Security-Token=TOK999",
+        "alice:SuperSecret@127.0.0.1:9000/b",
+        "s3:/alice:SuperSecret@bucket/prefix",
         "s3:///prefix?X-Amz-Security-Token=TOK999&X-Amz-Signature=SIG999",
         "s3://alice:SuperSecret@bucket/prefix",
         "s3://admin:Super/SecretPass@host/prefix",

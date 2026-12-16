@@ -182,18 +182,24 @@ fn uuid_containing(b: &[u8], d: usize) -> Option<&[u8]> {
 /// first differ, as UUIDs and hashes are written.  The token around `d` —
 /// either a `-`-free hex group holding `d` that contains a letter
 /// (`00a3f1b2…`), or a 36-byte UUID (`8-4-4-4-12`) containing `d` whose
-/// letters may all lie in later groups (`00032917-c0de-…`) — must be bounded
-/// by non-alphanumeric characters and use a single letter case.  Unrelated
-/// hyphen-separated prefixes (such as `2026-12-06-{uuid}`, `db-{uuid}`,
-/// `DB-{uuid}`, `ca-0000000123`, `part-000000000-c000`) do not affect either
-/// the UUID layout check or the letter-case check.  `Some(true)` for upper case.
-fn hex_shaped(key: &str, d: usize) -> Option<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HexShape {
+    Lower,
+    Upper,
+    /// Strictly bounded 36-byte `8-4-4-4-12` UUID whose hex digits happen to
+    /// contain only `0-9` (no `a-f`/`A-F` letters in this single key).
+    UuidAllDigits,
+}
+
+/// Whether `key` at differing byte `d` belongs to a hexadecimal group or a
+/// 36-byte `8-4-4-4-12` UUID, and its letter case (if any letters are present).
+fn hex_shape(key: &str, d: usize) -> Option<HexShape> {
     let b = key.as_bytes();
     if !b.get(d).is_some_and(u8::is_ascii_hexdigit) {
         return None;
     }
-    let slice = if let Some(uuid) = uuid_containing(b, d) {
-        uuid
+    let (is_uuid, slice) = if let Some(uuid) = uuid_containing(b, d) {
+        (true, uuid)
     } else {
         let g_start = d - b[..d]
             .iter()
@@ -210,14 +216,38 @@ fn hex_shaped(key: &str, d: usize) -> Option<bool> {
         if !group.iter().any(u8::is_ascii_alphabetic) {
             return None;
         }
-        group
+        (false, group)
     };
     let lower = slice.iter().any(u8::is_ascii_lowercase);
     let upper = slice.iter().any(u8::is_ascii_uppercase);
     match (lower, upper) {
-        (true, false) => Some(false),
-        (false, true) => Some(true),
+        (true, false) => Some(HexShape::Lower),
+        (false, true) => Some(HexShape::Upper),
+        (false, false) if is_uuid => Some(HexShape::UuidAllDigits),
         _ => None,
+    }
+}
+
+/// Combine two endpoint keys' hex shapes at differing byte `d`:
+/// - `Some(false)` for lowercase hex, `Some(true)` for uppercase hex.
+/// - A 36-byte `8-4-4-4-12` UUID whose digits happen to be all `0-9` adopts
+///   its peer's case (or defaults to canonical RFC 4122/9562 lowercase hex
+///   when both endpoints are all-digit UUIDs).
+fn pair_hex_case(a: &str, b: &str, d: usize) -> Option<bool> {
+    match (hex_shape(a, d)?, hex_shape(b, d)?) {
+        (HexShape::Lower, HexShape::Lower | HexShape::UuidAllDigits)
+        | (HexShape::UuidAllDigits, HexShape::Lower | HexShape::UuidAllDigits) => Some(false),
+        (HexShape::Upper, HexShape::Upper | HexShape::UuidAllDigits)
+        | (HexShape::UuidAllDigits, HexShape::Upper) => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+fn hex_shaped(key: &str, d: usize) -> Option<bool> {
+    match hex_shape(key, d)? {
+        HexShape::Lower | HexShape::UuidAllDigits => Some(false),
+        HexShape::Upper => Some(true),
     }
 }
 
@@ -250,7 +280,7 @@ fn two_segment_radix_fraction(lo: &str, hi: &str, d: usize, num: u64, den: u64) 
     if lo2.is_empty() || hi2.is_empty() {
         return None;
     }
-    let hex_case = hex_shaped(lo, d).filter(|u| hex_shaped(hi, d) == Some(*u));
+    let hex_case = pair_hex_case(lo, hi, d);
     // Require the second segment to look like a numeric/hex counter (not a
     // literal word suffix) so text extensions keep existing subtree behavior.
     let seg2_is_counter = hex_case.is_some()
@@ -545,9 +575,15 @@ fn midpoint(lo: &str, hi: &str) -> Option<String> {
 
     // Adjacent characters: the keys between lie under `lo`'s next character
     // (`lo[..d]` + `lo_c` + …), so cut between `lo`'s remainder and the top
-    // of that subtree.
+    // of that subtree. When both `lo` and `hi` share a directory delimiter `/`
+    // immediately after the adjacent character (e.g. `dt=2025-12-01-00/a` vs
+    // `dt=2025-12-01-01/a`), descend inside `lo[..p]/` instead of cutting
+    // between `/` and `\x7f` (which would overshoot every object under `lo`).
     let lc = lo_c?;
-    let p = d + lc.len_utf8();
+    let mut p = d + lc.len_utf8();
+    if lo.as_bytes().get(p) == Some(&b'/') && hi.as_bytes().get(p) == Some(&b'/') {
+        p += 1;
+    }
     let ceiling = match lo[p..].chars().next() {
         Some(c) if !c.is_ascii() => char::MAX,
         _ => '\u{7f}',
@@ -911,18 +947,27 @@ pub(crate) async fn find_flat_cuts<F, Fut>(
     end: Option<&str>,
     known_high: Option<&str>,
     k: usize,
+    allow_bounded_fallback: bool,
     probe: &F,
 ) -> Result<(Vec<String>, Option<String>), String>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, String>>,
 {
+    let in_range =
+        |key: &str| key > lo && key.starts_with(listing_prefix) && end.is_none_or(|e| key < e);
     if k <= 1 {
+        if !allow_bounded_fallback && let Some(e) = end {
+            if let Some(candidate) = flat_cut_candidate(lo, listing_prefix, e)
+                && let Some(key) = probe(candidate).await?.filter(|key| in_range(key))
+            {
+                return Ok((vec![key], None));
+            }
+            return Ok((Vec::new(), None));
+        }
         let one = find_flat_cut(listing_prefix, lo, end, known_high, probe).await?;
         return Ok((one.cut.into_iter().collect(), one.high));
     }
-    let in_range =
-        |key: &str| key > lo && key.starts_with(listing_prefix) && end.is_none_or(|e| key < e);
     let mut estimated: Option<String> = None;
     let upper: Option<String> = match end {
         Some(e) if e.starts_with(listing_prefix) => Some(e.to_string()),
@@ -938,6 +983,7 @@ where
         return Ok((Vec::new(), None));
     };
     let candidates = quantile_candidates(lo, listing_prefix, &upper, k);
+    let first_candidate = candidates.first().cloned();
     let found = futures_util::future::join_all(candidates.into_iter().map(probe)).await;
     let mut cuts: Vec<String> = Vec::new();
     for r in found {
@@ -952,6 +998,27 @@ where
         // in-range key.
         if let Some(h) = estimated {
             return Ok((vec![h.clone()], Some(h)));
+        }
+        // On a bounded range (`end.is_some()`) where all `k >= 2` spread probes
+        // already missed (e.g. non-uniform radix or calendar gaps like hours
+        // 24..99 or days 31..99), do up to 2 cheap halving probes toward `lo`
+        // instead of launching a ~55-probe `discover_high_key` climb on every
+        // sub-interval.
+        if end.is_some() {
+            if !allow_bounded_fallback {
+                return Ok((Vec::new(), None));
+            }
+            let mut hi = first_candidate.unwrap_or(upper);
+            for _ in 0..2 {
+                let Some(mid) = flat_cut_candidate(lo, listing_prefix, &hi) else {
+                    break;
+                };
+                if let Some(key) = probe(mid.clone()).await?.filter(|key| in_range(key)) {
+                    return Ok((vec![key], None));
+                }
+                hi = mid;
+            }
+            return Ok((Vec::new(), None));
         }
         let one = find_flat_cut(listing_prefix, lo, end, known_high, probe).await?;
         return Ok((one.cut.into_iter().collect(), one.high.or(estimated)));
@@ -1035,8 +1102,8 @@ impl RunScale {
                 .take_while(|b| pred(b))
                 .count()
         };
-        // Both keys hex in the same case (`None` otherwise).
-        let hex = hex_shaped(first, d).filter(|upper| hex_shaped(last, d) == Some(*upper));
+        // Both keys hex in the same case (including all-digit 36-byte UUIDs).
+        let hex = pair_hex_case(first, last, d);
         if lo_b.is_ascii_digit()
             && hi_b.is_ascii_digit()
             && hex.is_none()
@@ -1070,7 +1137,8 @@ impl RunScale {
     /// Infer a [`RunScale`] from a full sorted page of sample keys/prefixes
     /// (up to 1,000 short strings), unioning the character family across every
     /// entry so a hex/base36 bucket whose Page-1 endpoints happen to be all
-    /// digits (e.g. `0000/`..`0200/` with `000a/`..`01ff/` in between) is not
+    /// digits (e.g. `0000/`..`0200/` with `000a/`..`01ff/` in between, or a
+    /// 36-byte UUIDv7 whose first and last keys are all digits) is not
     /// misclassified as decimal.
     pub(crate) fn from_samples(samples: &[String], floor: &str) -> Option<RunScale> {
         let first = samples.first()?;
@@ -1092,12 +1160,33 @@ impl RunScale {
                 .take_while(|b| pred(b))
                 .count()
         };
-        let uuid_hex = uuid_containing(first.as_bytes(), d).is_some()
-            && hex_shaped(first, d)
-                .filter(|upper| hex_shaped(last, d) == Some(*upper))
-                .is_some();
-        let endpoint_hex = if samples.len() < 16 || uuid_hex {
-            hex_shaped(first, d).filter(|upper| hex_shaped(last, d) == Some(*upper))
+        let is_uuid_pair = uuid_containing(first.as_bytes(), d).is_some()
+            && uuid_containing(last.as_bytes(), d).is_some();
+        let uuid_hex = if is_uuid_pair {
+            let mut saw_lower = false;
+            let mut saw_upper = false;
+            for s in samples {
+                if let Some(u) = uuid_containing(s.as_bytes(), d) {
+                    saw_lower |= u.iter().any(u8::is_ascii_lowercase);
+                    saw_upper |= u.iter().any(u8::is_ascii_uppercase);
+                    if saw_lower && saw_upper {
+                        break;
+                    }
+                }
+            }
+            match (saw_lower, saw_upper) {
+                (true, false) => Some(false),
+                (false, true) => Some(true),
+                (false, false) => Some(false),
+                (true, true) => None,
+            }
+        } else {
+            None
+        };
+        let endpoint_hex = if uuid_hex.is_some() {
+            uuid_hex
+        } else if samples.len() < 16 {
+            pair_hex_case(first, last, d)
         } else {
             None
         };
@@ -1151,9 +1240,13 @@ impl RunScale {
                 max_run_len = max_run_len.max(run.len());
             }
             let (lo_run, hi_run) = (alnum_run(&first[start..]), alnum_run(&last[start..]));
-            let alphabet = infer_alphabet_from_bytes(
-                samples.iter().flat_map(|s| alnum_run(&s[start..]).bytes()),
-            );
+            let alphabet = match uuid_hex {
+                Some(false) => (b'0'..=b'9').chain(b'a'..=b'f').collect(),
+                Some(true) => (b'0'..=b'9').chain(b'A'..=b'F').collect(),
+                None => infer_alphabet_from_bytes(
+                    samples.iter().flat_map(|s| alnum_run(&s[start..]).bytes()),
+                ),
+            };
             let width = (d - start + SIZE_EXTRA_POSITIONS)
                 .min(SIZE_MAX_POSITIONS)
                 .min(max_run_len);
@@ -2648,6 +2741,85 @@ mod candidate_tests {
                 .is_some_and(|k| k.starts_with("0193c5a1-")),
             "expected post_scope_key in next UUIDv7 window, got {:?}",
             sized.post_scope_key
+        );
+    }
+
+    #[test]
+    fn test_all_digit_endpoint_uuidv7_uses_hex_radix() {
+        // Both Page-1 endpoints happen to have only 0-9 across all 36 bytes
+        // while middle keys contain hex letters a-f.
+        let first = "01931234-0000-7000-8000-000000000000";
+        let last = "01931234-0399-7000-8000-000000000999";
+        let scale = super::RunScale::new(first, last, "").expect("all-digit UUIDv7 must model");
+        assert_eq!(
+            scale.alphabet.len(),
+            16,
+            "must use base-16 hex, not base-10"
+        );
+        assert!(
+            scale
+                .spans_to("01931234-a000-7000-8000-000000000000")
+                .is_some(),
+            "hex letters a-f must lie within scale"
+        );
+        let past = scale.past_ceiling_key().unwrap();
+        assert!(
+            past.as_str() > "01931234-ffff-7fff-ffff-ffffffffffff",
+            "past_ceiling_key '{past}' must jump past ffff, not 9999"
+        );
+
+        // Full-page samples with uppercase middle keys infer uppercase hex.
+        let samples = vec![
+            first.to_string(),
+            "01931234-01AF-7000-8000-000000000100".to_string(),
+            last.to_string(),
+        ];
+        let upper_scale = super::RunScale::from_samples(&samples, "").unwrap();
+        assert_eq!(upper_scale.alphabet.len(), 16);
+        assert!(upper_scale.alphabet.contains(&b'F'));
+    }
+
+    #[tokio::test]
+    async fn test_bounded_calendar_gap_find_flat_cuts_avoids_high_key_storm() {
+        // Adjacent directory-delimited prefixes must stay inside lo's directory
+        // rather than overshooting to 'W' (> '/').
+        let mid = super::midpoint("dt=2025-12-01-00/part-000", "dt=2025-12-01-01/part-000")
+            .expect("adjacent hour dirs must produce a midpoint");
+        assert!(
+            mid.starts_with("dt=2025-12-01-00/"),
+            "midpoint '{mid}' overshot directory boundary"
+        );
+
+        // Bounded calendar-gap range (hours 12..23 with 24..99 empty): must find
+        // a cut in <= 10 probes instead of launching a ~55-probe discover_high_key storm.
+        let mut keys = Vec::new();
+        for h in 12..24u32 {
+            for i in 0..10u32 {
+                keys.push(format!("dt=2025-12-01-{h:02}/obj-{i:04}"));
+            }
+        }
+        keys.push("dt=2025-12-02-00/obj-0000".to_string());
+        let probes = std::sync::atomic::AtomicUsize::new(0);
+        let (cuts, _) = super::find_flat_cuts(
+            "",
+            &keys[0],
+            Some("dt=2025-12-02-00/obj-0000"),
+            None,
+            7,
+            true,
+            &|sa: String| {
+                probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let next = keys.iter().find(|k| k.as_str() > sa.as_str()).cloned();
+                std::future::ready(Ok::<Option<String>, String>(next))
+            },
+        )
+        .await
+        .unwrap();
+        let total = probes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(!cuts.is_empty(), "expected cut inside hours 12..23");
+        assert!(
+            total <= 10,
+            "bounded calendar-gap range burned {total} probes (expected <= 10)"
         );
     }
 }
