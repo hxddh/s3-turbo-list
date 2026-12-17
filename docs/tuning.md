@@ -40,19 +40,28 @@ concurrently and hands cuts to running and queued segments as they arrive.
      remaining cut budget is automatically partitioned across the post-scope
      tail as well.
    - Non-linear or gapped runs fall back cleanly to wave bisection (512
-     in-flight probes, incremental per-wave emission, hex-aware `discover_high_key`
-     resolving hex characters in 1 RTT/position).
+     in-flight probes, incremental per-wave emission, evenly spread frontier
+     sampling, bounded B1/B2 gap recovery, structural-separator-aware
+     `midpoint` / `discover_high_key` across `/`, `-`, `_`, `.`, `:`, `=`,
+     and single-page tail-volume probing for cross-window short tails).
+   - Wide non-scale prefix buckets (`> 8,000` prefixes such as multi-year
+     hourly Hive partitions) rebalance head vs tail budgets with cost-aware
+     delimiter continuation (up to 2 cheap delimiter pages before bounded
+     tail bisection).
 3. **Runtime work-stealing & splitting (`src/tasks_s3/split.rs`, `reactor.rs`)**:
-   - Triggered immediately on segment completion and discovery completion (plus
-     periodic fallback). Uses latency-adaptive split thresholds (2 pages on WAN
-     `>= 50 ms`, 4 pages on LAN; 1 page for split children).
-    - Segments whose range ends inside a flat run emit zero-RTT local cuts
-      synchronously from their latest page sample before spawning probes; in
-      healthy endgame tails (`deep_tail`), bounded zero-RTT same-directory
-      midpoint halving splits slow tail ranges without blocking on probes.
-    - Structural splits race ancestor directory rungs concurrently via
-      `FuturesUnordered` for immediate early return.
-    - Single-page listings and `--delimiter` listings run as a single chain.
+   - Triggered immediately on segment completion, discovery completion, and
+     event-driven `SplitWake` threshold crossing (plus periodic fallback).
+     Uses latency-adaptive split thresholds (2 pages on WAN `>= 50 ms`, 4 pages
+     on LAN; 1 page for split children) with atomic `last_runtime_split_page`
+     progress watermarking.
+   - Segments whose range ends inside a flat run emit zero-RTT local cuts
+     synchronously from their latest page sample before spawning probes; in
+     healthy endgame tails (`deep_tail`), bounded zero-RTT same-directory
+     midpoint halving splits slow tail ranges without blocking on probes.
+   - Structural splits race ancestor directory rungs concurrently via
+     `FuturesUnordered` for immediate early return (with bounded per-split
+     delimiter fanout).
+   - Single-page listings and `--delimiter` listings run as a single chain.
 
 ## 2. Range-Aligned Diff (`src/tasks_s3/`, `src/data_map/`)
 
@@ -63,13 +72,17 @@ concurrently and hands cuts to running and queued segments as they arrive.
   slivers, and finishing in 2 LAN RTTs on asymmetric LAN-vs-WAN diffs.
 - Each key range is listed on both sides simultaneously and merged on its own
   (`merge_range`) using vectorized contiguous `memcmp` fast paths (for both
-  `--compare etag` and `--compare size`) with a 1-row boundary lookahead so
-  cross-batch duplicate keys deterministically keep the latest entry.
-- Both left-heavy and right-heavy ranges split dynamically at runtime (and
-  right-heavy discovery cuts delegate after the left twin finishes); when
-  ahead ranges block on `SegmentOrder`, split budget concentrates on the
-  head-of-line `merge_head` segment (with bounded spawn headroom) to break
-  serialization stalls.
+  `--compare etag` and `--compare size`), inline XML `PAGE_HINT_SORTED`
+  validation (O(1) chain order check), and sound ultrametric page/64-row-block
+  LCP prefix skipping in unaligned merges (`#[inline(never)] merge_unaligned_page`),
+  with a 1-row boundary lookahead so cross-batch duplicate keys deterministically
+  keep the latest entry.
+- Both left-heavy and right-heavy ranges split dynamically at runtime (including
+  asymmetric right-side splitting when the right twin strongly outpaces left,
+  and right-heavy discovery cut delegation after left finishes); when ahead
+  ranges block on `SegmentOrder`, split budget concentrates strictly within
+  reachable `merge_head` ranges (giving bilateral head-of-line precedence to
+  either blocked side with bounded spawn headroom) to break serialization stalls.
 - Only differing rows enter `SegmentOrder` (`DIFF_RANGE_SIDE_CAP = 1`,
   `DIFF_OUTPUT_BUDGET = 512` slots, 1,024-row batches with write-side
   coalescing capped at 2 MiB key bytes) with bounded parallel Parquet writers
@@ -84,17 +97,23 @@ concurrently and hands cuts to running and queued segments as they arrive.
   `h2`, `rustls`, `aws-lc-rs`, and `socket2` (and bridged into `aws-config` via
   `S3TransportHttpClient` with link-local IMDS/ECS/EKS proxy bypass and
   IMDS-free local region resolution) with RFC 8305 Happy Eyeballs (and bad-VIP
-  quarantine), RAII single-flight DNS cache, 64 KiB H1 socket buffers, TCP
-  keep-alive, lock-free `ArcSwap` H2 pool with balanced load distribution,
-  parallel dialing (up to 16), typed `h2::Error`/`io::Error` `GOAWAY` &
-  `REFUSED_STREAM` recovery, hardware-accelerated `aws-lc-rs` SigV4 and
-  multipart payload SHA-256, single-flight STS credential refresh, and full
-  `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` support (IPv6-safe).
+  quarantine), multi-VIP RAII single-flight DNS reservoir (10 s refresh, up to
+  64 accumulated VIPs with 120 s expiry, single-IP backoff 10 s → 30 s → 60 s,
+  and least-loaded VIP selection preserving dual-stack interleaving), seamless
+  connection rotation across multi-VIP endpoints (passive jittered H1 rotation
+  and make-before-break background H2 rotation; strictly zero churn on single-IP
+  endpoints), 64 KiB H1 socket buffers, TCP keep-alive, lock-free `ArcSwap` H2
+  pool (up to 32 connections, up to 8 parallel dials) with balanced load
+  distribution, typed `h2::Error`/`io::Error` `GOAWAY` & `REFUSED_STREAM`
+  recovery, hardware-accelerated `aws-lc-rs` SigV4 and multipart payload
+  SHA-256, single-flight STS credential refresh, and full `HTTP_PROXY` /
+  `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` support (IPv6-safe).
 - **Streaming SWAR XML parser (`src/s3/xml.rs`)**: single-pass 8-byte SWAR leaf
-  scanner with inline fast paths for both `ListObjectsV2` and
-  `ListObjectVersions`, per-second RFC 3339 timestamp cache, zero-alloc metadata
-  skipping in summary-only mode, strict root-element validation, and streaming
-  keep-alive parsing for `CompleteMultipartUpload`.
+  scanner with inline fast paths for both `ListObjectsV2` (setting
+  `PAGE_HINT_SORTED` inline while keys are L1-hot) and `ListObjectVersions`,
+  per-second RFC 3339 timestamp cache, zero-alloc metadata skipping in
+  summary-only mode, strict root-element validation, and streaming keep-alive
+  parsing for `CompleteMultipartUpload`.
 - **Adaptive request window (`src/window.rs`)**: one per side. Without `-c`,
   starts at 100 and auto-sizes from full-page `List` latency (`1,200`
   pages/core/s × RTT, up to `1,024`, unaffected by lightweight `max-keys=1`
@@ -129,9 +148,10 @@ concurrently and hands cuts to running and queued segments as they arrive.
   `available_parallelism().clamp(2, 16)` bounded in-flight workers
   (`MAX_ROW_GROUPS_IN_FLIGHT = 16`, 256 MiB in-flight input byte cap, 32 MiB
   pending key-byte flush cap) with `IOV_MAX`-chunked single-hop vectored file
-  writes and cooperative `Drop` cancellation; NDJSON (`-o -`) parallelizes
-  formatting across cores with 4 MiB upfront-reserved buffer pooling, bounded
-  4,000-row chunk coalescing, and a dedicated blocking stdout writer.
+  writes and cooperative `Drop` cancellation; NDJSON (`-o -` and file output)
+  parallelizes formatting across cores with 4 MiB upfront-reserved buffer
+  pooling, bounded 4,000-row chunk coalescing, and a dedicated direct
+  `BlockingWriteSink` writer thread (eliminating double-buffered async copies).
 - **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally, a 256-slot
   L1-resident open-addressed hash table + 1-slot MRU cache + indexed binary
   min-heap for `PrefixStats` (zero per-row heap allocation, O(1) victim lookup,

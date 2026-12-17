@@ -18,7 +18,9 @@ use ndjson::{
     DatePrefixCache, NdjsonSink, format_list_stdout_batch, push_rfc3339_millis_cached,
     run_ndjson_pipeline,
 };
-pub use ndjson::{data_map_task_list_stdout, data_map_task_list_text_writer};
+pub use ndjson::{
+    data_map_task_list_blocking_writer, data_map_task_list_stdout, data_map_task_list_text_writer,
+};
 #[cfg(test)]
 use prefix_stats::PREFIX_SKETCH_CAPACITY;
 

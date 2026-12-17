@@ -485,7 +485,7 @@ impl S3TaskContext {
             dir: p.dir,
             g_state: p.g_state,
             trace_writer: p.trace_writer,
-            endpoint_url: crate::redact::redact_uri_strict(
+            endpoint_url: crate::redact::redact_url(
                 p.endpoint.unwrap_or("https://s3.amazonaws.com"),
             ),
             region: p.region.map(str::to_string),

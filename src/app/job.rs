@@ -25,10 +25,7 @@ impl SideSpec {
             bucket: self.url.bucket.clone(),
             prefix: self.url.prefix.clone(),
             region: region.map(str::to_string),
-            endpoint_url: self
-                .endpoint
-                .as_deref()
-                .map(s3tl::redact::redact_uri_strict),
+            endpoint_url: self.endpoint.as_deref().map(s3tl::redact::redact_url),
             path_style: self.path_style,
             delimiter: None,
         }
@@ -99,10 +96,7 @@ impl Job {
             identity.target = Some(s3tl::checkpoint::CheckpointTarget {
                 bucket: target.url.bucket.clone(),
                 prefix: target.url.prefix.clone(),
-                endpoint_url: target
-                    .endpoint
-                    .as_deref()
-                    .map(s3tl::redact::redact_uri_strict),
+                endpoint_url: target.endpoint.as_deref().map(s3tl::redact::redact_url),
             });
             identity.compare = Some(
                 match self.compare {
@@ -184,10 +178,7 @@ fn identity_of(
         prefix: side.url.prefix.clone(),
         // Authority-scoped redaction matching `http::Uri`: strips userinfo
         // without rewriting `@` inside a custom endpoint's base path.
-        endpoint_url: side
-            .endpoint
-            .as_deref()
-            .map(s3tl::redact::redact_uri_strict),
+        endpoint_url: side.endpoint.as_deref().map(s3tl::redact::redact_url),
         delimiter: delimiter.to_string(),
         max_keys,
         versions,
@@ -284,20 +275,12 @@ fn needs_path_style(endpoint: Option<&str>) -> bool {
     let Some(endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let authority = endpoint
-        .split_once("://")
-        .map_or(endpoint, |(_, rest)| rest)
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(rest) = host.strip_prefix('[') {
-        // [v6]:port
-        rest.split(']').next().unwrap_or(rest)
-    } else {
-        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    let Ok(parsed) = s3tl::redact::parse_validated_http_uri(endpoint) else {
+        return false;
     };
-    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok()
+    parsed.is_ipv6
+        || parsed.host.eq_ignore_ascii_case("localhost")
+        || parsed.host.parse::<std::net::IpAddr>().is_ok()
 }
 
 fn validate_side_endpoint(
@@ -661,11 +644,10 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
             show(&stored["prefix"]),
             format!("{:?}", spec.url.prefix),
         );
-        let stored_endpoint = stored["endpoint_url"].as_str().map(str::to_string);
-        let endpoint = spec
-            .endpoint
-            .as_deref()
-            .map(s3tl::redact::redact_uri_strict);
+        let stored_endpoint = stored["endpoint_url"]
+            .as_str()
+            .map(s3tl::redact::redact_url);
+        let endpoint = spec.endpoint.as_deref().map(s3tl::redact::redact_url);
         check(
             &format!("{}endpoint_url", side_name),
             s3tl::checkpoint::normalized_endpoint(&stored_endpoint)

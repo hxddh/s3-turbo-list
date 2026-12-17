@@ -291,7 +291,7 @@ pub async fn run_compat_probe_with_timeout(
 
     let overall = CompatProbeReport::overall_status_for(&results);
     CompatProbeReport {
-        endpoint_url: crate::redact::redact_uri_strict(endpoint_url),
+        endpoint_url: crate::redact::redact_url(endpoint_url),
         region: region.to_string(),
         bucket: bucket.to_string(),
         addressing_style: addressing_style.to_string(),

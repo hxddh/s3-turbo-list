@@ -135,39 +135,25 @@ impl BucketEndpoint {
         force_path_style: bool,
     ) -> Result<Self, String> {
         let safe_ep = || crate::redact::redact_url(raw_ep);
-        let uri: http::Uri = raw_ep
-            .parse()
-            .map_err(|e| format!("invalid endpoint URL '{}': {}", safe_ep(), e))?;
-        let (scheme, uri_scheme): (&'static str, http::uri::Scheme) = match uri.scheme_str() {
-            Some(s) if s.eq_ignore_ascii_case("http") => ("http", http::uri::Scheme::HTTP),
-            Some(s) if s.eq_ignore_ascii_case("https") => ("https", http::uri::Scheme::HTTPS),
-            Some(other) => {
-                return Err(format!(
-                    "unsupported endpoint scheme '{}' in '{}'",
-                    other,
-                    safe_ep()
-                ));
-            }
-            None => return Err(format!("endpoint URL '{}' is missing a scheme", safe_ep())),
-        };
-        let authority = uri
-            .authority()
-            .ok_or_else(|| format!("endpoint URL '{}' is missing a host", safe_ep()))?;
-        let raw_host = authority.host();
-        if raw_host.is_empty() {
-            return Err(format!("endpoint URL '{}' is missing a host", safe_ep()));
+        let parsed = crate::redact::parse_validated_http_uri(raw_ep.trim())
+            .map_err(|reason| format!("invalid endpoint URL '{}': {reason}", safe_ep()))?;
+        if parsed.has_query_or_fragment {
+            return Err(format!(
+                "endpoint URL '{}' must not contain a query string or fragment",
+                safe_ep()
+            ));
         }
-        let is_ipv6 = raw_host.starts_with('[') && raw_host.ends_with(']');
-        let host_unbracketed = if is_ipv6 {
-            raw_host[1..raw_host.len() - 1].to_ascii_lowercase()
+        let (scheme, uri_scheme): (&'static str, http::uri::Scheme) = if parsed.is_https {
+            ("https", http::uri::Scheme::HTTPS)
         } else {
-            raw_host.to_ascii_lowercase()
+            ("http", http::uri::Scheme::HTTP)
         };
-        let default_port = if scheme == "https" { 443 } else { 80 };
-        let port = authority.port_u16().unwrap_or(default_port);
+        let host_unbracketed = parsed.host.to_ascii_lowercase();
+        let default_port = if parsed.is_https { 443 } else { 80 };
+        let port = parsed.port.unwrap_or(default_port);
 
-        let ep_path = normalize_sigv4_base_path(uri.path().trim_end_matches('/'));
-        let is_ip = host_unbracketed.parse::<std::net::IpAddr>().is_ok();
+        let ep_path = normalize_sigv4_base_path(parsed.path.trim_end_matches('/'));
+        let is_ip = parsed.is_ipv6 || host_unbracketed.parse::<std::net::IpAddr>().is_ok();
         let use_path_style =
             force_path_style || is_ip || !is_virtual_host_compatible_custom(bucket);
 
@@ -252,20 +238,23 @@ pub fn resolve_request_url(
             .ok()
             .map(|ep| ep.request_url)
     } else if let Some(raw_ep) = endpoint_url.filter(|s| !s.is_empty()) {
-        let uri: http::Uri = raw_ep.parse().ok()?;
-        let scheme = match uri.scheme_str()? {
-            s if s.eq_ignore_ascii_case("http") => "http",
-            s if s.eq_ignore_ascii_case("https") => "https",
-            other => other,
+        let parsed = crate::redact::parse_validated_http_uri(raw_ep.trim()).ok()?;
+        if parsed.has_query_or_fragment {
+            return None;
+        }
+        let scheme = if parsed.is_https { "https" } else { "http" };
+        let host_lower = parsed.host.to_ascii_lowercase();
+        let host_display = if parsed.is_ipv6 {
+            format!("[{host_lower}]")
+        } else {
+            host_lower
         };
-        let authority = uri.authority()?;
-        let host = authority.host().to_ascii_lowercase();
-        let default_port = if scheme == "https" { 443 } else { 80 };
-        let host_port = match authority.port_u16() {
-            Some(port) if port != default_port => format!("{host}:{port}"),
-            _ => host,
+        let default_port = if parsed.is_https { 443 } else { 80 };
+        let host_port = match parsed.port {
+            Some(port) if port != default_port => format!("{host_display}:{port}"),
+            _ => host_display,
         };
-        let path = uri.path();
+        let path = parsed.path;
         if path.is_empty() {
             Some(format!("{scheme}://{host_port}/"))
         } else {

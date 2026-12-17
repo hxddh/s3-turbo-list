@@ -717,6 +717,10 @@ async fn finish_side_discovery(
                     emit,
                 ),
             );
+            if tail_cuts.len() >= 16 && boundaries.len() > 24 {
+                let head_cap = (effective_flat / 3).clamp(8, 24);
+                boundaries = auto_hints::cap_boundaries(boundaries, head_cap);
+            }
             boundaries.extend(tail_cuts);
             boundaries.sort();
             boundaries.dedup();
@@ -793,10 +797,14 @@ async fn finish_flat_discovery_with_bound(
                 last_key,
                 keys: discovery.root_page_keys,
             };
-            auto_hints::partition_flat_runs_emitting_with_bound(
+            let tail_probe = (!versions).then_some(move |p: String, sa: String| async move {
+                probe_tail_run(client, window, &p, &sa, timeout_secs).await
+            });
+            auto_hints::partition_flat_runs_emitting_with_tail_probe(
                 &[run],
                 flat_target,
                 |p, sa| single_key_probe(client, bucket, window, p, sa, timeout_secs, versions),
+                tail_probe,
                 emit,
             )
             .await
@@ -849,8 +857,11 @@ pub async fn refine_flat_leaves(
         runs.len()
     );
     let budget = flat_target - boundaries.len();
+    let tail_probe = (!versions).then_some(move |p: String, sa: String| async move {
+        probe_tail_run(client, window, &p, &sa, timeout_secs).await
+    });
     boundaries.extend(
-        auto_hints::partition_flat_runs_emitting(
+        auto_hints::partition_flat_runs_emitting_with_tail_probe(
             &runs,
             budget,
             |prefix, start_after| {
@@ -864,9 +875,11 @@ pub async fn refine_flat_leaves(
                     versions,
                 )
             },
+            tail_probe,
             emit,
         )
-        .await,
+        .await
+        .0,
     );
     boundaries.sort();
     boundaries.dedup();
@@ -960,9 +973,10 @@ pub async fn bisect_tails(
         // (e.g. 8,760-prefix hourly Hive buckets after 8 root pages = 8,000
         // prefixes): 1 delimiter page reads 1,000 prefixes for 1 HTTP request
         // vs ~50+ single-key blind probes. Up to 2 cheap delimiter pages finish
-        // 8k..10k prefix buckets with ZERO blind probes; if still truncated,
-        // cap the remaining blind-bisection budget proportionally so an 8–20%
-        // tail never burns 1,000+ probes.
+        // 8k..10k prefix buckets with ZERO blind probes; if STILL truncated
+        // past 10,000 prefixes (e.g. 52,560+ multi-year hourly Hive prefixes),
+        // grant full `share` to the bounded bisector so the remaining 80%+
+        // tail is partitioned evenly without skew or probe storms.
         const TAIL_DELIM_MAX_PAGES: usize = 2;
         let mut after = tail.after.clone();
         let mut delim_cuts: Vec<String> = Vec::new();
@@ -1012,10 +1026,17 @@ pub async fn bisect_tails(
             }
             if !extra_prefixes.is_empty() {
                 let total_seen = tail.seen_prefixes + extra_prefixes.len();
-                let want = ((flat_target * extra_prefixes.len()) / total_seen.max(1))
-                    .max(1)
-                    .min(extra_prefixes.len())
-                    .min(share);
+                let want = if still_truncated {
+                    (share / 16)
+                        .clamp(2, 6)
+                        .min(extra_prefixes.len())
+                        .min(share)
+                } else {
+                    ((flat_target * extra_prefixes.len()) / total_seen.max(1))
+                        .max(1)
+                        .min(extra_prefixes.len())
+                        .min(share)
+                };
                 delim_cuts = auto_hints::cap_boundaries(extra_prefixes, want);
                 if !delim_cuts.is_empty() {
                     emit(&delim_cuts);
@@ -1025,11 +1046,7 @@ pub async fn bisect_tails(
                 }
             }
         }
-        let blind_share = if tail.seen_prefixes >= 1000 {
-            share.min((flat_target / 4).clamp(8, 32))
-        } else {
-            share
-        };
+        let blind_share = share;
         let mut cuts = auto_hints::discover_flat_boundaries_emitting(
             &tail.prefix,
             blind_share,

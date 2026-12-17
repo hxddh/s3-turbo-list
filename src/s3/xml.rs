@@ -1965,6 +1965,7 @@ enum ListV2Container {
 struct ListV2Sink {
     summary_only: bool,
     objects: ObjectPage,
+    strictly_sorted: bool,
     common_prefixes: Vec<String>,
     is_truncated: bool,
     is_truncated_reported: Option<bool>,
@@ -2015,6 +2016,7 @@ impl ListV2Sink {
         Self {
             summary_only,
             objects,
+            strictly_sorted: true,
             common_prefixes: Vec::new(),
             is_truncated: false,
             is_truncated_reported: None,
@@ -2034,6 +2036,10 @@ impl ListV2Sink {
         if self.encoding_type_url {
             if self.rows_before_encoding > 0 {
                 url_decode_page_keys_prefix(&mut self.objects, self.rows_before_encoding);
+                // Retroactive URL-decoding can reorder keys (e.g. `"a!b" < "a%20b"`
+                // becomes `"a!b" > "a b"`), so leave PAGE_HINT_SORTED unset and let
+                // downstream verify ascending order on this rare page.
+                self.strictly_sorted = false;
             }
             let prefix_limit = self
                 .prefixes_before_encoding
@@ -2043,6 +2049,9 @@ impl ListV2Sink {
                     *p = d;
                 }
             }
+        }
+        if self.strictly_sorted {
+            self.objects.page_hints |= crate::core::PAGE_HINT_SORTED;
         }
         record_page_key_bytes(self.objects.len(), self.objects.key_data().len());
         Ok(ListV2Page {
@@ -2257,8 +2266,15 @@ impl XmlSink for ListV2Sink {
                                 None,
                             );
                         }
+                        let n = self.objects.len();
+                        if self.strictly_sorted
+                            && n >= 2
+                            && self.objects.key(n - 1) <= self.objects.key(n - 2)
+                        {
+                            self.strictly_sorted = false;
+                        }
                         if !self.encoding_type_url {
-                            self.rows_before_encoding = self.objects.len();
+                            self.rows_before_encoding = n;
                         }
                     }
                     self.container = ListV2Container::None;
@@ -4456,5 +4472,67 @@ mod tests {
             let mut p4 = CompleteMultipartStreamParser::new();
             assert!(feed_random_chunks(&over_doc, &mut rng, |ch| p4.feed(ch)).is_err());
         }
+    }
+
+    #[test]
+    fn list_v2_sets_page_hint_sorted_only_on_strictly_ascending_pages() {
+        let sorted_xml = br#"<ListBucketResult>
+            <IsTruncated>false</IsTruncated>
+            <Contents><Key>a/001</Key><Size>1</Size><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag></Contents>
+            <Contents><Key>a/002</Key><Size>2</Size><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag></Contents>
+            <Contents><Key>a/003</Key><Size>3</Size><ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag></Contents>
+        </ListBucketResult>"#;
+        for summary in [false, true] {
+            let mut p = ListV2StreamParser::new(summary, Some(16));
+            p.feed(sorted_xml).unwrap();
+            let page = p.finish().unwrap();
+            assert_ne!(
+                page.objects.page_hints & crate::core::PAGE_HINT_SORTED,
+                0,
+                "strictly ascending ListV2 page (summary={summary}) must set PAGE_HINT_SORTED"
+            );
+        }
+
+        // Duplicate or out-of-order keys must NOT set PAGE_HINT_SORTED.
+        for bad_xml in [
+            br#"<ListBucketResult><IsTruncated>false</IsTruncated>
+                <Contents><Key>a/002</Key><Size>1</Size></Contents>
+                <Contents><Key>a/002</Key><Size>2</Size></Contents>
+            </ListBucketResult>"#
+                .as_slice(),
+            br#"<ListBucketResult><IsTruncated>false</IsTruncated>
+                <Contents><Key>a/003</Key><Size>1</Size></Contents>
+                <Contents><Key>a/001</Key><Size>2</Size></Contents>
+            </ListBucketResult>"#
+                .as_slice(),
+        ] {
+            let mut p = ListV2StreamParser::new(false, Some(8));
+            p.feed(bad_xml).unwrap();
+            let page = p.finish().unwrap();
+            assert_eq!(
+                page.objects.page_hints & crate::core::PAGE_HINT_SORTED,
+                0,
+                "duplicate or out-of-order page must not set PAGE_HINT_SORTED"
+            );
+        }
+
+        // Late <EncodingType>url</EncodingType> retroactively decodes earlier rows
+        // ("a!b" < "a%20b" becomes "a!b" > "a b"): MUST suppress PAGE_HINT_SORTED!
+        let late_url_xml = br#"<ListBucketResult>
+            <IsTruncated>false</IsTruncated>
+            <Contents><Key>a!b</Key><Size>1</Size></Contents>
+            <Contents><Key>a%20b</Key><Size>2</Size></Contents>
+            <EncodingType>url</EncodingType>
+        </ListBucketResult>"#;
+        let mut p = ListV2StreamParser::new(false, Some(8));
+        p.feed(late_url_xml).unwrap();
+        let page = p.finish().unwrap();
+        assert_eq!(page.objects.key(0), "a!b");
+        assert_eq!(page.objects.key(1), "a b");
+        assert_eq!(
+            page.objects.page_hints & crate::core::PAGE_HINT_SORTED,
+            0,
+            "retroactive URL-decoding must suppress PAGE_HINT_SORTED"
+        );
     }
 }

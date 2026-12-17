@@ -1104,3 +1104,58 @@ fn dry_run_profile_region_aligns_across_check_list_and_diff() {
         }
     }
 }
+
+#[test]
+fn malformed_port_and_credential_shift_endpoints_fail_closed_without_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "SuperSecretPass99";
+    let bad_endpoints = [
+        format!("http://alice:/{secret}@127.0.0.1:9000"),
+        format!("http://alice:p/{secret}@127.0.0.1:9000"),
+        format!("http://alice:80/{secret}@127.0.0.1:9000"),
+        format!("https://alice:443/{secret}@s3.example.com:9000"),
+        format!("http://alice:80/{secret}@[::1]:9000"),
+        format!("http://alice:80?{secret}@127.0.0.1:9000"),
+        format!("http://alice:0/{secret}@127.0.0.1:9000"),
+        format!("http://alice:+80/{secret}@127.0.0.1:9000"),
+        format!("http://alice:99999/{secret}@127.0.0.1:9000"),
+        format!("http://[::1]:/{secret}@127.0.0.1:9000"),
+        format!("http://[alice:p]:9000/{secret}@127.0.0.1:9000"),
+    ];
+    for ep in &bad_endpoints {
+        for args in [
+            &["--endpoint-url", ep.as_str(), "list", "s3://b", "--dry-run"][..],
+            &[
+                "--endpoint-url",
+                ep.as_str(),
+                "check",
+                "s3://b",
+                "--dry-run",
+            ],
+            &["--endpoint-url", ep.as_str(), "check", "--dry-run"],
+            &[
+                "--endpoint-url",
+                ep.as_str(),
+                "diff",
+                "s3://a",
+                "s3://b",
+                "--dry-run",
+            ],
+        ] {
+            let (code, stdout, stderr) = run_in(dir.path(), args, &[]);
+            assert_eq!(
+                code, 2,
+                "ep={ep} args={args:?}\nstdout={stdout}\nstderr={stderr}"
+            );
+            assert!(
+                !stdout.contains(secret) && !stderr.contains(secret),
+                "secret leaked! ep={ep} args={args:?}\nstdout={stdout}\nstderr={stderr}"
+            );
+            let result = one_result(&stdout);
+            assert_eq!(
+                result["error"]["code"], "usage.invalid_endpoint",
+                "ep={ep} args={args:?}: {result}"
+            );
+        }
+    }
+}

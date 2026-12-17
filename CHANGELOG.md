@@ -3,6 +3,32 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.8] - 2026-12-17
+
+Single-source-of-truth custom endpoint validation & fail-closed URI redaction, structural-separator & ultra-wide Hive partitioning with bilateral diff head-of-line scheduling, multi-VIP DNS reservoir & seamless H1/H2 rotation (zero single-IP churn), inline `PAGE_HINT_SORTED`, sound block-LCP unaligned diff, and `+49%` direct blocking-writer file NDJSON.
+
+### Security & Single-Source-of-Truth Endpoint Validation
+- **Unified Custom Endpoint Validation & Fail-Closed URI Redaction (`src/redact.rs`, `src/s3/endpoint.rs`, `src/app/job.rs`, `src/app/check.rs`)**:
+  - Unified `redact_uri_strict` directly onto `redact_url` and shared `parse_valid_http_authority` + `has_credential_shifted_path` across both endpoint validation (`BucketEndpoint::resolve_custom`, `resolve_request_url`, `needs_path_style`) and display redaction.
+  - Explicitly rejected malformed endpoints with empty/non-numeric ports or credential-shifted `@host[:port]` segments in paths/queries (e.g. `http://alice:/pass@host:9000`, `http://alice:p/pass@host:9000`, `http://alice:80/pass@host:9000`) while preserving valid IPv6 and path-prefixed custom endpoints.
+
+### Fixed & Improved
+- **Partitioning, Tail Skew & Bilateral Diff Scheduling (`src/flat_cut.rs`, `src/auto_hints.rs`, `src/startup.rs`, `src/tasks_s3/split.rs`, `src/tasks_s3/reactor.rs`)**:
+  - Generalized `midpoint`, `two_segment_radix_fraction`, `discover_high_key`, and bounded Stage B1/B2 gap recovery across structural separators (`/`, `-`, `_`, `.`, `:`, `=`), added `RunScale::has_coarse_varying_suffix`, and replaced left-biased `truncate`/`take` in flat bisection with even `spread`/`cap_boundaries` sampling so non-`/` flat buckets fan out evenly and 52,560-prefix multi-year Hive buckets drop from `29.61×` skew (`420` reqs) to `3.7–4.4×` (`278–285` reqs).
+  - Added 1-page tail-volume probing (`probe_tail_run`) for cross-window short tails (`2025-*` + 1-page `2026-*`), eliminating blind-bisection storms (`29` probes) and tail slivers (`<= 3` tail cuts).
+  - Fixed bilateral `diff` head-of-line scheduling (`head_right_first`, `reach` filtering under `hol_only`, asymmetric right-side splitting while left is outpaced, and event-driven `SplitWake` signaling on split-threshold crossings).
+- **Multi-VIP DNS Reservoir & Seamless Connection Rotation (`src/s3/pool/dns.rs`, `src/s3/pool/mod.rs`)**:
+  - Upgraded the DNS cache to a bounded multi-VIP reservoir (10 s refresh, up to 64 merged VIPs, 120 s expiry, single-IP backoff `10 s -> 30 s -> 60 s`, failed non-latest VIP eviction, least-loaded VIP selection preserving dual-stack interleaving).
+  - Added passive jittered H1 connection rotation and make-before-break background H2 connection rotation across multi-VIP endpoints, automatically disabled with strictly zero connection churn on single-IP / loopback endpoints.
+- **CPU & I/O Data-Plane Breakthroughs (`src/s3/xml.rs`, `src/tasks_s3/chain.rs`, `src/data_map/diff.rs`, `src/data_map/ndjson.rs`)**:
+  - Tracked strict ascending key order inline in `ListV2Sink` (setting `PAGE_HINT_SORTED` while keys are L1-hot) and added an O(1) fast path in `order_violation`.
+  - Added sound ultrametric page/64-row-block LCP prefix skipping in unaligned `diff` merges inside `#[inline(never)] merge_unaligned_page` (delivering `11.12 M/s` on 100 B deep-prefix unaligned diffs with zero regression on aligned `diff` / `diff-heavy`).
+  - Generalized `BlockingWriteSink` (`data_map_task_list_blocking_writer`) for file-backed NDJSON output, boosting 1M-object file NDJSON throughput by `+49.0%` (`3.90 M/s -> 5.81 M/s`) with identical byte output and flat peak RSS.
+
+### Testing & Benchmarks
+- Expanded `examples/bench_local.rs` with `parquet-high-entropy`, `ndjson-async`, `diff-unaligned`, `diff-random`, `xml-v2`, `xml-v2-summary`, and Linux `VmHWM` peak RSS reporting.
+- Added `oracle_partition_skew_non_slash_and_bilateral_diff_bounds` in `tests/s3_mock_integration.rs` (asserting both probe amplification and max-segment-skew bounds plus bilateral diff non-starvation), `hive_52560_tail_bisection_balanced_and_bounded`, credential-shift redaction property/CLI tests, multi-VIP & single-IP zero-churn pool tests, and Topic 4 inline-sorted/LCP/blocking-writer unit tests.
+
 ## [3.3.7] - 2026-12-16
 
 Architectural convergence across three core subsystems: cost-aware partitioning & monotonic streaming residual handoff with atomic split progress watermarks, zero-overhead private `DiffRowSink` encapsulation (`+29.9%` sparse diff throughput, `2 MiB` long-key cap enforced), whitelist structural URI redaction with fail-closed malformed rejection, and dual-dimensional work-amplification & slow-tail Oracles.

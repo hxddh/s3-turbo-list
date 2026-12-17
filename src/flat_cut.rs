@@ -105,14 +105,13 @@ fn infer_alphabet_from_bytes(used: impl Iterator<Item = u8>) -> Vec<u8> {
             _ => {}
         }
     }
-    // Letters seen only up to `f` (or `F`), in one case: hex, whose
-    // largest digits two short tails often do not show (a UUID page's ends
-    // share their leading digits). Reading it in a smaller alphabet puts no
-    // cut past the largest letter seen, leaving the rest of the run to one
-    // segment.
+    // Letters seen only up to `f` (or `F`), in one case, alongside digits: hex,
+    // whose largest digits two short tails often do not show (a UUID page's
+    // ends share their leading digits). Requiring digits avoids turning pure
+    // alphabetic words like `bad`..`cab` into hex.
     match (max_lower, max_upper) {
-        (Some(top), None) if top <= b'f' => (digits, max_lower) = (true, Some(b'f')),
-        (None, Some(top)) if top <= b'F' => (digits, max_upper) = (true, Some(b'F')),
+        (Some(top), None) if digits && top <= b'f' => max_lower = Some(b'f'),
+        (None, Some(top)) if digits && top <= b'F' => max_upper = Some(b'F'),
         _ => {}
     }
     let mut alphabet: Vec<u8> = Vec::new();
@@ -126,6 +125,13 @@ fn infer_alphabet_from_bytes(used: impl Iterator<Item = u8>) -> Vec<u8> {
         alphabet.extend(b'a'..=top);
     }
     alphabet
+}
+
+/// Structural key-space delimiters used across flat and hierarchical schemas
+/// (Hive `dt=YYYY-MM-DD-HH`, UUIDs, dot/colon/underscore-separated tokens).
+#[inline]
+fn is_structural_sep(b: u8) -> bool {
+    matches!(b, b'/' | b'-' | b'_' | b'.' | b':' | b'=')
 }
 
 /// Locate a standard 36-byte `8-4-4-4-12` UUID slice in `b` containing `d`,
@@ -213,7 +219,9 @@ fn hex_shape(key: &str, d: usize) -> Option<HexShape> {
             return None;
         }
         let group = &b[g_start..g_end];
-        if !group.iter().any(u8::is_ascii_alphabetic) {
+        if !group.iter().any(u8::is_ascii_alphabetic)
+            || (!group.iter().any(u8::is_ascii_digit) && group.len() < 8)
+        {
             return None;
         }
         (false, group)
@@ -233,7 +241,7 @@ fn hex_shape(key: &str, d: usize) -> Option<HexShape> {
 /// - A 36-byte `8-4-4-4-12` UUID whose digits happen to be all `0-9` adopts
 ///   its peer's case (or defaults to canonical RFC 4122/9562 lowercase hex
 ///   when both endpoints are all-digit UUIDs).
-fn pair_hex_case(a: &str, b: &str, d: usize) -> Option<bool> {
+pub(crate) fn pair_hex_case(a: &str, b: &str, d: usize) -> Option<bool> {
     match (hex_shape(a, d)?, hex_shape(b, d)?) {
         (HexShape::Lower, HexShape::Lower | HexShape::UuidAllDigits)
         | (HexShape::UuidAllDigits, HexShape::Lower | HexShape::UuidAllDigits) => Some(false),
@@ -260,7 +268,7 @@ fn radix_midpoint(lo_tail: &str, hi_tail: &str) -> Option<String> {
 }
 
 /// Interpolate `num/den` across two adjacent alphanumeric segments separated by
-/// a shared structural delimiter (`-`, `/`, `_`, `:`), e.g. UUIDv7's
+/// a shared structural delimiter (`-`, `/`, `_`, `.`, `:`, `=`), e.g. UUIDv7's
 /// `0193c5a1-0000`..`0193c5a2-0000` or `shard-01-0000`..`shard-02-0000`, when
 /// the leading segment alone is too narrow to resolve `den` steps.
 fn two_segment_radix_fraction(lo: &str, hi: &str, d: usize, num: u64, den: u64) -> Option<String> {
@@ -272,7 +280,7 @@ fn two_segment_radix_fraction(lo: &str, hi: &str, d: usize, num: u64, den: u64) 
         return None;
     }
     let sep = *lo_tail.as_bytes().get(w1)?;
-    if hi_tail.as_bytes().get(w1) != Some(&sep) || !matches!(sep, b'-' | b'/' | b'_' | b':') {
+    if hi_tail.as_bytes().get(w1) != Some(&sep) || !is_structural_sep(sep) {
         return None;
     }
     let lo2 = alnum_run(&lo_tail[w1 + 1..]);
@@ -575,18 +583,55 @@ fn midpoint(lo: &str, hi: &str) -> Option<String> {
 
     // Adjacent characters: the keys between lie under `lo`'s next character
     // (`lo[..d]` + `lo_c` + …), so cut between `lo`'s remainder and the top
-    // of that subtree. When both `lo` and `hi` share a directory delimiter `/`
-    // immediately after the adjacent character (e.g. `dt=2025-12-01-00/a` vs
-    // `dt=2025-12-01-01/a`), descend inside `lo[..p]/` instead of cutting
-    // between `/` and `\x7f` (which would overshoot every object under `lo`).
+    // of that subtree. When `lo` has a structural separator (`/`, `-`, `_`,
+    // `.`, `:`, `=`) immediately after the adjacent character and `hi` shares
+    // it (or `hi` was truncated at `p` by `quantile_candidates::walk`), step
+    // past the separator so we bisect inside `lo[..p]<sep>` instead of
+    // overshooting between `<sep>` and `\x7f`.
     let lc = lo_c?;
     let mut p = d + lc.len_utf8();
-    if lo.as_bytes().get(p) == Some(&b'/') && hi.as_bytes().get(p) == Some(&b'/') {
+    if let Some(&sep) = lo.as_bytes().get(p).filter(|&&b| is_structural_sep(b))
+        && (hi.as_bytes().get(p) == Some(&sep) || hi.len() == p)
+    {
         p += 1;
+    } else if lo.len() == p
+        && let Some(&sep) = hi.as_bytes().get(p).filter(|&&b| is_structural_sep(b))
+    {
+        // Synthetic truncated `lo` (e.g. `dt=2025-12-02`) vs `dt=2025-12-03-alpha`:
+        // synthesize a midpoint inside `lo[..p]<sep>` matching `hi`'s next class.
+        let mid_ch = match hi.as_bytes().get(p + 1) {
+            Some(b'0'..=b'9') => '5',
+            Some(b'a'..=b'z') => 'm',
+            Some(b'A'..=b'Z') => 'M',
+            _ => 'M',
+        };
+        let mut cand = String::with_capacity(p + 2);
+        cand.push_str(&lo[..p]);
+        cand.push(sep as char);
+        cand.push(mid_ch);
+        if inside(&cand) {
+            return Some(cand);
+        }
     }
     let ceiling = match lo[p..].chars().next() {
         Some(c) if !c.is_ascii() => char::MAX,
-        _ => '\u{7f}',
+        Some(c) => {
+            let run = alnum_run(&lo[p..]);
+            if !run.is_empty() && run.bytes().all(|b| b.is_ascii_digit()) && c < '9' {
+                '9'
+            } else if matches!(hex_shape(lo, p), Some(HexShape::Lower)) && c < 'f' {
+                'f'
+            } else if matches!(hex_shape(lo, p), Some(HexShape::Upper)) && c < 'F' {
+                'F'
+            } else if c.is_ascii_lowercase() && c < 'z' {
+                'z'
+            } else if c.is_ascii_uppercase() && c < 'Z' {
+                'Z'
+            } else {
+                '\u{7f}'
+            }
+        }
+        None => '\u{7f}',
     };
     let mut subtree_top = String::with_capacity(p + 4);
     subtree_top.push_str(&lo[..p]);
@@ -773,12 +818,23 @@ where
     };
 
     // Climb: at each position take the largest character any in-range key
-    // has there (given the characters already fixed before it).
+    // has there (given the characters already fixed before it). Shared
+    // structural separators (`-`, `/`, `_`, `.`, `:`, `=`) are fast-checked
+    // with a single probe and, when invariant, do not consume one of the
+    // `HIGH_REFINE_POSITIONS` alnum refinement slots (so multi-segment keys
+    // like `dt=YYYY-MM-DD` and UUIDv7 `xxxxxxxx-xxxx` resolve past the
+    // separator without truncating the tail).
     let mut pos = positions[idx];
-    for _ in 0..HIGH_REFINE_POSITIONS {
+    let mut refined = 0usize;
+    let mut skipped_seps = 0usize;
+    while refined < HIGH_REFINE_POSITIONS {
         let Some(current) = high.get(pos..).and_then(|s| s.chars().next()) else {
             break;
         };
+        let shared_sep = current.is_ascii()
+            && is_structural_sep(current as u8)
+            && lo.as_bytes().get(pos) == Some(&(current as u8));
+        let mut climbed = false;
         let ceiling = if current.is_ascii() {
             ASCII_CEILING
         } else {
@@ -792,7 +848,9 @@ where
             // decimal and hex positions both resolve in a single round.
             // Past ASCII the domain spans a million code points while a
             // script's keys use a narrow block: step geometrically first.
-            let first_round: Vec<u64> = if current.is_ascii_digit() {
+            let first_round: Vec<u64> = if shared_sep {
+                vec![u64::from(current) + 1]
+            } else if current.is_ascii_digit() {
                 let mut pts: Vec<u64> = (u64::from(current) + 1..=u64::from('9')).collect();
                 for ch in [':', 'F', 'G', 'Z', 'f', 'g', 'z'] {
                     let v = u64::from(ch);
@@ -834,9 +892,15 @@ where
             .await?;
             if let Some(key) = found.filter(|k| *k > high) {
                 high = key;
+                climbed = true;
             }
         }
         pos += high[pos..].chars().next().map_or(0, char::len_utf8);
+        if shared_sep && !climbed && skipped_seps == 0 && hex_shape(&high, pos).is_none() {
+            skipped_seps += 1;
+        } else {
+            refined += 1;
+        }
     }
     Ok(Some(high))
 }
@@ -956,16 +1020,8 @@ where
 {
     let in_range =
         |key: &str| key > lo && key.starts_with(listing_prefix) && end.is_none_or(|e| key < e);
-    if k <= 1 {
-        if !allow_bounded_fallback && let Some(e) = end {
-            if let Some(candidate) = flat_cut_candidate(lo, listing_prefix, e)
-                && let Some(key) = probe(candidate).await?.filter(|key| in_range(key))
-            {
-                return Ok((vec![key], None));
-            }
-            return Ok((Vec::new(), None));
-        }
-        let one = find_flat_cut(listing_prefix, lo, end, known_high, probe).await?;
+    if k <= 1 && end.is_none() {
+        let one = find_flat_cut(listing_prefix, lo, None, known_high, probe).await?;
         return Ok((one.cut.into_iter().collect(), one.high));
     }
     let mut estimated: Option<String> = None;
@@ -982,7 +1038,13 @@ where
     let Some(upper) = upper else {
         return Ok((Vec::new(), None));
     };
-    let candidates = quantile_candidates(lo, listing_prefix, &upper, k);
+    let candidates = if k <= 1 {
+        flat_cut_candidate(lo, listing_prefix, &upper)
+            .into_iter()
+            .collect()
+    } else {
+        quantile_candidates(lo, listing_prefix, &upper, k)
+    };
     let first_candidate = candidates.first().cloned();
     let found = futures_util::future::join_all(candidates.into_iter().map(probe)).await;
     let mut cuts: Vec<String> = Vec::new();
@@ -999,24 +1061,92 @@ where
         if let Some(h) = estimated {
             return Ok((vec![h.clone()], Some(h)));
         }
-        // On a bounded range (`end.is_some()`) where all `k >= 2` spread probes
-        // already missed (e.g. non-uniform radix or calendar gaps like hours
-        // 24..99 or days 31..99), do up to 2 cheap halving probes toward `lo`
-        // instead of launching a ~55-probe `discover_high_key` climb on every
-        // sub-interval.
+        // On a bounded range (`end.is_some()`) where initial probes missed
+        // (calendar gaps, non-uniform radix, or shared literal sub-prefixes),
+        // never launch a ~55-probe `discover_high_key` climb. Instead run:
+        //  - Stage B1 (1 parallel RTT, <= 3-4 probes): geometric halvings toward `lo`.
+        //  - Stage B2 (1 parallel RTT, <= 4 probes, only if B1 misses): spread
+        //    `bump_at(lo, pos)` probes past the differing position `d`.
         if end.is_some() {
             if !allow_bounded_fallback {
                 return Ok((Vec::new(), None));
             }
-            let mut hi = first_candidate.unwrap_or(upper);
-            for _ in 0..2 {
+            let b1_steps = if k <= 1 { 4 } else { 3 };
+            let mut b1_cands = Vec::with_capacity(b1_steps);
+            let mut hi = first_candidate.unwrap_or_else(|| upper.clone());
+            for _ in 0..b1_steps {
                 let Some(mid) = flat_cut_candidate(lo, listing_prefix, &hi) else {
                     break;
                 };
-                if let Some(key) = probe(mid.clone()).await?.filter(|key| in_range(key)) {
-                    return Ok((vec![key], None));
+                if b1_cands.last().is_none_or(|prev| prev != &mid) {
+                    b1_cands.push(mid.clone());
                 }
                 hi = mid;
+            }
+            if !b1_cands.is_empty() {
+                let b1_found =
+                    futures_util::future::join_all(b1_cands.into_iter().map(probe)).await;
+                let mut b1_cuts = Vec::new();
+                for r in b1_found {
+                    if let Some(key) = r?.filter(|key| in_range(key)) {
+                        b1_cuts.push(key);
+                    }
+                }
+                if !b1_cuts.is_empty() {
+                    b1_cuts.sort();
+                    b1_cuts.dedup();
+                    return Ok((b1_cuts, None));
+                }
+            }
+            // Stage B2: bounded parallel `bump_at(lo, pos)` past the first
+            // differing position to crack shared literal sub-prefixes without
+            // triggering a full `discover_high_key` climb.
+            let mut diff_pos = lo
+                .bytes()
+                .zip(upper.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while diff_pos > 0 && !lo.is_char_boundary(diff_pos) {
+                diff_pos -= 1;
+            }
+            let positions: Vec<usize> = lo
+                .char_indices()
+                .map(|(i, _)| i)
+                .filter(|&i| i > diff_pos && i >= listing_prefix.len())
+                .collect();
+            if !positions.is_empty() {
+                let n = positions.len();
+                let mut b2_cands = Vec::with_capacity(4);
+                let picks: Vec<usize> = if n <= 4 {
+                    positions
+                } else {
+                    (0..4).map(|j| positions[j * (n - 1) / 3]).collect()
+                };
+                for pos in picks {
+                    if let Some(cand) = bump_at(lo, pos)
+                        && cand.starts_with(listing_prefix)
+                        && cand.as_str() > lo
+                        && cand.as_str() < upper.as_str()
+                        && !b2_cands.contains(&cand)
+                    {
+                        b2_cands.push(cand);
+                    }
+                }
+                if !b2_cands.is_empty() {
+                    let b2_found =
+                        futures_util::future::join_all(b2_cands.into_iter().map(probe)).await;
+                    let mut b2_cuts = Vec::new();
+                    for r in b2_found {
+                        if let Some(key) = r?.filter(|key| in_range(key)) {
+                            b2_cuts.push(key);
+                        }
+                    }
+                    if !b2_cuts.is_empty() {
+                        b2_cuts.sort();
+                        b2_cuts.dedup();
+                        return Ok((b2_cuts, None));
+                    }
+                }
             }
             return Ok((Vec::new(), None));
         }
@@ -1132,6 +1262,19 @@ impl RunScale {
             return Self::with(first, start, lo_run, hi_run, width, alphabet);
         }
         None
+    }
+
+    /// True when this scale's modeled token advances by only a tiny integer
+    /// step (`<= 4`) while the suffix after the token varies between `first`
+    /// and `last` (e.g. `dt=2025-12-01-item-0000` vs `dt=2025-12-02-bravo-0489`).
+    /// Each integer step can then hide an entire multi-page subtree, so a small
+    /// `reached` count must not cap budget or skip residual bisection.
+    pub(crate) fn has_coarse_varying_suffix(&self, first: &str, last: &str) -> bool {
+        let token_end = self.scope.len() + self.width;
+        self.hi.saturating_sub(self.lo) <= 4
+            && first.len() > token_end
+            && last.len() > token_end
+            && first[token_end..] != last[token_end..]
     }
 
     /// Infer a [`RunScale`] from a full sorted page of sample keys/prefixes

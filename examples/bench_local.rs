@@ -1,12 +1,26 @@
-//! Output-pipeline benchmark: synthetic objects through the production data
-//! map (Parquet dataset or NDJSON) or the diff merge, without contacting S3.
+//! Output-pipeline & hot-path benchmark: synthetic objects through the
+//! production data map (Parquet dataset or NDJSON), diff merge (aligned,
+//! unaligned deep-prefix, random-key, parallel heavy), or streaming XML v2
+//! parser, without contacting S3.
 //!
 //! ```text
-//! cargo run --release --example bench_local -- [parquet|ndjson|diff|diff-heavy] [OBJECTS] [BATCH]
+//! cargo run --release --example bench_local -- [SCENARIO] [OBJECTS] [BATCH]
 //! ```
 //!
+//! Scenarios:
+//! - `parquet` (default): local dir Parquet v2 dataset (synthetic sequential MD5)
+//! - `parquet-high-entropy`: local dir Parquet v2 dataset (high-entropy random 16B MD5)
+//! - `ndjson`: local file NDJSON via `data_map_task_list_blocking_writer`
+//! - `ndjson-async`: local file NDJSON via legacy `BufWriter<tokio::fs::File>`
+//! - `diff`: aligned 1% changed diff merge to Parquet
+//! - `diff-unaligned`: deep 100B Hive-path diff with 1 inserted key breaking page alignment
+//! - `diff-random`: short random 16B hex-key unaligned diff (0-byte LCP worst case)
+//! - `diff-heavy`: 8-range parallel 50%-changed diff merge to Parquet
+//! - `xml-v2`: streaming `ListV2StreamParser` (full columns, 16 KiB TCP chunks)
+//! - `xml-v2-summary`: streaming `ListV2StreamParser` (summary mode, 16 KiB TCP chunks)
+//!
 //! Prints one JSON line: scenario, objects, elapsed seconds, objects/sec,
-//! output bytes. Compare medians of several runs before and after a change.
+//! output bytes, and `peak_rss_kib` (Linux `VmHWM`).
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -14,6 +28,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use s3tl::config::OutputConfig;
 use s3tl::core::{self, ObjectKey, ObjectPage, ObjectProps};
 use s3tl::data_map;
+use s3tl::s3::xml::ListV2StreamParser;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -23,17 +38,44 @@ const WRITER_BUF_BYTES: usize = 8 * 1024 * 1024;
 
 type Batch = ObjectPage;
 
-fn object(index: usize, dir: u8, variant: u8) -> (ObjectKey, ObjectProps) {
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn object(index: usize, dir: u8, variant: u8, high_entropy: bool) -> (ObjectKey, ObjectProps) {
     let key = format!("prefix-{:04}/object-{:012}.dat", index % 512, index);
-    let mut etag = [variant; 16];
-    etag[..8].copy_from_slice(&(index as u64).to_le_bytes());
+    let mut etag = if high_entropy {
+        let mut out = [0u8; 16];
+        let a = splitmix64((index as u64).wrapping_mul(2) ^ (variant as u64));
+        let b = splitmix64((index as u64).wrapping_mul(2).wrapping_add(1) ^ (variant as u64));
+        out[..8].copy_from_slice(&a.to_le_bytes());
+        out[8..].copy_from_slice(&b.to_le_bytes());
+        out
+    } else {
+        let mut out = [variant; 16];
+        out[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        out
+    };
+    if high_entropy && variant != 0 {
+        etag[0] ^= variant;
+    }
     let mut props = ObjectProps::new_open(dir, 1024 + (index % 4096) as u64, etag);
     props.set_last_modified_millis(1_767_225_600_000 + index as u64);
     props.set_storage_class("STANDARD");
     (ObjectKey::from(key), props)
 }
 
-fn batches(objects: usize, batch: usize, dir: u8, changed_every: usize) -> Vec<Batch> {
+fn batches(
+    objects: usize,
+    batch: usize,
+    dir: u8,
+    changed_every: usize,
+    high_entropy: bool,
+) -> Vec<Batch> {
     let mut keys: Vec<usize> = (0..objects).collect();
     keys.sort_by_key(|i| format!("prefix-{:04}/object-{:012}.dat", i % 512, i));
     keys.chunks(batch)
@@ -45,11 +87,127 @@ fn batches(objects: usize, batch: usize, dir: u8, changed_every: usize) -> Vec<B
                         i,
                         dir,
                         u8::from(changed_every > 0 && i % changed_every == 0),
+                        high_entropy,
                     )
                 })
                 .collect()
         })
         .collect()
+}
+
+/// Deep 100-byte Hive-path batches, optionally shifting alignment by inserting
+/// 1 extra key at the very start of the right stream (so aligned page `memcmp`
+/// misses on 100% of pages and tests LCP prefix skipping).
+fn deep_hive_batches(
+    objects: usize,
+    batch: usize,
+    dir: u8,
+    changed_every: usize,
+    insert_leading_key: bool,
+) -> Vec<Batch> {
+    let mut all: Vec<(String, usize)> =
+        Vec::with_capacity(objects + usize::from(insert_leading_key));
+    if insert_leading_key {
+        all.push((
+            "warehouse/analytics/prod/region=us-east-1/service=payments/dt=2026-12-01/hr=00/0000-extra-inserted.parquet"
+                .to_string(),
+            usize::MAX,
+        ));
+    }
+    let per_hour = (objects / 64).max(1);
+    for i in 0..objects {
+        let bucket = (i / per_hour).min(63);
+        let day = 1 + (bucket / 24);
+        let hr = bucket % 24;
+        all.push((
+            format!(
+                "warehouse/analytics/prod/region=us-east-1/service=payments/dt=2026-12-{day:02}/hr={hr:02}/part-{i:010}.parquet"
+            ),
+            i,
+        ));
+    }
+    all.chunks(batch)
+        .map(|chunk| {
+            let mut page = ObjectPage::with_capacity(chunk.len(), chunk.len() * 112);
+            for (k, idx) in chunk {
+                let variant =
+                    u8::from(*idx != usize::MAX && changed_every > 0 && idx % changed_every == 0);
+                let mut etag = [variant; 16];
+                etag[..8].copy_from_slice(&(*idx as u64).to_le_bytes());
+                let mut props =
+                    ObjectProps::new_open(dir, 1024 + (idx.wrapping_rem(4096)) as u64, etag);
+                props.set_last_modified_millis(1_767_225_600_000 + (*idx as u64 & 0xffff));
+                props.set_storage_class("STANDARD");
+                page.push(k, props);
+            }
+            page
+        })
+        .collect()
+}
+
+/// Short 16-byte random hex-key batches (0-byte LCP across pages), shifted by
+/// 1 leading key on the right side to benchmark worst-case unaligned diff.
+fn random_hex_batches(
+    objects: usize,
+    batch: usize,
+    dir: u8,
+    changed_every: usize,
+    insert_leading_key: bool,
+) -> Vec<Batch> {
+    let mut vals: Vec<u64> = (0..objects).map(|i| splitmix64(i as u64 + 1)).collect();
+    vals.sort_unstable();
+    vals.dedup();
+    let mut all: Vec<String> = Vec::with_capacity(vals.len() + usize::from(insert_leading_key));
+    if insert_leading_key {
+        all.push("0000000000000000".to_string());
+    }
+    for v in vals {
+        all.push(format!("{v:016x}"));
+    }
+    all.chunks(batch)
+        .enumerate()
+        .map(|(ci, chunk)| {
+            let mut page = ObjectPage::with_capacity(chunk.len(), chunk.len() * 16);
+            for (j, k) in chunk.iter().enumerate() {
+                let idx = ci * batch + j;
+                let variant = u8::from(changed_every > 0 && idx.is_multiple_of(changed_every));
+                let mut etag = [variant; 16];
+                etag[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+                let mut props = ObjectProps::new_open(dir, 1024, etag);
+                props.set_last_modified_millis(1_767_225_600_000);
+                props.set_storage_class("STANDARD");
+                page.push(k, props);
+            }
+            page
+        })
+        .collect()
+}
+
+/// Build one realistic `batch`-key ListObjectsV2 XML page (~260 KiB for 1,000 keys).
+fn build_xml_v2_page(rows: usize) -> Vec<u8> {
+    let mut xml = String::with_capacity(rows * 270 + 512);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    xml.push_str("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
+    xml.push_str("<Name>bench-bucket</Name><Prefix>warehouse/</Prefix><KeyCount>");
+    xml.push_str(&rows.to_string());
+    xml.push_str("</KeyCount><MaxKeys>");
+    xml.push_str(&rows.to_string());
+    xml.push_str("</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>tok-next-page</NextContinuationToken>");
+    for i in 0..rows {
+        let h1 = splitmix64(i as u64);
+        let h2 = splitmix64(i as u64 + 1_000_000);
+        xml.push_str("<Contents><Key>warehouse/analytics/prod/dt=2026-12-16/hr=00/part-");
+        xml.push_str(&format!("{i:08}"));
+        xml.push_str(
+            ".parquet</Key><LastModified>2026-12-16T08:15:30.123Z</LastModified><ETag>&quot;",
+        );
+        xml.push_str(&format!("{h1:016x}{h2:016x}"));
+        xml.push_str("&quot;</ETag><Size>");
+        xml.push_str(&(4096 + (i % 65536)).to_string());
+        xml.push_str("</Size><StorageClass>STANDARD</StorageClass></Contents>");
+    }
+    xml.push_str("</ListBucketResult>");
+    xml.into_bytes()
 }
 
 fn dir_bytes(dir: &std::path::Path) -> u64 {
@@ -60,6 +218,27 @@ fn dir_bytes(dir: &std::path::Path) -> u64 {
         .filter_map(|e| e.metadata().ok())
         .map(|m| m.len())
         .sum()
+}
+
+fn peak_rss_kib() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmHWM:")
+                    && let Some(num) = rest.split_whitespace().next()
+                    && let Ok(v) = num.parse::<u64>()
+                {
+                    return v;
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
 }
 
 fn main() {
@@ -80,25 +259,126 @@ fn main() {
         .build()
         .expect("runtime");
 
+    if scenario == "xml-v2" || scenario == "xml-v2-summary" {
+        let summary = scenario == "xml-v2-summary";
+        let page_xml = build_xml_v2_page(batch);
+        let pages = objects.div_ceil(batch).max(1);
+        let started = Instant::now();
+        let mut parsed_rows = 0usize;
+        let mut parsed_bytes = 0u64;
+        for _ in 0..pages {
+            let mut parser = ListV2StreamParser::new(summary, Some(batch as i32));
+            for chunk in page_xml.chunks(16 * 1024) {
+                parser.feed(chunk).unwrap();
+            }
+            let page = parser.finish().unwrap();
+            parsed_rows += page.objects.len();
+            parsed_bytes += page_xml.len() as u64;
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        println!(
+            "{}",
+            serde_json::json!({
+                "scenario": scenario,
+                "objects": parsed_rows,
+                "elapsed_secs": (elapsed * 1000.0).round() / 1000.0,
+                "objects_per_sec": (parsed_rows as f64 / elapsed).round(),
+                "output_bytes": parsed_bytes,
+                "peak_rss_kib": peak_rss_kib(),
+            })
+        );
+        return;
+    }
+
     // Inputs are generated before the clock starts.
     let (input, left, right) = match scenario.as_str() {
+        "parquet-high-entropy" => (
+            batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
+                0,
+                true,
+            ),
+            Vec::new(),
+            Vec::new(),
+        ),
         "diff" => (
             Vec::new(),
-            batches(objects, batch, core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, 0),
+            batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
+                0,
+                false,
+            ),
             batches(
                 objects,
                 batch,
                 core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
                 100,
+                false,
+            ),
+        ),
+        "diff-unaligned" => (
+            Vec::new(),
+            deep_hive_batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
+                0,
+                false,
+            ),
+            deep_hive_batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
+                100,
+                true,
+            ),
+        ),
+        "diff-random" => (
+            Vec::new(),
+            random_hex_batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
+                0,
+                false,
+            ),
+            random_hex_batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
+                100,
+                true,
             ),
         ),
         "diff-heavy" => (
             Vec::new(),
-            batches(objects, batch, core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, 0),
-            batches(objects, batch, core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE, 2),
+            batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
+                0,
+                false,
+            ),
+            batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
+                2,
+                false,
+            ),
         ),
         _ => (
-            batches(objects, batch, core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 0),
+            batches(
+                objects,
+                batch,
+                core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
+                0,
+                false,
+            ),
             Vec::new(),
             Vec::new(),
         ),
@@ -106,14 +386,17 @@ fn main() {
     let started = Instant::now();
     let bytes = rt.block_on(async {
         match scenario.as_str() {
-            "parquet" | "ndjson" => {
+            "parquet" | "parquet-high-entropy" | "ndjson" | "ndjson-async" => {
                 let g_state = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
                 let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(64);
                 let ctx = core::DataMapContext::new(rx, g_state.clone());
                 let path = out.path().to_path_buf();
-                let ndjson = scenario == "ndjson";
+                let mode = scenario.clone();
                 let writer = tokio::spawn(async move {
-                    if ndjson {
+                    if mode == "ndjson" {
+                        let file = std::fs::File::create(path.join("rows.ndjson")).unwrap();
+                        data_map::data_map_task_list_blocking_writer(ctx, file).await;
+                    } else if mode == "ndjson-async" {
                         let file = tokio::fs::File::create(path.join("rows.ndjson"))
                             .await
                             .unwrap();
@@ -141,7 +424,7 @@ fn main() {
                 writer.await.unwrap();
                 dir_bytes(out.path())
             }
-            "diff" => {
+            "diff" | "diff-unaligned" | "diff-random" => {
                 let (ltx, lrx) = tokio::sync::mpsc::channel::<Batch>(32);
                 let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(32);
                 tokio::spawn(async move {
@@ -169,7 +452,14 @@ fn main() {
                 .await
                 .unwrap();
                 parquet.close().await.unwrap();
-                assert_eq!(outcome.astrisk, objects.div_ceil(100));
+                if scenario == "diff" {
+                    assert_eq!(outcome.astrisk, objects.div_ceil(100));
+                } else if scenario == "diff-unaligned" {
+                    assert_eq!(outcome.minus, 1);
+                    assert_eq!(outcome.astrisk, objects.div_ceil(100));
+                } else {
+                    assert_eq!(outcome.minus, 1);
+                }
                 dir_bytes(out.path())
             }
             "diff-heavy" => {
@@ -253,7 +543,9 @@ fn main() {
                 assert_eq!(outcome.astrisk, objects.div_ceil(2));
                 dir_bytes(out.path())
             }
-            other => panic!("unknown scenario {other}: parquet, ndjson, diff or diff-heavy"),
+            other => panic!(
+                "unknown scenario {other}: parquet, parquet-high-entropy, ndjson, ndjson-async, diff, diff-unaligned, diff-random, diff-heavy, xml-v2, or xml-v2-summary"
+            ),
         }
     });
     let elapsed = started.elapsed().as_secs_f64();
@@ -265,6 +557,7 @@ fn main() {
             "elapsed_secs": (elapsed * 1000.0).round() / 1000.0,
             "objects_per_sec": (objects as f64 / elapsed).round(),
             "output_bytes": bytes,
+            "peak_rss_kib": peak_rss_kib(),
         })
     );
 }
@@ -273,10 +566,22 @@ fn main() {
 mod tests {
     #[test]
     fn synthetic_batches_are_sorted() {
-        let all: Vec<String> = super::batches(5000, 700, 0, 0)
+        let all: Vec<String> = super::batches(5000, 700, 0, 0, false)
             .into_iter()
             .flat_map(|b| b.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>())
             .collect();
         assert!(all.windows(2).all(|w| w[0] < w[1]));
+
+        let hive: Vec<String> = super::deep_hive_batches(5000, 700, 0, 0, true)
+            .into_iter()
+            .flat_map(|b| b.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>())
+            .collect();
+        assert!(hive.windows(2).all(|w| w[0] < w[1]));
+
+        let rand: Vec<String> = super::random_hex_batches(5000, 700, 0, 0, true)
+            .into_iter()
+            .flat_map(|b| b.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>())
+            .collect();
+        assert!(rand.windows(2).all(|w| w[0] < w[1]));
     }
 }

@@ -107,7 +107,7 @@ impl S3CompatEvent {
             timestamp: chrono::Utc::now().to_rfc3339(),
             operation: operation.to_string(),
             // Trace files get shared for diagnosis: never carry credentials.
-            endpoint_url: crate::redact::redact_uri_strict(endpoint_url),
+            endpoint_url: crate::redact::redact_url(endpoint_url),
             region: None,
             addressing_style: "virtual".to_string(),
             bucket: bucket.to_string(),

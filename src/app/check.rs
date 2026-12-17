@@ -126,9 +126,9 @@ pub fn run(cli: &Cli) -> Outcome {
             json!({
                 "credentials": credentials,
                 "region": region,
-                "endpoint_url": side.endpoint.as_deref().map(s3tl::redact::redact_uri_strict),
+                "endpoint_url": side.endpoint.as_deref().map(s3tl::redact::redact_url),
                 "path_style": side.path_style,
-                "request_url": target_url.as_deref().map(s3tl::redact::redact_uri_strict),
+                "request_url": target_url.as_deref().map(s3tl::redact::redact_url),
                 "proxy": proxy,
                 "probe": null,
             }),
