@@ -730,8 +730,25 @@ impl OriginPool {
                     (Arc::clone(cb), closed_b)
                 }
             };
+            let mut pick = pick;
+            let mut load = pick.in_flight.load(Ordering::Relaxed);
+            // Fast path is O(1) P2C; if the two-choice sample happened to land
+            // on a saturated connection while `n > 2`, scan the small (<=32)
+            // live slice so freshly scaled-out idle connections are picked
+            // immediately instead of stalling or overloading a busy peer.
+            if load >= H2_MAX_STREAMS_PER_CONN
+                && n > 2
+                && let Some((best, best_load)) = guard
+                    .iter()
+                    .filter(|c| !c.is_unavailable() && !is_excluded(c))
+                    .map(|c| (c, c.in_flight.load(Ordering::Relaxed)))
+                    .min_by_key(|&(_, l)| l)
+                && best_load < load
+            {
+                pick = Arc::clone(best);
+                load = best_load;
+            }
             let live_est = if saw_closed { n.saturating_sub(1) } else { n };
-            let load = pick.in_flight.load(Ordering::Relaxed);
             let should_scale =
                 load >= H2_TARGET_STREAMS_PER_CONN && live_est < H2_MAX_CONNS_PER_ORIGIN;
             (pick, saw_closed, should_scale)
@@ -2622,7 +2639,11 @@ mod tests {
         conns[1]
             .in_flight
             .store(H2_MAX_STREAMS_PER_CONN + 2, Ordering::Relaxed);
-        pool.h2_dialing.store(1, Ordering::Release);
+        // Saturate `h2_dialing` so `maybe_spawn_h2_scale_out` does not launch a
+        // real TCP dial to `127.0.0.1:443` whose fast ECONNREFUSED would wake
+        // `h2_conn_ready` before the simulated `fresh_conn` arrives.
+        pool.h2_dialing
+            .store(H2_MAX_PARALLEL_DIALS, Ordering::Release);
         let transport = S3Transport::new(Duration::from_secs(2));
         let (fresh_io, mut fresh_srv) = tokio::io::duplex(16 * 1024);
         servers.push(tokio::spawn(async move {
@@ -2665,6 +2686,7 @@ mod tests {
         let (picked, _) = pool.pick_h2_excluding(&[&conns[0]]);
         assert!(picked.is_none());
 
+        drop(balanced);
         drop(pool);
         drop(conns);
         drop(fresh_conn);
