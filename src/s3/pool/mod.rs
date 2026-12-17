@@ -5,19 +5,21 @@
 //!   certificates (`SSL_CERT_FILE`/`SSL_CERT_DIR` honored via `rustls-native-certs`),
 //!   TLS 1.3 session resumption cache (`ClientSessionMemoryCache`), and ALPN
 //!   `["h2", "http/1.1"]`.
-//! - **Stale-while-revalidate `ArcSwap` DNS cache**: zero-alloc fast path for IP
-//!   literals, single-flight cold resolution, 30s TTL with multi-IP VIP rotation,
-//!   non-blocking background refresh with failure backoff, and Happy Eyeballs
-//!   bounded connect deadlines.
+//! - **Stale-while-revalidate `ArcSwap` multi-VIP DNS reservoir**: zero-alloc
+//!   fast path for IP literals, single-flight cold resolution, 10s periodic
+//!   refresh merging up to 64 VIPs (120s expiry, single-IP backoff up to 60s),
+//!   least-loaded VIP selection, non-blocking background refresh with failure
+//!   backoff, and Happy Eyeballs bounded connect deadlines.
 //! - **Protocol-aware pooling**:
 //!   - **HTTP/2**: true 4 MiB stream window + 32 MiB connection window, true
 //!     Body-EOF in-flight tracking, thread-local P2C least-loaded routing,
-//!     automatic closed-connection pruning, single-flight cold dial, and smooth
-//!     background scale-out up to 16 parallel TCP/H2 connections.
+//!     automatic closed-connection pruning, single-flight cold dial, smooth
+//!     background scale-out up to 32 parallel TCP/H2 connections (up to 8
+//!     parallel dials), and make-before-break multi-VIP connection rotation.
 //!   - **HTTP/1.1**: per-origin `VecDeque` LIFO idle pool with front-side
 //!     expired/closed eviction, `TCP_NODELAY`, 55s idle TTL (under 60s NAT
-//!     timeouts), EOF-only return-to-pool, and idempotent-only retry on stale
-//!     keep-alive EOF.
+//!     timeouts), EOF-only return-to-pool, passive jittered multi-VIP rotation,
+//!     and idempotent-only retry on stale keep-alive EOF.
 //! - **Environment proxy support**: `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`
 //!   / `NO_PROXY` via `hyper-util`'s env matcher, including HTTP & HTTPS proxies,
 //!   exact-byte `CONNECT` tunneling, `Proxy-Authorization`, and explicit errors
@@ -50,12 +52,21 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-const DNS_TTL: Duration = Duration::from_secs(30);
+const DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const DNS_SINGLE_IP_MAX_REFRESH: Duration = Duration::from_secs(60);
+const DNS_VIP_EXPIRE: Duration = Duration::from_secs(120);
+const DNS_MAX_RESERVOIR_VIPS: usize = 64;
+const DNS_MAX_DIAL_CANDIDATES: usize = 8;
 const DNS_REFRESH_BACKOFF: Duration = Duration::from_secs(15);
 const DNS_BAD_IP_QUARANTINE: Duration = Duration::from_secs(15);
 /// Keep idle H1 sockets under common 60s cloud NAT / load-balancer idle timeouts.
 const H1_IDLE_TTL: Duration = Duration::from_secs(55);
 const H1_MAX_IDLE_PER_ORIGIN: usize = 1024;
+/// Multi-VIP passive H1 rotation bounds (inactive when only a single VIP exists).
+const H1_ROTATE_AGE_MIN: Duration = Duration::from_secs(45);
+const H1_ROTATE_AGE_MAX: Duration = Duration::from_secs(90);
+const H1_ROTATE_REQS_MIN: u32 = 500;
+const H1_ROTATE_REQS_MAX: u32 = 1000;
 const H2_MAX_CONNS_PER_ORIGIN: usize = 32;
 const H2_TARGET_STREAMS_PER_CONN: usize = 6;
 /// Soft per-connection stream cap during startup fan-out so burst requests
@@ -63,6 +74,12 @@ const H2_TARGET_STREAMS_PER_CONN: usize = 6;
 /// Connection #0's `SETTINGS_MAX_CONCURRENT_STREAMS`.
 const H2_MAX_STREAMS_PER_CONN: usize = 100;
 const H2_MAX_PARALLEL_DIALS: usize = 8;
+/// Multi-VIP make-before-break H2 rotation bounds (inactive on single-VIP origins).
+const H2_ROTATE_AGE_MIN: Duration = Duration::from_secs(60);
+const H2_ROTATE_AGE_MAX: Duration = Duration::from_secs(120);
+const H2_ROTATE_REQS_MIN: u64 = 2000;
+const H2_ROTATE_REQS_MAX: u64 = 4000;
+const H2_MAX_PARALLEL_ROTATIONS: usize = 2;
 const H2_SCALE_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 const H2_INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 const H2_INITIAL_CONN_WINDOW: u32 = 32 * 1024 * 1024;
@@ -97,6 +114,55 @@ fn next_p2c_seed() -> u64 {
         c.set(x);
         x
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RotationPolicy {
+    h1_age_min: Duration,
+    h1_age_max: Duration,
+    h1_reqs_min: u32,
+    h1_reqs_max: u32,
+    h2_age_min: Duration,
+    h2_age_max: Duration,
+    h2_reqs_min: u64,
+    h2_reqs_max: u64,
+}
+
+impl Default for RotationPolicy {
+    fn default() -> Self {
+        Self {
+            h1_age_min: H1_ROTATE_AGE_MIN,
+            h1_age_max: H1_ROTATE_AGE_MAX,
+            h1_reqs_min: H1_ROTATE_REQS_MIN,
+            h1_reqs_max: H1_ROTATE_REQS_MAX,
+            h2_age_min: H2_ROTATE_AGE_MIN,
+            h2_age_max: H2_ROTATE_AGE_MAX,
+            h2_reqs_min: H2_ROTATE_REQS_MIN,
+            h2_reqs_max: H2_ROTATE_REQS_MAX,
+        }
+    }
+}
+
+#[inline]
+fn jitter_duration(min: Duration, max: Duration) -> Duration {
+    if max <= min {
+        return min;
+    }
+    let span_ms = max.saturating_sub(min).as_millis().min(u64::MAX as u128) as u64;
+    if span_ms == 0 {
+        return min;
+    }
+    let delta = next_p2c_seed() % (span_ms + 1);
+    min + Duration::from_millis(delta)
+}
+
+#[inline]
+fn jitter_u64(min: u64, max: u64) -> u64 {
+    if max <= min {
+        return min;
+    }
+    let span = max - min;
+    min + (next_p2c_seed() % (span.saturating_add(1)))
 }
 
 #[inline]
@@ -202,12 +268,32 @@ type OriginKey = (&'static str, String, u16);
 struct H1Conn {
     sender: http1::SendRequest<Full<Bytes>>,
     last_used: Instant,
+    created_at: Instant,
+    requests_served: u32,
+    max_age: Duration,
+    max_requests: u32,
+    #[allow(dead_code)]
+    peer_ip: Option<IpAddr>,
+}
+
+impl H1Conn {
+    #[inline]
+    fn is_due_for_rotation(&self, now: Instant) -> bool {
+        self.requests_served >= self.max_requests
+            || now.duration_since(self.created_at) >= self.max_age
+    }
 }
 
 struct H2Conn {
     sender: http2::SendRequest<Full<Bytes>>,
     in_flight: AtomicUsize,
     draining: AtomicBool,
+    retiring: AtomicBool,
+    created_at: Instant,
+    requests_served: AtomicU64,
+    max_age: Duration,
+    max_requests: u64,
+    peer_ip: Option<IpAddr>,
 }
 
 impl H2Conn {
@@ -219,6 +305,14 @@ impl H2Conn {
     #[inline]
     fn mark_draining(&self) {
         self.draining.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_due_for_rotation(&self, now: Instant) -> bool {
+        !self.retiring.load(Ordering::Relaxed)
+            && !self.is_unavailable()
+            && (self.requests_served.load(Ordering::Relaxed) >= self.max_requests
+                || now.duration_since(self.created_at) >= self.max_age)
     }
 }
 
@@ -251,6 +345,24 @@ impl Drop for H2DialGuard {
             // Wake any fan-out waiters if the last in-flight dial finished or failed.
             self.pool.h2_conn_ready.notify_waiters();
         }
+    }
+}
+
+/// RAII guard for make-before-break H2 multi-VIP rotation.
+/// Ensures `h2_rotating` always decrements and clears `victim.retiring` if the
+/// replacement dial fails or is canceled so the healthy victim stays active.
+struct H2RotateGuard {
+    pool: Arc<OriginPool>,
+    victim: Arc<H2Conn>,
+    replaced: bool,
+}
+
+impl Drop for H2RotateGuard {
+    fn drop(&mut self) {
+        if !self.replaced {
+            self.victim.retiring.store(false, Ordering::Release);
+        }
+        self.pool.h2_rotating.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -334,6 +446,7 @@ pub struct OriginPool {
     h2_conns: ArcSwap<Vec<Arc<H2Conn>>>,
     h2_write_lock: Mutex<()>,
     h2_dialing: AtomicUsize,
+    h2_rotating: AtomicUsize,
     /// Monotonic epoch for lock-free H2 scale-failure backoff timestamps.
     epoch: Instant,
     h2_scale_backoff_until_ms: AtomicU64,
@@ -344,34 +457,93 @@ pub struct OriginPool {
     cold_dial_lock: tokio::sync::Mutex<()>,
     /// Negotiated protocol memory: `PROTO_UNKNOWN` | `PROTO_H1_ONLY` | `PROTO_H2`.
     protocol: AtomicU8,
+    /// True when the origin host is an IP literal (`127.0.0.1`, `[::1]`, etc.):
+    /// guarantees zero DNS refresh and zero connection rotation churn.
+    is_ip_literal: bool,
+    /// Latest count of healthy VIPs known in the DNS reservoir for this origin.
+    /// Rotation is disabled whenever `<= 1` (single-VIP endpoints keep long-lived sockets).
+    healthy_vips: AtomicUsize,
+    /// Coarse request counter for periodic background DNS reservoir refresh.
+    req_seq: AtomicU64,
+    rotation: RotationPolicy,
 }
 
 impl std::fmt::Debug for OriginPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OriginPool")
             .field("protocol", &self.protocol.load(Ordering::Relaxed))
+            .field("healthy_vips", &self.healthy_vips.load(Ordering::Relaxed))
             .finish()
     }
 }
 
 impl OriginPool {
-    fn new() -> Self {
+    fn new_for_host(host: &str, rotation: RotationPolicy) -> Self {
+        let is_ip_literal = strip_ipv6_brackets(host).parse::<IpAddr>().is_ok();
         Self {
             h1_idle: Mutex::new(VecDeque::new()),
             h2_conns: ArcSwap::from_pointee(Vec::new()),
             h2_write_lock: Mutex::new(()),
             h2_dialing: AtomicUsize::new(0),
+            h2_rotating: AtomicUsize::new(0),
             epoch: Instant::now(),
             h2_scale_backoff_until_ms: AtomicU64::new(0),
             h2_conn_ready: tokio::sync::Notify::new(),
             cold_dial_lock: tokio::sync::Mutex::new(()),
             protocol: AtomicU8::new(PROTO_UNKNOWN),
+            is_ip_literal,
+            healthy_vips: AtomicUsize::new(1),
+            req_seq: AtomicU64::new(0),
+            rotation,
         }
+    }
+
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::new_for_host("127.0.0.1", RotationPolicy::default())
+    }
+
+    #[inline]
+    pub(super) fn is_ip_literal(&self) -> bool {
+        self.is_ip_literal
+    }
+
+    #[inline]
+    pub(super) fn set_healthy_vips(&self, count: usize) {
+        self.healthy_vips.store(count.max(1), Ordering::Relaxed);
+    }
+
+    /// True only when this hostname resolves to multiple healthy VIPs.
+    /// Single-IP endpoints and IP literals always return `false`, ensuring zero
+    /// unnecessary disconnects or redials.
+    #[inline]
+    fn is_multi_vip(&self) -> bool {
+        !self.is_ip_literal && self.healthy_vips.load(Ordering::Relaxed) > 1
     }
 
     #[inline]
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Snapshot current active H2 connections per VIP so scale-out and rotation
+    /// dials prefer least-loaded VIPs across the reservoir.
+    fn h2_vip_loads(&self) -> Vec<(IpAddr, usize)> {
+        let guard = self.h2_conns.load();
+        let mut counts: Vec<(IpAddr, usize)> = Vec::with_capacity(guard.len());
+        for c in guard.iter() {
+            if c.is_unavailable() {
+                continue;
+            }
+            if let Some(ip) = c.peer_ip {
+                if let Some(entry) = counts.iter_mut().find(|(k, _)| *k == ip) {
+                    entry.1 += 1;
+                } else {
+                    counts.push((ip, 1));
+                }
+            }
+        }
+        counts
     }
 
     /// Claim one parallel H2 scale-out dial slot if below both `H2_MAX_PARALLEL_DIALS`
@@ -407,6 +579,29 @@ impl OriginPool {
         }
     }
 
+    /// Claim one bounded make-before-break H2 rotation slot (not in backoff).
+    fn try_claim_h2_rotate_slot(&self) -> bool {
+        let until_ms = self.h2_scale_backoff_until_ms.load(Ordering::Acquire);
+        if until_ms != 0 && self.now_ms() < until_ms {
+            return false;
+        }
+        let mut cur = self.h2_rotating.load(Ordering::Relaxed);
+        loop {
+            if cur >= H2_MAX_PARALLEL_ROTATIONS {
+                return false;
+            }
+            match self.h2_rotating.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     fn note_h2_scale_failure(&self) {
         let until = self
             .now_ms()
@@ -417,18 +612,25 @@ impl OriginPool {
 
     fn take_h1(&self) -> Option<H1Conn> {
         let now = Instant::now();
+        let multi_vip = self.is_multi_vip();
         let mut deque = self.h1_idle.lock().unwrap_or_else(|e| e.into_inner());
         // Evict stale/closed entries sitting at the cold front so dead sockets
         // never clog the pool or waste FDs.
         while let Some(front) = deque.front() {
-            if now.duration_since(front.last_used) > H1_IDLE_TTL || front.sender.is_closed() {
+            if now.duration_since(front.last_used) > H1_IDLE_TTL
+                || front.sender.is_closed()
+                || (multi_vip && front.is_due_for_rotation(now))
+            {
                 deque.pop_front();
             } else {
                 break;
             }
         }
         while let Some(conn) = deque.pop_back() {
-            if now.duration_since(conn.last_used) <= H1_IDLE_TTL && !conn.sender.is_closed() {
+            if now.duration_since(conn.last_used) <= H1_IDLE_TTL
+                && !conn.sender.is_closed()
+                && !(multi_vip && conn.is_due_for_rotation(now))
+            {
                 return Some(conn);
             }
         }
@@ -440,11 +642,20 @@ impl OriginPool {
             return;
         }
         let now = Instant::now();
+        let multi_vip = self.is_multi_vip();
+        if multi_vip && conn.is_due_for_rotation(now) {
+            // Passive multi-VIP rotation: retire at response EOF so the next
+            // request dials a freshly balanced VIP without stalling this reply.
+            return;
+        }
         let mut deque = self.h1_idle.lock().unwrap_or_else(|e| e.into_inner());
         // Evict expired/closed front entries before checking the cap so healthy
         // sockets are never dropped behind stale ones.
         while let Some(front) = deque.front() {
-            if now.duration_since(front.last_used) > H1_IDLE_TTL || front.sender.is_closed() {
+            if now.duration_since(front.last_used) > H1_IDLE_TTL
+                || front.sender.is_closed()
+                || (multi_vip && front.is_due_for_rotation(now))
+            {
                 deque.pop_front();
             } else {
                 break;
@@ -519,8 +730,25 @@ impl OriginPool {
                     (Arc::clone(cb), closed_b)
                 }
             };
+            let mut pick = pick;
+            let mut load = pick.in_flight.load(Ordering::Relaxed);
+            // Fast path is O(1) P2C; if the two-choice sample happened to land
+            // on a saturated connection while `n > 2`, scan the small (<=32)
+            // live slice so freshly scaled-out idle connections are picked
+            // immediately instead of stalling or overloading a busy peer.
+            if load >= H2_MAX_STREAMS_PER_CONN
+                && n > 2
+                && let Some((best, best_load)) = guard
+                    .iter()
+                    .filter(|c| !c.is_unavailable() && !is_excluded(c))
+                    .map(|c| (c, c.in_flight.load(Ordering::Relaxed)))
+                    .min_by_key(|&(_, l)| l)
+                && best_load < load
+            {
+                pick = Arc::clone(best);
+                load = best_load;
+            }
             let live_est = if saw_closed { n.saturating_sub(1) } else { n };
-            let load = pick.in_flight.load(Ordering::Relaxed);
             let should_scale =
                 load >= H2_TARGET_STREAMS_PER_CONN && live_est < H2_MAX_CONNS_PER_ORIGIN;
             (pick, saw_closed, should_scale)
@@ -557,6 +785,29 @@ impl OriginPool {
         if next.len() < H2_MAX_CONNS_PER_ORIGIN {
             next.push(conn);
         }
+        self.h2_conns.store(Arc::new(next));
+        drop(_guard);
+        self.h2_conn_ready.notify_waiters();
+    }
+
+    /// Atomically replace `victim` with `fresh` (make-before-break) and mark
+    /// `victim` draining so its remaining in-flight streams finish cleanly
+    /// while new requests immediately route to `fresh`.
+    fn replace_h2(&self, victim: &Arc<H2Conn>, fresh: Arc<H2Conn>) {
+        self.protocol.store(PROTO_H2, Ordering::Release);
+        let _guard = self.h2_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.h2_conns.load();
+        let mut next: Vec<Arc<H2Conn>> = Vec::with_capacity(old.len().max(1));
+        for c in old.iter() {
+            if Arc::ptr_eq(c, victim) || c.is_unavailable() {
+                continue;
+            }
+            next.push(Arc::clone(c));
+        }
+        if next.len() < H2_MAX_CONNS_PER_ORIGIN {
+            next.push(fresh);
+        }
+        victim.mark_draining();
         self.h2_conns.store(Arc::new(next));
         drop(_guard);
         self.h2_conn_ready.notify_waiters();
@@ -613,6 +864,7 @@ const H2_MAX_ATTEMPTS: usize = 3;
 /// Hard ceiling on post-failure `cold_dial_lock` recovery passes per request.
 const H2_MAX_COLD_RECOVERIES: usize = 1;
 
+#[allow(clippy::large_enum_variant)]
 enum H2Outcome {
     Response(RawResponse),
     /// Origin negotiated `http/1.1` (`PROTO_H1_ONLY`) inside `cold_dial_lock`.
@@ -636,6 +888,7 @@ struct S3TransportInner {
     proxy: ProxyMatcher,
     no_proxy_raw: String,
     pools: RwLock<HashMap<OriginKey, Arc<OriginPool>>>,
+    rotation: RotationPolicy,
 }
 
 impl std::fmt::Debug for S3Transport {
@@ -655,13 +908,40 @@ impl S3Transport {
         );
         Self {
             inner: Arc::new(S3TransportInner {
-                dns: DnsCache::new(DNS_TTL),
+                dns: DnsCache::new(DNS_REFRESH_INTERVAL),
                 roots,
                 tls: TlsConnector::from(tls_cfg),
                 tls_h1: OnceLock::new(),
                 proxy: ProxyMatcher::from_env(),
                 no_proxy_raw: read_env_no_proxy(),
                 pools: RwLock::new(HashMap::default()),
+                rotation: RotationPolicy::default(),
+            }),
+            connect_timeout,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        connect_timeout: Duration,
+        dns: DnsCache,
+        rotation: RotationPolicy,
+        roots: Arc<rustls::RootCertStore>,
+    ) -> Self {
+        let tls_cfg = build_tls_config(
+            Arc::clone(&roots),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        );
+        Self {
+            inner: Arc::new(S3TransportInner {
+                dns,
+                roots,
+                tls: TlsConnector::from(tls_cfg),
+                tls_h1: OnceLock::new(),
+                proxy: ProxyMatcher::builder().build(),
+                no_proxy_raw: String::new(),
+                pools: RwLock::new(HashMap::default()),
+                rotation,
             }),
             connect_timeout,
         }
@@ -797,11 +1077,12 @@ impl S3Transport {
                 return Arc::clone(p);
             }
         }
+        let rotation = self.inner.rotation;
         let mut guard = self.inner.pools.write().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             guard
                 .entry((scheme, host.to_string(), port))
-                .or_insert_with(|| Arc::new(OriginPool::new())),
+                .or_insert_with(|| Arc::new(OriginPool::new_for_host(host, rotation))),
         )
     }
 
@@ -823,8 +1104,16 @@ impl S3Transport {
             let _guard = H2DialGuard {
                 pool: Arc::clone(&pool_bg),
             };
+            let vip_loads = pool_bg.h2_vip_loads();
             match this
-                .connect_origin("https", &host_bg, port, proxy_bg.as_ref())
+                .connect_origin_for_pool(
+                    "https",
+                    &host_bg,
+                    port,
+                    proxy_bg.as_ref(),
+                    &pool_bg,
+                    &vip_loads,
+                )
                 .await
             {
                 Ok(EstablishedConn::H2(conn)) => {
@@ -832,6 +1121,62 @@ impl S3Transport {
                 }
                 Ok(EstablishedConn::H1(_)) => {}
                 Err(_) => {
+                    pool_bg.note_h2_scale_failure();
+                }
+            }
+        });
+    }
+
+    /// Make-before-break H2 rotation for multi-VIP endpoints: dials a fresh
+    /// H2 connection to a least-loaded VIP in the background, swaps it into
+    /// `pool.h2_conns` atomically, and marks `victim` draining so in-flight
+    /// streams finish cleanly with zero errors and zero pool-size dip.
+    fn maybe_spawn_h2_rotation(
+        &self,
+        pool: &Arc<OriginPool>,
+        victim: &Arc<H2Conn>,
+        host: &str,
+        port: u16,
+    ) {
+        if !pool.is_multi_vip() || !victim.is_due_for_rotation(Instant::now()) {
+            return;
+        }
+        if !pool.try_claim_h2_rotate_slot() {
+            return;
+        }
+        if victim
+            .retiring
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            pool.h2_rotating.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let this = self.clone();
+        let pool_bg = Arc::clone(pool);
+        let victim_bg = Arc::clone(victim);
+        let host_bg = host.to_string();
+        tokio::spawn(async move {
+            let mut guard = H2RotateGuard {
+                pool: Arc::clone(&pool_bg),
+                victim: Arc::clone(&victim_bg),
+                replaced: false,
+            };
+            let vip_loads = pool_bg.h2_vip_loads();
+            match this
+                .connect_origin_for_pool("https", &host_bg, port, None, &pool_bg, &vip_loads)
+                .await
+            {
+                Ok(EstablishedConn::H2(fresh)) => {
+                    pool_bg.replace_h2(&victim_bg, fresh);
+                    guard.replaced = true;
+                }
+                Ok(EstablishedConn::H1(_)) => {
+                    // Unexpected ALPN downgrade during rotation: keep healthy H2 victim.
+                    pool_bg.note_h2_scale_failure();
+                }
+                Err(_) => {
+                    // Dial failed: backoff and keep healthy victim active.
                     pool_bg.note_h2_scale_failure();
                 }
             }
@@ -923,6 +1268,16 @@ impl S3Transport {
             return self
                 .send_via_http_proxy(intercept, method, abs_uri, host_header_value, headers, body)
                 .await;
+        }
+
+        // Coarsely trigger background multi-VIP DNS reservoir refresh on active
+        // hostname traffic so long-lived keep-alive/H2 pools keep discovering
+        // rotating cloud VIPs. Zero work for IP literals and proxied origins.
+        if !pool.is_ip_literal()
+            && proxy_intercept.is_none()
+            && (pool.req_seq.fetch_add(1, Ordering::Relaxed) & 0x7f) == 0
+        {
+            self.inner.dns.maybe_refresh_and_sync(host, pool);
         }
 
         let can_retry_post_send = is_idempotent(&method);
@@ -1105,8 +1460,16 @@ impl S3Transport {
                     match picked {
                         Some(h2) => h2,
                         None => {
-                            match Box::pin(self.connect_origin(scheme, host, port, proxy_intercept))
-                                .await?
+                            let vip_loads = pool.h2_vip_loads();
+                            match Box::pin(self.connect_origin_for_pool(
+                                scheme,
+                                host,
+                                port,
+                                proxy_intercept,
+                                pool,
+                                &vip_loads,
+                            ))
+                            .await?
                             {
                                 EstablishedConn::H2(h2) => {
                                     pool.add_h2(Arc::clone(&h2));
@@ -1136,6 +1499,10 @@ impl S3Transport {
                     }
                 }
             };
+
+            if proxy_intercept.is_none() && pool.is_multi_vip() {
+                self.maybe_spawn_h2_rotation(pool, &h2, host, port);
+            }
 
             attempts += 1;
             match send_on_h2(&h2, pool, &method, &abs_uri, headers, body.clone()).await {
@@ -1180,8 +1547,9 @@ impl S3Transport {
         headers: &[(HeaderName, HeaderValue)],
         body: Bytes,
     ) -> Result<RawResponse, TransportError> {
+        let vip_loads = pool.h2_vip_loads();
         match self
-            .connect_origin(scheme, host, port, proxy_intercept)
+            .connect_origin_for_pool(scheme, host, port, proxy_intercept, pool, &vip_loads)
             .await?
         {
             EstablishedConn::H2(h2) => {
@@ -1207,7 +1575,7 @@ impl S3Transport {
                     H2Outcome::Response(resp) => Ok(resp),
                     H2Outcome::FallbackH1 => {
                         match self
-                            .connect_origin(scheme, host, port, proxy_intercept)
+                            .connect_origin_for_pool(scheme, host, port, proxy_intercept, pool, &[])
                             .await?
                         {
                             EstablishedConn::H1(h1) => {
@@ -1293,14 +1661,16 @@ impl S3Transport {
         }
 
         let deadline = tokio::time::Instant::now() + self.connect_timeout;
-        let stream = self.connect_tcp(proxy_host, proxy_port, deadline).await?;
+        let (stream, peer_ip) = self
+            .connect_tcp(proxy_host, proxy_port, deadline, Some(&pool), &[])
+            .await?;
         let h1 = if proxy_scheme == "https" {
             let tls = self
                 .handshake_tls_with(self.tls_h1(), proxy_host, proxy_port, stream, deadline)
                 .await?;
-            handshake_h1(tls).await?
+            handshake_h1(tls, Some(peer_ip), pool.rotation).await?
         } else {
-            handshake_h1(stream).await?
+            handshake_h1(stream, Some(peer_ip), pool.rotation).await?
         };
         let resp = send_on_h1(
             h1,
@@ -1317,40 +1687,48 @@ impl S3Transport {
         check_http_proxy_response(resp)
     }
 
-    async fn connect_origin(
+    async fn connect_origin_for_pool(
         &self,
         scheme: &'static str,
         host: &str,
         port: u16,
         proxy: Option<&Intercept>,
+        pool: &OriginPool,
+        vip_loads: &[(IpAddr, usize)],
     ) -> Result<EstablishedConn, TransportError> {
         let deadline = tokio::time::Instant::now() + self.connect_timeout;
         if scheme == "https"
             && let Some(intercept) = proxy
         {
             let (proxy_scheme, proxy_host, proxy_port) = parse_proxy_target(intercept)?;
-            let tcp = self.connect_tcp(proxy_host, proxy_port, deadline).await?;
+            let (tcp, _) = self
+                .connect_tcp(proxy_host, proxy_port, deadline, None, &[])
+                .await?;
             if proxy_scheme == "https" {
                 let mut proxy_tls = self
                     .handshake_tls_with(self.tls_h1(), proxy_host, proxy_port, tcp, deadline)
                     .await?;
                 perform_http_connect(&mut proxy_tls, intercept, host, port, deadline).await?;
                 let inner_tls = self.handshake_tls(host, port, proxy_tls, deadline).await?;
-                return finish_https_alpn(inner_tls).await;
+                return finish_https_alpn(inner_tls, None, pool.rotation).await;
             }
             let mut tcp = tcp;
             perform_http_connect(&mut tcp, intercept, host, port, deadline).await?;
             let tls_stream = self.handshake_tls(host, port, tcp, deadline).await?;
-            return finish_https_alpn(tls_stream).await;
+            return finish_https_alpn(tls_stream, None, pool.rotation).await;
         }
 
-        let tcp = self.connect_tcp(host, port, deadline).await?;
+        let (tcp, peer_ip) = self
+            .connect_tcp(host, port, deadline, Some(pool), vip_loads)
+            .await?;
         if scheme == "http" {
-            return Ok(EstablishedConn::H1(handshake_h1(tcp).await?));
+            return Ok(EstablishedConn::H1(
+                handshake_h1(tcp, Some(peer_ip), pool.rotation).await?,
+            ));
         }
 
         let tls_stream = self.handshake_tls(host, port, tcp, deadline).await?;
-        finish_https_alpn(tls_stream).await
+        finish_https_alpn(tls_stream, Some(peer_ip), pool.rotation).await
     }
 
     async fn handshake_tls<S>(
@@ -1394,21 +1772,36 @@ impl S3Transport {
         host: &str,
         port: u16,
         deadline: tokio::time::Instant,
-    ) -> Result<TcpStream, TransportError> {
+        sync_pool: Option<&OriginPool>,
+        vip_loads: &[(IpAddr, usize)],
+    ) -> Result<(TcpStream, IpAddr), TransportError> {
         const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
 
-        let addrs = tokio::time::timeout_at(deadline, self.inner.dns.resolve(host))
-            .await
-            .map_err(|_| {
-                TransportError::ConnectTimeout(format!("DNS lookup for {host} timed out"))
-            })?
-            .map_err(TransportError::Connect)?;
+        let (addrs, healthy) =
+            tokio::time::timeout_at(deadline, self.inner.dns.resolve_balanced(host, vip_loads))
+                .await
+                .map_err(|_| {
+                    TransportError::ConnectTimeout(format!("DNS lookup for {host} timed out"))
+                })?
+                .map_err(TransportError::Connect)?;
+
+        if let Some(pool) = sync_pool {
+            pool.set_healthy_vips(healthy);
+        }
 
         if addrs.is_empty() {
             return Err(TransportError::ConnectTimeout(format!(
                 "DNS lookup for {host} returned no addresses"
             )));
         }
+
+        let note_fail = |ip: IpAddr| {
+            if let Some(rem) = self.inner.dns.note_failure(host, ip)
+                && let Some(pool) = sync_pool
+            {
+                pool.set_healthy_vips(rem);
+            }
+        };
 
         // Fast path for single IP (common on loopback / custom endpoints).
         if addrs.len() == 1 {
@@ -1417,14 +1810,14 @@ impl S3Transport {
             return match tokio::time::timeout_at(deadline, TcpStream::connect(sock)).await {
                 Ok(Ok(stream)) => {
                     configure_tcp_socket(&stream);
-                    Ok(stream)
+                    Ok((stream, ip))
                 }
                 Ok(Err(e)) => {
-                    self.inner.dns.note_failure(host, ip);
+                    note_fail(ip);
                     Err(TransportError::Connect(e))
                 }
                 Err(_) => {
-                    self.inner.dns.note_failure(host, ip);
+                    note_fail(ip);
                     Err(TransportError::ConnectTimeout(format!(
                         "TCP connect to {host}:{port} ({ip}) timed out"
                     )))
@@ -1483,14 +1876,14 @@ impl S3Transport {
                     // so subsequent dials skip blackholed VIPs immediately.
                     if let Some(win_pos) = pending_ips.iter().position(|&p| p == win_ip) {
                         for &slow_ip in &pending_ips[..win_pos] {
-                            self.inner.dns.note_failure(host, slow_ip);
+                            note_fail(slow_ip);
                         }
                     }
-                    return Ok(stream);
+                    return Ok((stream, win_ip));
                 }
                 Ok(Some((ip, Err(e)))) => {
                     pending_ips.retain(|&p| p != ip);
-                    self.inner.dns.note_failure(host, ip);
+                    note_fail(ip);
                     last_err = Some(TransportError::Connect(e));
                     // Immediate failover on fast refusal/RST without waiting for stagger.
                     if push_next(&mut iter, &mut pending_ips, &mut in_flight) {
@@ -1502,7 +1895,7 @@ impl S3Transport {
                     if tokio::time::Instant::now() >= deadline {
                         timed_out = true;
                         for hung_ip in pending_ips.drain(..) {
-                            self.inner.dns.note_failure(host, hung_ip);
+                            note_fail(hung_ip);
                         }
                         break;
                     }
@@ -1536,19 +1929,29 @@ fn configure_tcp_socket(stream: &TcpStream) {
 
 async fn finish_https_alpn<S>(
     tls_stream: tokio_rustls::client::TlsStream<S>,
+    peer_ip: Option<IpAddr>,
+    policy: RotationPolicy,
 ) -> Result<EstablishedConn, TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
     if negotiated_h2 {
-        Ok(EstablishedConn::H2(handshake_h2(tls_stream).await?))
+        Ok(EstablishedConn::H2(
+            handshake_h2(tls_stream, peer_ip, policy).await?,
+        ))
     } else {
-        Ok(EstablishedConn::H1(handshake_h1(tls_stream).await?))
+        Ok(EstablishedConn::H1(
+            handshake_h1(tls_stream, peer_ip, policy).await?,
+        ))
     }
 }
 
-async fn handshake_h1<S>(stream: S) -> Result<H1Conn, TransportError>
+async fn handshake_h1<S>(
+    stream: S,
+    peer_ip: Option<IpAddr>,
+    policy: RotationPolicy,
+) -> Result<H1Conn, TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1561,13 +1964,23 @@ where
     tokio::spawn(async move {
         let _ = conn.await;
     });
+    let now = Instant::now();
     Ok(H1Conn {
         sender,
-        last_used: Instant::now(),
+        last_used: now,
+        created_at: now,
+        requests_served: 0,
+        max_age: jitter_duration(policy.h1_age_min, policy.h1_age_max),
+        max_requests: jitter_u64(policy.h1_reqs_min as u64, policy.h1_reqs_max as u64) as u32,
+        peer_ip,
     })
 }
 
-async fn handshake_h2<S>(stream: S) -> Result<Arc<H2Conn>, TransportError>
+async fn handshake_h2<S>(
+    stream: S,
+    peer_ip: Option<IpAddr>,
+    policy: RotationPolicy,
+) -> Result<Arc<H2Conn>, TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1595,6 +2008,12 @@ where
         sender,
         in_flight: AtomicUsize::new(0),
         draining: AtomicBool::new(false),
+        retiring: AtomicBool::new(false),
+        created_at: Instant::now(),
+        requests_served: AtomicU64::new(0),
+        max_age: jitter_duration(policy.h2_age_min, policy.h2_age_max),
+        max_requests: jitter_u64(policy.h2_reqs_min, policy.h2_reqs_max),
+        peer_ip,
     }))
 }
 
@@ -1795,6 +2214,7 @@ async fn send_on_h2(
         (TransportError::Http(msg), retry)
     })?;
     let (parts, incoming) = resp.into_parts();
+    h2.requests_served.fetch_add(1, Ordering::Relaxed);
     Ok(RawResponse {
         status: parts.status,
         headers: parts.headers,
@@ -1833,6 +2253,7 @@ async fn send_on_h1(
     .map_err(|e| (e, StaleRetry::None))?;
     match h1.sender.try_send_request(req).await {
         Ok(resp) => {
+            h1.requests_served = h1.requests_served.saturating_add(1);
             let (parts, incoming) = resp.into_parts();
             let keep_alive = should_keep_h1_alive(parts.version, &parts.headers);
             let mut body = PooledBody {
@@ -1949,7 +2370,7 @@ mod tests {
         });
 
         let pool = Arc::new(OriginPool::new());
-        let h2 = handshake_h2(client_io)
+        let h2 = handshake_h2(client_io, None, RotationPolicy::default())
             .await
             .expect("HTTP/2 handshake with TokioTimer must succeed");
         let uri: Uri = "https://example.test/ping".parse().unwrap();
@@ -2012,7 +2433,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
         let pool = Arc::new(OriginPool::new());
-        let h2 = handshake_h2(client_io).await.unwrap();
+        let h2 = handshake_h2(client_io, None, RotationPolicy::default())
+            .await
+            .unwrap();
         let uri: Uri = "https://example.test/refused".parse().unwrap();
         let (err, retry) = send_on_h2(&h2, &pool, &Method::POST, &uri, &[], Bytes::new())
             .await
@@ -2064,7 +2487,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         });
-        let h2_goaway = handshake_h2(client_io2).await.unwrap();
+        let h2_goaway = handshake_h2(client_io2, None, RotationPolicy::default())
+            .await
+            .unwrap();
         let (_err2, retry2) = send_on_h2(&h2_goaway, &pool, &Method::GET, &uri, &[], Bytes::new())
             .await
             .err()
@@ -2179,7 +2604,9 @@ mod tests {
                     }
                 }
             }));
-            let c = handshake_h2(client_io).await.unwrap();
+            let c = handshake_h2(client_io, None, RotationPolicy::default())
+                .await
+                .unwrap();
             pool.add_h2(Arc::clone(&c));
             conns.push(c);
         }
@@ -2212,7 +2639,11 @@ mod tests {
         conns[1]
             .in_flight
             .store(H2_MAX_STREAMS_PER_CONN + 2, Ordering::Relaxed);
-        pool.h2_dialing.store(1, Ordering::Release);
+        // Saturate `h2_dialing` so `maybe_spawn_h2_scale_out` does not launch a
+        // real TCP dial to `127.0.0.1:443` whose fast ECONNREFUSED would wake
+        // `h2_conn_ready` before the simulated `fresh_conn` arrives.
+        pool.h2_dialing
+            .store(H2_MAX_PARALLEL_DIALS, Ordering::Release);
         let transport = S3Transport::new(Duration::from_secs(2));
         let (fresh_io, mut fresh_srv) = tokio::io::duplex(16 * 1024);
         servers.push(tokio::spawn(async move {
@@ -2230,7 +2661,9 @@ mod tests {
                 }
             }
         }));
-        let fresh_conn = handshake_h2(fresh_io).await.unwrap();
+        let fresh_conn = handshake_h2(fresh_io, None, RotationPolicy::default())
+            .await
+            .unwrap();
         let pool_bg = Arc::clone(&pool);
         let fresh_bg = Arc::clone(&fresh_conn);
         tokio::spawn(async move {
@@ -2253,6 +2686,7 @@ mod tests {
         let (picked, _) = pool.pick_h2_excluding(&[&conns[0]]);
         assert!(picked.is_none());
 
+        drop(balanced);
         drop(pool);
         drop(conns);
         drop(fresh_conn);
@@ -2471,6 +2905,12 @@ mod tests {
                     sender,
                     in_flight: AtomicUsize::new(0),
                     draining: AtomicBool::new(false),
+                    retiring: AtomicBool::new(false),
+                    created_at: Instant::now(),
+                    requests_served: AtomicU64::new(0),
+                    max_age: H2_ROTATE_AGE_MAX,
+                    max_requests: H2_ROTATE_REQS_MAX,
+                    peer_ip: None,
                 }),
                 server,
             )
@@ -2572,5 +3012,419 @@ mod tests {
                 .await;
             assert!(err.is_err(), "exhausted H2_MAX_ATTEMPTS must return Err");
         }
+    }
+
+    #[test]
+    fn dns_reservoir_merges_expires_evicts_failed_and_backs_off_single_ip() {
+        let dns = DnsCache::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
+        let ip3: IpAddr = "10.0.0.3".parse().unwrap();
+        let ip4: IpAddr = "10.0.0.4".parse().unwrap();
+
+        // Round 1: [ip1, ip2]
+        let (_, h1) = dns.store_at("s3.multi.test".into(), vec![ip1, ip2], t0, &[]);
+        assert_eq!(h1, 2);
+
+        // Round 2 (+15s): [ip2, ip3, ip4] merges with still-fresh ip1 -> 4 VIPs.
+        let t1 = t0 + Duration::from_secs(15);
+        let (_, h2) = dns.store_at("s3.multi.test".into(), vec![ip2, ip3, ip4], t1, &[]);
+        assert_eq!(h2, 4);
+        let entry = Arc::clone(dns.entries.load().get("s3.multi.test").unwrap());
+        assert_eq!(entry.vips.len(), 4);
+
+        // Failing ip1 (not in latest reply) evicts it immediately, leaving 3 VIPs.
+        let rem = dns.note_failure("s3.multi.test", ip1);
+        assert_eq!(rem, Some(3));
+        let after_evict = Arc::clone(dns.entries.load().get("s3.multi.test").unwrap());
+        assert!(!after_evict.vips.iter().any(|v| v.ip == ip1));
+        assert_eq!(after_evict.vips.len(), 3);
+
+        // Round 3 (+150s > DNS_VIP_EXPIRE): unseen ip2/ip3 expire, only ip4 remains.
+        let t2 = t1 + Duration::from_secs(150);
+        let (_, h3) = dns.store_at("s3.multi.test".into(), vec![ip4], t2, &[]);
+        assert_eq!(h3, 1);
+
+        // Single-IP host backs off refresh interval: 10s -> 30s -> 60s.
+        let s0 = Instant::now();
+        dns.store_at("minio.single.test".into(), vec![ip1], s0, &[]);
+        let e0 = Arc::clone(dns.entries.load().get("minio.single.test").unwrap());
+        assert_eq!(
+            e0.next_refresh_at.duration_since(s0),
+            Duration::from_secs(10)
+        );
+        assert_eq!(e0.unchanged_single_ip_streak, 0);
+
+        let s1 = s0 + Duration::from_secs(10);
+        dns.store_at("minio.single.test".into(), vec![ip1], s1, &[]);
+        let e1 = Arc::clone(dns.entries.load().get("minio.single.test").unwrap());
+        assert_eq!(
+            e1.next_refresh_at.duration_since(s1),
+            Duration::from_secs(30)
+        );
+        assert_eq!(e1.unchanged_single_ip_streak, 1);
+
+        let s2 = s1 + Duration::from_secs(30);
+        dns.store_at("minio.single.test".into(), vec![ip1], s2, &[]);
+        let e2 = Arc::clone(dns.entries.load().get("minio.single.test").unwrap());
+        assert_eq!(
+            e2.next_refresh_at.duration_since(s2),
+            Duration::from_secs(60)
+        );
+        assert_eq!(e2.unchanged_single_ip_streak, 2);
+    }
+
+    #[test]
+    fn dns_select_ips_balanced_prefers_least_loaded_vips_and_preserves_dual_stack() {
+        let dns = DnsCache::new(Duration::from_secs(10));
+        let now = Instant::now();
+        let mut addrs = Vec::new();
+        for i in 1..=10u8 {
+            addrs.push(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, i)));
+        }
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        addrs.push(v6);
+        dns.store_at("dual.s3.test".into(), addrs, now, &[]);
+        let entry = Arc::clone(dns.entries.load().get("dual.s3.test").unwrap());
+
+        // Heavy load on the first 9 IPv4s; 10.0.0.10 and v6 have load 0 -> picked first!
+        let loads: Vec<(IpAddr, usize)> = (1..=9u8)
+            .map(|i| (IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, i)), 4))
+            .collect();
+        let picked = self::dns::select_ips_balanced(&entry, now, &loads);
+        assert_eq!(picked.len(), DNS_MAX_DIAL_CANDIDATES);
+        let ip10: IpAddr = "10.0.0.10".parse().unwrap();
+        assert!(
+            picked[..2].contains(&ip10) && picked[..2].contains(&v6),
+            "zero-load VIPs must sort first: {picked:?}"
+        );
+        assert!(
+            picked.iter().any(IpAddr::is_ipv4) && picked.iter().any(IpAddr::is_ipv6),
+            "capped Happy Eyeballs window must preserve dual-stack representation"
+        );
+    }
+
+    async fn spawn_counting_h1_server(
+        bind_ip: IpAddr,
+        port: u16,
+    ) -> (
+        u16,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, port))
+            .await
+            .expect("bind loopback listener");
+        let local_port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let requests_bg = Arc::clone(&requests);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                let reqs = Arc::clone(&requests_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                reqs.fetch_add(1, Ordering::Relaxed);
+                                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                                if stream.write_all(resp).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (local_port, accepts, requests, handle)
+    }
+
+    /// Hard Constraint C: single-IP endpoints (both IP literal `127.0.0.1` and a
+    /// hostname resolving to a single IP) must NEVER rotate or redial healthy
+    /// keep-alive connections, even with aggressive multi-VIP rotation thresholds.
+    #[tokio::test]
+    async fn hard_constraint_c_single_ip_endpoint_has_zero_connection_churn() {
+        let (port, accepts, requests, server) =
+            spawn_counting_h1_server(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0).await;
+        let aggressive_policy = RotationPolicy {
+            h1_age_min: Duration::from_millis(1),
+            h1_age_max: Duration::from_millis(1),
+            h1_reqs_min: 1,
+            h1_reqs_max: 1,
+            h2_age_min: Duration::from_millis(1),
+            h2_age_max: Duration::from_millis(1),
+            h2_reqs_min: 1,
+            h2_reqs_max: 1,
+        };
+        let dns_calls = Arc::new(AtomicUsize::new(0));
+        let dns_calls_bg = Arc::clone(&dns_calls);
+        let dns = DnsCache::with_custom_lookup(
+            Duration::from_millis(10),
+            Duration::from_secs(60),
+            Arc::new(move |_| {
+                dns_calls_bg.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)])
+            }),
+        );
+        let transport = S3Transport::new_for_test(
+            Duration::from_secs(2),
+            dns,
+            aggressive_policy,
+            Arc::new(rustls::RootCertStore::empty()),
+        );
+
+        // 1) IP literal `127.0.0.1`: 20 sequential requests reuse 1 TCP socket, 0 DNS calls.
+        let ip_uri: Uri = format!("http://127.0.0.1:{port}/ping").parse().unwrap();
+        for _ in 0..20 {
+            let resp = transport
+                .send_uri(Method::GET, ip_uri.clone(), &[], Bytes::new())
+                .await
+                .expect("IP literal GET must succeed");
+            assert_eq!(resp.status, StatusCode::OK);
+            let body = resp.body.collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"ok");
+        }
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            1,
+            "IP literal must reuse single TCP socket with zero rotation churn"
+        );
+        assert_eq!(
+            dns_calls.load(Ordering::Relaxed),
+            0,
+            "IP literal must make zero DNS lookups"
+        );
+
+        // 2) Single-IP hostname `single.minio.test`: 20 sequential requests reuse 1 TCP socket.
+        let host_uri: Uri = format!("http://single.minio.test:{port}/ping")
+            .parse()
+            .unwrap();
+        for _ in 0..20 {
+            let resp = transport
+                .send_uri(Method::GET, host_uri.clone(), &[], Bytes::new())
+                .await
+                .expect("single-IP hostname GET must succeed");
+            assert_eq!(resp.status, StatusCode::OK);
+            let body = resp.body.collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"ok");
+        }
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            2,
+            "single-IP hostname must open exactly 1 TCP socket and never rotate it"
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 40);
+        server.abort();
+    }
+
+    /// Multi-VIP H1 test: with rotating DNS returning 3 loopback VIPs (`127.0.0.1`,
+    /// `127.0.0.2`, `127.0.0.3` on the same port), passive rotation distributes
+    /// traffic across all discovered VIPs with zero errors.
+    #[tokio::test]
+    async fn multi_vip_h1_passive_rotation_spreads_across_discovered_vips() {
+        let ip1 = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
+        let ip2 = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2));
+        let ip3 = IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 3));
+
+        // Bind ip1 on ephemeral port 0, then bind ip2 and ip3 on the same port
+        // (Linux loopback supports the full 127.0.0.0/8 subnet; skip cleanly if
+        // another platform only configures 127.0.0.1).
+        let (port, acc1, req1, srv1) = spawn_counting_h1_server(ip1, 0).await;
+        let Ok(l2) = tokio::net::TcpListener::bind(SocketAddr::new(ip2, port)).await else {
+            srv1.abort();
+            return;
+        };
+        let Ok(l3) = tokio::net::TcpListener::bind(SocketAddr::new(ip3, port)).await else {
+            drop(l2);
+            srv1.abort();
+            return;
+        };
+        drop(l2);
+        drop(l3);
+        let (_, acc2, req2, srv2) = spawn_counting_h1_server(ip2, port).await;
+        let (_, acc3, req3, srv3) = spawn_counting_h1_server(ip3, port).await;
+
+        let dns_round = Arc::new(AtomicUsize::new(0));
+        let dns_round_bg = Arc::clone(&dns_round);
+        let dns = DnsCache::with_custom_lookup(
+            Duration::from_millis(5),
+            Duration::from_secs(60),
+            Arc::new(move |_| {
+                let r = dns_round_bg.fetch_add(1, Ordering::Relaxed);
+                if r == 0 {
+                    Ok(vec![ip1, ip2])
+                } else {
+                    Ok(vec![ip2, ip3])
+                }
+            }),
+        );
+        let policy = RotationPolicy {
+            h1_age_min: Duration::from_secs(60),
+            h1_age_max: Duration::from_secs(60),
+            h1_reqs_min: 3,
+            h1_reqs_max: 3,
+            h2_age_min: Duration::from_secs(60),
+            h2_age_max: Duration::from_secs(60),
+            h2_reqs_min: 10,
+            h2_reqs_max: 10,
+        };
+        let transport = S3Transport::new_for_test(
+            Duration::from_secs(2),
+            dns,
+            policy,
+            Arc::new(rustls::RootCertStore::empty()),
+        );
+
+        let uri: Uri = format!("http://s3.vip-pool.test:{port}/obj")
+            .parse()
+            .unwrap();
+        for i in 0..30 {
+            if i == 10 {
+                // Allow the 5ms DNS refresh interval to elapse so round 2 merges ip3.
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+            let resp = transport
+                .send_uri(Method::GET, uri.clone(), &[], Bytes::new())
+                .await
+                .expect("multi-VIP H1 GET must succeed");
+            assert_eq!(resp.status, StatusCode::OK);
+            let body = resp.body.collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"ok");
+        }
+
+        let r1 = req1.load(Ordering::Relaxed);
+        let r2 = req2.load(Ordering::Relaxed);
+        let r3 = req3.load(Ordering::Relaxed);
+        assert_eq!(r1 + r2 + r3, 30);
+        assert!(
+            r1 > 0 && r2 > 0 && r3 > 0,
+            "passive multi-VIP rotation must spread requests across all 3 VIPs (got r1={r1}, r2={r2}, r3={r3}; accepts={},{},{})",
+            acc1.load(Ordering::Relaxed),
+            acc2.load(Ordering::Relaxed),
+            acc3.load(Ordering::Relaxed),
+        );
+
+        srv1.abort();
+        srv2.abort();
+        srv3.abort();
+    }
+
+    /// Make-before-break H2 rotation test: verifies `replace_h2` swaps `victim`
+    /// with `fresh` atomically while an in-flight stream on `victim` completes
+    /// cleanly with zero error, and that `H2RotateGuard` clears `victim.retiring`
+    /// if a background rotation dial fails.
+    #[tokio::test]
+    async fn multi_vip_h2_make_before_break_replace_drains_cleanly_without_pool_dip() {
+        let ip1: IpAddr = "10.0.0.1".parse().unwrap();
+        let ip2: IpAddr = "10.0.0.2".parse().unwrap();
+        let pool = Arc::new(OriginPool::new_for_host(
+            "s3.h2-multi.test",
+            RotationPolicy {
+                h2_reqs_min: 2,
+                h2_reqs_max: 2,
+                ..RotationPolicy::default()
+            },
+        ));
+        pool.set_healthy_vips(3);
+        assert!(pool.is_multi_vip());
+
+        let (c1_io, s1_io) = tokio::io::duplex(32 * 1024);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let s1 = tokio::spawn(async move {
+            let mut h2_srv = h2::server::handshake(s1_io).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = h2_srv.accept().await {
+                let _ = release_rx.await;
+                let resp = http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(Bytes::from_static(b"from-victim"), true)
+                    .unwrap();
+            }
+            while h2_srv.accept().await.is_some() {}
+        });
+        let (c2_io, s2_io) = tokio::io::duplex(32 * 1024);
+        let s2 = tokio::spawn(async move {
+            let mut h2_srv = h2::server::handshake(s2_io).await.unwrap();
+            while let Some(Ok((_req, mut respond))) = h2_srv.accept().await {
+                let resp = http::Response::builder()
+                    .status(StatusCode::OK)
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                send.send_data(Bytes::from_static(b"from-fresh"), true)
+                    .unwrap();
+            }
+        });
+
+        let victim = handshake_h2(c1_io, Some(ip1), pool.rotation).await.unwrap();
+        let fresh = handshake_h2(c2_io, Some(ip2), pool.rotation).await.unwrap();
+        pool.add_h2(Arc::clone(&victim));
+        assert_eq!(pool.h2_vip_loads(), vec![(ip1, 1)]);
+
+        // Start an in-flight stream on `victim` before replacing it.
+        let uri: Uri = "https://s3.h2-multi.test/k".parse().unwrap();
+        let victim_fut = {
+            let v = Arc::clone(&victim);
+            let p = Arc::clone(&pool);
+            let u = uri.clone();
+            tokio::spawn(async move {
+                let resp = send_on_h2(&v, &p, &Method::GET, &u, &[], Bytes::new())
+                    .await
+                    .expect("in-flight stream on victim must succeed");
+                resp.body.collect().await.unwrap().to_bytes()
+            })
+        };
+        tokio::task::yield_now().await;
+
+        // Atomically replace victim -> fresh while stream is in flight.
+        pool.replace_h2(&victim, Arc::clone(&fresh));
+        assert!(victim.is_unavailable(), "victim must be marked draining");
+        assert_eq!(
+            pool.h2_conns.load().len(),
+            1,
+            "pool size must never dip during make-before-break replacement"
+        );
+        assert_eq!(pool.h2_vip_loads(), vec![(ip2, 1)]);
+
+        // New requests immediately land on `fresh`.
+        let (picked, _) = pool.pick_h2();
+        let picked = picked.expect("fresh H2 conn must be immediately selectable");
+        assert!(Arc::ptr_eq(&picked, &fresh));
+        let fresh_resp = send_on_h2(&picked, &pool, &Method::GET, &uri, &[], Bytes::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            &fresh_resp.body.collect().await.unwrap().to_bytes()[..],
+            b"from-fresh"
+        );
+
+        // Release in-flight victim stream: completes with zero error!
+        let _ = release_tx.send(());
+        assert_eq!(&victim_fut.await.unwrap()[..], b"from-victim");
+
+        // Verify H2RotateGuard restores `retiring=false` and `h2_rotating=0` on failure.
+        assert!(pool.try_claim_h2_rotate_slot());
+        fresh.retiring.store(true, Ordering::Release);
+        {
+            let _guard = H2RotateGuard {
+                pool: Arc::clone(&pool),
+                victim: Arc::clone(&fresh),
+                replaced: false,
+            };
+        }
+        assert!(!fresh.retiring.load(Ordering::Acquire));
+        assert_eq!(pool.h2_rotating.load(Ordering::Acquire), 0);
+
+        s1.abort();
+        s2.abort();
     }
 }

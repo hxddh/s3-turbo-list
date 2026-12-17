@@ -183,6 +183,46 @@ pub(super) struct SegmentControl {
     /// Not for a diff range's left side: its channel is full while the
     /// right side catches up, which lists on.
     waits_on_channel: bool,
+    /// Optional event-driven reactor wake signal fired when a page crosses the
+    /// split watermark while idle capacity exists (eliminates waiting for the
+    /// periodic 80 ms/20 ms split-check timer).
+    split_wake: Option<SplitWake>,
+}
+
+/// Event-driven wake handle shared between the reactor and in-flight segments.
+#[derive(Clone, Default)]
+pub(super) struct SplitWake {
+    has_idle: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl SplitWake {
+    #[inline]
+    pub(super) fn set_idle(&self, idle: bool) {
+        self.has_idle.store(idle, Ordering::Relaxed);
+    }
+
+    pub(super) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    #[inline]
+    fn maybe_notify_on_page(&self, control: &SegmentControl, new_pages: u32) {
+        if self.has_idle.load(Ordering::Relaxed)
+            && !control.finished.load(Ordering::Relaxed)
+            && !control.splitting.load(Ordering::Relaxed)
+            && !control.unsplittable.load(Ordering::Relaxed)
+            && new_pages >= control.next_probe_page.load(Ordering::Relaxed)
+            && new_pages > control.last_runtime_split_page.load(Ordering::Relaxed)
+        {
+            self.notify.notify_one();
+        }
+    }
+
+    #[inline]
+    fn notify_waiting(&self) {
+        self.notify.notify_one();
+    }
 }
 
 impl SegmentControl {
@@ -206,6 +246,12 @@ impl SegmentControl {
     /// Attach an exact leaf prefix scope (inherited by runtime-split children).
     pub(super) fn with_scoped_prefix(mut self, prefix: Option<String>) -> Self {
         self.scoped_prefix = prefix;
+        self
+    }
+
+    /// Attach the reactor's event-driven split wake signal.
+    pub(super) fn with_split_wake(mut self, wake: SplitWake) -> Self {
+        self.split_wake = Some(wake);
         self
     }
 
@@ -309,6 +355,7 @@ impl SegmentControl {
             finished: AtomicBool::new(false),
             twin: None,
             waits_on_channel: true,
+            split_wake: None,
         }
     }
 
@@ -349,7 +396,13 @@ impl SegmentControl {
 
     /// Mark the segment as waiting for its output channel (or done waiting).
     pub(super) fn set_waiting(&self, waiting: bool) {
-        self.waiting.store(waiting, Ordering::Relaxed);
+        let prev = self.waiting.swap(waiting, Ordering::Relaxed);
+        if waiting
+            && !prev
+            && let Some(wake) = &self.split_wake
+        {
+            wake.notify_waiting();
+        }
     }
 
     /// Whether the segment is waiting for its output channel.
@@ -433,11 +486,15 @@ impl SegmentControl {
 
     pub(super) fn record_page(&self, cursor: &str) {
         let mut inner = self.inner.lock().unwrap();
+        let advanced = cursor > inner.cursor.as_str();
         inner.cursor.clear();
         inner.cursor.push_str(cursor);
         drop(inner);
         self.local_short_normal.store(false, Ordering::Relaxed);
-        self.pages.fetch_add(1, Ordering::Release);
+        let new_pages = self.pages.fetch_add(1, Ordering::Release) + 1;
+        if advanced && let Some(wake) = &self.split_wake {
+            wake.maybe_notify_on_page(self, new_pages);
+        }
     }
 
     /// Where the remaining range starts, and its end. A diff range's
@@ -493,7 +550,7 @@ impl SegmentControl {
         self.is_split_candidate_for(false, false)
     }
 
-    fn is_split_candidate_for(&self, deep_tail: bool, is_head_blocking: bool) -> bool {
+    pub(super) fn is_split_candidate_for(&self, deep_tail: bool, is_head_blocking: bool) -> bool {
         if self.finished.load(Ordering::Acquire)
             || self.splitting.load(Ordering::Acquire)
             || self.unsplittable.load(Ordering::Acquire)
@@ -527,15 +584,38 @@ impl SegmentControl {
         self.is_right_split_candidate_for(false, false)
     }
 
-    /// Whether this diff range's left side has finished while its right side
-    /// (`twin`) still has a long tail eligible for runtime splitting.
-    fn is_right_split_candidate_for(&self, deep_tail: bool, is_head_blocking: bool) -> bool {
-        self.finished.load(Ordering::Acquire)
-            && !self.is_waiting()
-            && self.twin.as_ref().is_some_and(|t| {
-                t.control
-                    .is_split_candidate_for(deep_tail, is_head_blocking)
-            })
+    /// Whether this diff range's right side (`twin`) has a long tail eligible
+    /// for runtime splitting while the left side is finished, unsplittable, or
+    /// strongly outpaced by the right side (`is_head_blocking` or right has at
+    /// least `max(2 * left_pages, 2 * SPLIT_MIN_PAGES)` pages while left is
+    /// not itself eligible/splitting).
+    pub(super) fn is_right_split_candidate_for(
+        &self,
+        deep_tail: bool,
+        is_head_blocking: bool,
+    ) -> bool {
+        if self.is_waiting() {
+            return false;
+        }
+        let Some(twin) = self.twin.as_ref() else {
+            return false;
+        };
+        if !twin
+            .control
+            .is_split_candidate_for(deep_tail, is_head_blocking)
+        {
+            return false;
+        }
+        if self.finished.load(Ordering::Acquire) || self.unsplittable.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.splitting.load(Ordering::Acquire) || self.is_split_candidate_for(deep_tail, false) {
+            return false;
+        }
+        let left_pages = self.pages.load(Ordering::Acquire);
+        let right_pages = twin.control.pages.load(Ordering::Acquire);
+        (is_head_blocking && right_pages > left_pages)
+            || right_pages >= left_pages.saturating_mul(2).max(SPLIT_MIN_PAGES * 2)
     }
 
     /// Apply external cuts (from startup discovery) directly under `shaping`
@@ -692,7 +772,7 @@ impl SegmentControl {
         };
         let _left_shaping = self.shaping();
         let _right_shaping = twin.control.shaping();
-        if !self.finished.load(Ordering::Acquire) || twin.control.finished.load(Ordering::Acquire) {
+        if twin.control.finished.load(Ordering::Acquire) {
             if !from_discovery {
                 twin.control.splitting.store(false, Ordering::Release);
             }
@@ -700,15 +780,18 @@ impl SegmentControl {
         }
         let mut left_inner = self.inner.lock().unwrap();
         let mut right_inner = twin.control.inner.lock().unwrap();
-        let left_final_cursor = left_inner.cursor.as_str();
+        let left_cursor = left_inner.cursor.as_str();
+        let left_end = left_inner.end_before.as_deref();
         let right_cursor = right_inner.cursor.as_str();
         let right_end = right_inner.end_before.as_deref();
         let mut cuts_right: Vec<String> = proposed_right
             .into_iter()
             .filter(|c| {
+                let c_left = twin.keys.to_left(c);
                 c.as_str() > right_cursor
                     && right_end.is_none_or(|e| c.as_str() < e)
-                    && twin.keys.to_left(c).as_str() > left_final_cursor
+                    && c_left.as_str() > left_cursor
+                    && left_end.is_none_or(|e| c_left.as_str() < e)
             })
             .collect();
         cuts_right.sort();
@@ -736,11 +819,14 @@ impl SegmentControl {
         }
         let first_left = twin.keys.to_left(&first_right);
         right_inner.end_before = Some(first_right);
+        right_inner.end_exclusive = false;
         let old_left_end = left_inner.end_before.replace(first_left);
+        let old_left_exclusive = std::mem::replace(&mut left_inner.end_exclusive, false);
         drop(right_inner);
         drop(left_inner);
         let cuts_left: Vec<String> = cuts_right.iter().map(|c| twin.keys.to_left(c)).collect();
         let mut children = Vec::with_capacity(cuts_left.len());
+        let last_idx = cuts_left.len() - 1;
         for (i, start) in cuts_left.iter().enumerate() {
             children.push(SplitRange {
                 start: start.clone(),
@@ -749,7 +835,7 @@ impl SegmentControl {
                     .cloned()
                     .or_else(|| old_left_end.clone()),
                 scoped_prefix: None,
-                end_exclusive: false,
+                end_exclusive: i == last_idx && old_left_exclusive,
                 parent: index,
                 from_discovery,
             });
@@ -881,7 +967,7 @@ async fn probe_split_candidate(
                 if !candidates.is_empty() {
                     candidates.sort();
                     candidates.dedup();
-                    return SplitProbe::Cut(spread_picks(candidates, k));
+                    return SplitProbe::Cut(spread_picks(candidates, k.min(16)));
                 }
             }
             rung_results[idx] = Some(res);
@@ -907,7 +993,7 @@ async fn probe_split_candidate(
         if !candidates.is_empty() {
             candidates.sort();
             candidates.dedup();
-            return SplitProbe::Cut(spread_picks(candidates, k));
+            return SplitProbe::Cut(spread_picks(candidates, k.min(16)));
         }
         let rows = rung_page.rows;
         let truncated = rung_page.truncated;
@@ -1099,7 +1185,17 @@ async fn cut_flat_run(
                 .filter_map(|key| key.ok().flatten())
                 .collect()
         }
-        _ => crate::auto_hints::partition_flat_runs(std::slice::from_ref(&run), k, probe).await,
+        _ => {
+            let bounded_probe = |prefix: String, start_after: Option<String>| {
+                let fut = probe(prefix, start_after);
+                async move {
+                    let res = fut.await?;
+                    Ok(res.filter(|k| end.is_none_or(|e| k.as_str() < e)))
+                }
+            };
+            crate::auto_hints::partition_flat_runs(std::slice::from_ref(&run), k, bounded_probe)
+                .await
+        }
     };
     let mut cuts: Vec<String> = cuts.into_iter().filter(|c| in_range(c)).collect();
     cuts.sort();
@@ -1366,6 +1462,7 @@ fn select_split_targets(
             in_key_order,
             ..Default::default()
         },
+        |_| true,
     )
 }
 
@@ -1373,6 +1470,7 @@ fn select_split_targets_with_budget(
     controls: &HashMap<usize, Arc<SegmentControl>>,
     budget: usize,
     policy: SplitProbePolicy,
+    eligible: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
     if budget == 0 {
         return Vec::new();
@@ -1380,6 +1478,7 @@ fn select_split_targets_with_budget(
     if policy.in_key_order
         && policy.head_blocking
         && let Some(head) = policy.priority_head
+        && eligible(head)
         && controls
             .get(&head)
             .is_some_and(|c| c.is_split_candidate_for(policy.deep_tail, true))
@@ -1387,6 +1486,9 @@ fn select_split_targets_with_budget(
         return vec![head];
     }
     let candidates = controls.iter().filter(|(idx, c)| {
+        if !eligible(**idx) {
+            return false;
+        }
         let is_head_blocking = policy.head_blocking && policy.priority_head == Some(**idx);
         c.is_split_candidate_for(policy.deep_tail, is_head_blocking)
     });
@@ -1437,12 +1539,13 @@ pub(super) fn maybe_start_split_probes(
     controls: &HashMap<usize, Arc<SegmentControl>>,
     idle_capacity: usize,
     policy: SplitProbePolicy,
+    eligible: impl Fn(usize) -> bool,
     flat_high: &FlatHigh,
     split_tx: &SplitSender,
     probes: &mut tokio::task::JoinSet<()>,
 ) {
     let free = unreserved_slots(controls, idle_capacity);
-    let targets = select_split_targets_with_budget(controls, free, policy);
+    let targets = select_split_targets_with_budget(controls, free, policy, eligible);
     if targets.is_empty() {
         return;
     }
@@ -1589,6 +1692,7 @@ pub(super) fn maybe_start_right_split_probes(
     controls: &HashMap<usize, Arc<SegmentControl>>,
     idle_capacity: usize,
     policy: SplitProbePolicy,
+    eligible: impl Fn(usize) -> bool,
     right_flat_high: &FlatHigh,
     split_tx: &SplitSender,
     probes: &mut tokio::task::JoinSet<()>,
@@ -1599,6 +1703,7 @@ pub(super) fn maybe_start_right_split_probes(
     }
     let targets: Vec<usize> = if policy.head_blocking
         && let Some(head) = policy.priority_head
+        && eligible(head)
         && controls
             .get(&head)
             .is_some_and(|c| c.is_right_split_candidate_for(policy.deep_tail, true))
@@ -1608,6 +1713,9 @@ pub(super) fn maybe_start_right_split_probes(
         let mut lowest: Vec<(usize, String)> = controls
             .iter()
             .filter(|(idx, c)| {
+                if !eligible(**idx) {
+                    return false;
+                }
                 let is_head_blocking = policy.head_blocking && policy.priority_head == Some(**idx);
                 c.is_right_split_candidate_for(policy.deep_tail, is_head_blocking)
             })
@@ -2406,6 +2514,7 @@ mod tests {
                 priority_head: Some(0),
                 head_blocking: false,
             },
+            |_| true,
         );
         assert_eq!(normal, vec![1, 2]);
 
@@ -2421,6 +2530,7 @@ mod tests {
                 priority_head: Some(0),
                 head_blocking: true,
             },
+            |_| true,
         );
         assert_eq!(concentrated, vec![0]);
 
@@ -2437,8 +2547,60 @@ mod tests {
                 priority_head: Some(0),
                 head_blocking: true,
             },
+            |_| true,
         );
         assert_eq!(backed_off, vec![1, 2]);
+
+        // Under `hol_only` reachability filter (e.g. only seg 0 and seg 1 are
+        // `within_reach`), unreachable far seg 2 MUST NOT be selected.
+        let reachable_only = select_split_targets_with_budget(
+            &controls,
+            16,
+            SplitProbePolicy {
+                in_key_order: true,
+                deep_tail: false,
+                allow_network_probes: true,
+                priority_head: Some(0),
+                head_blocking: true,
+            },
+            |idx| idx <= 1,
+        );
+        assert_eq!(reachable_only, vec![1]);
+    }
+
+    #[test]
+    fn test_asymmetric_right_split_without_left_finished() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let right = Arc::new(SegmentControl::new(Some("r/z".to_string())).starting_at("r/a000"));
+        for i in 0..SPLIT_MIN_PAGES {
+            right.record_page(&format!("r/a{i:03}"));
+        }
+        let left = SegmentControl::new(Some("l/z".to_string()))
+            .with_twin(Arc::clone(&right), KeyMap::new("l/", "r/"))
+            .starting_at("l/a000");
+        // Left has only 1 page (not finished, not left-split eligible), while
+        // right has accumulated SPLIT_MIN_PAGES pages: under head_blocking,
+        // right is immediately eligible; without head_blocking, right waits
+        // until true asymmetry (`2 * SPLIT_MIN_PAGES`) so symmetric diffs don't
+        // prematurely right-split.
+        left.record_page("l/a001");
+        assert!(!left.is_split_candidate_for(false, false));
+        assert!(left.is_right_split_candidate_for(false, true));
+        assert!(!left.is_right_split_candidate_for(false, false));
+        for i in SPLIT_MIN_PAGES..(SPLIT_MIN_PAGES * 2) {
+            right.record_page(&format!("r/a{i:03}"));
+        }
+        assert!(left.is_right_split_candidate_for(false, false));
+
+        // Accepting a right-side split succeeds while `!left.finished` and
+        // shrinks BOTH sides' `end_before` atomically.
+        let accepted = left.accept_right_split_now_into(0, vec!["r/m000".to_string()], false, &tx);
+        assert_eq!(accepted, 1);
+        assert_eq!(left.current_end().as_deref(), Some("l/m000"));
+        assert_eq!(right.current_end().as_deref(), Some("r/m000"));
+        let child = rx.try_recv().expect("expected split child");
+        assert_eq!(child.start, "l/m000");
+        assert_eq!(child.end.as_deref(), Some("l/z"));
     }
 
     #[test]

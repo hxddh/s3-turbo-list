@@ -668,6 +668,314 @@ fn relative(key: &str, strip: usize) -> &str {
     key.get(strip..).unwrap_or(key)
 }
 
+const LCP_SKIP_MIN_BYTES: usize = 8;
+const LCP_SUBBLOCK_ROWS: usize = 64;
+
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 8 <= n {
+        let wa = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+        let diff = wa ^ wb;
+        if diff != 0 {
+            #[cfg(target_endian = "little")]
+            let tz = (diff.trailing_zeros() / 8) as usize;
+            #[cfg(target_endian = "big")]
+            let tz = (diff.leading_zeros() / 8) as usize;
+            return i + tz;
+        }
+        i += 8;
+    }
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Sound ultrametric common-prefix lower bound over two strictly ascending key
+/// slices `L[li..l_end)` and `R[ri..r_end)` (with optional per-side prefix
+/// strip). Every key in both slices is guaranteed to have length >= `p` and
+/// identical leading `p` bytes in its stripped representation, so comparing
+/// `&lk.as_bytes()[p..]` vs `&rk.as_bytes()[p..]` is 100% equivalent to
+/// `lk.cmp(rk)`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn bracket_lcp_stripped(
+    left: &ObjectPage,
+    li: usize,
+    l_end: usize,
+    strip_l: usize,
+    right: &ObjectPage,
+    ri: usize,
+    r_end: usize,
+    strip_r: usize,
+) -> usize {
+    if li >= l_end || ri >= r_end {
+        return 0;
+    }
+    let raw_l0 = left.key(li);
+    let raw_l1 = left.key(l_end - 1);
+    let raw_r0 = right.key(ri);
+    let raw_r1 = right.key(r_end - 1);
+    if strip_l > 0
+        && (raw_l0.len() < strip_l
+            || raw_l1.len() < strip_l
+            || raw_l0.as_bytes()[..strip_l] != raw_l1.as_bytes()[..strip_l]
+            || !raw_l0.is_char_boundary(strip_l))
+    {
+        return 0;
+    }
+    if strip_r > 0
+        && (raw_r0.len() < strip_r
+            || raw_r1.len() < strip_r
+            || raw_r0.as_bytes()[..strip_r] != raw_r1.as_bytes()[..strip_r]
+            || !raw_r0.is_char_boundary(strip_r))
+    {
+        return 0;
+    }
+    let l0 = if strip_l == 0 {
+        raw_l0.as_bytes()
+    } else {
+        &raw_l0.as_bytes()[strip_l..]
+    };
+    let l1 = if strip_l == 0 {
+        raw_l1.as_bytes()
+    } else {
+        &raw_l1.as_bytes()[strip_l..]
+    };
+    let r0 = if strip_r == 0 {
+        raw_r0.as_bytes()
+    } else {
+        &raw_r0.as_bytes()[strip_r..]
+    };
+    let r1 = if strip_r == 0 {
+        raw_r1.as_bytes()
+    } else {
+        &raw_r1.as_bytes()[strip_r..]
+    };
+    let pl = common_prefix_len(l0, l1);
+    if pl < LCP_SKIP_MIN_BYTES {
+        return 0;
+    }
+    let pr = common_prefix_len(r0, r1);
+    let bound = pl.min(pr);
+    if bound < LCP_SKIP_MIN_BYTES {
+        return 0;
+    }
+    let p = common_prefix_len(&l0[..bound], &r0[..bound]);
+    if p >= LCP_SKIP_MIN_BYTES { p } else { 0 }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn merge_same_prefix_fast_md5_slice<const USE_LCP: bool>(
+    left: &ObjectPage,
+    right: &ObjectPage,
+    li: &mut usize,
+    ri: &mut usize,
+    l_end: usize,
+    r_end: usize,
+    strip: (usize, usize),
+    no_strip: bool,
+    lcp: usize,
+    sink: &mut DiffRowSink,
+    budget: &mut usize,
+    iter_equal: &mut usize,
+    iter_last_eq_idx: &mut Option<usize>,
+) {
+    while *li < l_end && *ri < r_end && *budget > 0 {
+        let lk = left.key(*li);
+        let rk = right.key(*ri);
+        let ord = if USE_LCP {
+            lk.as_bytes()[lcp..].cmp(&rk.as_bytes()[lcp..])
+        } else {
+            lk.cmp(rk)
+        };
+        match ord {
+            std::cmp::Ordering::Less => {
+                let rel = if no_strip { lk } else { relative(lk, strip.0) };
+                sink.push_left_only(left, *li, rel);
+                *budget -= 1;
+                *li += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                let rel = if no_strip { rk } else { relative(rk, strip.1) };
+                sink.push_right_only(right, *ri, rel);
+                *budget -= 1;
+                *ri += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if left.sizes[*li] == right.sizes[*ri]
+                    && left.etag_parts[*li] == right.etag_parts[*ri]
+                    && left.etag_md5_at(*li) == right.etag_md5_at(*ri)
+                {
+                    sink.push_equal();
+                    *iter_equal += 1;
+                    *iter_last_eq_idx = Some(*li);
+                } else {
+                    let rel = if no_strip { lk } else { relative(lk, strip.0) };
+                    sink.push_changed(left, *li, right, *ri, rel);
+                    *budget -= 1;
+                }
+                *li += 1;
+                *ri += 1;
+            }
+        }
+    }
+}
+
+/// Synchronous unaligned two-way merge for one page slice, extracted out of
+/// `async fn merge_diff_streams` so the aligned `memcmp` fast path keeps a
+/// compact state machine and L1 instruction cache footprint.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn merge_unaligned_page(
+    left: &ObjectPage,
+    right: &ObjectPage,
+    li: &mut usize,
+    ri: &mut usize,
+    l_len: usize,
+    r_len: usize,
+    strip: (usize, usize),
+    same_prefix: bool,
+    no_strip: bool,
+    fast_md5: bool,
+    compare: core::CompareMode,
+    sink: &mut DiffRowSink,
+    budget: &mut usize,
+) -> (usize, Option<usize>) {
+    let mut iter_equal = 0usize;
+    let mut iter_last_eq_idx: Option<usize> = None;
+    if same_prefix && fast_md5 {
+        let page_lcp = bracket_lcp_stripped(left, *li, l_len, 0, right, *ri, r_len, 0);
+        if page_lcp > 0 {
+            merge_same_prefix_fast_md5_slice::<true>(
+                left,
+                right,
+                li,
+                ri,
+                l_len,
+                r_len,
+                strip,
+                no_strip,
+                page_lcp,
+                sink,
+                budget,
+                &mut iter_equal,
+                &mut iter_last_eq_idx,
+            );
+        } else if (l_len - *li) > LCP_SUBBLOCK_ROWS && (r_len - *ri) > LCP_SUBBLOCK_ROWS {
+            while *li < l_len && *ri < r_len && *budget > 0 {
+                let l_end = (*li + LCP_SUBBLOCK_ROWS).min(l_len);
+                let r_end = (*ri + LCP_SUBBLOCK_ROWS).min(r_len);
+                let blk_lcp = bracket_lcp_stripped(left, *li, l_end, 0, right, *ri, r_end, 0);
+                if blk_lcp > 0 {
+                    merge_same_prefix_fast_md5_slice::<true>(
+                        left,
+                        right,
+                        li,
+                        ri,
+                        l_end,
+                        r_end,
+                        strip,
+                        no_strip,
+                        blk_lcp,
+                        sink,
+                        budget,
+                        &mut iter_equal,
+                        &mut iter_last_eq_idx,
+                    );
+                } else {
+                    merge_same_prefix_fast_md5_slice::<false>(
+                        left,
+                        right,
+                        li,
+                        ri,
+                        l_end,
+                        r_end,
+                        strip,
+                        no_strip,
+                        0,
+                        sink,
+                        budget,
+                        &mut iter_equal,
+                        &mut iter_last_eq_idx,
+                    );
+                }
+            }
+        } else {
+            merge_same_prefix_fast_md5_slice::<false>(
+                left,
+                right,
+                li,
+                ri,
+                l_len,
+                r_len,
+                strip,
+                no_strip,
+                0,
+                sink,
+                budget,
+                &mut iter_equal,
+                &mut iter_last_eq_idx,
+            );
+        }
+    } else {
+        let page_lcp = bracket_lcp_stripped(left, *li, l_len, strip.0, right, *ri, r_len, strip.1);
+        while *li < l_len && *ri < r_len && *budget > 0 {
+            let lk = if no_strip {
+                left.key(*li)
+            } else {
+                relative(left.key(*li), strip.0)
+            };
+            let rk = if no_strip {
+                right.key(*ri)
+            } else {
+                relative(right.key(*ri), strip.1)
+            };
+            let ord = if page_lcp > 0 {
+                lk.as_bytes()[page_lcp..].cmp(&rk.as_bytes()[page_lcp..])
+            } else {
+                lk.cmp(rk)
+            };
+            match ord {
+                std::cmp::Ordering::Less => {
+                    sink.push_left_only(left, *li, lk);
+                    *budget -= 1;
+                    *li += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    sink.push_right_only(right, *ri, rk);
+                    *budget -= 1;
+                    *ri += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    let equal = if fast_md5 {
+                        left.sizes[*li] == right.sizes[*ri]
+                            && left.etag_parts[*li] == right.etag_parts[*ri]
+                            && left.etag_md5_at(*li) == right.etag_md5_at(*ri)
+                    } else {
+                        ObjectPage::pair_is_equal(compare, left, *li, right, *ri)
+                    };
+                    if equal {
+                        sink.push_equal();
+                        iter_equal += 1;
+                        iter_last_eq_idx = Some(*li);
+                    } else {
+                        sink.push_changed(left, *li, right, *ri, lk);
+                        *budget -= 1;
+                    }
+                    *li += 1;
+                    *ri += 1;
+                }
+            }
+        }
+    }
+    (iter_equal, iter_last_eq_idx)
+}
+
 /// Merge the two ordered diff streams into the columnar sink, handing flushed
 /// batches to the Parquet writer loop with zero per-row heap allocations.
 #[allow(clippy::too_many_arguments)]
@@ -902,90 +1210,21 @@ pub(super) async fn merge_diff_streams(
                     (l_len - li).max(r_len - ri),
                     left.buf.key_bytes_len().max(right.buf.key_bytes_len()),
                 );
-                let mut iter_equal = 0usize;
-                let mut iter_last_eq_idx: Option<usize> = None;
-                if same_prefix && fast_md5 {
-                    while li < l_len && ri < r_len && budget > 0 {
-                        let lk = left.buf.key(li);
-                        let rk = right.buf.key(ri);
-                        match lk.cmp(rk) {
-                            std::cmp::Ordering::Less => {
-                                let rel = if no_strip { lk } else { relative(lk, strip.0) };
-                                sink.push_left_only(&left.buf, li, rel);
-                                budget -= 1;
-                                li += 1;
-                            }
-                            std::cmp::Ordering::Greater => {
-                                let rel = if no_strip { rk } else { relative(rk, strip.1) };
-                                sink.push_right_only(&right.buf, ri, rel);
-                                budget -= 1;
-                                ri += 1;
-                            }
-                            std::cmp::Ordering::Equal => {
-                                if left.buf.sizes[li] == right.buf.sizes[ri]
-                                    && left.buf.etag_parts[li] == right.buf.etag_parts[ri]
-                                    && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(ri)
-                                {
-                                    sink.push_equal();
-                                    iter_equal += 1;
-                                    iter_last_eq_idx = Some(li);
-                                } else {
-                                    let rel = if no_strip { lk } else { relative(lk, strip.0) };
-                                    sink.push_changed(&left.buf, li, &right.buf, ri, rel);
-                                    budget -= 1;
-                                }
-                                li += 1;
-                                ri += 1;
-                            }
-                        }
-                    }
-                } else {
-                    while li < l_len && ri < r_len && budget > 0 {
-                        let lk = if no_strip {
-                            left.buf.key(li)
-                        } else {
-                            relative(left.buf.key(li), strip.0)
-                        };
-                        let rk = if no_strip {
-                            right.buf.key(ri)
-                        } else {
-                            relative(right.buf.key(ri), strip.1)
-                        };
-                        match lk.cmp(rk) {
-                            std::cmp::Ordering::Less => {
-                                sink.push_left_only(&left.buf, li, lk);
-                                budget -= 1;
-                                li += 1;
-                            }
-                            std::cmp::Ordering::Greater => {
-                                sink.push_right_only(&right.buf, ri, rk);
-                                budget -= 1;
-                                ri += 1;
-                            }
-                            std::cmp::Ordering::Equal => {
-                                let equal = if fast_md5 {
-                                    left.buf.sizes[li] == right.buf.sizes[ri]
-                                        && left.buf.etag_parts[li] == right.buf.etag_parts[ri]
-                                        && left.buf.etag_md5_at(li) == right.buf.etag_md5_at(ri)
-                                } else {
-                                    ObjectPage::pair_is_equal(
-                                        compare, &left.buf, li, &right.buf, ri,
-                                    )
-                                };
-                                if equal {
-                                    sink.push_equal();
-                                    iter_equal += 1;
-                                    iter_last_eq_idx = Some(li);
-                                } else {
-                                    sink.push_changed(&left.buf, li, &right.buf, ri, lk);
-                                    budget -= 1;
-                                }
-                                li += 1;
-                                ri += 1;
-                            }
-                        }
-                    }
-                }
+                let (iter_equal, iter_last_eq_idx) = merge_unaligned_page(
+                    &left.buf,
+                    &right.buf,
+                    &mut li,
+                    &mut ri,
+                    l_len,
+                    r_len,
+                    strip,
+                    same_prefix,
+                    no_strip,
+                    fast_md5,
+                    compare,
+                    sink,
+                    &mut budget,
+                );
                 left.cursor = li;
                 right.cursor = ri;
                 equal_since_progress += iter_equal;
@@ -2656,6 +2895,163 @@ mod verify_tests {
                 total_rows * 2
             };
             assert_eq!(emitted_rows, expected_rows);
+        }
+    }
+
+    #[test]
+    fn bracket_lcp_stripped_handles_deep_prefixes_utf8_and_strip_guards() {
+        let mut left = ObjectPage::with_capacity(4, 256);
+        let mut right = ObjectPage::with_capacity(4, 256);
+        let base = "warehouse/prod/events/dt=2026-12-16/hr=00/中文前缀/";
+        for i in 0..4 {
+            left.push(
+                &format!("src/{base}part-{i:04}.parquet"),
+                ObjectProps::new_open(0, 100, [0u8; 16]),
+            );
+            right.push(
+                &format!("dst_bk/{base}part-{i:04}.parquet"),
+                ObjectProps::new_open(0, 100, [0u8; 16]),
+            );
+        }
+        let lcp = bracket_lcp_stripped(&left, 0, 4, 4, &right, 0, 4, 7);
+        assert_eq!(
+            lcp,
+            base.len() + "part-000".len(),
+            "LCP must span full shared ASCII + multi-byte UTF-8 prefix"
+        );
+        // If strip length is larger than a key (fallback edge case), guard returns 0 safely.
+        assert_eq!(bracket_lcp_stripped(&left, 0, 4, 999, &right, 0, 4, 7), 0);
+        // Short random keys with no shared prefix return 0.
+        let mut r1 = ObjectPage::with_capacity(2, 16);
+        let mut r2 = ObjectPage::with_capacity(2, 16);
+        r1.push("aaa", ObjectProps::default());
+        r1.push("zzz", ObjectProps::default());
+        r2.push("bbb", ObjectProps::default());
+        r2.push("yyy", ObjectProps::default());
+        assert_eq!(bracket_lcp_stripped(&r1, 0, 2, 0, &r2, 0, 2, 0), 0);
+    }
+
+    #[tokio::test]
+    async fn unaligned_deep_prefix_and_utf8_diff_matches_naive_oracle() {
+        // Test both same_prefix=true (page LCP + 64-row subblock LCP across boundary)
+        // and same_prefix=false (cross-prefix stripped LCP with multi-byte UTF-8).
+        for same_prefix in [true, false] {
+            let (l_pfx, r_pfx) = if same_prefix {
+                ("data/".to_string(), "data/".to_string())
+            } else {
+                ("src_a/".to_string(), "dst_bucket_b/".to_string())
+            };
+            let mut left_items: Vec<(String, u64)> = Vec::new();
+            let mut right_items: Vec<(String, u64)> = Vec::new();
+            let deep_a = "warehouse/analytics/prod/region=us-east-1/dt=2026-12-16/hr=00/日志/";
+            let deep_b = "warehouse/analytics/prod/region=us-east-1/dt=2026-12-17/hr=01/数据/";
+            // Insert 1 extra key on right at index 0 to break page alignment permanently.
+            right_items.push((format!("{deep_a}0000-extra-inserted"), 7));
+            for i in 0..300usize {
+                let dir = if i < 150 { deep_a } else { deep_b };
+                let rel = format!("{dir}part-{i:06}.parquet");
+                if i % 37 == 5 {
+                    left_items.push((rel, 100 + i as u64));
+                } else if i % 41 == 9 {
+                    right_items.push((rel, 200 + i as u64));
+                } else if i % 53 == 11 {
+                    left_items.push((rel.clone(), 100 + i as u64));
+                    right_items.push((rel, 999 + i as u64));
+                } else {
+                    left_items.push((rel.clone(), 100 + i as u64));
+                    right_items.push((rel, 100 + i as u64));
+                }
+            }
+            left_items.sort_by(|a, b| a.0.cmp(&b.0));
+            right_items.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let build_pages = |items: &[(String, u64)], pfx: &str| -> Vec<ObjectPage> {
+                items
+                    .chunks(100)
+                    .map(|ch| {
+                        let mut p = ObjectPage::with_capacity(ch.len(), ch.len() * 96);
+                        for (rel, sz) in ch {
+                            let mut md5 = [0u8; 16];
+                            md5[..8].copy_from_slice(&sz.to_le_bytes());
+                            p.push(&format!("{pfx}{rel}"), ObjectProps::new_open(0, *sz, md5));
+                        }
+                        p.page_hints |= crate::core::PAGE_HINT_SORTED;
+                        p
+                    })
+                    .collect()
+            };
+
+            let (ltx, lrx) = tokio::sync::mpsc::channel(16);
+            let (rtx, rrx) = tokio::sync::mpsc::channel(16);
+            for p in build_pages(&left_items, &l_pfx) {
+                ltx.send(p).await.unwrap();
+            }
+            drop(ltx);
+            for p in build_pages(&right_items, &r_pfx) {
+                rtx.send(p).await.unwrap();
+            }
+            drop(rtx);
+
+            let mut left = DiffSideStream::of_range(lrx, "left");
+            let mut right = DiffSideStream::of_range(rrx, "right");
+            let mut sink = DiffRowSink::for_compare(crate::core::CompareMode::Etag);
+            let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<DiffWriteBatch>(64);
+            let mut out_tx_mut = out_tx;
+
+            merge_diff_streams(
+                &mut left,
+                &mut right,
+                (l_pfx.len(), r_pfx.len()),
+                same_prefix,
+                crate::core::CompareMode::Etag,
+                &mut out_tx_mut,
+                &mut sink,
+                &|| false,
+            )
+            .await
+            .unwrap();
+            sink.flush_all(&mut out_tx_mut).await.unwrap();
+            drop(out_tx_mut);
+
+            let mut got: Vec<(String, u8)> = Vec::new();
+            while let Some(b) = out_rx.recv().await {
+                for i in 0..b.len() {
+                    got.push((b.key(i).to_string(), b.status[i]));
+                }
+            }
+
+            // Naive reference oracle.
+            let mut expected: Vec<(String, u8)> = Vec::new();
+            let (mut i, mut j) = (0, 0);
+            while i < left_items.len() && j < right_items.len() {
+                match left_items[i].0.cmp(&right_items[j].0) {
+                    std::cmp::Ordering::Less => {
+                        expected.push((left_items[i].0.clone(), 0));
+                        i += 1;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        expected.push((right_items[j].0.clone(), 1));
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if left_items[i].1 != right_items[j].1 {
+                            expected.push((left_items[i].0.clone(), 2));
+                        }
+                        i += 1;
+                        j += 1;
+                    }
+                }
+            }
+            while i < left_items.len() {
+                expected.push((left_items[i].0.clone(), 0));
+                i += 1;
+            }
+            while j < right_items.len() {
+                expected.push((right_items[j].0.clone(), 1));
+                j += 1;
+            }
+
+            assert_eq!(got, expected, "same_prefix={same_prefix} LCP diff mismatch");
         }
     }
 }

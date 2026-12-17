@@ -27,92 +27,131 @@ fn recycle_ndjson_buf(pool: &NdjsonBufPool, mut buf: Vec<u8>, max_bufs: usize) {
 }
 
 pub(super) trait NdjsonSink {
+    fn label(&self) -> &'static str {
+        "output"
+    }
     async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()>;
     async fn finish(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)>;
+}
+
+/// Dedicated single-thread blocking NDJSON sink with buffer-ring recycling.
+/// Eliminates double-buffering (`tokio::io::BufWriter`) and per-chunk
+/// `spawn_blocking` hand-offs for both stdout and local files.
+struct BlockingWriteSink {
+    label: &'static str,
+    tx: Option<tokio::sync::mpsc::Sender<(Vec<u8>, ListStreamingStats)>>,
+    handle: Option<tokio::task::JoinHandle<(ListStreamingStats, Result<(), std::io::Error>)>>,
+    confirmed: ListStreamingStats,
+}
+
+impl BlockingWriteSink {
+    fn spawn<W, F>(
+        pool: NdjsonBufPool,
+        max_bufs: usize,
+        label: &'static str,
+        make_writer: F,
+    ) -> Self
+    where
+        W: std::io::Write,
+        F: FnOnce() -> W + Send + 'static,
+    {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, ListStreamingStats)>(8);
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut writer = make_writer();
+            let mut written = ListStreamingStats::default();
+            while let Some((buf, stats)) = rx.blocking_recv() {
+                if !buf.is_empty()
+                    && let Err(e) = writer.write_all(&buf)
+                {
+                    recycle_ndjson_buf(&pool, buf, max_bufs);
+                    return (written, Err(e));
+                }
+                written.add(&stats);
+                recycle_ndjson_buf(&pool, buf, max_bufs);
+            }
+            match writer.flush() {
+                Ok(()) => (written, Ok(())),
+                Err(e) => (written, Err(e)),
+            }
+        });
+        Self {
+            label,
+            tx: Some(tx),
+            handle: Some(handle),
+            confirmed: ListStreamingStats::default(),
+        }
+    }
+
+    async fn finish_handle(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)> {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            match h.await {
+                Ok((written, Ok(()))) => {
+                    self.confirmed = written;
+                    Ok(written)
+                }
+                Ok((written, Err(e))) => {
+                    self.confirmed = written;
+                    Err((e.to_string(), written))
+                }
+                Err(e) => Err((format!("{} task failed: {e}", self.label), self.confirmed)),
+            }
+        } else {
+            Ok(self.confirmed)
+        }
+    }
+}
+
+impl NdjsonSink for BlockingWriteSink {
+    fn label(&self) -> &'static str {
+        self.label
+    }
+
+    async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()> {
+        let Some(tx) = &self.tx else {
+            log::error!("NDJSON {} write error: writer closed", self.label);
+            return Err(());
+        };
+        if tx.send((buf, stats)).await.is_err() {
+            let err = self.finish_handle().await;
+            log::error!(
+                "NDJSON {} write error: {}",
+                self.label,
+                err.err()
+                    .map(|(m, _)| m)
+                    .unwrap_or_else(|| format!("{} closed", self.label))
+            );
+            return Err(());
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)> {
+        self.finish_handle().await
+    }
 }
 
 /// Stream a list run as NDJSON rows on stdout via a dedicated blocking
 /// `StdoutLock` thread (avoids `tokio::io::stdout()` double buffering).
 pub async fn data_map_task_list_stdout(ctx: DataMapContext) {
-    struct BlockingStdout {
-        tx: Option<tokio::sync::mpsc::Sender<(Vec<u8>, ListStreamingStats)>>,
-        handle: Option<tokio::task::JoinHandle<(ListStreamingStats, Result<(), std::io::Error>)>>,
-        confirmed: ListStreamingStats,
-    }
-    impl BlockingStdout {
-        fn new(pool: NdjsonBufPool, max_bufs: usize) -> Self {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, ListStreamingStats)>(8);
-            let handle = tokio::task::spawn_blocking(move || {
-                use std::io::Write;
-                let stdout = std::io::stdout();
-                let mut lock = stdout.lock();
-                let mut written = ListStreamingStats::default();
-                while let Some((buf, stats)) = rx.blocking_recv() {
-                    if !buf.is_empty()
-                        && let Err(e) = lock.write_all(&buf)
-                    {
-                        recycle_ndjson_buf(&pool, buf, max_bufs);
-                        return (written, Err(e));
-                    }
-                    written.add(&stats);
-                    recycle_ndjson_buf(&pool, buf, max_bufs);
-                }
-                match lock.flush() {
-                    Ok(()) => (written, Ok(())),
-                    Err(e) => (written, Err(e)),
-                }
-            });
-            Self {
-                tx: Some(tx),
-                handle: Some(handle),
-                confirmed: ListStreamingStats::default(),
-            }
-        }
-        async fn finish_handle(
-            &mut self,
-        ) -> Result<ListStreamingStats, (String, ListStreamingStats)> {
-            self.tx.take();
-            if let Some(h) = self.handle.take() {
-                match h.await {
-                    Ok((written, Ok(()))) => {
-                        self.confirmed = written;
-                        Ok(written)
-                    }
-                    Ok((written, Err(e))) => {
-                        self.confirmed = written;
-                        Err((e.to_string(), written))
-                    }
-                    Err(e) => Err((format!("stdout task failed: {e}"), self.confirmed)),
-                }
-            } else {
-                Ok(self.confirmed)
-            }
-        }
-    }
-    impl NdjsonSink for BlockingStdout {
-        async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()> {
-            let Some(tx) = &self.tx else {
-                log::error!("Stdout write error: stdout writer closed");
-                return Err(());
-            };
-            if tx.send((buf, stats)).await.is_err() {
-                let err = self.finish_handle().await;
-                log::error!(
-                    "Stdout write error: {}",
-                    err.err()
-                        .map(|(m, _)| m)
-                        .unwrap_or_else(|| "stdout broken pipe".into())
-                );
-                return Err(());
-            }
-            Ok(())
-        }
-        async fn finish(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)> {
-            self.finish_handle().await
-        }
-    }
+    run_ndjson_pipeline_with_pool(ctx, |pool, max_bufs| {
+        BlockingWriteSink::spawn(pool, max_bufs, "stdout", || std::io::stdout().lock())
+    })
+    .await;
+}
 
-    run_ndjson_pipeline_with_pool(ctx, BlockingStdout::new).await;
+/// Stream a list run as NDJSON rows into any synchronous `std::io::Write`
+/// (e.g. `std::fs::File`) via a dedicated blocking writer thread with
+/// buffer-ring recycling, eliminating `BufWriter` user-space copies and
+/// per-chunk `spawn_blocking` hand-offs.
+pub async fn data_map_task_list_blocking_writer<W>(ctx: DataMapContext, writer: W)
+where
+    W: std::io::Write + Send + 'static,
+{
+    run_ndjson_pipeline_with_pool(ctx, move |pool, max_bufs| {
+        BlockingWriteSink::spawn(pool, max_bufs, "output", move || writer)
+    })
+    .await;
 }
 
 /// Per-second `"YYYY-MM-DDTHH:MM:SS.` prefix cache (leading quote folded in)
@@ -435,16 +474,23 @@ where
     }
     if write_failed {
         // Ensure the sink writer finishes draining and exposes strictly confirmed
-        // write counts (excluding any buffered chunks that never hit stdout).
+        // write counts (excluding any buffered chunks that never hit the sink).
+        let label = sink.label();
         let confirmed = match sink.finish().await {
             Ok(s) | Err((_, s)) => s,
         };
         record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
-        g_state.note_output_error(
+        let msg = if label == "stdout" {
             "writing rows to stdout failed (a closed pipe, e.g. `| head`, or a \
              full disk); the rows streamed before it are complete"
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            format!(
+                "writing rows to {label} failed (a closed pipe or full disk); \
+                 the rows streamed before it are complete"
+            )
+        };
+        g_state.note_output_error(msg);
         g_state.inc_output_error();
         g_state.data_map_task_complete();
         return;
@@ -475,6 +521,7 @@ where
         g_state.data_map_task_complete();
         return;
     }
+    let sink_label = sink.label();
     let total_stats = match sink.finish().await {
         Ok(confirmed) => {
             g_state.set_list_output_complete();
@@ -482,9 +529,9 @@ where
             confirmed
         }
         Err((e, confirmed)) => {
-            g_state.note_output_error(format!("stdout flush failed: {}", e));
+            g_state.note_output_error(format!("{sink_label} flush failed: {}", e));
             g_state.inc_output_error();
-            // Do not leak worker-formatted prefix stats when stdout failed mid-drain.
+            // Do not leak worker-formatted prefix stats when output failed mid-drain.
             record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
             confirmed
         }
@@ -939,4 +986,85 @@ pub(super) fn push_rfc3339_millis_cached(out: &mut Vec<u8>, ms: u64, cache: &mut
         TWO_DIGITS[lo2 + 1],
         b'Z',
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[tokio::test]
+    async fn blocking_writer_matches_async_text_writer_and_propagates_flush_errors() {
+        let make_page = || {
+            let mut page = ObjectPage::with_capacity(4, 128);
+            for i in 0..4u64 {
+                let mut props = ObjectProps::new_open(0, 10 + i, [0u8; 16]);
+                props.set_last_modified_millis(1_700_000_000_000 + i * 1000);
+                page.push(&format!("dir/file-{i}.txt"), props);
+            }
+            page
+        };
+
+        // 1) Byte-for-byte parity with `data_map_task_list_text_writer`.
+        let shared = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let g1 = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
+        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let ctx1 = DataMapContext::new(rx1, g1.clone());
+        g1.list_task_start(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+        tx1.send(make_page()).await.unwrap();
+        drop(tx1);
+        g1.list_task_complete(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+        data_map_task_list_blocking_writer(ctx1, SharedBuf(Arc::clone(&shared))).await;
+        assert!(g1.list_output_complete());
+        assert_eq!(g1.read_output_error(), 0);
+
+        let mut async_out = Vec::<u8>::new();
+        let g2 = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
+        let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+        let ctx2 = DataMapContext::new(rx2, g2.clone());
+        g2.list_task_start(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+        tx2.send(make_page()).await.unwrap();
+        drop(tx2);
+        g2.list_task_complete(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+        data_map_task_list_text_writer(ctx2, &mut async_out).await;
+        assert_eq!(*shared.lock().unwrap(), async_out);
+
+        // 2) Flush failure records output error using "output" label (not "stdout").
+        struct FailingFlush;
+        impl std::io::Write for FailingFlush {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full on flush"))
+            }
+        }
+        let g3 = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
+        let (tx3, rx3) = tokio::sync::mpsc::channel(4);
+        let ctx3 = DataMapContext::new(rx3, g3.clone());
+        g3.list_task_start(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+        tx3.send(make_page()).await.unwrap();
+        drop(tx3);
+        g3.list_task_complete(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+        data_map_task_list_blocking_writer(ctx3, FailingFlush).await;
+        assert!(!g3.list_output_complete());
+        assert_eq!(g3.read_output_error(), 1);
+        let err = g3
+            .first_output_error()
+            .expect("output error must be recorded");
+        assert!(
+            err.contains("output flush failed") && !err.contains("stdout"),
+            "unexpected error label: {err}"
+        );
+    }
 }

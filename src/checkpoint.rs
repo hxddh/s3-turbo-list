@@ -326,7 +326,7 @@ impl CheckpointIdentity {
         let show = |v: &dyn std::fmt::Debug| format!("{:?}", v);
         let endpoint = |e: &Option<String>| {
             e.as_deref()
-                .map_or("AWS S3".to_string(), crate::redact::redact_uri_strict)
+                .map_or("AWS S3".to_string(), crate::redact::redact_url)
         };
         let mut out = Vec::new();
         let mut differ = |field, same: bool, was: String, now: String| {
@@ -408,7 +408,7 @@ impl CheckpointIdentity {
 /// authority userinfo (consistent with `http::Uri`), drop query/fragment and
 /// trailing slash, lowercase scheme/host, and drop default ports.
 pub fn normalized_endpoint(endpoint: &Option<String>) -> Option<String> {
-    let redacted = crate::redact::redact_uri_strict(endpoint.as_deref()?.trim());
+    let redacted = crate::redact::redact_url(endpoint.as_deref()?.trim());
     let url = redacted
         .replacen("<redacted>@", "", 1)
         .trim_end_matches('/')

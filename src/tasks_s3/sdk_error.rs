@@ -174,7 +174,7 @@ pub(super) fn handle_sdk_error(
                     "EndpointUnreachable",
                     format!(
                         "cannot connect to {}: {}",
-                        crate::redact::redact_uri_strict(&ctx.endpoint_url),
+                        crate::redact::redact_url(&ctx.endpoint_url),
                         cause
                     ),
                 )

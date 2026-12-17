@@ -1156,6 +1156,13 @@ fn shape_page(
 /// The first ordering violation of a page: a key not after the cursor the
 /// page was requested from, or not after its predecessor.
 fn order_violation(batch: &ObjectPage, cursor: &str) -> Option<String> {
+    if batch.is_empty() {
+        return None;
+    }
+    if batch.page_hints & crate::core::PAGE_HINT_SORTED != 0 {
+        let first = batch.key(0);
+        return (first <= cursor).then(|| format!("'{}' after '{}'", first, cursor));
+    }
     let mut prev = cursor;
     for i in 0..batch.len() {
         let key = batch.key(i);

@@ -7,7 +7,7 @@
 use super::chain::flat_list_run_to_complete;
 use super::split::{
     FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitProbePolicy, SplitRange,
-    SplitSender, maybe_start_right_split_probes, maybe_start_split_probes,
+    SplitSender, SplitWake, maybe_start_right_split_probes, maybe_start_split_probes,
 };
 use super::{JoinFailure, classify_join_failure};
 use crate::core;
@@ -405,6 +405,7 @@ async fn flat_reactor_task(
     };
     let mut split_check = tokio::time::interval(Duration::from_millis(check_every));
     split_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let split_wake = SplitWake::default();
 
     let in_key_order = linked.is_some();
     let busy = |set_len: usize, controls: &HashMap<usize, Arc<SegmentControl>>| {
@@ -521,6 +522,7 @@ async fn flat_reactor_task(
             let mut range = None;
             let mut control = fresh(end.clone())
                 .with_scoped_prefix(scoped_prefix.clone())
+                .with_split_wake(split_wake.clone())
                 .with_end_exclusive(end_exclusive)
                 .starting_at(&start);
             if let (Some(pairs), Some(ranges)) = (&pairs, &ranges) {
@@ -542,6 +544,7 @@ async fn flat_reactor_task(
                     } else {
                         SegmentControl::new_child(twin_end)
                     }
+                    .with_split_wake(split_wake.clone())
                     .starting_at(&right_start),
                 );
                 control = control.with_twin(Arc::clone(&twin), pairs.keys.clone());
@@ -693,8 +696,7 @@ async fn flat_reactor_task(
             } else {
                 !pending_children.is_empty()
             };
-            let can_steal_hol_at_cap =
-                hol_only && head_blocking && head_id.is_some_and(|h| controls.contains_key(&h));
+            let can_steal_hol_at_cap = hol_only && head_blocking;
             if allow_split
                 && !discovering
                 && active < cap
@@ -709,23 +711,29 @@ async fn flat_reactor_task(
                         !p.right.window.is_throttled() && !p.right.window.is_backing_off()
                     });
                 let deep_tail = healthy && active <= 32 && active.saturating_mul(8) < cap;
-                maybe_start_split_probes(
-                    ctx,
-                    start_prefix,
-                    controls,
-                    idle,
-                    SplitProbePolicy {
-                        in_key_order,
-                        deep_tail,
-                        allow_network_probes: within_left_budget,
-                        priority_head: head_id,
-                        head_blocking,
-                    },
-                    &flat_high,
-                    &split_tx,
-                    probes,
-                );
-                if let Some(pairs) = pairs.as_ref() {
+                let reach = |idx: usize| !hol_only || linked.within_reach(idx, cap);
+                // Bilateral head-of-line precedence: when `merge_head` is
+                // blocking and its right side is split-eligible while its left
+                // side is not (e.g. left finished or short/blocked), split the
+                // head's right side FIRST so distant left ranges cannot exhaust
+                // `free` slots and starve the blocking head.
+                let head_right_first = head_blocking
+                    && pairs.is_some()
+                    && head_id.is_some_and(|h| {
+                        reach(h)
+                            && controls.get(&h).is_some_and(|c| {
+                                !c.is_split_candidate_for(deep_tail, true)
+                                    && c.is_right_split_candidate_for(deep_tail, true)
+                            })
+                    });
+                let left_policy = SplitProbePolicy {
+                    in_key_order,
+                    deep_tail,
+                    allow_network_probes: within_left_budget,
+                    priority_head: head_id,
+                    head_blocking,
+                };
+                if head_right_first && let Some(pairs) = pairs.as_ref() {
                     maybe_start_right_split_probes(
                         &pairs.right,
                         &pairs.right_prefix,
@@ -738,6 +746,37 @@ async fn flat_reactor_task(
                             priority_head: head_id,
                             head_blocking,
                         },
+                        reach,
+                        &right_flat_high,
+                        &split_tx,
+                        probes,
+                    );
+                }
+                maybe_start_split_probes(
+                    ctx,
+                    start_prefix,
+                    controls,
+                    idle,
+                    left_policy,
+                    reach,
+                    &flat_high,
+                    &split_tx,
+                    probes,
+                );
+                if !head_right_first && let Some(pairs) = pairs.as_ref() {
+                    maybe_start_right_split_probes(
+                        &pairs.right,
+                        &pairs.right_prefix,
+                        controls,
+                        idle,
+                        SplitProbePolicy {
+                            in_key_order: true,
+                            deep_tail,
+                            allow_network_probes: within_right_budget,
+                            priority_head: head_id,
+                            head_blocking,
+                        },
+                        reach,
                         &right_flat_high,
                         &split_tx,
                         probes,
@@ -758,7 +797,17 @@ async fn flat_reactor_task(
                 continue;
             }
         }
+
         let wake = WakeOn::new(set.len(), held.is_some(), pending_children.len());
+        let active_now = busy(set.len(), &controls);
+        let idle_for_wake = allow_split
+            && late.is_none()
+            && active_now < spawn_cap
+            && set.len() < hol_max_spawned
+            && (held.is_some()
+                || hints.is_empty()
+                || (set.len() >= max_spawned && active_now < set.len()));
+        split_wake.set_idle(idle_for_wake);
         tokio::select! {
             _ = window.limit_grew(), if has_queued && !ctx.is_quit() => {},
             _ = async {
@@ -855,9 +904,40 @@ async fn flat_reactor_task(
                     Some(head) => head.changed().await,
                     None => std::future::pending().await,
                 }
-            }, if wake.merge => {
+            }, if wake.merge || (allow_split && late.is_none() && merge_head.is_some()) => {
                 if changed.is_err() {
                     merge_head = None;
+                } else if !ctx.is_quit() && allow_split && late.is_none() {
+                    let head_id = merge_head.as_ref().map(|h| *h.borrow());
+                    try_steal_work(
+                        false,
+                        head_id,
+                        &controls,
+                        set.len(),
+                        &pending_children,
+                        held.is_some(),
+                        hints.is_empty(),
+                        &mut probes_at_start,
+                        &mut right_probes_at_start,
+                        &mut probes,
+                    );
+                }
+            },
+            _ = split_wake.notified(), if allow_split && late.is_none() => {
+                if !ctx.is_quit() {
+                    let head_id = merge_head.as_ref().map(|h| *h.borrow());
+                    try_steal_work(
+                        false,
+                        head_id,
+                        &controls,
+                        set.len(),
+                        &pending_children,
+                        held.is_some(),
+                        hints.is_empty(),
+                        &mut probes_at_start,
+                        &mut right_probes_at_start,
+                        &mut probes,
+                    );
                 }
             },
             event = async {

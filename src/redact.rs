@@ -1,17 +1,45 @@
-//! Redaction of URLs shown in results, logs and traces.
+//! Redaction and strict validation of URLs shown in results, logs and traces.
 //!
-//! Single source of truth (whitelist structural reconstruction + fail-closed):
-//! - [`redact_uri_strict`] implements exact RFC 3986 authority-scoped redaction
-//!   for already-validated `scheme://` URIs (replaces `userinfo@` strictly within
-//!   `rest[..auth_end]` before `/`, `?`, `#`, strips query/fragment, and fails
-//!   closed to `<redacted>` on delimiter-bearing schemeless inputs).
+//! Single source of truth (strict whitelist structural parsing + fail-closed):
+//! - [`parse_validated_http_uri`] is the sole authoritative `http(s)://` URI
+//!   parser shared by custom endpoint ingress (`BucketEndpoint::resolve_custom`,
+//!   `resolve_request_url`, `needs_path_style`) and egress redaction. It rejects
+//!   `http::Uri`'s lenient empty/non-numeric/zero/signed ports, invalid IPv6
+//!   bracket contents, unsafe path characters, and credential-shift path/query
+//!   segments (`@host:port`, `@ipv4`, `@[ipv6][:port]`) while preserving valid
+//!   `@`-bearing gateway paths (e.g. `/tenant@org.example/s3`).
 //! - [`redact_url`] reconstructs ONLY strictly validated `http(s)://` and `s3://`
-//!   URIs from verified non-secret components (preserving `@` in valid paths and
-//!   object keys, dropping query/fragment). Any malformed or unsupported URI
-//!   fails closed (`<scheme>://<redacted>` when a valid RFC 3986 `scheme://`
-//!   prefix is present, or `<redacted>` for schemeless / single-slash /
-//!   backslash / embedded-`://` strings with URI/credential delimiters) so raw
-//!   passwords or tokens can never leak into error messages or result JSON.
+//!   URIs from verified non-secret components (replacing any `userinfo@` with
+//!   `<redacted>@` and stripping `?query`/`#fragment`). Any malformed or
+//!   unsupported URI fails closed (`<scheme>://<redacted>` when a valid RFC 3986
+//!   `scheme://` prefix is present, or `<redacted>` otherwise).
+//! - [`redact_uri_strict`] delegates directly to [`redact_url`] so every egress
+//!   path obeys the same fail-closed contract with zero dual-track drift.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+/// Strictly validated components of an `http://` or `https://` URI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedHttpUri<'a> {
+    /// Original scheme slice (`http` / `https`, case-preserved for display).
+    pub scheme: &'a str,
+    /// True when the scheme is `https` (ASCII case-insensitive).
+    pub is_https: bool,
+    /// True when the authority contained RFC 3986 `userinfo@`.
+    pub has_userinfo: bool,
+    /// Validated `host[:port]` (IPv6 bracketed, without `userinfo@`).
+    pub hostport: &'a str,
+    /// Validated unbracketed host (DNS label(s), IPv4, or valid IPv6).
+    pub host: &'a str,
+    /// True when `host` was a bracketed IPv6 literal (`[...]`).
+    pub is_ipv6: bool,
+    /// Validated explicit TCP port in `1..=65535`, if present.
+    pub port: Option<u16>,
+    /// Path portion before `?` or `#` (`""` or `"/..."`).
+    pub path: &'a str,
+    /// True when a `?query` or `#fragment` suffix was present.
+    pub has_query_or_fragment: bool,
+}
 
 /// True iff `scheme` is a valid RFC 3986 scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")`).
 #[inline]
@@ -29,6 +57,84 @@ fn is_valid_rfc3986_scheme(scheme: &str) -> bool {
 #[inline]
 fn has_unsafe_path_chars(path: &str) -> bool {
     path.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+}
+
+/// True iff `host` is a strictly valid unbracketed DNS hostname or IPv4 literal.
+#[inline]
+fn is_valid_unbracketed_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+/// Parse a strictly valid TCP port (`1..=65535`, ASCII digits only, no leading
+/// `'0'`, no `'+'` sign, non-empty).
+#[inline]
+fn parse_strict_port(port: &str) -> Option<u16> {
+    if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed = port.parse::<u16>().ok()?;
+    (parsed != 0).then_some(parsed)
+}
+
+/// True iff `candidate` (the suffix after `@` in a path or leading query/frag
+/// segment) looks like an authority shifted out of `userinfo@` by an unencoded
+/// `/` / `?` / `#` inside a password:
+/// - `<valid_unbracketed_host>:<strict_port>` (e.g. `127.0.0.1:9000`, `s3.example.com:9000`)
+/// - `[<valid_ipv6>]` or `[<valid_ipv6>]:<strict_port>`
+/// - bare `<ipv4>` (e.g. `127.0.0.1`)
+///
+/// Legitimate `@`-bearing paths like `/tenant@org.example/s3` or
+/// `/users/alice@example.com/file.parquet` have no `:port` and are not IP
+/// literals, so they return `false`.
+fn looks_like_shifted_authority(candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = candidate.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        let inner = &after_open[..close];
+        if inner.parse::<Ipv6Addr>().is_err() {
+            return false;
+        }
+        let tail = &after_open[close + 1..];
+        return tail.is_empty() || tail.strip_prefix(':').and_then(parse_strict_port).is_some();
+    }
+    if let Some((host, port)) = candidate.split_once(':') {
+        return is_valid_unbracketed_host(host) && parse_strict_port(port).is_some();
+    }
+    candidate.parse::<Ipv4Addr>().is_ok()
+}
+
+/// Detect credential-shift patterns inside a URI path (e.g.
+/// `http://alice:80/SuperSecretPass99@127.0.0.1:9000`).
+fn path_has_credential_shift(path: &str) -> bool {
+    for seg in path.split('/') {
+        if let Some((_, after_at)) = seg.rsplit_once('@')
+            && looks_like_shifted_authority(after_at)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect credential-shift patterns in the leading `?query` / `#fragment`
+/// token (e.g. `http://alice:80?SuperSecretPass99@127.0.0.1:9000` or
+/// `http://alice:80#SuperSecretPass99@127.0.0.1:9000`) while allowing benign
+/// query values like `?cb=user@evil.com/path`.
+fn query_or_fragment_has_credential_shift(qf: &str) -> bool {
+    let body = qf.strip_prefix(['?', '#']).unwrap_or(qf);
+    let leading = body.split(['&', '/', '#', '?']).next().unwrap_or("");
+    leading
+        .rsplit_once('@')
+        .is_some_and(|(_, after_at)| looks_like_shifted_authority(after_at))
 }
 
 /// Fail-closed redaction for inputs without a valid RFC 3986 `scheme://` prefix:
@@ -49,78 +155,143 @@ fn redact_schemeless(trimmed: &str) -> String {
     }
 }
 
-/// Strictly RFC 3986 authority-scoped redaction matching `http::Uri`:
-/// replaces `userinfo@` only within the authority (before the first `/`, `?`, `#`)
-/// and drops any query/fragment. Works for any valid RFC 3986 `scheme://`,
-/// preserving valid endpoints with `@` in their base path (e.g.
-/// `http://gw:9000/tenant@org.example/s3`) without ever colliding with a
-/// different host (`http://org.example/s3`).
-pub fn redact_uri_strict(url: &str) -> String {
-    let trimmed = url.trim();
-    let Some(pos) = trimmed.find("://") else {
-        return redact_schemeless(trimmed);
-    };
-    if !is_valid_rfc3986_scheme(&trimmed[..pos]) {
-        return redact_schemeless(trimmed);
-    }
-    let scheme_end = pos + 3;
-    let rest = &trimmed[scheme_end..];
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let clean_rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    if let Some(at) = rest[..auth_end].rfind('@') {
-        let after_at = &clean_rest[at + 1..];
-        format!("{}<redacted>@{}", &trimmed[..scheme_end], after_at)
-    } else {
-        format!("{}{}", &trimmed[..scheme_end], clean_rest)
-    }
-}
-
-/// Validate an HTTP authority (`[userinfo@]host[:port]`) and return
-/// `(has_userinfo, hostport)` iff `host[:port]` is strictly valid RFC 3986.
+/// Validate an HTTP authority (`[userinfo@]host[:port]`) strictly.
 ///
-/// `http::Uri` leniently accepts some non-RFC authorities containing `:` in an
-/// unbracketed host (such as `alice:p` from `http://alice:p/w@host:9000` or
-/// `alice:` from `http://alice:/secret@host:9000`), which would otherwise slip
-/// past `http::Uri::parse` and leak unencoded credentials containing `/`/`?`/`#`.
-fn parse_valid_http_authority(auth: &str) -> Option<(bool, &str)> {
+/// `http::Uri` leniently accepts non-RFC authorities with empty, non-numeric,
+/// signed, or overflowing ports (such as `alice:` or `alice:p` or `[::1]:bad`
+/// or `[alice:p]:9000`), silently returning `port_u16() == None`. This parser
+/// enforces RFC 3986 host + `1..=65535` port syntax strictly.
+#[allow(clippy::type_complexity)]
+fn parse_valid_http_authority(
+    auth: &str,
+) -> Result<(bool, &str, &str, bool, Option<u16>), &'static str> {
     let (has_userinfo, hostport) = match auth.rfind('@') {
-        Some(at) => (true, &auth[at + 1..]),
+        Some(at) => {
+            let userinfo = &auth[..at];
+            if userinfo.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
+                return Err("endpoint userinfo contains invalid characters");
+            }
+            (true, &auth[at + 1..])
+        }
         None => (false, auth),
     };
     if hostport.is_empty() {
-        return None;
+        return Err("endpoint URL is missing a host");
     }
-    let (host, port) = if let Some(after_open) = hostport.strip_prefix('[') {
-        let close = after_open.find(']')?;
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or("endpoint IPv6 host is missing closing ']'")?;
         let host = &after_open[..close];
-        if host.is_empty() {
-            return None;
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err("endpoint bracketed host is not a valid IPv6 address");
         }
         let tail = &after_open[close + 1..];
-        if tail.is_empty() {
-            (host, None)
+        let port = if tail.is_empty() {
+            None
         } else {
-            let p = tail.strip_prefix(':')?;
-            (host, Some(p))
+            let p = tail
+                .strip_prefix(':')
+                .ok_or("endpoint IPv6 host has unexpected trailing characters")?;
+            Some(parse_strict_port(p).ok_or("endpoint URL has an invalid port")?)
+        };
+        Ok((has_userinfo, hostport, host, true, port))
+    } else if let Some((host, p)) = hostport.split_once(':') {
+        if !is_valid_unbracketed_host(host) {
+            return Err("endpoint URL has an invalid host");
         }
-    } else if let Some((h, p)) = hostport.split_once(':') {
-        (h, Some(p))
+        let port = parse_strict_port(p).ok_or("endpoint URL has an invalid port")?;
+        Ok((has_userinfo, hostport, host, false, Some(port)))
     } else {
-        (hostport, None)
+        if !is_valid_unbracketed_host(hostport) {
+            return Err("endpoint URL has an invalid host");
+        }
+        Ok((has_userinfo, hostport, hostport, false, None))
+    }
+}
+
+fn parse_validated_http_uri_inner(
+    raw: &str,
+    allow_redacted_userinfo: bool,
+) -> Result<ValidatedHttpUri<'_>, &'static str> {
+    let Some(pos) = raw.find("://") else {
+        return Err("endpoint URL is missing a scheme");
     };
-    if host.is_empty()
-        || host.bytes().any(|b| {
-            matches!(b, b'[' | b']' | b'\\' | b' ' | b'\t' | b'\r' | b'\n') || b.is_ascii_control()
-        })
-    {
-        return None;
+    let scheme = &raw[..pos];
+    let is_https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return Err("unsupported endpoint scheme (must be http or https)");
+    };
+    let rest = &raw[pos + 3..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..auth_end];
+    let suffix = &rest[auth_end..];
+    let (path, qf) = match suffix.find(['?', '#']) {
+        Some(idx) => (&suffix[..idx], Some(&suffix[idx..])),
+        None => (suffix, None),
+    };
+
+    let (has_userinfo, hostport, host, is_ipv6, port) = parse_valid_http_authority(auth)?;
+    if has_unsafe_path_chars(path) {
+        return Err("endpoint path contains invalid characters");
     }
-    if let Some(p) = port
-        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err())
-    {
-        return None;
+    if path_has_credential_shift(path) {
+        return Err("endpoint path contains a credential-like @host:port segment");
     }
-    Some((has_userinfo, hostport))
+    if qf.is_some_and(query_or_fragment_has_credential_shift) {
+        return Err("endpoint query/fragment contains a credential-like @host:port segment");
+    }
+
+    // Verify full agreement with `http::Uri` so hyper/S3Transport never sees a
+    // different authority/path interpretation. When redacting an already-redacted
+    // URI (`http://<redacted>@host/...`), substitute a valid RFC 3986 userinfo
+    // placeholder so redaction stays strictly idempotent.
+    let uri_ok = if allow_redacted_userinfo && auth.starts_with("<redacted>@") {
+        let probe = format!("{scheme}://u@{}{suffix}", &auth["<redacted>@".len()..]);
+        probe
+            .parse::<http::Uri>()
+            .is_ok_and(|u| u.authority().is_some_and(|a| !a.host().is_empty()))
+    } else {
+        raw.parse::<http::Uri>()
+            .is_ok_and(|u| u.authority().is_some_and(|a| !a.host().is_empty()))
+    };
+    if !uri_ok {
+        return Err("invalid HTTP URI syntax");
+    }
+
+    Ok(ValidatedHttpUri {
+        scheme,
+        is_https,
+        has_userinfo,
+        hostport,
+        host,
+        is_ipv6,
+        port,
+        path,
+        has_query_or_fragment: qf.is_some(),
+    })
+}
+
+/// Parse and strictly validate an `http://` or `https://` URI.
+///
+/// Shared single source of truth between custom endpoint ingress validation
+/// (`BucketEndpoint::resolve_custom`, `resolve_request_url`, `needs_path_style`)
+/// and fail-closed URI redaction (`redact_url`).
+pub fn parse_validated_http_uri(raw: &str) -> Result<ValidatedHttpUri<'_>, &'static str> {
+    parse_validated_http_uri_inner(raw, false)
+}
+
+/// Strictly fail-closed redaction unified with [`redact_url`].
+///
+/// Retained as a public alias for 3.x API compatibility; delegates directly to
+/// [`redact_url`] so no egress path can bypass strict authority/port/path
+/// validation.
+#[inline]
+pub fn redact_uri_strict(url: &str) -> String {
+    redact_url(url)
 }
 
 /// True iff `bucket` contains only valid S3 bucket-name characters (ASCII
@@ -159,14 +330,13 @@ impl std::fmt::Debug for RedactedUri<'_> {
 /// - Valid `s3://bucket[/key]` URLs reconstruct `"{scheme}://{bucket}{path}"`,
 ///   preserving `@` in object keys while stripping `?query`/`#fragment`.
 /// - Valid RFC 3986 `http(s)://[userinfo@]host[:port][/path]` URIs (verified by
-///   both [`parse_valid_http_authority`] and `http::Uri`) reconstruct strictly
-///   from validated components, replacing any `userinfo@` with `<redacted>@`
-///   and dropping `?query`/`#fragment` while preserving `@` in valid paths.
-/// - Any unsupported scheme (`ftp://`, `sftp://`, ...) or syntactically invalid
-///   URI fails closed (`"{scheme}://<redacted>"` when a valid RFC 3986
-///   `scheme://` prefix exists, or `"<redacted>"` for missing `://`, single
-///   slash `https:/...`, backslashes, embedded `://`, or delimiter-bearing
-///   schemeless strings) instead of guessing where a password begins or ends.
+///   [`parse_validated_http_uri`]) reconstruct strictly from validated
+///   components, replacing any `userinfo@` with `<redacted>@` and dropping
+///   `?query`/`#fragment` while preserving `@` in valid paths.
+/// - Any unsupported scheme (`ftp://`, `sftp://`, ...), malformed port/host,
+///   credential-shift path/query (`@host:port`, `@ipv4`, `@[ipv6][:port]`), or
+///   syntactically invalid URI fails closed (`"{scheme}://<redacted>"` when a
+///   valid RFC 3986 `scheme://` prefix exists, or `"<redacted>"` otherwise).
 pub fn redact_url(url: &str) -> String {
     let trimmed = url.trim();
     let Some(pos) = trimmed.find("://") else {
@@ -176,28 +346,27 @@ pub fn redact_url(url: &str) -> String {
     if !is_valid_rfc3986_scheme(scheme) {
         return redact_schemeless(trimmed);
     }
-    let rest = &trimmed[pos + 3..];
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let auth = &rest[..auth_end];
-    let path_only = rest[auth_end..].split(['?', '#']).next().unwrap_or("");
 
-    if !has_unsafe_path_chars(path_only) {
-        if scheme.eq_ignore_ascii_case("s3") && is_valid_s3_bucket(auth) {
+    if scheme.eq_ignore_ascii_case("s3") {
+        let rest = &trimmed[pos + 3..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        let path_only = rest[auth_end..].split(['?', '#']).next().unwrap_or("");
+        if !has_unsafe_path_chars(path_only) && is_valid_s3_bucket(auth) {
             return format!("{scheme}://{auth}{path_only}");
         }
-        let http_like = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
-        if http_like
-            && let Some((has_userinfo, hostport)) = parse_valid_http_authority(auth)
-            && trimmed
-                .parse::<http::Uri>()
-                .is_ok_and(|u| u.authority().is_some_and(|a| !a.host().is_empty()))
-        {
-            return if has_userinfo {
-                format!("{scheme}://<redacted>@{hostport}{path_only}")
-            } else {
-                format!("{scheme}://{hostport}{path_only}")
-            };
-        }
+        return format!("{scheme}://<redacted>");
+    }
+
+    if let Ok(parsed) = parse_validated_http_uri_inner(trimmed, true) {
+        return if parsed.has_userinfo {
+            format!(
+                "{}://<redacted>@{}{}",
+                parsed.scheme, parsed.hostport, parsed.path
+            )
+        } else {
+            format!("{}://{}{}", parsed.scheme, parsed.hostport, parsed.path)
+        };
     }
 
     format!("{scheme}://<redacted>")
@@ -298,6 +467,44 @@ mod tests {
             "http://host:9000"
         );
         assert_eq!(r("http://[::1]:9000?a=b@c"), "http://[::1]:9000");
+
+        // (d) P1-SEC-1 vectors: empty/non-numeric/zero/signed/overflow ports,
+        // invalid IPv6 brackets, and numeric-port credential-shift paths/queries
+        // MUST all fail closed in BOTH `redact_url` and `redact_uri_strict`,
+        // and be rejected by `parse_validated_http_uri`.
+        for raw in [
+            "http://alice:/SuperSecretPass99@127.0.0.1:9000",
+            "https://alice:/SuperSecretPass99@127.0.0.1:9000",
+            "http://alice:p/SuperSecretPass99@127.0.0.1:9000",
+            "https://alice:p/SuperSecretPass99@s3.example.com:9000",
+            "http://alice:80/SuperSecretPass99@127.0.0.1:9000",
+            "https://alice:443/SuperSecretPass99@127.0.0.1:9000",
+            "http://alice:80/SuperSecretPass99@s3.example.com:9000/prefix",
+            "http://alice:80/SuperSecretPass99@[::1]:9000",
+            "https://alice:443/SuperSecretPass99@[::1]",
+            "http://alice:80/SuperSecretPass99@127.0.0.1",
+            "http://alice:80?SuperSecretPass99@127.0.0.1:9000",
+            "http://alice:80#SuperSecretPass99@127.0.0.1:9000",
+            "http://alice:0/SuperSecretPass99@127.0.0.1:9000",
+            "http://alice:080/SuperSecretPass99@127.0.0.1:9000",
+            "http://alice:+80/SuperSecretPass99@127.0.0.1:9000",
+            "http://alice:99999/SuperSecretPass99@127.0.0.1:9000",
+            "http://[::1]:/SuperSecretPass99@127.0.0.1:9000",
+            "http://[::1]:p/SuperSecretPass99@127.0.0.1:9000",
+            "http://[::1]junk/SuperSecretPass99@127.0.0.1:9000",
+            "http://[alice:p]:9000/SuperSecretPass99@127.0.0.1:9000",
+            "http://user:p@ss:80/SuperSecretPass99@127.0.0.1:9000",
+        ] {
+            let scheme = raw.split("://").next().unwrap();
+            let expected = format!("{scheme}://<redacted>");
+            assert!(
+                super::parse_validated_http_uri(raw).is_err(),
+                "parse_validated_http_uri must reject {raw}"
+            );
+            assert_eq!(r(raw), expected, "redact_url failed on {raw}");
+            assert_eq!(strict(raw), expected, "redact_uri_strict failed on {raw}");
+            assert!(!r(raw).contains("SuperSecretPass99"));
+        }
     }
 
     #[test]
@@ -319,6 +526,25 @@ mod tests {
             "https://[::1]:8443/v1/tenant@org"
         );
         assert_eq!(strict("alice:SuperSecret@127.0.0.1:9000"), "<redacted>");
+        // Idempotency on already-redacted URIs (critical for checkpoint/error reuse).
+        for already in [
+            "http://<redacted>@127.0.0.1:9000",
+            "http://<redacted>@gw:9000/tenant@org.example/s3",
+            "https://<redacted>@[::1]:8443/v1/tenant@org",
+            "http://<redacted>",
+            "<redacted>",
+        ] {
+            assert_eq!(
+                r(already),
+                already,
+                "redact_url not idempotent on {already}"
+            );
+            assert_eq!(
+                strict(already),
+                already,
+                "redact_uri_strict not idempotent on {already}"
+            );
+        }
     }
 
     fn splitmix64(state: &mut u64) -> u64 {
@@ -381,6 +607,13 @@ mod tests {
             ("alice", "p?RawSecretB"),
             ("alice", "p#RawSecretC"),
             ("admin", "Super/RawSecretD"),
+            ("alice", "/RawSecretEmptyPort"),
+            ("alice", "80/RawSecretNumPort"),
+            ("alice", "443?RawSecretQueryPort"),
+            ("alice", "80#RawSecretFragPort"),
+            ("alice", "0/RawSecretZeroPort"),
+            ("alice", "+80/RawSecretSignedPort"),
+            ("alice", "99999/RawSecretOverflowPort"),
         ];
 
         let rounds = oracle_seeds(600);
@@ -391,8 +624,8 @@ mod tests {
             let path = paths[(splitmix64(&mut rng) as usize) % paths.len()];
             let query = queries[(splitmix64(&mut rng) as usize) % queries.len()];
 
-            // 1) Valid RFC 3986 http(s) URI with credentials: zero password residue AND
-            //    exact preservation of scheme, host, port, and path.
+            // 1) Valid RFC 3986 http(s) URI with credentials: zero password residue,
+            //    exact preservation of scheme/host/port/path, and idempotency.
             let scheme = valid_schemes[(splitmix64(&mut rng) as usize) % valid_schemes.len()];
             let (u, pw) = valid_creds[(splitmix64(&mut rng) as usize) % valid_creds.len()];
             let url = format!("{scheme}://{u}:{pw}@{host}{port}{path}{query}");
@@ -404,6 +637,7 @@ mod tests {
                 out_s, expected,
                 "round={i} redact_uri_strict corrupted {url}"
             );
+            assert_eq!(r(&out_r), out_r, "round={i} redact_url not idempotent");
             assert!(!out_r.contains(pw), "round={i} password leaked in {out_r}");
             assert!(!out_r.contains("QUERYSECRET99"));
             assert!(!out_r.contains("frag@mentSECRET"));
@@ -415,8 +649,9 @@ mod tests {
             assert_eq!(r(&plain), expected_plain, "round={i} plain={plain}");
             assert_eq!(strict(&plain), expected_plain, "round={i} plain={plain}");
 
-            // 3) Invalid/rejected endpoints with raw unencoded `/`/`?`/`#` passwords:
-            //    zero password residue across both http(s) and non-http(s) schemes.
+            // 3) Invalid/rejected endpoints with raw unencoded `/`/`?`/`#` passwords
+            //    (including empty/numeric/zero/signed/overflow port prefix):
+            //    zero password residue across both `redact_url` and `redact_uri_strict`.
             let (ru, rpw) =
                 rejected_raw_creds[(splitmix64(&mut rng) as usize) % rejected_raw_creds.len()];
             let bad_scheme = if i % 2 == 0 {
@@ -424,8 +659,25 @@ mod tests {
             } else {
                 scheme
             };
-            let bad_url = format!("{bad_scheme}://{ru}:{rpw}@{host}{port}{path}{query}");
+            // Use an explicit port when host is a bare DNS name so numeric-port
+            // credential shifts remain syntactically distinguishable from valid
+            // `@`-bearing gateway paths like `/tenant@org.example/s3`.
+            let target_port = if port.is_empty()
+                && !host.starts_with('[')
+                && !host.contains("127.")
+                && !host.contains("169.")
+            {
+                ":9000"
+            } else {
+                port
+            };
+            let bad_url = format!("{bad_scheme}://{ru}:{rpw}@{host}{target_port}{path}{query}");
             let out_bad = r(&bad_url);
+            assert_eq!(
+                strict(&bad_url),
+                out_bad,
+                "round={i} redact_uri_strict diverged from redact_url on {bad_url}"
+            );
             assert!(
                 !out_bad.contains("RawSecret") && !out_bad.contains(rpw),
                 "round={i} rejected URL leaked secret: {bad_url} -> {out_bad}"
@@ -434,19 +686,19 @@ mod tests {
                 out_bad.starts_with(&format!("{bad_scheme}://<redacted>")),
                 "round={i} expected redacted prefix: {bad_url} -> {out_bad}"
             );
+            assert_eq!(
+                r(&out_bad),
+                out_bad,
+                "round={i} bad redaction not idempotent"
+            );
 
             // 4) Non-http(s)/s3 schemes fail closed to `<scheme>://<redacted>` in
-            //    `redact_url` (never echoing untrusted authority/path bytes), while
-            //    `redact_uri_strict` preserves authority-scoped redaction.
+            //    BOTH `redact_url` and `redact_uri_strict` (single source of truth).
             let inv_scheme =
                 invalid_schemes[(splitmix64(&mut rng) as usize) % invalid_schemes.len()];
             let ftp_url = format!("{inv_scheme}://{u}:{pw}@{host}{port}/bucket{query}");
-            let expected_ftp = format!("{inv_scheme}://<redacted>@{host}{port}/bucket");
-            assert_eq!(
-                r(&ftp_url),
-                format!("{inv_scheme}://<redacted>"),
-                "round={i} ftp_url={ftp_url}"
-            );
+            let expected_ftp = format!("{inv_scheme}://<redacted>");
+            assert_eq!(r(&ftp_url), expected_ftp, "round={i} ftp_url={ftp_url}");
             assert_eq!(
                 strict(&ftp_url),
                 expected_ftp,

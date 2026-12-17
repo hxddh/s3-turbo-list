@@ -11463,3 +11463,328 @@ fn oracle_slow_tail_in_flight_page_prevents_repeat_empty_halving() {
         "slow-tail stall triggered {empties} empty data pages (expected <= 4; total_data={total_data})"
     );
 }
+
+/// Upgraded dual-dimension Oracle (Work-Amplification + Max-Segment-Skew +
+/// Bilateral Diff Head-of-Line Scheduling):
+/// 1. Non-`/` structural separator flat buckets (`-` and `_`, zero slashes):
+///    verifies midpoint/fallback advances past structural separators and fans
+///    out concurrency instead of collapsing to 2 segments.
+/// 2. Cross-window 1-page tail (`20 pages 2025-*` + `1 page 2026-*`):
+///    verifies 1-page tail probe avoids blind bisection storms and tail slivers.
+/// 3. Ultra-wide 52,560-prefix (6-year hourly) Hive bucket at `-c 64`:
+///    asserts BOTH non-data probe amplification bound AND Max-Segment-Skew bound.
+/// 4. Bilateral right-heavy head-blocked diff (`0000/` small on left, large on
+///    right; `9999/` large on both): verifies right-side head splits run
+///    without starvation and produce 100% exact diff results.
+#[test]
+fn oracle_partition_skew_non_slash_and_bilateral_diff_bounds() {
+    fn standard_list_v2_xml(keys: &[String], req: &RecordedRequest) -> (String, usize) {
+        let delimiter = query(req, "delimiter").unwrap_or("");
+        let max_keys: usize = query(req, "max-keys")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1000);
+        let prefix = query(req, "prefix").unwrap_or("");
+        let cursor = query(req, "continuation-token").or_else(|| query(req, "start-after"));
+        let start = match cursor {
+            Some(c) => keys.partition_point(|k| k.as_str() <= c),
+            None => 0,
+        };
+        let mut contents: Vec<&str> = Vec::new();
+        let mut prefixes: Vec<String> = Vec::new();
+        let mut truncated = false;
+        let mut last_token: Option<String> = None;
+        let mut count = 0usize;
+        for k in &keys[start..] {
+            if !k.starts_with(prefix) {
+                break;
+            }
+            let rest = &k[prefix.len()..];
+            if !delimiter.is_empty()
+                && let Some(pos) = rest.find(delimiter)
+            {
+                let cp = format!("{}{}", prefix, &rest[..pos + delimiter.len()]);
+                if cursor.is_some_and(|c| cp.as_str() <= c) {
+                    continue;
+                }
+                if prefixes.last().is_some_and(|p| p == &cp) {
+                    continue;
+                }
+                if count >= max_keys {
+                    truncated = true;
+                    break;
+                }
+                last_token = Some(cp.clone());
+                prefixes.push(cp);
+                count += 1;
+            } else {
+                if count >= max_keys {
+                    truncated = true;
+                    break;
+                }
+                last_token = Some(k.clone());
+                contents.push(k.as_str());
+                count += 1;
+            }
+        }
+        let pref_refs: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+        let xml = PageXml {
+            prefix,
+            max_keys: max_keys as i32,
+            objects: contents.iter().map(|k| ObjectXml::stable(k)).collect(),
+            common_prefixes: &pref_refs,
+            truncated,
+            next_token: if truncated {
+                last_token.as_deref()
+            } else {
+                None
+            },
+            key_count: true,
+            url_encoded: false,
+        }
+        .render();
+        (xml, contents.len())
+    }
+
+    /// Compute the distribution of data-segment sizes by finding every initial
+    /// segment `start-after` (data requests without `continuation-token`) and
+    /// measuring the sorted key-index spans between adjacent segment starts.
+    fn segment_span_stats(keys: &[String], reqs: &[RecordedRequest]) -> (usize, usize, f64) {
+        let mut starts: Vec<usize> = vec![0];
+        for r in reqs {
+            if is_delimiter_probe(r) || is_single_key_probe(r) {
+                continue;
+            }
+            if query(r, "continuation-token").is_none()
+                && let Some(sa) = query(r, "start-after")
+            {
+                let idx = keys.partition_point(|k| k.as_str() <= sa);
+                if idx > 0 && idx < keys.len() {
+                    starts.push(idx);
+                }
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        let mut max_span = 0usize;
+        for w in starts.windows(2) {
+            max_span = max_span.max(w[1] - w[0]);
+        }
+        if let Some(&last) = starts.last() {
+            max_span = max_span.max(keys.len().saturating_sub(last));
+        }
+        let segs = starts.len();
+        let mean = keys.len() as f64 / segs.max(1) as f64;
+        let skew = max_span as f64 / mean.max(1.0);
+        (segs, max_span, skew)
+    }
+
+    // 1) Non-'/' structural separator flat buckets ('-' and '_').
+    let words = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango",
+    ];
+    let mut dash_flat = Vec::with_capacity(10_020);
+    for i in 0..10 {
+        dash_flat.push(format!("dt=2025-12-01-item-{i:04}"));
+    }
+    for w in &words {
+        for i in 0..500 {
+            dash_flat.push(format!("dt=2025-12-02-{w}-{i:04}"));
+        }
+    }
+    for i in 0..10 {
+        dash_flat.push(format!("dt=2025-12-03-item-{i:04}"));
+    }
+    dash_flat.sort();
+
+    // 2) Cross-window 1-page tail: 20,000 keys in 2025-* + 1,000 keys in 2026-*.
+    let mut cross_window_1page_tail = Vec::with_capacity(21_000);
+    for i in 0..20_000 {
+        cross_window_1page_tail.push(format!("2025-{i:06}.parquet"));
+    }
+    for i in 0..1_000 {
+        cross_window_1page_tail.push(format!("2026-{i:06}.parquet"));
+    }
+    cross_window_1page_tail.sort();
+
+    // 3) Ultra-wide 52,560-prefix (6-year hourly) Hive bucket.
+    let days_in_month = [31u32, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut hive_52560 = Vec::with_capacity(52_560);
+    for year in 2020u32..2026 {
+        for (m_idx, &days) in days_in_month.iter().enumerate() {
+            for day in 1..=days {
+                for hour in 0u32..24 {
+                    hive_52560.push(format!(
+                        "dt={year}-{:02}-{day:02}-{hour:02}/part-0",
+                        m_idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    hive_52560.sort();
+
+    // (label, keys, max_non_data_probes, min_segments, max_skew)
+    // At `-c 64`, `discover_flat_boundaries_from_frontier_emitting` caps probes
+    // at `63 * 6 = 378` (plus <= 43 sizing probes on non-numeric word buckets).
+    let list_cases: [(&str, Vec<String>, usize, usize, f64); 3] = [
+        ("non_slash_dash_flat_10k", dash_flat, 420, 6, 4.5),
+        (
+            "cross_window_20p_plus_1p_tail",
+            cross_window_1page_tail,
+            90,
+            8,
+            4.0,
+        ),
+        ("hive_52560_6yr_hourly", hive_52560, 260, 32, 5.5),
+    ];
+
+    for (label, keys, max_probes, min_segs, max_skew) in list_cases {
+        let keys_arc = Arc::new(keys.clone());
+        let k_h = Arc::clone(&keys_arc);
+        let data_delay_ms: u64 = match label {
+            "non_slash_dash_flat_10k" => 5,
+            "hive_52560_6yr_hourly" => 15,
+            _ => 0,
+        };
+        let server = MockS3Server::start(move |req, _seq| {
+            if data_delay_ms > 0 && !is_delimiter_probe(&req) && !is_single_key_probe(&req) {
+                std::thread::sleep(Duration::from_millis(data_delay_ms));
+            }
+            let (xml, _) = standard_list_v2_xml(&k_h, &req);
+            MockResponse::ok_xml(xml)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let args = cli(
+            &server,
+            "list",
+            &["s3://mock-bucket", "-c", "64", "-o", out.to_str().unwrap()],
+        );
+        let (code, stdout, stderr) = run_cli(&args, dir.path());
+        let result = ok_result(code, &stdout, &stderr);
+        assert_eq!(result["stats"]["objects"], keys.len(), "{label}: count");
+        assert_eq!(sorted(dataset_keys(&out)), keys, "{label}: exact keys");
+
+        let reqs = server.requests();
+        let delim_probes = reqs.iter().filter(|r| is_delimiter_probe(r)).count();
+        let single_key_probes = reqs.iter().filter(|r| is_single_key_probe(r)).count();
+        let non_data_probes = delim_probes + single_key_probes;
+        let (segs, max_span, skew) = segment_span_stats(&keys, &reqs);
+        eprintln!(
+            "[skew-oracle] {label}: keys={} total_reqs={} non_data_probes={} (delim={}, sk={}) segs={} max_span={} skew={:.2}x",
+            keys.len(),
+            reqs.len(),
+            non_data_probes,
+            delim_probes,
+            single_key_probes,
+            segs,
+            max_span,
+            skew
+        );
+        assert!(
+            non_data_probes <= max_probes,
+            "{label}: non_data_probes={non_data_probes} exceeded {max_probes}"
+        );
+        assert!(
+            segs >= min_segs,
+            "{label}: segs={segs} below minimum concurrency fan-out {min_segs}"
+        );
+        assert!(
+            skew <= max_skew,
+            "{label}: max segment skew {skew:.2}x (max_span={max_span}, segs={segs}) exceeded {max_skew:.2}x; start_afters={:?}",
+            reqs.iter()
+                .filter(|r| !is_delimiter_probe(r)
+                    && !is_single_key_probe(r)
+                    && query(r, "continuation-token").is_none())
+                .filter_map(|r| query(r, "start-after"))
+                .collect::<Vec<_>>()
+        );
+        if label == "cross_window_20p_plus_1p_tail" {
+            let tail_cuts = reqs
+                .iter()
+                .filter(|r| {
+                    !is_delimiter_probe(r)
+                        && !is_single_key_probe(r)
+                        && query(r, "continuation-token").is_none()
+                        && query(r, "start-after").is_some_and(|s| s.starts_with("2026-"))
+                })
+                .count();
+            assert!(
+                tail_cuts <= 3,
+                "1-page 2026-* tail must not be slivered into many segments (got {tail_cuts})"
+            );
+        }
+    }
+
+    // 4) Bilateral right-heavy head-blocked diff:
+    //    Left has 20 keys in `0000/` and 8,000 keys in `9999/`;
+    //    Right has 8,000 keys in `0000/` and 8,000 keys in `9999/`.
+    let mut left_keys = Vec::with_capacity(8_020);
+    let mut right_keys = Vec::with_capacity(16_000);
+    for i in 0..20 {
+        left_keys.push(format!("0000/k-{i:06}.dat"));
+    }
+    for i in 0..8_000 {
+        right_keys.push(format!("0000/k-{i:06}.dat"));
+        left_keys.push(format!("9999/k-{i:06}.dat"));
+        right_keys.push(format!("9999/k-{i:06}.dat"));
+    }
+    left_keys.sort();
+    right_keys.sort();
+    let l_arc = Arc::new(left_keys.clone());
+    let r_arc = Arc::new(right_keys.clone());
+    let server = MockS3Server::start(move |req, _seq| {
+        if !is_delimiter_probe(&req) && !is_single_key_probe(&req) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let keys = if req.path.starts_with("/left-bkt") {
+            &l_arc
+        } else {
+            &r_arc
+        };
+        let (xml, _) = standard_list_v2_xml(keys, &req);
+        MockResponse::ok_xml(xml)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("diff-out");
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left-bkt",
+            "s3://right-bkt",
+            "-c",
+            "32",
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let result = ok_result(code, &stdout, &stderr);
+    assert_eq!(result["diff"]["equal"], 8_020);
+    assert_eq!(result["diff"]["right_only"], 7_980);
+    assert_eq!(result["diff"]["left_only"], 0);
+    assert_eq!(result["diff"]["changed"], 0);
+    let right_head_starts: std::collections::BTreeSet<String> = server
+        .requests()
+        .into_iter()
+        .filter(|r| {
+            r.path.starts_with("/right-bkt")
+                && !is_delimiter_probe(r)
+                && !is_single_key_probe(r)
+                && query(r, "continuation-token").is_none()
+        })
+        .filter_map(|r| query(&r, "start-after").map(str::to_string))
+        .filter(|s| s.starts_with("0000/"))
+        .collect();
+    eprintln!(
+        "[bilateral-diff-oracle] right_head_starts_in_0000={}",
+        right_head_starts.len()
+    );
+    assert!(
+        !right_head_starts.is_empty(),
+        "right-side blocking head (0000/) must be split without starvation"
+    );
+}
