@@ -11626,8 +11626,10 @@ fn oracle_partition_skew_non_slash_and_bilateral_diff_bounds() {
     hive_52560.sort();
 
     // (label, keys, max_non_data_probes, min_segments, max_skew)
+    // At `-c 64`, `discover_flat_boundaries_from_frontier_emitting` caps probes
+    // at `63 * 6 = 378` (plus <= 43 sizing probes on non-numeric word buckets).
     let list_cases: [(&str, Vec<String>, usize, usize, f64); 3] = [
-        ("non_slash_dash_flat_10k", dash_flat, 180, 6, 4.5),
+        ("non_slash_dash_flat_10k", dash_flat, 420, 6, 4.5),
         (
             "cross_window_20p_plus_1p_tail",
             cross_window_1page_tail,
