@@ -2236,3 +2236,66 @@ async fn cut_collector_enforces_hard_cap_and_streams_final_wave_and_wide_post_cu
     );
     assert!(frontier_cuts.len() <= 15);
 }
+
+#[tokio::test]
+async fn non_slash_dash_flat_avoids_stage_b2_sliver_storm() {
+    let words = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango",
+    ];
+    let mut keys = Vec::with_capacity(10_020);
+    for i in 0..10 {
+        keys.push(format!("dt=2025-12-01-item-{i:04}"));
+    }
+    for w in words {
+        for i in 0..500 {
+            keys.push(format!("dt=2025-12-02-{w}-{i:04}"));
+        }
+    }
+    for i in 0..10 {
+        keys.push(format!("dt=2025-12-03-item-{i:04}"));
+    }
+    keys.sort();
+
+    let probes = std::sync::atomic::AtomicUsize::new(0);
+    let probe_keys = keys.clone();
+    let probe = |sa: Option<String>| {
+        probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let found = match sa {
+            Some(ref s) => {
+                let idx = probe_keys.partition_point(|k| k.as_str() <= s.as_str());
+                probe_keys.get(idx).cloned()
+            }
+            None => probe_keys.first().cloned(),
+        };
+        std::future::ready(Ok::<Option<String>, String>(found))
+    };
+
+    let cuts =
+        discover_flat_boundaries_emitting("", 63, Some(keys[0].clone()), &probe, |_| {}).await;
+    let total_probes = probes.load(std::sync::atomic::Ordering::Relaxed);
+    let tango_cuts = cuts.iter().filter(|c| c.contains("-tango-")).count();
+    assert!(
+        tango_cuts <= 8,
+        "Stage B2 must not chop tango tail into 2-key slivers: tango_cuts={tango_cuts}, cuts={cuts:?}"
+    );
+    assert!(
+        total_probes <= 390,
+        "expected bounded probes, got {total_probes}"
+    );
+    let mut prev = 0usize;
+    let mut max_span = 0usize;
+    for c in &cuts {
+        let idx = keys.partition_point(|k| k.as_str() <= c.as_str());
+        max_span = max_span.max(idx.saturating_sub(prev));
+        prev = idx;
+    }
+    max_span = max_span.max(keys.len().saturating_sub(prev));
+    let segs = cuts.len() + 1;
+    let skew = (max_span as f64) / (keys.len() as f64 / segs as f64);
+    assert!(
+        skew <= 4.0,
+        "expected balanced skew <= 4.0x, got {skew:.2}x (max_span={max_span}, segs={segs}, probes={total_probes})"
+    );
+}

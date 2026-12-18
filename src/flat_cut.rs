@@ -1124,12 +1124,21 @@ pub(crate) async fn find_flat_cuts_erased(
                 .filter(|&i| i > diff_pos && i >= listing_prefix.len())
                 .collect();
             if !positions.is_empty() {
-                let n = positions.len();
+                // Exclude the final 2 characters when longer positions exist so
+                // Stage B2 cracks structural sub-prefixes (hundreds/word/date
+                // segments) instead of creeping forward by `+1` key per wave
+                // into 2-key slivers on bounded cross-segment tails.
+                let eligible = if positions.len() > 2 {
+                    &positions[..positions.len() - 2]
+                } else {
+                    &positions[..1]
+                };
+                let n = eligible.len();
                 let mut b2_cands = Vec::with_capacity(4);
                 let picks: Vec<usize> = if n <= 4 {
-                    positions
+                    eligible.to_vec()
                 } else {
-                    (0..4).map(|j| positions[j * (n - 1) / 3]).collect()
+                    (0..4).map(|j| eligible[j * (n - 1) / 3]).collect()
                 };
                 for pos in picks {
                     if let Some(cand) = bump_at(lo, pos)
