@@ -74,6 +74,34 @@ pub fn parse_upload_id_xml(body: &[u8]) -> Result<String, String> {
         .ok_or_else(|| "InitiateMultipartUploadResult missing UploadId".to_string())
 }
 
+/// Parsed `<Credentials>` block from an AWS STS `AssumeRole` or
+/// `AssumeRoleWithWebIdentity` XML response.
+#[derive(Debug, Default, Clone)]
+pub struct StsCredentialsXml {
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+    pub session_token: Option<String>,
+    pub expiration: Option<String>,
+}
+
+/// Parse `<AssumeRoleResponse>` or `<AssumeRoleWithWebIdentityResponse>` XML.
+pub fn parse_sts_credentials_xml(body: &[u8]) -> Result<StsCredentialsXml, String> {
+    let mut sink = StsCredentialsSink::default();
+    let mut xml = XmlState::new();
+    xml.feed(body, &mut sink)?;
+    xml.finish(&mut sink)?;
+    Ok(sink.out)
+}
+
+/// Parse an AWS STS `<ErrorResponse><Error><Code>/<Message>` XML body.
+pub fn parse_sts_error_xml(body: &[u8]) -> S3ErrorXml {
+    let mut sink = StsErrorSink::default();
+    let mut xml = XmlState::new();
+    let _ = xml.feed(body, &mut sink);
+    let _ = xml.finish(&mut sink);
+    sink.out
+}
+
 /// Parsed outcome of an HTTP 200 `CompleteMultipartUpload` XML body.
 /// S3 streams keep-alive whitespace on HTTP 200 and then emits either
 /// `<CompleteMultipartUploadResult>` or an embedded `<Error>` (possibly with
@@ -128,14 +156,6 @@ impl CompleteMultipartStreamParser {
             }
         }
     }
-}
-
-/// Strictly parse an HTTP 200 `CompleteMultipartUpload` response body.
-#[cfg(test)]
-pub fn parse_complete_multipart_xml(body: &[u8]) -> Result<CompleteMultipartOutcome, String> {
-    let mut parser = CompleteMultipartStreamParser::new();
-    parser.feed(body)?;
-    parser.finish()
 }
 
 // ── Public streaming parsers for ListV2 & ListVersions ─────
@@ -1587,16 +1607,6 @@ fn unescape_into_scratch<'a>(
     Ok(scratch.as_str())
 }
 
-#[inline]
-fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Decode an S3 `encoding-type=url` form-encoded key (`+` -> space, `%XX` -> byte).
 /// Returns `None` when no decoding is needed or if the bytes are not valid UTF-8.
 pub fn url_decode_key(encoded: &str) -> Option<String> {
@@ -1611,8 +1621,8 @@ pub fn url_decode_key(encoded: &str) -> Option<String> {
                 i += 1;
             }
             b'%' => match (
-                bytes.get(i + 1).copied().and_then(decode_hex_nibble),
-                bytes.get(i + 2).copied().and_then(decode_hex_nibble),
+                bytes.get(i + 1).copied().and_then(crate::utils::hex_nibble),
+                bytes.get(i + 2).copied().and_then(crate::utils::hex_nibble),
             ) {
                 (Some(hi), Some(lo)) => {
                     out.push(hi << 4 | lo);
@@ -1656,8 +1666,8 @@ fn push_key_decoded(dst: &mut Vec<u8>, text: &str, url_encoded: bool) {
                 i += 1;
             }
             b'%' => match (
-                bytes.get(i + 1).copied().and_then(decode_hex_nibble),
-                bytes.get(i + 2).copied().and_then(decode_hex_nibble),
+                bytes.get(i + 1).copied().and_then(crate::utils::hex_nibble),
+                bytes.get(i + 2).copied().and_then(crate::utils::hex_nibble),
             ) {
                 (Some(hi), Some(lo)) => {
                     dst.push((hi << 4) | lo);
@@ -1731,11 +1741,8 @@ fn parse_timestamp_millis(s: &str, cache: &mut DateCache) -> Result<i64, String>
         return Ok(ms);
     }
     // Fallback for pre-1970, timezone offsets (`+00:00`), or leap second (`:60`).
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        if dt.timestamp_subsec_nanos() >= 1_000_000_000 {
-            return Ok(dt.timestamp() * 1000 + 999);
-        }
-        return Ok(dt.timestamp_millis());
+    if let Ok(ms) = crate::time_util::parse_rfc3339_millis(s) {
+        return Ok(ms);
     }
     Err(format!("invalid LastModified timestamp '{s}'"))
 }
@@ -3027,6 +3034,113 @@ impl XmlSink for CompleteMultipartSink {
             b"Message" => self.error.message = Some(s.to_string()),
             b"RequestId" => self.error.request_id = Some(s.to_string()),
             b"HostId" => self.error.host_id = Some(s.to_string()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct StsCredentialsSink {
+    in_result: bool,
+    in_credentials: bool,
+    out: StsCredentialsXml,
+    scratch: String,
+}
+
+impl XmlSink for StsCredentialsSink {
+    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
+        match depth {
+            2 => {
+                self.in_result = matches!(
+                    name,
+                    b"AssumeRoleResult" | b"AssumeRoleWithWebIdentityResult"
+                );
+                Ok(false)
+            }
+            3 => {
+                self.in_credentials = self.in_result && name == b"Credentials";
+                Ok(false)
+            }
+            4 => Ok(self.in_credentials
+                && matches!(
+                    name,
+                    b"AccessKeyId" | b"SecretAccessKey" | b"SessionToken" | b"Expiration"
+                )),
+            _ => Ok(false),
+        }
+    }
+
+    fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn on_end(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        text: &str,
+        already_unescaped: bool,
+    ) -> Result<(), String> {
+        match depth {
+            2 => self.in_result = false,
+            3 => self.in_credentials = false,
+            4 if self.in_credentials => {
+                let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                match name {
+                    b"AccessKeyId" => self.out.access_key_id = Some(s.to_string()),
+                    b"SecretAccessKey" => self.out.secret_access_key = Some(s.to_string()),
+                    b"SessionToken" => self.out.session_token = Some(s.to_string()),
+                    b"Expiration" => self.out.expiration = Some(s.to_string()),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct StsErrorSink {
+    in_error: bool,
+    error_depth: usize,
+    out: S3ErrorXml,
+    scratch: String,
+}
+
+impl XmlSink for StsErrorSink {
+    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
+        if (depth == 1 || depth == 2) && name == b"Error" {
+            self.in_error = true;
+            self.error_depth = depth;
+            return Ok(false);
+        }
+        Ok(self.in_error && depth == self.error_depth + 1 && matches!(name, b"Code" | b"Message"))
+    }
+
+    fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn on_end(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        text: &str,
+        already_unescaped: bool,
+    ) -> Result<(), String> {
+        if self.in_error && depth == self.error_depth {
+            self.in_error = false;
+            return Ok(());
+        }
+        if !self.in_error || depth != self.error_depth + 1 {
+            return Ok(());
+        }
+        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+        match name {
+            b"Code" => self.out.code = Some(s.to_string()),
+            b"Message" => self.out.message = Some(s.to_string()),
             _ => {}
         }
         Ok(())

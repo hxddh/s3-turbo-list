@@ -2,6 +2,61 @@ use super::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn hex_shaped(key: &str, d: usize) -> Option<bool> {
+    match hex_shape(key, d)? {
+        HexShape::Lower | HexShape::UuidAllDigits => Some(false),
+        HexShape::Upper => Some(true),
+    }
+}
+
+async fn discover_high_key<F, Fut>(
+    listing_prefix: &str,
+    lo: &str,
+    end: Option<&str>,
+    probe: &F,
+) -> Result<Option<String>, String>
+where
+    F: Fn(String) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<Option<String>, String>> + Send,
+{
+    let erased = |k: String| -> KeyProbeFut<'_> { Box::pin(probe(k)) };
+    discover_high_key_erased(listing_prefix, lo, end, &erased).await
+}
+
+async fn find_flat_cut<F, Fut>(
+    listing_prefix: &str,
+    lo: &str,
+    end: Option<&str>,
+    known_high: Option<&str>,
+    probe: &F,
+) -> Result<FlatCut, String>
+where
+    F: Fn(String) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<Option<String>, String>> + Send,
+{
+    let erased = |k: String| -> KeyProbeFut<'_> { Box::pin(probe(k)) };
+    find_flat_cut_erased(listing_prefix, lo, end, known_high, &erased).await
+}
+
+async fn estimate_run_keys<F, Fut>(
+    first: &str,
+    last: &str,
+    page_keys: usize,
+    floor: &str,
+    probe: &F,
+) -> Result<Option<u64>, String>
+where
+    F: Fn(String) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<Option<String>, String>> + Send,
+{
+    Ok(size_run_pages(first, last, floor, probe)
+        .await?
+        .map(|sized| {
+            let pages = ((sized.reached * sized.next) as f64).sqrt();
+            (page_keys.max(1) as f64 * pages) as u64
+        }))
+}
+
 fn cand(lo: &str, hi: &str) -> Option<String> {
     flat_cut_candidate(lo, "", hi)
 }
@@ -522,7 +577,7 @@ fn test_hex_shaped_ignores_date_and_hex_hyphen_prefixes_before_uuid() {
     for key in lower_cases {
         let d = key.find("00032917").unwrap() + 3;
         assert_eq!(
-            super::hex_shaped(key, d),
+            hex_shaped(key, d),
             Some(false),
             "expected lowercase hex for {key}"
         );
@@ -540,11 +595,11 @@ fn test_hex_shaped_ignores_date_and_hex_hyphen_prefixes_before_uuid() {
     // Uppercase UUID with lowercase hex prefix `db-` still detects uppercase.
     let upper_key = "db-00032917-C0DE-4F1A-8B2C-1234567890AB";
     let d = upper_key.find("00032917").unwrap() + 2;
-    assert_eq!(super::hex_shaped(upper_key, d), Some(true));
+    assert_eq!(hex_shaped(upper_key, d), Some(true));
 
     // Decimal runs adjacent to hex labels remain decimal (None).
-    assert_eq!(super::hex_shaped("ca-0000000123", 5), None);
-    assert_eq!(super::hex_shaped("part-000000000-c000", 8), None);
+    assert_eq!(hex_shaped("ca-0000000123", 5), None);
+    assert_eq!(hex_shaped("part-000000000-c000", 8), None);
 }
 
 #[test]
@@ -584,7 +639,7 @@ fn test_flat_cut_candidates_empty_or_non_ascii_tail() {
 async fn test_discover_high_key_hex_resolves_in_single_round_per_position() {
     let keys: Vec<String> = (0..4096u32).map(|i| format!("{i:04x}/obj")).collect();
     let probes = std::sync::atomic::AtomicUsize::new(0);
-    let high = super::discover_high_key("", &keys[0], None, &|sa: String| {
+    let high = discover_high_key("", &keys[0], None, &|sa: String| {
         probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let next = keys.iter().find(|k| k.as_str() > sa.as_str()).cloned();
         std::future::ready(Ok::<Option<String>, String>(next))
@@ -601,7 +656,7 @@ async fn test_discover_high_key_hex_resolves_in_single_round_per_position() {
         .step_by(17)
         .map(|i| format!("{i:04X}/obj"))
         .collect();
-    let high_upper = super::discover_high_key("", &ukeys[0], None, &|sa: String| {
+    let high_upper = discover_high_key("", &ukeys[0], None, &|sa: String| {
         let next = ukeys.iter().find(|k| k.as_str() > sa.as_str()).cloned();
         std::future::ready(Ok::<Option<String>, String>(next))
     })
@@ -658,15 +713,11 @@ async fn test_discover_high_key_short_circuits_when_lo_ge_end() {
         std::future::ready(Ok::<Option<String>, String>(Some("z".to_string())))
     };
     assert_eq!(
-        super::discover_high_key("", "m", Some("m"), &probe)
-            .await
-            .unwrap(),
+        discover_high_key("", "m", Some("m"), &probe).await.unwrap(),
         None
     );
     assert_eq!(
-        super::discover_high_key("", "z", Some("m"), &probe)
-            .await
-            .unwrap(),
+        discover_high_key("", "z", Some("m"), &probe).await.unwrap(),
         None
     );
     assert_eq!(

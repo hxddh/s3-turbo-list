@@ -1,7 +1,23 @@
-use super::props::{CFLAG_MASK, decode_hex16};
+use super::props::{KNOWN_STORAGE_CLASSES, decode_hex16, storage_class_name};
 use super::*;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+fn push_etag_row(page: &mut ObjectPage, key: &str, size: u64, etag: &str) {
+    let p = parse_etag(etag);
+    page.push_columns_with_md5(
+        key,
+        size,
+        0,
+        p.md5,
+        p.parts as u16,
+        p.has_md5,
+        0,
+        0,
+        p.other.as_deref(),
+        None,
+    );
+}
 
 #[test]
 fn storage_classes_roundtrip_including_vendor_names() {
@@ -20,20 +36,6 @@ fn storage_classes_roundtrip_including_vendor_names() {
         storage_class_name(vendor).as_deref(),
         Some("ARCHIVE_COLD_X")
     );
-}
-
-#[test]
-fn object_conversion_keeps_millis_and_storage_class() {
-    let object = aws_sdk_s3::types::Object::builder()
-        .key("k")
-        .last_modified(aws_sdk_s3::primitives::DateTime::from_millis(
-            1_767_225_600_123,
-        ))
-        .storage_class(aws_sdk_s3::types::ObjectStorageClass::StandardIa)
-        .build();
-    let props = ObjectProps::from(&object);
-    assert_eq!(props.last_modified_millis(), 1_767_225_600_123);
-    assert_eq!(props.storage_class_name().as_deref(), Some("STANDARD_IA"));
 }
 
 #[test]
@@ -57,56 +59,29 @@ fn decode_hex16_matches_the_hex_crate_for_every_byte_at_every_position() {
 }
 
 #[test]
-fn test_object_key_top_level() {
-    let key = ObjectKey::from("test.jpg");
-    let (prefix, name) = key.decode();
-    assert_eq!(prefix, "/");
-    assert_eq!(key.prefix(), "");
-    assert_eq!(name, "test.jpg");
-    let rebuilt = ObjectKey::encode(&prefix, &name);
-    assert_eq!(rebuilt.as_str(), "test.jpg");
-}
-
-#[test]
-fn test_object_key_nested() {
-    let key = ObjectKey::from("a/b/c/test.jpg");
-    let (prefix, name) = key.decode();
-    assert_eq!(prefix, "a/b/c");
-    assert_eq!(key.prefix(), "a/b/c/");
-    assert_eq!(name, "test.jpg");
-    let rebuilt = ObjectKey::encode(&prefix, &name);
-    assert_eq!(rebuilt.as_str(), "a/b/c/test.jpg");
-}
-
-#[test]
-fn test_object_key_prefix_is_unambiguous() {
-    let prefixes: Vec<String> = ["x", "/x", "//x", "a/x", "a//x"]
+fn test_key_prefix_is_unambiguous() {
+    let prefixes: Vec<&str> = ["x", "/x", "//x", "a/x", "a//x"]
         .iter()
-        .map(|raw| ObjectKey::from(*raw).prefix().to_string())
+        .map(|raw| key_prefix(raw))
         .collect();
     assert_eq!(prefixes, vec!["", "/", "//", "a/", "a//"]);
 }
 
 #[test]
-fn test_object_key_into_decoded_matches_decode() {
-    for raw in ["test.jpg", "a/b/c/test.jpg", "dir/", "a//b", "/leading"] {
-        let key = ObjectKey::from(raw);
-        assert_eq!(key.decode(), ObjectKey::from(raw).into_decoded(), "{raw}");
-    }
-}
-
-#[test]
 fn test_key_space_hints_empty() {
-    let hints = KeySpaceHints::new_from(&[]);
-    assert_eq!(hints.total_count(), 1);
+    let mut hints = KeySpaceHints::new_from(&[]);
+    assert_eq!(hints.index_end(), 1);
+    let p0 = hints.next().unwrap();
+    assert_eq!(p0.start, "");
+    assert_eq!(p0.end, None);
+    assert!(hints.next().is_none());
 }
 
 #[test]
 fn test_key_space_hints_with_boundaries() {
     let boundaries = vec!["b/".to_string(), "d/".to_string()];
     let mut hints = KeySpaceHints::new_from(&boundaries);
-    assert_eq!(hints.total_count(), 3); // ""→b/, b/→d/, d/→""
-    assert_eq!(hints.index_end(), 3);
+    assert_eq!(hints.index_end(), 3); // ""→b/, b/→d/, d/→""
 
     let p0 = hints.next().unwrap();
     assert_eq!(p0.start, "");
@@ -125,8 +100,6 @@ fn test_key_space_hints_with_boundaries() {
 
 #[test]
 fn test_key_space_hints_start_after_clean() {
-    // Verify that generated start_after values are the exact boundary
-    // strings — no leading whitespace, no quotes, no trailing commas.
     let boundaries = vec![
         "alpha/".to_string(),
         "beta/file-05.txt".to_string(),
@@ -136,32 +109,26 @@ fn test_key_space_hints_start_after_clean() {
     ];
     let mut hints = KeySpaceHints::new_from(&boundaries);
 
-    // Segment 0: "" → "alpha/"
     let p0 = hints.next().unwrap();
     assert_eq!(p0.start, "");
     assert_eq!(p0.end.as_deref(), Some("alpha/"));
 
-    // Segment 1: "alpha/" → "beta/file-05.txt"
     let p1 = hints.next().unwrap();
     assert_eq!(p1.start, "alpha/");
     assert_eq!(p1.end.as_deref(), Some("beta/file-05.txt"));
 
-    // Segment 2: "beta/file-05.txt" → "logs/file with spaces.log"
     let p2 = hints.next().unwrap();
     assert_eq!(p2.start, "beta/file-05.txt");
     assert_eq!(p2.end.as_deref(), Some("logs/file with spaces.log"));
 
-    // Segment 3: "logs/file with spaces.log" → "logs/file+plus.log"
     let p3 = hints.next().unwrap();
     assert_eq!(p3.start, "logs/file with spaces.log");
     assert_eq!(p3.end.as_deref(), Some("logs/file+plus.log"));
 
-    // Segment 4: "logs/file+plus.log" → "中文/Unicode"
     let p4 = hints.next().unwrap();
     assert_eq!(p4.start, "logs/file+plus.log");
     assert_eq!(p4.end.as_deref(), Some("中文/Unicode"));
 
-    // Segment 5: "中文/Unicode" → (none)
     let p5 = hints.next().unwrap();
     assert_eq!(p5.start, "中文/Unicode");
     assert_eq!(p5.end, None);
@@ -171,7 +138,6 @@ fn test_key_space_hints_start_after_clean() {
 
 #[test]
 fn test_key_space_hints_with_special_chars_preserved() {
-    // Verify spaces, +, /, %, Chinese/Unicode are preserved.
     let boundaries = vec![
         "a b/key.log".to_string(),
         "a+b/key.log".to_string(),
@@ -198,46 +164,77 @@ fn test_key_space_hints_with_special_chars_preserved() {
 }
 
 #[test]
-fn test_classify_pair_equal() {
-    let left = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, 100, [0xab; 16]);
-    let right = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE, 100, [0xab; 16]);
-    assert_eq!(
-        ObjectProps::classify_pair(&left, &right),
-        MatchResult::Equal
-    );
-}
+fn test_pair_is_equal_semantics() {
+    let mut left = ObjectPage::new();
+    let mut right = ObjectPage::new();
+    left.push_columns_with_md5("k", 100, 0, [0xab; 16], 0, true, 0, 0, None, None);
+    right.push_columns_with_md5("k", 100, 0, [0xab; 16], 0, true, 0, 0, None, None);
+    assert!(ObjectPage::pair_is_equal(
+        CompareMode::Etag,
+        &left,
+        0,
+        &right,
+        0
+    ));
 
-#[test]
-fn test_classify_pair_size_diff_is_astrisk() {
-    let left = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, 100, [0xab; 16]);
-    let right = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE, 200, [0xab; 16]);
-    assert_eq!(
-        ObjectProps::classify_pair(&left, &right),
-        MatchResult::Astrisk
-    );
-}
+    // Size differs
+    right.sizes[0] = 200;
+    assert!(!ObjectPage::pair_is_equal(
+        CompareMode::Etag,
+        &left,
+        0,
+        &right,
+        0
+    ));
+    assert!(!ObjectPage::pair_is_equal(
+        CompareMode::Size,
+        &left,
+        0,
+        &right,
+        0
+    ));
 
-#[test]
-fn test_classify_pair_etag_not_avail_is_astrisk() {
-    // Unavailable (all-zero) ETag on either side cannot verify equality.
-    let avail = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, 100, [0xab; 16]);
-    let missing = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE, 100, [0; 16]);
-    assert!(missing.is_etag_not_avail());
-    assert_eq!(
-        ObjectProps::classify_pair(&avail, &missing),
-        MatchResult::Astrisk
-    );
-    assert_eq!(
-        ObjectProps::classify_pair(&missing, &missing),
-        MatchResult::Astrisk
-    );
+    // ETag unavailable on either side -> not equal in Etag mode, equal in Size mode
+    let mut missing = ObjectPage::new();
+    missing.push_columns_with_md5("k", 100, 0, [0; 16], 0, false, 0, 0, None, None);
+    assert!(!ObjectPage::pair_is_equal(
+        CompareMode::Etag,
+        &left,
+        0,
+        &missing,
+        0
+    ));
+    assert!(!ObjectPage::pair_is_equal(
+        CompareMode::Etag,
+        &missing,
+        0,
+        &missing,
+        0
+    ));
+    assert!(ObjectPage::pair_is_equal(
+        CompareMode::Size,
+        &left,
+        0,
+        &missing,
+        0
+    ));
+
+    // ETag mismatch
+    let mut diff_etag = ObjectPage::new();
+    diff_etag.push_columns_with_md5("k", 100, 0, [0x42; 16], 0, true, 0, 0, None, None);
+    assert!(!ObjectPage::pair_is_equal(
+        CompareMode::Etag,
+        &left,
+        0,
+        &diff_etag,
+        0
+    ));
 }
 
 #[test]
 fn test_metrics_snapshot_reports_throttling() {
     let g = GlobalState::new(Arc::new(AtomicBool::new(false)));
     assert_eq!(g.metrics_snapshot().throttled_responses, 0);
-    assert!(g.metrics_snapshot().http_error_statuses.is_empty());
 
     g.inc_throttled();
     g.inc_throttled();
@@ -247,163 +244,45 @@ fn test_metrics_snapshot_reports_throttling() {
 
     let snap = g.metrics_snapshot();
     assert_eq!(snap.throttled_responses, 2);
-    assert_eq!(
-        snap.http_error_statuses
-            .iter()
-            .map(|m| (m.status, m.count))
-            .collect::<Vec<_>>(),
-        vec![(500, 1), (503, 2)],
-        "the histogram is the raw evidence behind the throttle count"
-    );
 }
 
 #[test]
-fn test_classify_pair_etag_mismatch_is_astrisk() {
-    let left = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, 100, [0xab; 16]);
-    let right = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE, 100, [0x42; 16]);
-    assert_eq!(
-        ObjectProps::classify_pair(&left, &right),
-        MatchResult::Astrisk
-    );
-}
-
-#[test]
-fn test_object_props_list_output_includes_open_list_object() {
-    let props = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 100, [1u8; 16]);
-    assert!(props.include_in_list_output());
-}
-
-#[test]
-fn test_object_props_list_output_excludes_filter_out_status() {
-    let mut props = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 100, [1u8; 16]);
-    props.status = OBJECT_PROPS_STATUS_FILTER_OUT;
-    assert!(!props.include_in_list_output());
-}
-
-#[test]
-fn test_object_props_list_output_excludes_invalid_direction_state() {
-    let mut props = ObjectProps::default();
-    props.status = OBJECT_PROPS_STATUS_OPEN;
-    assert!(!props.include_in_list_output());
-
-    props.set_dir(S3_TASK_CONTEXT_DIR_LEFT | S3_TASK_CONTEXT_DIR_RIGHT);
-    assert!(!props.include_in_list_output());
-}
-
-#[test]
-fn test_object_props_list_output_excludes_diff_mode() {
-    let props = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, 100, [1u8; 16]);
-    assert!(!props.include_in_list_output());
-}
-
-/// Build the SDK object the listing path actually converts from, so these
-/// exercise the real `From` impl rather than a re-implementation of it.
-fn object_with_etag(etag: &str) -> aws_sdk_s3::types::Object {
-    aws_sdk_s3::types::Object::builder()
-        .key("k")
-        .size(1)
-        .e_tag(etag)
-        .build()
-}
-
-#[test]
-fn test_malformed_etags_are_unavailable_not_partially_decoded() {
-    // Different malformed values used to decode to the same partial
-    // digest ("ab" then zeros) and compare equal in diff.
-    // They are kept verbatim instead, and differ.
-    let z = ObjectProps::from(&object_with_etag(&format!("\"ab{}\"", "Z".repeat(30))));
-    let y = ObjectProps::from(&object_with_etag(&format!("\"ab{}\"", "Y".repeat(30))));
-    assert_eq!(z.etag_md5, [0; 16]);
-    assert_eq!(
-        z.etag_other(),
-        Some(format!("ab{}", "Z".repeat(30)).as_str())
-    );
-    assert_eq!(ObjectProps::classify_pair(&z, &y), MatchResult::Astrisk);
-    // A bad part count is not a single-part ETag of the same digest.
+fn test_parse_etag_malformed_non_ascii_and_verbatim_forms() {
     let digest = "d41d8cd98f00b204e9800998ecf8427e";
-    let bad_parts = ObjectProps::from(&object_with_etag(&format!("\"{}-x1\"", digest)));
-    assert_eq!(bad_parts.etag_md5, [0; 16]);
-    assert_eq!(
-        bad_parts.etag_other(),
-        Some(format!("{}-x1", digest).as_str())
-    );
-}
+    let quoted = parse_etag(&format!("\"{digest}\""));
+    let unquoted = parse_etag(digest);
+    assert!(quoted.has_md5 && unquoted.has_md5);
+    assert_eq!(quoted.md5, unquoted.md5);
+    assert_eq!(quoted.parts, 0);
+    assert!(quoted.other.is_none());
 
-#[test]
-fn test_pre_epoch_last_modified_clamps_to_zero() {
-    let object = aws_sdk_s3::types::Object::builder()
-        .key("k")
-        .last_modified(aws_sdk_s3::primitives::DateTime::from_secs(-62_135_596_800))
-        .build();
-    assert_eq!(ObjectProps::from(&object).last_modified_millis(), 0);
-}
+    let mp = parse_etag(&format!("\"{digest}-37\""));
+    assert!(mp.has_md5);
+    assert_eq!(mp.parts, 37);
 
-#[test]
-fn test_etag_parses_single_part() {
-    let props = ObjectProps::from(&object_with_etag("\"d41d8cd98f00b204e9800998ecf8427e\""));
-    assert_eq!(props.etag_string(), "d41d8cd98f00b204e9800998ecf8427e");
-    assert!(!props.is_etag_not_avail());
-}
+    let mp_max = parse_etag(&format!("\"{digest}-10000\""));
+    assert!(mp_max.has_md5);
+    assert_eq!(mp_max.parts, 10_000);
 
-#[test]
-fn test_etag_parses_multipart() {
-    let props = ObjectProps::from(&object_with_etag("\"d41d8cd98f00b204e9800998ecf8427e-37\""));
-    assert_eq!(props.etag_string(), "d41d8cd98f00b204e9800998ecf8427e-37");
-    assert_eq!(props.etag_parts, 37);
-}
+    // Empty is unavailable.
+    assert!(!parse_etag("\"\"").has_md5);
+    assert!(parse_etag("\"\"").other.is_none());
+    assert!(!parse_etag("").has_md5);
 
-#[test]
-fn test_etag_parses_max_realistic_part_count() {
-    // S3 caps multipart uploads at 10000 parts.
-    let props = ObjectProps::from(&object_with_etag(
-        "\"d41d8cd98f00b204e9800998ecf8427e-10000\"",
-    ));
-    assert_eq!(props.etag_parts, 10_000);
-}
+    // Non-ASCII ETag never panics on byte slicing.
+    let etag1 = format!("\u{65e5}{}", "a".repeat(31));
+    assert_eq!(etag1.len(), 34);
+    let p1 = parse_etag(&etag1);
+    assert!(!p1.has_md5);
+    assert_eq!(p1.other.as_deref(), Some(etag1.as_str()));
 
-#[test]
-fn test_non_ascii_etag_does_not_panic() {
-    // Regression: `&x[1..33]` panicked when byte 1 landed inside a
-    // multi-byte character, and the panicking segment task used to be
-    // swallowed by the reactor — one malformed ETag from an S3-compatible
-    // endpoint silently dropped that segment's whole key range from the
-    // output. The value must simply fail to parse.
-    let etag = format!("\u{65e5}{}", "a".repeat(31)); // 34 bytes, byte 1 is mid-char
-    assert_eq!(etag.len(), 34);
-    let props = ObjectProps::from(&object_with_etag(&etag));
-    assert_eq!(props.etag_other(), Some(etag.as_str()));
-}
+    let etag2 = format!("\u{65e5}{}-\u{65e5}7\"", "a".repeat(30));
+    assert_eq!(etag2.as_bytes()[33], b'-');
+    let p2 = parse_etag(&etag2);
+    assert!(!p2.has_md5);
+    assert!(p2.other.is_some());
 
-#[test]
-fn test_non_ascii_multipart_shaped_etag_does_not_panic() {
-    // Same hazard on the multipart branch: byte 33 is a valid `-`, so the
-    // length check passes, but the hex span and the part-count span are
-    // both cut on byte indices.
-    let etag = format!("\u{65e5}{}-\u{65e5}7\"", "a".repeat(30));
-    assert_eq!(etag.as_bytes()[33], b'-');
-    let props = ObjectProps::from(&object_with_etag(&etag));
-    assert_eq!(props.etag_md5, [0; 16]);
-    assert!(props.etag_other().is_some());
-}
-
-#[test]
-fn object_props_stays_compact() {
-    // The listing moves millions of these through channels.
-    assert_eq!(std::mem::size_of::<ObjectProps>(), 48);
-}
-
-#[test]
-fn test_etag_forms() {
-    let digest = "d41d8cd98f00b204e9800998ecf8427e";
-    // Quotes are optional: an unquoted MD5 is the same ETag.
-    let quoted = ObjectProps::from(&object_with_etag(&format!("\"{}\"", digest)));
-    let unquoted = ObjectProps::from(&object_with_etag(digest));
-    assert_eq!(unquoted.etag(), quoted.etag());
-    assert!(unquoted.etag_other().is_none());
-    // Empty is unavailable, which diff reports as a difference.
-    assert!(ObjectProps::from(&object_with_etag("\"\"")).is_etag_not_avail());
-    assert!(ObjectProps::from(&object_with_etag("")).is_etag_not_avail());
-    // Anything else is another vendor's format, kept verbatim.
+    // Malformed / vendor ETags stay verbatim and compare as text.
     for (etag, kept) in [
         (
             "\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"",
@@ -415,84 +294,39 @@ fn test_etag_forms() {
         ),
         ("W/\"abc\"", "W/\"abc\""),
     ] {
-        let props = ObjectProps::from(&object_with_etag(etag));
-        assert_eq!(props.etag_other(), Some(kept), "{etag:?}");
-        assert!(!props.is_etag_not_avail());
-        let mut buf = [0u8; 43];
-        assert_eq!(props.etag_text(&mut buf), Some(kept));
+        let p = parse_etag(etag);
+        assert!(!p.has_md5);
+        assert_eq!(p.other.as_deref(), Some(kept), "{etag:?}");
     }
+
+    let mut l = ObjectPage::new();
+    let mut r = ObjectPage::new();
+    push_etag_row(&mut l, "k", 5, "\"v1-abc\"");
+    push_etag_row(&mut r, "k", 5, "\"v1-abc\"");
+    assert!(ObjectPage::pair_is_equal(CompareMode::Etag, &l, 0, &r, 0));
+
+    let mut r2 = ObjectPage::new();
+    push_etag_row(&mut r2, "k", 5, "\"v1-abd\"");
+    assert!(!ObjectPage::pair_is_equal(CompareMode::Etag, &l, 0, &r2, 0));
+
+    let mut r3 = ObjectPage::new();
+    push_etag_row(&mut r3, "k", 5, &format!("\"{}\"", "ab".repeat(16)));
+    assert!(!ObjectPage::pair_is_equal(CompareMode::Etag, &l, 0, &r3, 0));
 }
 
 #[test]
-fn test_verbatim_etags_compare_as_text() {
-    let dir_l = S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE;
-    let dir_r = S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE;
-    let with = |dir: u8, etag: &str| {
-        let mut p = ObjectProps::new_open(dir, 5, [0; 16]);
-        p.set_etag(etag);
-        p
-    };
-    assert_eq!(
-        ObjectProps::classify_pair(&with(dir_l, "\"v1-abc\""), &with(dir_r, "\"v1-abc\"")),
-        MatchResult::Equal
-    );
-    assert_eq!(
-        ObjectProps::classify_pair(&with(dir_l, "\"v1-abc\""), &with(dir_r, "\"v1-abd\"")),
-        MatchResult::Astrisk
-    );
-    // Verbatim against MD5 never compares equal.
-    let md5 = format!("\"{}\"", "ab".repeat(16));
-    assert_eq!(
-        ObjectProps::classify_pair(&with(dir_l, "\"v1-abc\""), &with(dir_r, &md5)),
-        MatchResult::Astrisk
-    );
+fn test_pre_epoch_last_modified_clamps_to_zero() {
+    assert_eq!(epoch_millis_u64(-62_135_596_800_000), 0);
+    assert_eq!(epoch_millis_u64(0), 0);
+    assert_eq!(epoch_millis_u64(1_767_225_600_123), 1_767_225_600_123);
 }
 
 #[test]
-fn test_object_props_fast_etag_matches_plain_etag_string() {
-    let props = ObjectProps::new_open(
-        S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
-        100,
-        [
-            0x00, 0x01, 0x02, 0x03, 0x0a, 0x0b, 0x0c, 0x0d, 0x10, 0x11, 0x12, 0x13, 0xfa, 0xfb,
-            0xfc, 0xff,
-        ],
-    );
-    let mut buf = [0u8; 43];
-    assert_eq!(props.write_etag_to_buffer(&mut buf), props.etag_string());
-}
-
-#[test]
-fn test_object_props_fast_etag_matches_multipart_etag_string() {
-    let mut props = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 100, [0xabu8; 16]);
-    props.etag_parts = 12_345;
-    let mut buf = [0u8; 43];
-    assert_eq!(props.write_etag_to_buffer(&mut buf), props.etag_string());
-}
-
-#[test]
-fn test_object_props_fast_etag_matches_max_parts_etag_string() {
-    let mut props = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 100, [0xffu8; 16]);
-    props.etag_parts = u32::MAX;
-    let mut buf = [0u8; 43];
-    assert_eq!(props.write_etag_to_buffer(&mut buf), props.etag_string());
-}
-
-#[test]
-fn test_object_props_fast_etag_matches_zero_etag_string() {
-    let props = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 100, [0u8; 16]);
-    let mut buf = [0u8; 43];
-    assert_eq!(props.write_etag_to_buffer(&mut buf), props.etag_string());
-}
-
-#[test]
-fn test_object_page_arena_operations_and_url_decode() {
+fn test_object_page_arena_operations() {
     let mut page = ObjectPage::with_capacity(4, 32);
-    let mk = |sz: u64| ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, sz, [0; 16]);
-    page.push("a/1", mk(10));
-    page.push("a/2+b", mk(20));
-    page.push("b/%E4%B8%AD", mk(30));
-    page.push("c/4", mk(40));
+    for (k, sz) in [("a/1", 10), ("a/2", 20), ("b/中", 30), ("c/4", 40)] {
+        page.push_columns_with_md5(k, sz, 0, [0; 16], 0, false, 0, 0, None, None);
+    }
     assert_eq!(page.len(), 4);
     assert_eq!(page.first_key(), Some("a/1"));
     assert_eq!(page.last_key(), Some("c/4"));
@@ -501,28 +335,21 @@ fn test_object_page_arena_operations_and_url_decode() {
     let mut tail = page.split_off(2);
     assert_eq!(page.len(), 2);
     assert_eq!(tail.len(), 2);
-    assert_eq!(tail.key(0), "b/%E4%B8%AD");
+    assert_eq!(tail.key(0), "b/中");
     assert_eq!(tail.key(1), "c/4");
     page.append(&mut tail);
     assert!(tail.is_empty());
     assert_eq!(page.len(), 4);
 
-    // url_decode_in_place decodes encoded keys and preserves plain keys
-    page.url_decode_in_place();
-    let keys: Vec<&str> = page.iter().map(|(k, _)| k).collect();
-    assert_eq!(keys, ["a/1", "a/2 b", "b/中", "c/4"]);
-    let sizes: Vec<u64> = page.iter().map(|(_, p)| p.size()).collect();
-    assert_eq!(sizes, [10, 20, 30, 40]);
-
     // retain_indices + truncate
     page.retain_indices(|i| i != 1);
     assert_eq!(
-        page.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+        (0..page.len()).map(|i| page.key(i)).collect::<Vec<_>>(),
         ["a/1", "b/中", "c/4"]
     );
     page.truncate(2);
     assert_eq!(
-        page.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+        (0..page.len()).map(|i| page.key(i)).collect::<Vec<_>>(),
         ["a/1", "b/中"]
     );
     assert_eq!(key_prefix("a/b/c.txt"), "a/b/");
@@ -532,8 +359,6 @@ fn test_object_page_arena_operations_and_url_decode() {
 #[test]
 fn test_parse_etag_rejects_leading_zero_and_caps_structured_part_count() {
     let md5 = "d41d8cd98f00b204e9800998ecf8427e";
-    // `-1` parses as structured multipart ETag, while `-01` and `-0` stay raw in etag_other
-    // so `-01` and `-1` are never treated as equal.
     let p1 = parse_etag(&format!("\"{md5}-1\""));
     assert!(p1.has_md5);
     assert_eq!(p1.parts, 1);
@@ -549,7 +374,6 @@ fn test_parse_etag_rejects_leading_zero_and_caps_structured_part_count() {
     assert_eq!(p0.parts, 0);
     assert_eq!(p0.other.as_deref(), Some(format!("{md5}-0").as_str()));
 
-    // Part counts > u16::MAX stay raw consistently (both in parse_etag and ObjectPage::push).
     let pmax = parse_etag(&format!("\"{md5}-65535\""));
     assert!(pmax.has_md5);
     assert_eq!(pmax.parts, 65535);
@@ -565,14 +389,9 @@ fn test_parse_etag_rejects_leading_zero_and_caps_structured_part_count() {
 
     // Verify ObjectPage diff equality treats `-01` and `-1` as distinct.
     let mut left = ObjectPage::new();
-    let mut lp = ObjectProps::new_open(0, 10, [0; 16]);
-    lp.set_etag(&format!("\"{md5}-01\""));
-    left.push("k", lp);
-
+    push_etag_row(&mut left, "k", 10, &format!("\"{md5}-01\""));
     let mut right = ObjectPage::new();
-    let mut rp = ObjectProps::new_open(0, 10, [0; 16]);
-    rp.set_etag(&format!("\"{md5}-1\""));
-    right.push("k", rp);
+    push_etag_row(&mut right, "k", 10, &format!("\"{md5}-1\""));
 
     assert!(!ObjectPage::pair_is_equal(
         CompareMode::Etag,
@@ -586,12 +405,21 @@ fn test_parse_etag_rejects_leading_zero_and_caps_structured_part_count() {
 #[test]
 fn diff_column_batch_filter_mask_allocates_exact_kept_key_bytes() {
     let mut page = ObjectPage::with_capacity(1024, 1024 * 64);
-    let mut batch = DiffColumnBatch::with_capacity(1024, 1024 * 64);
+    let mut batch = DiffColumnBatch::with_capacity_for(1024, 1024 * 64, true);
     for i in 0..1024usize {
         let key = format!("prefix/segment/{i:06}/object-payload-name-padding-0123456789");
-        let mut p = ObjectProps::new_open(0, 100, [i as u8; 16]);
-        p.set_last_modified_millis(1_700_000_000_000);
-        page.push(&key, p);
+        page.push_columns_with_md5(
+            &key,
+            100,
+            1_700_000_000_000,
+            [i as u8; 16],
+            0,
+            true,
+            0,
+            0,
+            None,
+            None,
+        );
         batch.push_left_only(&page, i, &key);
     }
     let mut mask = vec![false; 1024];
@@ -608,15 +436,13 @@ fn diff_column_batch_filter_mask_allocates_exact_kept_key_bytes() {
 }
 
 #[test]
-fn summary_page_hints_set_version_cflags_and_sparse_filter_mask() {
+fn summary_page_hints_and_sparse_filter_mask() {
     // 1) Summary page must not advertise fast MD5; appending a real page onto an empty
     //    summary page must adopt the real page's page_hints.
     let mut summary = ObjectPage::with_summary_capacity(4, 64);
     assert!(!summary.has_fast_md5());
     let mut real = ObjectPage::new();
-    let mut p = ObjectProps::new_open(0, 42, [7u8; 16]);
-    p.set_etag("\"0123456789abcdef0123456789abcdef\"");
-    real.push("k1", p);
+    push_etag_row(&mut real, "k1", 42, "\"0123456789abcdef0123456789abcdef\"");
     assert!(real.has_fast_md5());
     summary.append(&mut real);
     assert!(
@@ -624,44 +450,26 @@ fn summary_page_hints_set_version_cflags_and_sparse_filter_mask() {
         "appending into empty summary page must initialize page_hints from source"
     );
 
-    // 2) ObjectProps::set_version must preserve CFLAG_MASK bits (checksum algorithm flags).
-    let mut vp = ObjectProps::new_open(0, 0, [0u8; 16]);
-    vp.set_checksum_alg_mask(CFLAG_MASK);
-    let cflags_before = vp.checksum_alg_mask();
-    assert_eq!(cflags_before, CFLAG_MASK);
-    vp.set_version(Some("v1".into()), true, false);
-    assert_eq!(
-        vp.checksum_alg_mask(),
-        cflags_before,
-        "set_version must preserve CFLAG_MASK bits"
-    );
-    assert!(vp.is_latest());
-    assert!(!vp.is_delete_marker());
-
-    // 3) DiffColumnBatch::filter_mask must linearly preserve sparse etag_other & zero_md5_rows.
+    // 2) DiffColumnBatch::filter_mask must linearly preserve sparse etag_other & zero_md5_rows.
     let mut left = ObjectPage::new();
     let mut right = ObjectPage::new();
     let mut batch = DiffColumnBatch::new_for(true);
     for i in 0..8usize {
         let key = format!("k{i}");
-        let mut lp = ObjectProps::new_open(0, 10, [0; 16]);
-        let mut rp = ObjectProps::new_open(0, 10, [0; 16]);
         match i {
             1 | 5 => {
-                lp.set_etag("\"00000000000000000000000000000000\"");
-                rp.set_etag(&format!("\"custom-r-{i}\""));
+                push_etag_row(&mut left, &key, 10, "\"00000000000000000000000000000000\"");
+                push_etag_row(&mut right, &key, 10, &format!("\"custom-r-{i}\""));
             }
             2 | 6 => {
-                lp.set_etag(&format!("\"custom-l-{i}\""));
-                rp.set_etag("\"00000000000000000000000000000000\"");
+                push_etag_row(&mut left, &key, 10, &format!("\"custom-l-{i}\""));
+                push_etag_row(&mut right, &key, 10, "\"00000000000000000000000000000000\"");
             }
             _ => {
-                lp.set_etag("\"11111111111111111111111111111111\"");
-                rp.set_etag("\"22222222222222222222222222222222\"");
+                push_etag_row(&mut left, &key, 10, "\"11111111111111111111111111111111\"");
+                push_etag_row(&mut right, &key, 10, "\"22222222222222222222222222222222\"");
             }
         }
-        left.push(&key, lp);
-        right.push(&key, rp);
         batch.push_changed(&left, i, &right, i, &key);
     }
     let mask = [false, true, false, false, false, true, true, false];
@@ -687,11 +495,18 @@ fn summary_page_hints_set_version_cflags_and_sparse_filter_mask() {
 #[test]
 fn object_page_copy_row_from_preserves_invariants_across_all_summary_full_combinations() {
     let mut full_src = ObjectPage::new();
-    let mut p1 = ObjectProps::new_open(0, 100, [0x11; 16]);
-    p1.set_last_modified_millis(1_700_000_000_000);
-    p1.set_etag("\"11111111111111111111111111111111-3\"");
-    p1.set_storage_class("GLACIER");
-    full_src.push("a/obj", p1);
+    full_src.push_columns_with_md5(
+        "a/obj",
+        100,
+        1_700_000_000_000,
+        [0x11; 16],
+        3,
+        true,
+        storage_class_code("GLACIER"),
+        0,
+        None,
+        None,
+    );
     full_src.push_common_prefix("a/dir/");
     full_src.debug_assert_invariants();
 
@@ -718,7 +533,7 @@ fn object_page_copy_row_from_preserves_invariants_across_all_summary_full_combin
     assert_eq!(dst_summary.size(2), 100);
     assert!(dst_summary.is_common_prefix_at(3));
 
-    // 2) full <- summary & full <- full (previously corrupted full column lengths!)
+    // 2) full <- summary & full <- full
     let mut dst_full = ObjectPage::with_capacity(4, 64);
     dst_full.copy_row_from(&summary_src, 0);
     dst_full.copy_row_from(&full_src, 0);
@@ -754,37 +569,35 @@ fn object_page_seeded_mutation_sequence_preserves_invariants_and_cells() {
         let count = (next_u64() % 40 + 1) as usize;
         for i in 0..count {
             let kind = next_u64() % 5;
-            let key = if kind == 4 {
-                format!("r{round}/k%20{i:03}")
-            } else {
-                format!("r{round}/k{i:03}")
-            };
+            let key = format!("r{round}/k{i:03}");
             if kind == 0 {
                 let pfx = format!("{key}/");
                 page.push_common_prefix(&pfx);
                 model.push((pfx, 0, true));
             } else {
                 let size = next_u64() % 1_000_000;
-                let mut props = ObjectProps::new_open(0, size, [0; 16]);
-                match kind {
-                    1 => props.set_etag("\"00000000000000000000000000000000\""),
-                    2 => props.set_etag("\"0123456789abcdef0123456789abcdef-12\""),
-                    3 => props.set_etag("\"custom-opaque-etag\""),
-                    _ => {}
-                }
-                if next_u64() % 2 == 0 {
-                    props.set_last_modified_millis(1_700_000_000_000 + i as u64);
-                }
-                if next_u64() % 3 == 0 {
-                    props.set_storage_class("CUSTOM_TIER_X");
-                }
-                page.push(&key, props);
+                let (md5, parts, has_md5, other) = match kind {
+                    1 => ([0u8; 16], 0u16, true, None),
+                    2 => ([0x12u8; 16], 12u16, true, None),
+                    3 => ([0u8; 16], 0u16, false, Some("custom-opaque-etag")),
+                    _ => ([0u8; 16], 0u16, false, None),
+                };
+                let lm = if next_u64() % 2 == 0 {
+                    1_700_000_000_000 + i as i64
+                } else {
+                    0
+                };
+                let sc = if next_u64() % 3 == 0 {
+                    storage_class_code("CUSTOM_TIER_X")
+                } else {
+                    0
+                };
+                page.push_columns_with_md5(&key, size, lm, md5, parts, has_md5, sc, 0, other, None);
                 model.push((key, size, false));
             }
         }
         page.debug_assert_invariants();
 
-        // split_off + append round-trip
         let mid = page.len() / 2;
         let mut tail = page.split_off(mid);
         page.debug_assert_invariants();
@@ -792,7 +605,6 @@ fn object_page_seeded_mutation_sequence_preserves_invariants_and_cells() {
         page.append(&mut tail);
         page.debug_assert_invariants();
 
-        // retain_indices (keep even indices)
         page.retain_indices(|i| i % 2 == 0);
         model = model
             .into_iter()
@@ -802,19 +614,9 @@ fn object_page_seeded_mutation_sequence_preserves_invariants_and_cells() {
             .collect();
         page.debug_assert_invariants();
 
-        // reorder_by (reverse)
         let order: Vec<usize> = (0..page.len()).rev().collect();
         page = page.reorder_by(&order);
         model.reverse();
-        page.debug_assert_invariants();
-
-        // url_decode_in_place
-        page.url_decode_in_place();
-        for (k, _, _) in &mut model {
-            if let Some(dec) = crate::s3::url_decode_key(k) {
-                *k = dec;
-            }
-        }
         page.debug_assert_invariants();
 
         assert_eq!(page.len(), model.len());
@@ -824,7 +626,6 @@ fn object_page_seeded_mutation_sequence_preserves_invariants_and_cells() {
             assert_eq!(page.is_common_prefix_at(i), *is_cp);
         }
 
-        // truncate to half
         let keep = page.len() / 2;
         page.truncate(keep);
         page.debug_assert_invariants();
@@ -834,7 +635,6 @@ fn object_page_seeded_mutation_sequence_preserves_invariants_and_cells() {
 
 #[test]
 fn summary_page_clear_append_and_empty_split_off_preserve_layout_and_zero_absent_md5() {
-    // 1) clear() and empty split_off() preserve PAGE_HINT_SUMMARY.
     let mut s1 = ObjectPage::with_summary_capacity(4, 32);
     s1.key_buf_mut().extend_from_slice(b"a");
     s1.commit_summary_row(10);
@@ -856,14 +656,12 @@ fn summary_page_clear_append_and_empty_split_off_preserve_layout_and_zero_absent
     assert!(s2.is_summary());
     assert!(s2.is_empty());
 
-    // 2) Defense-in-depth: !has_md5 zeroes any stale non-zero etag_md5/etag_parts.
+    // Defense-in-depth: !has_md5 zeroes any stale non-zero etag_md5/etag_parts.
     let mut full = ObjectPage::with_capacity(2, 16);
     full.push_columns_with_md5("k1", 5, 100, [0xAA; 16], 3, false, 0, 0, None, None);
     assert!(!full.has_etag_md5_at(0));
     assert_eq!(full.etag_md5_at(0), &[0u8; 16]);
     assert_eq!(full.etag_parts_at(0), 0);
-    let mut etag_buf = [0u8; 43];
-    assert_eq!(full.etag_text_at(0, &mut etag_buf), None);
     full.key_buf_mut().extend_from_slice(b"k2");
     full.commit_columns(6, 200, [0xBB; 16], 7, false, 0, 0, None, None);
     assert!(!full.has_etag_md5_at(1));
@@ -876,8 +674,7 @@ fn summary_page_clear_append_and_empty_split_off_preserve_layout_and_zero_absent
 #[should_panic(expected = "cannot push full row into summary ObjectPage")]
 fn pushing_full_row_into_summary_page_panics() {
     let mut s = ObjectPage::with_summary_capacity(2, 16);
-    let props = ObjectProps::new_open(0, 10, [1; 16]);
-    s.push("k", props);
+    s.push_columns_with_md5("k", 10, 0, [1; 16], 0, true, 0, 0, None, None);
 }
 
 #[test]
@@ -892,7 +689,7 @@ fn committing_summary_row_into_full_page_panics() {
 #[should_panic(expected = "cannot append summary ObjectPage to full ObjectPage")]
 fn appending_mismatched_non_empty_pages_panics() {
     let mut full = ObjectPage::with_capacity(2, 16);
-    full.push("a", ObjectProps::new_open(0, 10, [1; 16]));
+    full.push_columns_with_md5("a", 10, 0, [1; 16], 0, true, 0, 0, None, None);
     let mut summary = ObjectPage::with_summary_capacity(2, 16);
     summary.key_buf_mut().extend_from_slice(b"b");
     summary.commit_summary_row(20);

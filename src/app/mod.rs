@@ -26,7 +26,7 @@ pub struct Outcome {
     pub stored: Option<String>,
     /// Exclusive output directory lock released and removed once `_result.json`
     /// has been written.
-    pub dir_lock: Option<s3tl::checkpoint::DirLock>,
+    pub dir_lock: Option<crate::checkpoint::DirLock>,
 }
 
 impl Outcome {
@@ -53,17 +53,9 @@ pub fn main() -> i32 {
     init_logging(cli.global.verbose);
     let command = cli.cmd.name();
     let stdout_is_data = matches!(&cli.cmd, cli::Command::List { output: Some(o), .. } if o == "-");
-    let outcome = std::panic::catch_unwind(|| dispatch(&cli)).unwrap_or_else(|_| {
-        let mut result = RunResult::new(command);
-        result.fail(
-            Failure::new(ExitCode::Internal, "internal.panic", panic_message())
-                .hint("this is a bug; please report it with the command line"),
-        );
-        Outcome {
-            stdout_is_data,
-            ..Outcome::plain(result)
-        }
-    });
+    let _guard = arm_panic_context(command, stdout_is_data);
+    let outcome = dispatch(&cli);
+    drop(_guard);
     emit(outcome)
 }
 
@@ -429,7 +421,7 @@ fn write_result_file(dir: &std::path::Path, result: &RunResult) -> std::io::Resu
         file.write_all(b"\n")?;
         file.sync_all()?;
         std::fs::rename(&tmp, dir.join(RESULT_FILE))?;
-        s3tl::utils::sync_dir(dir)
+        crate::utils::sync_dir(dir)
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -437,28 +429,68 @@ fn write_result_file(dir: &std::path::Path, result: &RunResult) -> std::io::Resu
     res
 }
 
-static PANIC_MESSAGE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[derive(Clone, Copy)]
+struct PanicContext {
+    command: &'static str,
+    stdout_is_data: bool,
+}
 
-/// Keep the first panic's message for the result; the default hook still
-/// prints the backtrace hint on stderr.
+static PANIC_CONTEXT: std::sync::Mutex<Option<PanicContext>> = std::sync::Mutex::new(None);
+static PANIC_EMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct PanicContextGuard;
+
+impl Drop for PanicContextGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = PANIC_CONTEXT.lock() {
+            *slot = None;
+        }
+    }
+}
+
+fn arm_panic_context(command: &'static str, stdout_is_data: bool) -> PanicContextGuard {
+    if let Ok(mut slot) = PANIC_CONTEXT.lock() {
+        *slot = Some(PanicContext {
+            command,
+            stdout_is_data,
+        });
+    }
+    PanicContextGuard
+}
+
+fn build_panic_outcome(command: &'static str, stdout_is_data: bool, message: String) -> Outcome {
+    let mut result = RunResult::new(command);
+    result.fail(
+        Failure::new(ExitCode::Internal, "internal.panic", message)
+            .hint("this is a bug; please report it with the command line"),
+    );
+    Outcome {
+        stdout_is_data,
+        ..Outcome::plain(result)
+    }
+}
+
+/// Install a panic hook compatible with `[profile.release] panic = "abort"`.
+///
+/// When [`arm_panic_context`] is active (CLI execution), emits the contract
+/// `internal.panic` `s3tl.result/1` JSON document and exits cleanly with
+/// `ExitCode::Internal` (1) instead of terminating with SIGABRT (134).
 fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if let Ok(mut slot) = PANIC_MESSAGE.lock()
-            && slot.is_none()
-        {
-            *slot = Some(info.to_string());
-        }
         default(info);
+        let ctx = PANIC_CONTEXT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(ctx) = ctx
+            && !PANIC_EMITTED.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let outcome = build_panic_outcome(ctx.command, ctx.stdout_is_data, info.to_string());
+            let code = emit(outcome);
+            std::process::exit(code);
+        }
     }));
-}
-
-fn panic_message() -> String {
-    PANIC_MESSAGE
-        .lock()
-        .ok()
-        .and_then(|slot| slot.clone())
-        .unwrap_or_else(|| "panic".to_string())
 }
 
 /// stderr diagnostics: warnings by default, `-v` info, `-vv` debug;
@@ -474,67 +506,21 @@ fn init_logging(verbose: u8) {
     });
     env_logger::Builder::new()
         .parse_filters(&filter)
-        .format_timestamp_millis()
+        .format(|buf, record| {
+            use std::io::Write as _;
+            writeln!(
+                buf,
+                "[{} {} {}] {}",
+                crate::time_util::format_rfc3339_millis_now(),
+                record.level(),
+                record.target(),
+                record.args()
+            )
+        })
         .target(env_logger::Target::Stderr)
         .init();
 }
 
 #[cfg(test)]
-mod usage_tests {
-    use super::{detect_command, output_is_stdout};
-
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn a_rejected_command_line_with_dash_o_dash_still_streams_to_stdout() {
-        assert!(output_is_stdout(&args(&[
-            "list", "s3://b/", "-o", "-", "--bogus"
-        ])));
-        assert!(output_is_stdout(&args(&[
-            "list",
-            "s3://b/",
-            "--output=-",
-            "-c",
-            "0"
-        ])));
-        assert!(output_is_stdout(&args(&["list", "-o-", "s3://b/"])));
-        assert!(!output_is_stdout(&args(&[
-            "list", "s3://b/", "-o", "out", "--bogus"
-        ])));
-        assert!(!output_is_stdout(&args(&["list", "s3://b/", "-"])));
-        // Option values like `--trace -o` or tokens after `--` must not spoof `-o -`.
-        assert!(!output_is_stdout(&args(&[
-            "list", "--trace", "-o", "-", "s3://b/"
-        ])));
-        assert!(!output_is_stdout(&args(&[
-            "list", "s3://b/", "--", "-o", "-"
-        ])));
-        // Short-flag clusters with -v / -o / -c.
-        assert!(output_is_stdout(&args(&["list", "s3://b/", "-vo", "-"])));
-        assert!(output_is_stdout(&args(&["list", "s3://b/", "-vo-"])));
-        assert!(output_is_stdout(&args(&["list", "s3://b/", "-vvo", "-"])));
-        assert!(!output_is_stdout(&args(&["list", "s3://b/", "-vo", "out"])));
-        assert!(!output_is_stdout(&args(&[
-            "list", "s3://b/", "-vc", "-o", "-"
-        ])));
-    }
-
-    #[test]
-    fn detect_command_skips_option_values_and_stops_at_double_dash() {
-        assert_eq!(
-            detect_command(&args(&["--region", "list", "diff", "s3://a/", "s3://b/"])),
-            "diff"
-        );
-        assert_eq!(
-            detect_command(&args(&["--endpoint-url", "check", "list", "s3://a/"])),
-            "list"
-        );
-        assert_eq!(detect_command(&args(&["-vc", "list", "check"])), "check");
-        assert_eq!(detect_command(&args(&["-vc8", "list", "s3://a/"])), "list");
-        assert_eq!(detect_command(&args(&["-vo-", "list", "s3://a/"])), "list");
-        assert_eq!(detect_command(&args(&["--", "list", "s3://a/"])), "unknown");
-        assert_eq!(detect_command(&args(&["check", "--dry-run"])), "check");
-    }
-}
+#[path = "mod_tests.rs"]
+mod usage_tests;

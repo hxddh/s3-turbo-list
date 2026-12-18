@@ -95,21 +95,17 @@ fn looks_like_shifted_authority(candidate: &str) -> bool {
     if candidate.is_empty() {
         return false;
     }
-    if let Some(after_open) = candidate.strip_prefix('[') {
-        let Some(close) = after_open.find(']') else {
-            return false;
-        };
-        let inner = &after_open[..close];
-        if inner.parse::<Ipv6Addr>().is_err() {
-            return false;
-        }
-        let tail = &after_open[close + 1..];
-        return tail.is_empty() || tail.strip_prefix(':').and_then(parse_strict_port).is_some();
+    let Ok((host, port, bracketed)) = crate::utils::split_bracketed_host_port(candidate) else {
+        return false;
+    };
+    if bracketed {
+        return host.parse::<Ipv6Addr>().is_ok()
+            && port.is_none_or(|p| parse_strict_port(p).is_some());
     }
-    if let Some((host, port)) = candidate.split_once(':') {
-        return is_valid_unbracketed_host(host) && parse_strict_port(port).is_some();
+    if let Some(p) = port {
+        return is_valid_unbracketed_host(host) && parse_strict_port(p).is_some();
     }
-    candidate.parse::<Ipv4Addr>().is_ok()
+    host.parse::<Ipv4Addr>().is_ok()
 }
 
 /// Detect credential-shift patterns inside a URI path (e.g.
@@ -125,21 +121,76 @@ fn path_has_credential_shift(path: &str) -> bool {
     false
 }
 
-/// Detect credential-shift patterns across all `?query` / `#fragment` segments
-/// (e.g. `http://alice:80?SuperSecretPass99@127.0.0.1:9000`,
-/// `http://alice:80/SuperSecretPass1?part2/part3@127.0.0.1:9000`, or
-/// `http://alice:80#p1&p2@127.0.0.1:9000`) while allowing benign query values
-/// like `?cb=user@example.com/path`.
-fn query_or_fragment_has_credential_shift(qf: &str) -> bool {
-    let body = qf.strip_prefix(['?', '#']).unwrap_or(qf);
-    body.split(['&', '/', '#', '?']).any(|seg| {
-        seg.rsplit_once('@').is_some_and(|(before_at, after_at)| {
-            looks_like_shifted_authority(after_at)
-                || (!before_at.contains('=')
-                    && after_at.contains('.')
-                    && is_valid_unbracketed_host(after_at))
-        })
-    })
+/// True for bare portless hosts that should still fail closed when seen after
+/// `@` in a query/fragment credential-shift position: dotted DNS names
+/// (`s3.amazonaws.com`, `s3.example.com`) and `localhost`.
+#[inline]
+fn is_portless_shifted_host(candidate: &str) -> bool {
+    candidate.eq_ignore_ascii_case("localhost")
+        || (candidate.contains('.') && is_valid_unbracketed_host(candidate))
+}
+
+/// Detect credential-shift patterns across `?query` and `#fragment` segments,
+/// including portless targets (`@s3.amazonaws.com`, `@localhost`) and Base64
+/// `=`/`==` padding (`?part2/tok==@s3.amazonaws.com`, `#tok==@s3.amazonaws.com`).
+///
+/// - `#fragment` never exempts `=`: any `@<shifted-authority-or-portless-host>`
+///   fails closed.
+/// - `?query` rejects `@<shifted-authority>`, any `@<portless-host>` appearing
+///   after `/` inside a query parameter, after Base64 trailing `=`, without a
+///   `key=val` prefix, or whenever `strict_port_path` is true (authority had an
+///   explicit `:port` on a non-IPv6 host without `userinfo@` AND a non-empty
+///   path, which is syntactically ambiguous with `user:<port>/Secret?...=...@host`).
+fn query_or_fragment_has_credential_shift(qf: &str, strict_port_path: bool) -> bool {
+    let (query, fragment) = if let Some(after_q) = qf.strip_prefix('?') {
+        match after_q.split_once('#') {
+            Some((q, f)) => (Some(q), Some(f)),
+            None => (Some(after_q), None),
+        }
+    } else if let Some(after_h) = qf.strip_prefix('#') {
+        (None, Some(after_h))
+    } else {
+        (Some(qf), None)
+    };
+
+    if let Some(frag) = fragment {
+        let hit = frag.split(['&', '/', '#', '?']).any(|seg| {
+            seg.rsplit_once('@').is_some_and(|(_, after_at)| {
+                looks_like_shifted_authority(after_at) || is_portless_shifted_host(after_at)
+            })
+        });
+        if hit {
+            return true;
+        }
+    }
+
+    if let Some(q) = query {
+        for param in q.split(['&', '?']) {
+            for (sub_idx, seg) in param.split('/').enumerate() {
+                let Some((before_at, after_at)) = seg.rsplit_once('@') else {
+                    continue;
+                };
+                if looks_like_shifted_authority(after_at) {
+                    return true;
+                }
+                if is_portless_shifted_host(after_at) {
+                    if strict_port_path || sub_idx > 0 || before_at.ends_with('=') {
+                        return true;
+                    }
+                    // Allow benign top-level `key=user@domain` query parameter only
+                    // when `key` and `user` are both non-empty and not Base64-padded.
+                    let benign_kv = before_at
+                        .split_once('=')
+                        .is_some_and(|(k, v)| !k.is_empty() && !v.is_empty());
+                    if !benign_kv {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Fail-closed redaction for inputs without a valid RFC 3986 `scheme://` prefix:
@@ -183,36 +234,19 @@ fn parse_valid_http_authority(
     if hostport.is_empty() {
         return Err("endpoint URL is missing a host");
     }
-    if let Some(after_open) = hostport.strip_prefix('[') {
-        let close = after_open
-            .find(']')
-            .ok_or("endpoint IPv6 host is missing closing ']'")?;
-        let host = &after_open[..close];
+    let (host, raw_port, is_ipv6) = crate::utils::split_bracketed_host_port(hostport)?;
+    if is_ipv6 {
         if host.parse::<Ipv6Addr>().is_err() {
             return Err("endpoint bracketed host is not a valid IPv6 address");
         }
-        let tail = &after_open[close + 1..];
-        let port = if tail.is_empty() {
-            None
-        } else {
-            let p = tail
-                .strip_prefix(':')
-                .ok_or("endpoint IPv6 host has unexpected trailing characters")?;
-            Some(parse_strict_port(p).ok_or("endpoint URL has an invalid port")?)
-        };
-        Ok((has_userinfo, hostport, host, true, port))
-    } else if let Some((host, p)) = hostport.split_once(':') {
-        if !is_valid_unbracketed_host(host) {
-            return Err("endpoint URL has an invalid host");
-        }
-        let port = parse_strict_port(p).ok_or("endpoint URL has an invalid port")?;
-        Ok((has_userinfo, hostport, host, false, Some(port)))
-    } else {
-        if !is_valid_unbracketed_host(hostport) {
-            return Err("endpoint URL has an invalid host");
-        }
-        Ok((has_userinfo, hostport, hostport, false, None))
+    } else if !is_valid_unbracketed_host(host) {
+        return Err("endpoint URL has an invalid host");
     }
+    let port = match raw_port {
+        Some(p) => Some(parse_strict_port(p).ok_or("endpoint URL has an invalid port")?),
+        None => None,
+    };
+    Ok((has_userinfo, hostport, host, is_ipv6, port))
 }
 
 fn parse_validated_http_uri_inner(
@@ -246,7 +280,11 @@ fn parse_validated_http_uri_inner(
     if path_has_credential_shift(path) {
         return Err("endpoint path contains a credential-like @host:port segment");
     }
-    if qf.is_some_and(query_or_fragment_has_credential_shift) {
+    let is_ip_literal = is_ipv6 || host.parse::<Ipv4Addr>().is_ok();
+    let strict_port_path = !is_ip_literal && port.is_some() && !path.is_empty();
+    if !has_userinfo
+        && qf.is_some_and(|s| query_or_fragment_has_credential_shift(s, strict_port_path))
+    {
         return Err("endpoint query/fragment contains a credential-like @host:port segment");
     }
 
@@ -287,16 +325,6 @@ fn parse_validated_http_uri_inner(
 /// and fail-closed URI redaction (`redact_url`).
 pub fn parse_validated_http_uri(raw: &str) -> Result<ValidatedHttpUri<'_>, &'static str> {
     parse_validated_http_uri_inner(raw, false)
-}
-
-/// Strictly fail-closed redaction unified with [`redact_url`].
-///
-/// Retained as a public alias for 3.x API compatibility; delegates directly to
-/// [`redact_url`] so no egress path can bypass strict authority/port/path
-/// validation.
-#[inline]
-pub fn redact_uri_strict(url: &str) -> String {
-    redact_url(url)
 }
 
 /// True iff `bucket` contains only valid S3 bucket-name characters (ASCII

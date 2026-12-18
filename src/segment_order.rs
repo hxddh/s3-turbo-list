@@ -439,13 +439,6 @@ impl<T> SegmentOrder<T> {
         inner.receivers.remove(&id)
     }
 
-    /// Take a page of the budget before segment `id` requests the page
-    /// after `key`, waiting while the side is at its budget. `waiting` is
-    /// told when the segment starts and stops waiting.
-    pub async fn acquire(&self, id: usize, key: &str, waiting: impl Fn(bool)) -> PagePermit<'_, T> {
-        self.acquire_with_bytes(id, key, 0, waiting).await
-    }
-
     /// Take a page + `bytes` payload footprint of the budget before segment
     /// `id` sends a batch after `key`.
     pub async fn acquire_with_bytes(
@@ -527,12 +520,6 @@ impl<T> SegmentOrder<T> {
         }
     }
 
-    /// A page leaves the budget: the merge read its rows, or the request
-    /// brought none.
-    pub fn release(&self) {
-        self.release_bytes(0);
-    }
-
     /// A page + `bytes` payload leaves the budget.
     pub fn release_bytes(&self, bytes: usize) {
         if self.budget == 0 && self.byte_budget == 0 {
@@ -553,16 +540,6 @@ impl<T> SegmentOrder<T> {
         for n in inner.waiters.values() {
             n.notify_one();
         }
-    }
-
-    /// Pages of the budget taken now.
-    pub fn pages(&self) -> usize {
-        self.inner.lock().unwrap().pages
-    }
-
-    /// Approximate payload bytes currently buffered in the order.
-    pub fn bytes(&self) -> usize {
-        self.inner.lock().unwrap().bytes
     }
 
     /// The segment after `id`, once `id` is sealed.

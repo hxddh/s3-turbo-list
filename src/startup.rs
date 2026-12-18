@@ -88,6 +88,299 @@ pub fn diff_boundaries_pair(
     })
 }
 
+struct DiffBoundaryAccumulator<'a> {
+    early: &'a crate::tasks_s3::EarlyBoundaries,
+    keys: &'a crate::tasks_s3::KeyMap,
+    left_sa: Option<&'a str>,
+    state: std::sync::Mutex<(Vec<String>, Vec<String>, Vec<String>)>,
+}
+
+impl<'a> DiffBoundaryAccumulator<'a> {
+    fn new(
+        early: &'a crate::tasks_s3::EarlyBoundaries,
+        keys: &'a crate::tasks_s3::KeyMap,
+        left_sa: Option<&'a str>,
+    ) -> Self {
+        Self {
+            early,
+            keys,
+            left_sa,
+            state: std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new())),
+        }
+    }
+
+    fn absorb(&self, from_left: bool, mut sorted: Vec<String>) -> Vec<String> {
+        sorted.sort();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return Vec::new();
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let filtered = {
+            let other_side = if from_left { &st.1 } else { &st.0 };
+            crate::tasks_s3::filter_non_redundant_boundaries(other_side, &sorted)
+        };
+        let added: Vec<String> = filtered
+            .into_iter()
+            .filter(|k| st.2.binary_search(k).is_err())
+            .collect();
+        if !added.is_empty() {
+            if from_left {
+                st.0.extend(added.iter().cloned());
+                st.0.sort();
+                st.0.dedup();
+            } else {
+                st.1.extend(added.iter().cloned());
+                st.1.sort();
+                st.1.dedup();
+            }
+            st.2.extend(added.iter().cloned());
+            st.2.sort();
+            st.2.dedup();
+        }
+        added
+    }
+
+    fn emit(&self, from_left: bool, sorted: Vec<String>) {
+        let added = self.absorb(from_left, sorted);
+        if !added.is_empty() {
+            let _ = self.early.send(added);
+        }
+    }
+
+    fn emit_left(&self, bounds: &[String]) {
+        let filtered: Vec<String> = match self.left_sa {
+            Some(sa) => bounds.iter().filter(|b| b.as_str() > sa).cloned().collect(),
+            None => bounds.to_vec(),
+        };
+        self.emit(true, filtered);
+    }
+
+    fn emit_right(&self, bounds: &[String]) {
+        let mapped: Vec<String> = bounds
+            .iter()
+            .filter(|k| self.keys.holds_right(k))
+            .map(|k| self.keys.to_left(k))
+            .filter(|k| self.left_sa.is_none_or(|sa| k.as_str() > sa))
+            .collect();
+        self.emit(false, mapped);
+    }
+
+    fn into_boundaries(self) -> Vec<String> {
+        self.state.into_inner().unwrap_or_else(|e| e.into_inner()).2
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_secondary_tail(
+    use_right: bool,
+    left: &DiffDiscoverySide,
+    right: &DiffDiscoverySide,
+    left_client: &crate::s3::S3Client,
+    right_client: &crate::s3::S3Client,
+    keys: &crate::tasks_s3::KeyMap,
+    last_left: String,
+    primary_miss_key: Option<String>,
+    timeout_secs: u64,
+) -> Option<auto_hints::FlatRun> {
+    let last_right = keys.to_right(&last_left);
+    if let Some(miss_left) = primary_miss_key {
+        let (sec_client, sec_bucket, sec_window, sec_prefix, sec_miss, sec_last) = if use_right {
+            (
+                left_client,
+                &left.bucket,
+                &left.window,
+                &left.prefix,
+                miss_left,
+                last_left,
+            )
+        } else {
+            (
+                right_client,
+                &right.bucket,
+                &right.window,
+                &right.prefix,
+                keys.to_right(&miss_left),
+                last_right,
+            )
+        };
+        let has_sec_past_primary = single_key_probe(
+            sec_client,
+            sec_bucket,
+            sec_window,
+            sec_prefix.clone(),
+            Some(sec_miss),
+            timeout_secs,
+            false,
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if has_sec_past_primary {
+            probe_tail_run(sec_client, sec_window, sec_prefix, &sec_last, timeout_secs).await
+        } else {
+            None
+        }
+    } else {
+        let (left_tail, right_tail) = tokio::join!(
+            probe_tail_run(
+                left_client,
+                &left.window,
+                &left.prefix,
+                &last_left,
+                timeout_secs
+            ),
+            probe_tail_run(
+                right_client,
+                &right.window,
+                &right.prefix,
+                &last_right,
+                timeout_secs
+            ),
+        );
+        if use_right {
+            right_tail.is_none().then_some(left_tail).flatten()
+        } else {
+            left_tail.is_none().then_some(right_tail).flatten()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_single_primary_flat_diff(
+    use_right: bool,
+    left_has_run: bool,
+    right_has_run: bool,
+    left: &DiffDiscoverySide,
+    right: &DiffDiscoverySide,
+    left_client: &crate::s3::S3Client,
+    right_client: &crate::s3::S3Client,
+    left_sa: Option<&str>,
+    right_sa: Option<&str>,
+    left_disc: auto_hints::StartupDiscovery,
+    right_disc: auto_hints::StartupDiscovery,
+    keys: &crate::tasks_s3::KeyMap,
+    max_flat: usize,
+    timeout_secs: u64,
+    acc: &DiffBoundaryAccumulator<'_>,
+) -> Vec<String> {
+    let emit_left = |b: &[String]| acc.emit_left(b);
+    let emit_right = |b: &[String]| acc.emit_right(b);
+    let (mut bounds, primary_miss_key) = if use_right {
+        let (right_bounds, right_miss) = finish_flat_discovery_with_bound(
+            right_client,
+            &right.bucket,
+            &right.window,
+            &right.prefix,
+            right_sa,
+            right_disc,
+            max_flat,
+            timeout_secs,
+            false,
+            &emit_right,
+        )
+        .await;
+        let mapped = right_bounds
+            .iter()
+            .filter(|k| keys.holds_right(k))
+            .map(|k| keys.to_left(k))
+            .collect::<Vec<_>>();
+        let mapped_miss = right_miss
+            .filter(|k| keys.holds_right(k))
+            .map(|k| keys.to_left(&k));
+        (mapped, mapped_miss)
+    } else {
+        finish_flat_discovery_with_bound(
+            left_client,
+            &left.bucket,
+            &left.window,
+            &left.prefix,
+            left_sa,
+            left_disc,
+            max_flat,
+            timeout_secs,
+            false,
+            &emit_left,
+        )
+        .await
+    };
+    if let Some(sa) = left_sa {
+        bounds.retain(|b| b.as_str() > sa);
+    }
+    bounds.sort();
+    bounds.dedup();
+    if !bounds.is_empty() {
+        acc.emit(!use_right, bounds.clone());
+    }
+    if left_has_run
+        && right_has_run
+        && let Some(last_left) = bounds.last().cloned()
+        && let Some(sec_run) = probe_secondary_tail(
+            use_right,
+            left,
+            right,
+            left_client,
+            right_client,
+            keys,
+            last_left,
+            primary_miss_key,
+            timeout_secs,
+        )
+        .await
+    {
+        let tail_mapped: Vec<String> = if use_right {
+            auto_hints::partition_flat_runs_emitting(
+                &[sec_run],
+                max_flat,
+                |p, sa| {
+                    single_key_probe(
+                        left_client,
+                        &left.bucket,
+                        &left.window,
+                        p,
+                        sa,
+                        timeout_secs,
+                        false,
+                    )
+                },
+                &emit_left,
+            )
+            .await
+        } else {
+            auto_hints::partition_flat_runs_emitting(
+                &[sec_run],
+                max_flat,
+                |p, sa| {
+                    single_key_probe(
+                        right_client,
+                        &right.bucket,
+                        &right.window,
+                        p,
+                        sa,
+                        timeout_secs,
+                        false,
+                    )
+                },
+                &emit_right,
+            )
+            .await
+            .iter()
+            .filter(|k| keys.holds_right(k))
+            .map(|k| keys.to_left(k))
+            .collect()
+        };
+        let added = crate::tasks_s3::filter_non_redundant_boundaries(&bounds, &tail_mapped);
+        bounds.extend(added);
+        if let Some(sa) = left_sa {
+            bounds.retain(|b| b.as_str() > sa);
+        }
+        bounds.sort();
+        bounds.dedup();
+    }
+    bounds
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn diff_boundaries_pair_inner(
     left: DiffDiscoverySide,
@@ -117,64 +410,9 @@ async fn diff_boundaries_pair_inner(
     let left_sa = left.start_after.as_deref().filter(|s| !s.is_empty());
     let right_sa = right.start_after.as_deref().filter(|s| !s.is_empty());
 
-    // Shared deduplication + cross-side sliver suppression for `early` rounds
-    // and final `Done` return so structured/mixed diff discovery never emits
-    // redundant shifted flat cuts.
-    let early_state: std::sync::Mutex<(Vec<String>, Vec<String>, Vec<String>)> =
-        std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new()));
-    let absorb_filtered = |from_left: bool, mut sorted: Vec<String>| -> Vec<String> {
-        sorted.sort();
-        sorted.dedup();
-        if sorted.is_empty() {
-            return Vec::new();
-        }
-        let mut st = early_state.lock().unwrap_or_else(|e| e.into_inner());
-        let filtered = {
-            let other_side = if from_left { &st.1 } else { &st.0 };
-            crate::tasks_s3::filter_non_redundant_boundaries(other_side, &sorted)
-        };
-        let added: Vec<String> = filtered
-            .into_iter()
-            .filter(|k| st.2.binary_search(k).is_err())
-            .collect();
-        if !added.is_empty() {
-            if from_left {
-                st.0.extend(added.iter().cloned());
-                st.0.sort();
-                st.0.dedup();
-            } else {
-                st.1.extend(added.iter().cloned());
-                st.1.sort();
-                st.1.dedup();
-            }
-            st.2.extend(added.iter().cloned());
-            st.2.sort();
-            st.2.dedup();
-        }
-        added
-    };
-    let emit_filtered = |from_left: bool, sorted: Vec<String>| {
-        let added = absorb_filtered(from_left, sorted);
-        if !added.is_empty() {
-            let _ = early.send(added);
-        }
-    };
-    let emit_left = |bounds: &[String]| {
-        let filtered: Vec<String> = match left_sa {
-            Some(sa) => bounds.iter().filter(|b| b.as_str() > sa).cloned().collect(),
-            None => bounds.to_vec(),
-        };
-        emit_filtered(true, filtered);
-    };
-    let emit_right = |bounds: &[String]| {
-        let mapped: Vec<String> = bounds
-            .iter()
-            .filter(|k| keys.holds_right(k))
-            .map(|k| keys.to_left(k))
-            .filter(|k| left_sa.is_none_or(|sa| k.as_str() > sa))
-            .collect();
-        emit_filtered(false, mapped);
-    };
+    let acc = DiffBoundaryAccumulator::new(early, &keys, left_sa);
+    let emit_left = |b: &[String]| acc.emit_left(b);
+    let emit_right = |b: &[String]| acc.emit_right(b);
 
     let (left_disc, right_disc) = tokio::join!(
         auto_hints::discover_startup_boundaries_sized(
@@ -217,11 +455,6 @@ async fn diff_boundaries_pair_inner(
     let max_struct = l_struct.max(r_struct);
     let max_flat = l_flat.max(r_flat);
 
-    // Single-Primary Flat Diff Discovery: when both sides are flat and have
-    // overlapping key spans (or only one side is multi-page), partition ONCE
-    // on the faster multi-page primary side sized to max(left, right), then
-    // verify in 1 parallel RTT whether the secondary side extends significantly
-    // beyond primary's final boundary (e.g. 100k vs 5M skewed-size diff).
     if left_disc.boundaries.is_empty() && right_disc.boundaries.is_empty() {
         if left_disc.is_single_page_listing(max_keys) && right_disc.is_single_page_listing(max_keys)
         {
@@ -255,203 +488,35 @@ async fn diff_boundaries_pair_inner(
             let use_right = match (left_has_run, right_has_run) {
                 (false, true) => true,
                 (true, false) => false,
-                (true, true) => match (left.window.latency_ms(), right.window.latency_ms()) {
-                    // On asymmetric pairs (e.g. WAN left vs LAN right), probe the
-                    // significantly faster side to cut discovery RTTs.
-                    (Some(l_ms), Some(r_ms)) if r_ms * 2.0 < l_ms => true,
-                    _ => false,
-                },
+                (true, true) => matches!(
+                    (left.window.latency_ms(), right.window.latency_ms()),
+                    (Some(l_ms), Some(r_ms)) if r_ms * 2.0 < l_ms
+                ),
                 (false, false) => {
                     left_disc.root_first_key.is_none() && right_disc.root_first_key.is_some()
                 }
             };
-            let (mut bounds, primary_miss_key) = if use_right {
-                let (right_bounds, right_miss) = finish_flat_discovery_with_bound(
-                    &right_client,
-                    &right.bucket,
-                    &right.window,
-                    &right.prefix,
-                    right_sa,
-                    right_disc,
-                    max_flat,
-                    timeout_secs,
-                    false,
-                    &emit_right,
-                )
-                .await;
-                let mapped = right_bounds
-                    .iter()
-                    .filter(|k| keys.holds_right(k))
-                    .map(|k| keys.to_left(k))
-                    .collect::<Vec<_>>();
-                let mapped_miss = right_miss
-                    .filter(|k| keys.holds_right(k))
-                    .map(|k| keys.to_left(&k));
-                (mapped, mapped_miss)
-            } else {
-                finish_flat_discovery_with_bound(
-                    &left_client,
-                    &left.bucket,
-                    &left.window,
-                    &left.prefix,
-                    left_sa,
-                    left_disc,
-                    max_flat,
-                    timeout_secs,
-                    false,
-                    &emit_left,
-                )
-                .await
-            };
-            if let Some(sa) = left_sa {
-                bounds.retain(|b| b.as_str() > sa);
-            }
-            bounds.sort();
-            bounds.dedup();
-            // Hand all primary cuts (including tail + midpoint fill) to the
-            // reactor immediately so equal-sized diffs never wait an extra RTT
-            // for the secondary tail check below. Tag them with the primary
-            // side (`!use_right`) so `absorb_filtered` never self-filters
-            // right-primary cuts against earlier `emit_right` rounds.
-            if !bounds.is_empty() {
-                emit_filtered(!use_right, bounds.clone());
-            }
-
-            // Check in 1 RTT whether the secondary side has a tail past the
-            // primary's end. When dense sizing already proved an empty upper
-            // bound (`primary_miss_key`) on the primary side, a single
-            // `max-keys=1` probe on the secondary side detects skewed tails
-            // even on >=1M-key primaries where `bounds.last()` sits ~2.8 pages
-            // before the true end (while costing 1 tiny probe instead of two
-            // 1,000-key pages on equal-sized buckets).
-            if left_has_run
-                && right_has_run
-                && let Some(last_left) = bounds.last().cloned()
-            {
-                let last_right = keys.to_right(&last_left);
-                let sec_tail = if let Some(miss_left) = primary_miss_key {
-                    let (sec_client, sec_bucket, sec_window, sec_prefix, sec_miss, sec_last) =
-                        if use_right {
-                            (
-                                &left_client,
-                                &left.bucket,
-                                &left.window,
-                                &left.prefix,
-                                miss_left,
-                                last_left,
-                            )
-                        } else {
-                            let miss_right = keys.to_right(&miss_left);
-                            (
-                                &right_client,
-                                &right.bucket,
-                                &right.window,
-                                &right.prefix,
-                                miss_right,
-                                last_right,
-                            )
-                        };
-                    let has_sec_past_primary = single_key_probe(
-                        sec_client,
-                        sec_bucket,
-                        sec_window,
-                        sec_prefix.clone(),
-                        Some(sec_miss),
-                        timeout_secs,
-                        false,
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some();
-                    if has_sec_past_primary {
-                        probe_tail_run(sec_client, sec_window, sec_prefix, &sec_last, timeout_secs)
-                            .await
-                    } else {
-                        None
-                    }
-                } else {
-                    let (left_tail, right_tail) = tokio::join!(
-                        probe_tail_run(
-                            &left_client,
-                            &left.window,
-                            &left.prefix,
-                            &last_left,
-                            timeout_secs
-                        ),
-                        probe_tail_run(
-                            &right_client,
-                            &right.window,
-                            &right.prefix,
-                            &last_right,
-                            timeout_secs,
-                        ),
-                    );
-                    if use_right {
-                        (right_tail.is_none()).then_some(left_tail).flatten()
-                    } else {
-                        (left_tail.is_none()).then_some(right_tail).flatten()
-                    }
-                };
-                if let Some(sec_run) = sec_tail {
-                    let tail_mapped: Vec<String> = if use_right {
-                        auto_hints::partition_flat_runs_emitting(
-                            &[sec_run],
-                            max_flat,
-                            |p, sa| {
-                                single_key_probe(
-                                    &left_client,
-                                    &left.bucket,
-                                    &left.window,
-                                    p,
-                                    sa,
-                                    timeout_secs,
-                                    false,
-                                )
-                            },
-                            &emit_left,
-                        )
-                        .await
-                    } else {
-                        auto_hints::partition_flat_runs_emitting(
-                            &[sec_run],
-                            max_flat,
-                            |p, sa| {
-                                single_key_probe(
-                                    &right_client,
-                                    &right.bucket,
-                                    &right.window,
-                                    p,
-                                    sa,
-                                    timeout_secs,
-                                    false,
-                                )
-                            },
-                            &emit_right,
-                        )
-                        .await
-                        .iter()
-                        .filter(|k| keys.holds_right(k))
-                        .map(|k| keys.to_left(k))
-                        .collect()
-                    };
-                    let added =
-                        crate::tasks_s3::filter_non_redundant_boundaries(&bounds, &tail_mapped);
-                    bounds.extend(added);
-                    if let Some(sa) = left_sa {
-                        bounds.retain(|b| b.as_str() > sa);
-                    }
-                    bounds.sort();
-                    bounds.dedup();
-                }
-            }
-            return bounds;
+            return discover_single_primary_flat_diff(
+                use_right,
+                left_has_run,
+                right_has_run,
+                &left,
+                &right,
+                &left_client,
+                &right_client,
+                left_sa,
+                right_sa,
+                left_disc,
+                right_disc,
+                &keys,
+                max_flat,
+                timeout_secs,
+                &acc,
+            )
+            .await;
         }
     }
 
-    // At least one side has prefix structure: refine both sides concurrently
-    // and absorb final results through `early_state` so cross-side sliver
-    // suppression matches every earlier emitted round.
     let (left_bounds_raw, right_bounds_raw) = tokio::join!(
         finish_side_discovery(
             &left_client,
@@ -495,12 +560,9 @@ async fn diff_boundaries_pair_inner(
         .map(|k| keys.to_left(k))
         .filter(|k| left_sa.is_none_or(|sa| k.as_str() > sa))
         .collect();
-    let _ = absorb_filtered(true, left_filtered);
-    let _ = absorb_filtered(false, right_mapped);
-    early_state
-        .into_inner()
-        .unwrap_or_else(|e| e.into_inner())
-        .2
+    let _ = acc.absorb(true, left_filtered);
+    let _ = acc.absorb(false, right_mapped);
+    acc.into_boundaries()
 }
 
 /// Probe one page past `start_after` to detect a multi-page secondary tail

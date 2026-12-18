@@ -251,14 +251,6 @@ pub(crate) fn pair_hex_case(a: &str, b: &str, d: usize) -> Option<bool> {
     }
 }
 
-#[cfg(test)]
-fn hex_shaped(key: &str, d: usize) -> Option<bool> {
-    match hex_shape(key, d)? {
-        HexShape::Lower | HexShape::UuidAllDigits => Some(false),
-        HexShape::Upper => Some(true),
-    }
-}
-
 /// Midpoint of two alphanumeric tails read as base-R numbers over their
 /// inferred alphabet, using as few leading positions as leave a value
 /// strictly between them.  Adjacent leading characters (`9…`/`a…` in hex)
@@ -784,21 +776,6 @@ where
 /// to the largest character present at that position and the next few,
 /// each a k-ary search over characters.  Every round's probes run
 /// concurrently; the rounds themselves are sequential.
-#[cfg(test)]
-pub(crate) async fn discover_high_key<F, Fut>(
-    listing_prefix: &str,
-    lo: &str,
-    end: Option<&str>,
-    probe: &F,
-) -> Result<Option<String>, String>
-where
-    F: Fn(String) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<Option<String>, String>> + Send,
-{
-    let erased = |k: String| -> KeyProbeFut<'_> { Box::pin(probe(k)) };
-    discover_high_key_erased(listing_prefix, lo, end, &erased).await
-}
-
 pub(crate) async fn discover_high_key_erased(
     listing_prefix: &str,
     lo: &str,
@@ -928,22 +905,6 @@ pub(crate) async fn discover_high_key_erased(
 /// (the keys cluster below the midpoint), the range's high key is estimated
 /// first and the midpoint probe runs against it.  A probe error aborts the
 /// search.
-#[cfg(test)]
-pub(crate) async fn find_flat_cut<F, Fut>(
-    listing_prefix: &str,
-    lo: &str,
-    end: Option<&str>,
-    known_high: Option<&str>,
-    probe: &F,
-) -> Result<FlatCut, String>
-where
-    F: Fn(String) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<Option<String>, String>> + Send,
-{
-    let erased = |k: String| -> KeyProbeFut<'_> { Box::pin(probe(k)) };
-    find_flat_cut_erased(listing_prefix, lo, end, known_high, &erased).await
-}
-
 async fn find_flat_cut_erased(
     listing_prefix: &str,
     lo: &str,
@@ -1163,12 +1124,21 @@ pub(crate) async fn find_flat_cuts_erased(
                 .filter(|&i| i > diff_pos && i >= listing_prefix.len())
                 .collect();
             if !positions.is_empty() {
-                let n = positions.len();
+                // Exclude the final 2 characters when longer positions exist so
+                // Stage B2 cracks structural sub-prefixes (hundreds/word/date
+                // segments) instead of creeping forward by `+1` key per wave
+                // into 2-key slivers on bounded cross-segment tails.
+                let eligible = if positions.len() > 2 {
+                    &positions[..positions.len() - 2]
+                } else {
+                    &positions[..1]
+                };
+                let n = eligible.len();
                 let mut b2_cands = Vec::with_capacity(4);
                 let picks: Vec<usize> = if n <= 4 {
-                    positions
+                    eligible.to_vec()
                 } else {
-                    (0..4).map(|j| positions[j * (n - 1) / 3]).collect()
+                    (0..4).map(|j| eligible[j * (n - 1) / 3]).collect()
                 };
                 for pos in picks {
                     if let Some(cand) = bump_at(lo, pos)
@@ -1612,34 +1582,6 @@ pub(crate) fn mul_div_u128(a: u128, b: u128, den: u128) -> Option<u128> {
         .checked_add(tail)
 }
 
-/// Estimate how many keys a flat run holds from one page of it: `first` and
-/// `last` are that page's first and last key and `page_keys` how many it
-/// holds.  One concurrent round of probes, one per point of `SIZE_POINTS`
-/// page spans past `first`; the run reaches the farthest point whose probe
-/// still finds a key under the run's scope, and ends before the next one.
-/// `None` when the keys have no numeric reading to extrapolate along.
-#[cfg(test)]
-pub(crate) async fn estimate_run_keys<F, Fut>(
-    first: &str,
-    last: &str,
-    page_keys: usize,
-    floor: &str,
-    probe: &F,
-) -> Result<Option<u64>, String>
-where
-    F: Fn(String) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<Option<String>, String>> + Send,
-{
-    Ok(size_run_pages(first, last, floor, probe)
-        .await?
-        .map(|sized| {
-            // The run ends between `reached` and `next`: take the middle,
-            // geometrically.
-            let pages = ((sized.reached * sized.next) as f64).sqrt();
-            (page_keys.max(1) as f64 * pages) as u64
-        }))
-}
-
 /// Empirical sizing result from coarse `size_run_pages`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CoarseRunSizing {
@@ -1663,7 +1605,7 @@ pub(crate) async fn size_run_pages<F, Fut>(
     probe: &F,
 ) -> Result<Option<CoarseRunSizing>, String>
 where
-    F: Fn(String) -> Fut + Send + Sync,
+    F: Fn(String) -> Fut + Send + Sync + ?Sized,
     Fut: Future<Output = Result<Option<String>, String>> + Send,
 {
     let erased = |k: String| -> KeyProbeFut<'_> { Box::pin(probe(k)) };
@@ -2012,7 +1954,7 @@ pub(crate) async fn refine_contiguous_tail<F, Fut>(
     probe: &F,
 ) -> Option<(f64, String)>
 where
-    F: Fn(String) -> Fut + Send + Sync,
+    F: Fn(String) -> Fut + Send + Sync + ?Sized,
     Fut: Future<Output = Result<Option<String>, String>> + Send,
 {
     let scale = RunScale::new(first, last, floor)?;
@@ -2109,7 +2051,7 @@ pub(crate) async fn scale_cuts_with_extent<F, Fut>(
     probe: &F,
 ) -> Result<Option<(Vec<String>, usize)>, String>
 where
-    F: Fn(String) -> Fut + Send + Sync,
+    F: Fn(String) -> Fut + Send + Sync + ?Sized,
     Fut: Future<Output = Result<Option<String>, String>> + Send,
 {
     let erased = |k: String| -> KeyProbeFut<'_> { Box::pin(probe(k)) };

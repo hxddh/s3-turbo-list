@@ -49,8 +49,6 @@ struct RunState {
     diff_merge_complete: AtomicBool,
     /// A list run flushed and closed all output parts without discarding any.
     list_output_complete: AtomicBool,
-    /// An endpoint has answered a listing request (with any status).
-    answered: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -63,14 +61,6 @@ pub struct PrefixMetric {
     pub prefix: String,
     pub objects: usize,
     pub bytes: u64,
-}
-
-/// One entry of the error-response status histogram.  Only error responses
-/// reach the tracker, so an empty histogram means the run saw none.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct HttpStatusMetric {
-    pub status: u16,
-    pub count: usize,
 }
 
 /// One Parquet part file a run wrote (as a temp file; the app commits it).
@@ -131,14 +121,7 @@ pub struct RunMetricsSnapshot {
     pub output_errors: usize,
     pub stream_timeouts: usize,
     pub s3_client_timeouts: usize,
-    pub s3_client_generic_errors: usize,
-    /// Rate-limited responses, and the error-status histogram they came from.
-    /// A run that spent most of its wall clock being throttled and retried
-    /// used to be indistinguishable in the manifest from a clean one — the
-    /// numbers existed but only ever reached the heartbeat log, which needs
-    /// `--log` and is not machine-readable.
     pub throttled_responses: usize,
-    pub http_error_statuses: Vec<HttpStatusMetric>,
     pub data: DataSummary,
 }
 
@@ -163,7 +146,6 @@ impl GlobalState {
                 data: Mutex::new(DataSummary::default()),
                 diff_merge_complete: AtomicBool::new(false),
                 list_output_complete: AtomicBool::new(false),
-                answered: AtomicBool::new(false),
             }),
         }
     }
@@ -223,15 +205,6 @@ impl GlobalState {
     pub fn read_throttled(&self) -> usize {
         self.inner.throttled_count.load(Ordering::Relaxed)
     }
-    /// An endpoint answered a request.
-    pub fn mark_answered(&self) {
-        self.inner.answered.store(true, Ordering::Relaxed);
-    }
-
-    /// Whether an endpoint has answered a request yet.
-    pub fn has_answered(&self) -> bool {
-        self.inner.answered.load(Ordering::Relaxed)
-    }
 
     pub fn inc_fatal_error(&self) {
         self.inner.fatal_error_count.fetch_add(1, Ordering::Relaxed);
@@ -281,15 +254,7 @@ impl GlobalState {
             output_errors: self.read_output_error(),
             stream_timeouts: self.read_task_next_stream_timeout(),
             throttled_responses: self.read_throttled(),
-            http_error_statuses: self
-                .inner
-                .tracker
-                .snapshot()
-                .into_iter()
-                .map(|(status, count)| HttpStatusMetric { status, count })
-                .collect(),
             s3_client_timeouts: self.read_s3_client_timeout(),
-            s3_client_generic_errors: self.read_s3_client_generic_error(),
             data: self.inner.data.lock().unwrap().clone(),
         }
     }
@@ -365,17 +330,6 @@ impl GlobalState {
                 self.complete(TASK_STATUS_BIT_RIGHT)
             }
             _ => log::error!("list_task_complete: unknown dir {}", dir),
-        }
-    }
-    pub fn list_task_is_running(&self, dir: u8) -> bool {
-        match dir {
-            S3_TASK_CONTEXT_DIR_LEFT | S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE => {
-                self.is_running(TASK_STATUS_BIT_LEFT)
-            }
-            S3_TASK_CONTEXT_DIR_RIGHT | S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE => {
-                self.is_running(TASK_STATUS_BIT_RIGHT)
-            }
-            _ => false,
         }
     }
     pub fn all_list_tasks_is_running(&self) -> bool {
@@ -459,10 +413,6 @@ pub struct TaskContextParams<'a> {
 }
 
 impl S3TaskContext {
-    pub async fn load_s3_shared(s3_config: &S3Config) -> crate::s3::S3Shared {
-        Self::load_s3_shared_with_region(s3_config, None).await
-    }
-
     pub async fn load_s3_shared_with_region(
         s3_config: &S3Config,
         region_hint: Option<&str>,
@@ -510,9 +460,6 @@ impl S3TaskContext {
     }
     pub fn complete(&self) {
         self.g_state.list_task_complete(self.dir);
-    }
-    pub fn is_running(&self) -> bool {
-        self.g_state.list_task_is_running(self.dir)
     }
     pub fn is_quit(&self) -> bool {
         self.g_state.is_quit()
@@ -682,14 +629,12 @@ impl KeySpaceHints {
     pub fn done_count(&self) -> usize {
         self.done.len()
     }
-    pub fn total_count(&self) -> usize {
-        self.done.len() + self.inflight.len() + self.inner.len()
-    }
 
     /// One past the highest segment index this set holds.  After a resume the
     /// set holds only the unfinished segments, which keep their original
-    /// indices, so `total_count()` can be *below* an index still in flight —
-    /// anything minting fresh indices (runtime-split children) must start here.
+    /// indices, so `done + inflight + queued` can be *below* an index still in
+    /// flight — anything minting fresh indices (runtime-split children) must
+    /// start here.
     pub fn index_end(&self) -> usize {
         self.inner
             .iter()

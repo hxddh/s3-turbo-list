@@ -1,5 +1,11 @@
 use super::*;
 
+fn parse_complete_multipart_xml(body: &[u8]) -> Result<CompleteMultipartOutcome, String> {
+    let mut parser = CompleteMultipartStreamParser::new();
+    parser.feed(body)?;
+    parser.finish()
+}
+
 fn parse_v2_chunks(xml: &[u8], chunk_size: usize) -> ListV2Page {
     let mut p = ListV2StreamParser::new(false, Some(100));
     for ch in xml.chunks(chunk_size) {
@@ -184,52 +190,71 @@ impl Rng {
     }
 }
 
-type PropsView = (u8, u8, u16, u32, u64, u64, [u8; 16]);
+type RowView = (u8, u8, u16, i64, u64, [u8; 16], bool);
 
-fn props_view(p: &crate::core::ObjectProps) -> PropsView {
+fn page_row_view(page: &ObjectPage, idx: usize) -> RowView {
     (
-        p.flags,
-        p.status,
-        (u16::from(p.storage_class) << 8) | u16::from(p.vflags),
-        p.etag_parts,
-        p.last_modified,
-        p.size,
-        p.etag_md5,
+        page.storage_class[idx],
+        page.row_flags[idx],
+        page.etag_parts[idx],
+        page.last_modified[idx],
+        page.sizes[idx],
+        *page.etag_md5_at(idx),
+        page.has_etag_md5_at(idx),
     )
 }
 
-fn page_rows_view(page: &ObjectPage) -> Vec<(String, PropsView)> {
-    page.iter()
-        .map(|(k, p)| (k.to_string(), props_view(&p)))
+fn page_rows_view(page: &ObjectPage) -> Vec<(String, RowView)> {
+    (0..page.len())
+        .map(|i| (page.key(i).to_string(), page_row_view(page, i)))
         .collect()
 }
 
 fn other_etags(page: &ObjectPage) -> Vec<Option<String>> {
-    page.iter()
-        .map(|(_, p)| p.etag_other().map(str::to_string))
+    (0..page.len())
+        .map(|i| page.etag_other_at(i).map(str::to_string))
         .collect()
 }
 
+fn parse_sdk_etag(etag: Option<&str>) -> ([u8; 16], u16, bool, Option<String>) {
+    let Some(raw) = etag else {
+        return ([0; 16], 0, false, None);
+    };
+    let parsed = crate::core::parse_etag(raw);
+    (
+        parsed.md5,
+        parsed.parts as u16,
+        parsed.has_md5,
+        parsed.other,
+    )
+}
+
 #[test]
-fn timestamps_match_sdk_parser_differential() {
-    use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
-    let mut samples: Vec<String> = vec![
-        "2026-05-17T00:00:00.000Z".into(),
-        "2026-05-17T00:00:00Z".into(),
-        "2026-05-17T23:59:59.999999999Z".into(),
-        "2024-02-29T12:34:56.5Z".into(),
-        "2000-02-29T00:00:00Z".into(),
-        "1970-01-01T00:00:00Z".into(),
-        "1969-12-31T23:59:59.500Z".into(),
-        "1900-01-01T00:00:00Z".into(),
-        "0001-01-01T00:00:00Z".into(),
-        "9999-12-31T23:59:59.999Z".into(),
-        "2026-05-17T00:00:00+02:00".into(),
-        "2026-05-17T00:00:00.123-07:30".into(),
-        "2026-05-17t00:00:00z".into(),
-        "2016-12-31T23:59:60Z".into(),
-        "2026-05-17T00:00:00.1234567891Z".into(),
+fn timestamps_match_reference_parser_across_calendar_and_edge_cases() {
+    let goldens: &[(&str, Option<i64>)] = &[
+        ("2026-05-17T00:00:00.000Z", Some(1_778_976_000_000)),
+        ("2026-05-17T00:00:00Z", Some(1_778_976_000_000)),
+        ("2026-05-17T23:59:59.999999999Z", Some(1_779_062_399_999)),
+        ("2024-02-29T12:34:56.5Z", Some(1_709_210_096_500)),
+        ("2000-02-29T00:00:00Z", Some(951_782_400_000)),
+        ("1970-01-01T00:00:00Z", Some(0)),
+        ("1969-12-31T23:59:59.500Z", Some(-500)),
+        ("1900-01-01T00:00:00Z", Some(-2_208_988_800_000)),
+        ("0001-01-01T00:00:00Z", Some(-62_135_596_800_000)),
+        ("9999-12-31T23:59:59.999Z", Some(253_402_300_799_999)),
+        ("2026-05-17T00:00:00+02:00", Some(1_778_968_800_000)),
+        ("2026-05-17T00:00:00.123-07:30", Some(1_779_003_000_123)),
+        ("2026-05-17t00:00:00z", Some(1_778_976_000_000)),
+        ("2016-12-31T23:59:60Z", Some(1_483_228_799_999)),
+        ("2026-05-17T00:00:00.1234567891Z", Some(1_778_976_000_123)),
+        ("2025-02-29T00:00:00Z", None),
+        ("not-a-timestamp", None),
     ];
+    let mut cache = DateCache::default();
+    for &(s, expected) in goldens {
+        let ours = parse_timestamp_millis(s, &mut cache).ok();
+        assert_eq!(ours, expected, "{s}");
+    }
     let mut rng = Rng(0x5eed);
     for _ in 0..2000 {
         let frac = match rng.below(4) {
@@ -238,7 +263,7 @@ fn timestamps_match_sdk_parser_differential() {
             2 => format!(".{}", rng.below(1_000_000)),
             _ => format!(".{:09}", rng.below(1_000_000_000)),
         };
-        samples.push(format!(
+        let s = format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{frac}Z",
             1900 + rng.below(250),
             1 + rng.below(12),
@@ -246,72 +271,11 @@ fn timestamps_match_sdk_parser_differential() {
             rng.below(24),
             rng.below(60),
             rng.below(60)
-        ));
-    }
-    let mut cache = DateCache::default();
-    for s in &samples {
-        let sdk = DateTime::from_str(s, DateTimeFormat::DateTimeWithOffset)
-            .ok()
-            .map(|d| d.to_millis().unwrap_or(0));
-        let ours = parse_timestamp_millis(s, &mut cache).ok();
-        assert_eq!(ours, sdk, "{s}");
-    }
-}
-
-#[derive(Debug, Clone)]
-struct PageServer {
-    pages: std::sync::Arc<Vec<(u16, String)>>,
-}
-
-impl aws_smithy_runtime_api::client::http::HttpClient for PageServer {
-    fn http_connector(
-        &self,
-        _settings: &aws_smithy_runtime_api::client::http::HttpConnectorSettings,
-        _components: &aws_sdk_s3::config::RuntimeComponents,
-    ) -> aws_smithy_runtime_api::client::http::SharedHttpConnector {
-        aws_smithy_runtime_api::client::http::SharedHttpConnector::new(self.clone())
-    }
-}
-
-impl aws_smithy_runtime_api::client::http::HttpConnector for PageServer {
-    fn call(
-        &self,
-        request: aws_smithy_runtime_api::client::orchestrator::HttpRequest,
-    ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
-        let uri = request.uri().to_string();
-        let index: usize = uri
-            .split(['?', '&'])
-            .find_map(|part| {
-                part.strip_prefix("continuation-token=")
-                    .or_else(|| part.strip_prefix("key-marker="))
-            })
-            .and_then(|n| n.parse().ok())
-            .expect("page index in continuation token");
-        let (status, body) = &self.pages[index];
-        let sdk_body = aws_sdk_s3::primitives::SdkBody::from(body.as_bytes().to_vec());
-        let response = aws_smithy_runtime_api::client::orchestrator::HttpResponse::new(
-            aws_smithy_runtime_api::http::StatusCode::try_from(*status).unwrap(),
-            sdk_body,
         );
-        aws_smithy_runtime_api::client::http::HttpConnectorFuture::ready(Ok(response))
+        let fast = parse_timestamp_millis(&s, &mut cache).ok();
+        let general = crate::time_util::parse_rfc3339_millis(&s).ok();
+        assert_eq!(fast, general, "{s}");
     }
-}
-
-fn sdk_test_client(pages: Vec<(u16, String)>) -> aws_sdk_s3::Client {
-    let config = aws_sdk_s3::Config::builder()
-        .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
-        .region(aws_sdk_s3::config::Region::new("us-east-1"))
-        .credentials_provider(aws_sdk_s3::config::Credentials::new(
-            "AKIDTEST", "secret", None, None, "test",
-        ))
-        .endpoint_url("http://127.0.0.1:9")
-        .force_path_style(true)
-        .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled())
-        .http_client(PageServer {
-            pages: std::sync::Arc::new(pages),
-        })
-        .build();
-    aws_sdk_s3::Client::from_conf(config)
 }
 
 const KEY_CHARS: &[char] = &[
@@ -348,14 +312,16 @@ fn escape_key_char(rng: &mut Rng, c: char, out: &mut String) {
     }
 }
 
-fn gen_key(rng: &mut Rng) -> String {
+fn gen_key(rng: &mut Rng) -> (String, String) {
     let len = if rng.chance(2) { 0 } else { 1 + rng.below(40) };
+    let mut raw = String::new();
     let mut xml = String::new();
     for _ in 0..len {
         let c = *rng.pick(KEY_CHARS);
+        raw.push(c);
         escape_key_char(rng, c, &mut xml);
     }
-    xml
+    (raw, xml)
 }
 
 fn gen_hex(rng: &mut Rng, len: usize) -> String {
@@ -369,23 +335,32 @@ fn gen_hex(rng: &mut Rng, len: usize) -> String {
         .collect()
 }
 
-fn gen_etag(rng: &mut Rng) -> Option<String> {
+fn gen_etag(rng: &mut Rng) -> Option<(String, String)> {
     let hex = gen_hex(rng, 32);
     Some(match rng.below(12) {
         0 => return None,
-        1 => format!("\"{hex}\""),
-        2 => format!("&quot;{hex}-{}&quot;", 1 + rng.below(10_000)),
-        3 => format!("&#34;{hex}&#x22;"),
-        4 => format!("&quot;{}g&quot;", &hex[..31]),
-        5 => format!("&quot;{hex}-x&quot;"),
-        6 => format!("&quot;{hex}-&quot;"),
-        7 => String::new(),
-        8 => format!("\"é{}\"", &hex[..30]),
-        _ => format!("&quot;{hex}&quot;"),
+        1 => (format!("\"{hex}\""), format!("\"{hex}\"")),
+        2 => {
+            let p = 1 + rng.below(10_000);
+            (format!("\"{hex}-{p}\""), format!("&quot;{hex}-{p}&quot;"))
+        }
+        3 => (format!("\"{hex}\""), format!("&#34;{hex}&#x22;")),
+        4 => {
+            let s = format!("{}g", &hex[..31]);
+            (format!("\"{s}\""), format!("&quot;{s}&quot;"))
+        }
+        5 => (format!("\"{hex}-x\""), format!("&quot;{hex}-x&quot;")),
+        6 => (format!("\"{hex}-\""), format!("&quot;{hex}-&quot;")),
+        7 => (String::new(), String::new()),
+        8 => {
+            let s = format!("é{}", &hex[..30]);
+            (format!("\"{s}\""), format!("\"{s}\""))
+        }
+        _ => (format!("\"{hex}\""), format!("&quot;{hex}&quot;")),
     })
 }
 
-fn gen_timestamp(rng: &mut Rng) -> Option<String> {
+fn gen_timestamp(rng: &mut Rng) -> Option<(i64, String)> {
     let frac = match rng.below(5) {
         0 => String::new(),
         1 => ".000".into(),
@@ -402,57 +377,96 @@ fn gen_timestamp(rng: &mut Rng) -> Option<String> {
         rng.below(60),
         rng.below(60)
     );
-    Some(match rng.below(20) {
+    let ts = match rng.below(20) {
         0 => return None,
         1 => format!("{base}+05:30"),
         2 => format!("{base}-08:00"),
         3 => base.replace('T', "t") + "z",
         4 => "2016-12-31T23:59:60Z".into(),
         _ => format!("{base}Z"),
-    })
+    };
+    let ms = crate::time_util::parse_rfc3339_millis(&ts).unwrap();
+    Some((ms, ts))
 }
 
-fn gen_size(rng: &mut Rng) -> Option<String> {
+fn gen_size(rng: &mut Rng) -> Option<(u64, String)> {
     Some(match rng.below(20) {
         0 => return None,
-        1 => format!("+{}", rng.below(1000)),
-        2 => format!("-{}", rng.below(1000)),
-        3 => format!("{:05}", rng.below(1000)),
-        4 => (i64::MAX).to_string(),
-        _ => (rng.next() >> (1 + rng.below(63))).to_string(),
+        1 => {
+            let v = rng.below(1000);
+            (v, format!("+{v}"))
+        }
+        2 => {
+            let v = rng.below(1000);
+            (0, format!("-{v}"))
+        }
+        3 => {
+            let v = rng.below(1000);
+            (v, format!("{v:05}"))
+        }
+        4 => (i64::MAX as u64, i64::MAX.to_string()),
+        _ => {
+            let v = rng.next() >> (1 + rng.below(63));
+            (v, v.to_string())
+        }
     })
 }
 
-fn gen_contents(rng: &mut Rng, pretty: bool) -> String {
+struct ExpectedV2Page {
+    objects: ObjectPage,
+    common_prefixes: Vec<String>,
+    is_truncated: bool,
+    next_continuation_token: Option<String>,
+    key_count: Option<i32>,
+}
+
+fn gen_contents(rng: &mut Rng, pretty: bool, expected: &mut ObjectPage) -> String {
     let mut children: Vec<String> = Vec::new();
-    children.push(format!("<Key>{}</Key>", gen_key(rng)));
-    if let Some(ts) = gen_timestamp(rng) {
+    let (raw_key, xml_key) = gen_key(rng);
+    children.push(format!("<Key>{xml_key}</Key>"));
+
+    let lm = if let Some((ms, ts)) = gen_timestamp(rng) {
         children.push(format!("<LastModified>{ts}</LastModified>"));
-    }
-    if let Some(etag) = gen_etag(rng) {
-        children.push(if etag.is_empty() && rng.chance(50) {
+        crate::core::epoch_millis_u64(ms) as i64
+    } else {
+        0
+    };
+    let (md5, parts, has_md5, other) = if let Some((raw_etag, xml_etag)) = gen_etag(rng) {
+        children.push(if xml_etag.is_empty() && rng.chance(50) {
             "<ETag/>".into()
         } else {
-            format!("<ETag>{etag}</ETag>")
+            format!("<ETag>{xml_etag}</ETag>")
         });
-    }
-    if let Some(size) = gen_size(rng) {
-        children.push(format!("<Size>{size}</Size>"));
-    }
+        parse_sdk_etag(Some(&raw_etag))
+    } else {
+        ([0; 16], 0, false, None)
+    };
+    let size = if let Some((v, s)) = gen_size(rng) {
+        children.push(format!("<Size>{s}</Size>"));
+        v
+    } else {
+        0
+    };
+    let mut sc_raw: Option<String> = None;
     if rng.chance(60) {
-        children.push(format!(
-            "<StorageClass>{}</StorageClass>",
-            rng.pick(&["STANDARD", "GLACIER", "INTELLIGENT_TIERING", "X&amp;Y"])
-        ));
+        let &(raw_sc, xml_sc) = rng.pick(&[
+            ("STANDARD", "STANDARD"),
+            ("GLACIER", "GLACIER"),
+            ("INTELLIGENT_TIERING", "INTELLIGENT_TIERING"),
+            ("X&Y", "X&amp;Y"),
+        ]);
+        sc_raw = Some(raw_sc.to_string());
+        children.push(format!("<StorageClass>{xml_sc}</StorageClass>"));
     }
     if rng.chance(20) {
+        // Track whether <StorageClass/> appears after <StorageClass> after shuffle.
         children.push("<StorageClass/>".into());
     }
+    let mut rf = 0u8;
     for _ in 0..rng.below(3) {
-        children.push(format!(
-            "<ChecksumAlgorithm>{}</ChecksumAlgorithm>",
-            rng.pick(&["CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"])
-        ));
+        let alg = *rng.pick(&["CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"]);
+        rf |= crate::core::checksum_algorithm_bit(alg);
+        children.push(format!("<ChecksumAlgorithm>{alg}</ChecksumAlgorithm>"));
     }
     if rng.chance(30) {
         children.push("<ChecksumType>FULL_OBJECT</ChecksumType>".into());
@@ -461,11 +475,11 @@ fn gen_contents(rng: &mut Rng, pretty: bool) -> String {
         children.push(format!(
             "<Owner><ID>{}</ID><DisplayName>{}</DisplayName></Owner>",
             gen_hex(rng, 16),
-            gen_key(rng)
+            gen_key(rng).1
         ));
     }
     if rng.chance(15) {
-        children.push(format!("<FutureField>{}</FutureField>", gen_key(rng)));
+        children.push(format!("<FutureField>{}</FutureField>", gen_key(rng).1));
     }
     if rng.chance(10) {
         children.push("<!-- note -->".into());
@@ -474,6 +488,30 @@ fn gen_contents(rng: &mut Rng, pretty: bool) -> String {
         let j = rng.below(i as u64 + 1) as usize;
         children.swap(i, j);
     }
+    // Recompute final storage_class according to last occurrence in shuffled order.
+    let mut final_sc = 0u8;
+    for child in &children {
+        if child == "<StorageClass/>" {
+            final_sc = 0;
+        } else if child.starts_with("<StorageClass>") {
+            if let Some(ref raw_sc) = sc_raw {
+                final_sc = crate::core::storage_class_code(raw_sc);
+            }
+        }
+    }
+    expected.push_columns_with_md5(
+        &raw_key,
+        size,
+        lm,
+        md5,
+        parts,
+        has_md5,
+        final_sc,
+        rf,
+        other.as_deref(),
+        None,
+    );
+
     let sep = if pretty { "\n    " } else { "" };
     let mut xml = String::from("<Contents>");
     for child in children {
@@ -488,23 +526,34 @@ fn gen_contents(rng: &mut Rng, pretty: bool) -> String {
     xml
 }
 
-fn gen_v2_page(rng: &mut Rng) -> String {
+fn gen_v2_page(rng: &mut Rng) -> (ExpectedV2Page, String) {
     let pretty = rng.chance(30);
     let nl = if pretty { "\n  " } else { "" };
-    let mut parts: Vec<String> = Vec::new();
+    let mut objects = ObjectPage::with_capacity(25, 1024);
+    let mut common_prefixes = Vec::new();
+    let mut parts: Vec<(Option<String>, String)> = Vec::new();
     for _ in 0..rng.below(25) {
-        parts.push(gen_contents(rng, pretty));
+        parts.push((None, gen_contents(rng, pretty, &mut objects)));
     }
     for _ in 0..rng.below(4) {
+        let (raw_p, xml_p) = gen_key(rng);
         let at = rng.below(parts.len() as u64 + 1) as usize;
         parts.insert(
             at,
-            format!(
-                "<CommonPrefixes><Prefix>{}/</Prefix></CommonPrefixes>",
-                gen_key(rng)
+            (
+                Some(format!("{raw_p}/")),
+                format!("<CommonPrefixes><Prefix>{xml_p}/</Prefix></CommonPrefixes>"),
             ),
         );
     }
+    let mut doc_parts: Vec<String> = Vec::with_capacity(parts.len());
+    for (raw_cp, part) in parts {
+        if let Some(cp) = raw_cp {
+            common_prefixes.push(cp);
+        }
+        doc_parts.push(part);
+    }
+
     let mut body = String::new();
     if rng.chance(80) {
         body.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -515,20 +564,30 @@ fn gen_v2_page(rng: &mut Rng) -> String {
         "<ListBucketResult>"
     });
     body.push_str(&format!("{nl}<Name>bucket</Name>{nl}<Prefix></Prefix>"));
-    body.push_str(&format!("{nl}<KeyCount>{}</KeyCount>", parts.len()));
+    let key_count = Some(doc_parts.len() as i32);
+    body.push_str(&format!("{nl}<KeyCount>{}</KeyCount>", doc_parts.len()));
     body.push_str(&format!("{nl}<MaxKeys>1000</MaxKeys>"));
-    match rng.below(3) {
-        0 => body.push_str(&format!("{nl}<IsTruncated>true</IsTruncated>")),
-        1 => body.push_str(&format!("{nl}<IsTruncated>false</IsTruncated>")),
-        _ => {}
-    }
-    if rng.chance(50) {
+    let is_truncated = match rng.below(3) {
+        0 => {
+            body.push_str(&format!("{nl}<IsTruncated>true</IsTruncated>"));
+            true
+        }
+        1 => {
+            body.push_str(&format!("{nl}<IsTruncated>false</IsTruncated>"));
+            false
+        }
+        _ => false,
+    };
+    let next_continuation_token = if rng.chance(50) {
+        let (raw_tok, xml_tok) = gen_key(rng);
         body.push_str(&format!(
-            "{nl}<NextContinuationToken>{}</NextContinuationToken>",
-            gen_key(rng)
+            "{nl}<NextContinuationToken>{xml_tok}</NextContinuationToken>"
         ));
-    }
-    for part in parts {
+        Some(raw_tok)
+    } else {
+        None
+    };
+    for part in doc_parts {
         body.push_str(nl);
         body.push_str(&part);
     }
@@ -537,26 +596,25 @@ fn gen_v2_page(rng: &mut Rng) -> String {
     } else {
         "</ListBucketResult>"
     });
-    body
+    (
+        ExpectedV2Page {
+            objects,
+            common_prefixes,
+            is_truncated,
+            next_continuation_token,
+            key_count,
+        },
+        body,
+    )
 }
 
-#[tokio::test]
-async fn list_v2_differential_against_sdk_deserializer() {
+#[test]
+fn list_v2_matches_synthetic_ground_truth_across_chunk_splits() {
     let mut rng = Rng(0x0123_4567_89ab_cdef);
-    let generated: Vec<String> = (0..600).map(|_| gen_v2_page(&mut rng)).collect();
-    let client = sdk_test_client(generated.iter().map(|b| (200u16, b.clone())).collect());
-
     let mut rows_compared = 0usize;
-    for (index, body) in generated.iter().enumerate() {
-        let sdk = client
-            .list_objects_v2()
-            .bucket("bucket")
-            .continuation_token(index.to_string())
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("SDK rejected page {index}: {e}\n{body}"));
+    for index in 0..600 {
+        let (expected, body) = gen_v2_page(&mut rng);
 
-        // Feed through streaming parser in variable pseudo-random chunk sizes.
         let mut parser = ListV2StreamParser::new(false, Some(100));
         let bytes = body.as_bytes();
         let mut at = 0;
@@ -573,27 +631,7 @@ async fn list_v2_differential_against_sdk_deserializer() {
             .finish()
             .unwrap_or_else(|e| panic!("page {index} finish failed: {e}\n{body}"));
 
-        let expected_rows: Vec<(String, PropsView)> = sdk
-            .contents()
-            .iter()
-            .filter_map(|o| {
-                Some((
-                    o.key()?.to_string(),
-                    props_view(&crate::core::ObjectProps::from(o)),
-                ))
-            })
-            .collect();
-        let sdk_page: ObjectPage = sdk
-            .contents()
-            .iter()
-            .filter_map(|o| {
-                Some((
-                    crate::core::ObjectKey::from(o.key()?),
-                    crate::core::ObjectProps::from(o),
-                ))
-            })
-            .collect();
-
+        let expected_rows = page_rows_view(&expected.objects);
         rows_compared += expected_rows.len();
         assert_eq!(
             page_rows_view(&page.objects),
@@ -602,79 +640,155 @@ async fn list_v2_differential_against_sdk_deserializer() {
         );
         assert_eq!(
             other_etags(&page.objects),
-            other_etags(&sdk_page),
+            other_etags(&expected.objects),
             "page {index}: {body}"
         );
+        assert_eq!(page.is_truncated, expected.is_truncated, "page {index}");
         assert_eq!(
-            page.is_truncated,
-            sdk.is_truncated().unwrap_or(false),
+            page.next_continuation_token, expected.next_continuation_token,
             "page {index}"
         );
+        assert_eq!(page.key_count, expected.key_count, "page {index}");
         assert_eq!(
-            page.next_continuation_token.as_deref(),
-            sdk.next_continuation_token(),
+            page.common_prefixes, expected.common_prefixes,
             "page {index}"
         );
-        assert_eq!(page.key_count, sdk.key_count(), "page {index}");
-        let expected_cps: Vec<String> = sdk
-            .common_prefixes()
-            .iter()
-            .filter_map(|cp| cp.prefix().map(str::to_string))
-            .collect();
-        assert_eq!(page.common_prefixes, expected_cps, "page {index}");
     }
     assert!(rows_compared > 5_000, "rows_compared={rows_compared}");
 }
 
-fn gen_version(rng: &mut Rng, marker: bool, pretty: bool) -> String {
+struct ExpectedVersionsPage {
+    versions: ObjectPage,
+    versions_raw_ms: Vec<i64>,
+    markers: ObjectPage,
+    markers_raw_ms: Vec<i64>,
+    common_prefixes_len: usize,
+    is_truncated: bool,
+    next_key_marker: Option<String>,
+    next_version_id_marker: Option<String>,
+}
+
+fn gen_version(
+    rng: &mut Rng,
+    marker: bool,
+    pretty: bool,
+    expected: &mut ExpectedVersionsPage,
+) -> String {
     let mut children: Vec<String> = Vec::new();
-    children.push(format!("<Key>{}</Key>", gen_key(rng)));
+    let (raw_key, xml_key) = gen_key(rng);
+    children.push(format!("<Key>{xml_key}</Key>"));
+
+    let mut version_id: Option<String> = None;
     if rng.chance(95) {
-        children.push(if rng.chance(3) {
-            "<VersionId/>".into()
+        if rng.chance(3) {
+            children.push("<VersionId/>".into());
+            version_id = Some(String::new());
         } else {
-            format!("<VersionId>{}</VersionId>", gen_key(rng))
-        });
+            let (raw_v, xml_v) = gen_key(rng);
+            children.push(format!("<VersionId>{xml_v}</VersionId>"));
+            version_id = Some(raw_v);
+        }
     }
+    let mut is_latest = false;
     if rng.chance(95) {
-        let latest = if rng.chance(50) { "true" } else { "false" };
+        is_latest = rng.chance(50);
+        let latest = if is_latest { "true" } else { "false" };
         children.push(format!("<IsLatest>{latest}</IsLatest>"));
     }
-    if let Some(ts) = gen_timestamp(rng) {
+    let raw_ms = if let Some((ms, ts)) = gen_timestamp(rng) {
         children.push(format!("<LastModified>{ts}</LastModified>"));
-    }
+        ms
+    } else {
+        0
+    };
     if rng.chance(20) {
         children.push(format!(
             "<Owner><ID>{}</ID><DisplayName>{}</DisplayName></Owner>",
             gen_hex(rng, 16),
-            gen_key(rng)
+            gen_key(rng).1
         ));
     }
+    let mut md5 = [0u8; 16];
+    let mut parts = 0u16;
+    let mut has_md5 = false;
+    let mut other = None;
+    let mut size = 0u64;
+    let mut sc = 0u8;
     if !marker {
-        if let Some(etag) = gen_etag(rng) {
-            children.push(if etag.is_empty() && rng.chance(50) {
+        if let Some((raw_etag, xml_etag)) = gen_etag(rng) {
+            children.push(if xml_etag.is_empty() && rng.chance(50) {
                 "<ETag/>".into()
             } else {
-                format!("<ETag>{etag}</ETag>")
+                format!("<ETag>{xml_etag}</ETag>")
             });
+            let p = parse_sdk_etag(Some(&raw_etag));
+            md5 = p.0;
+            parts = p.1;
+            has_md5 = p.2;
+            other = p.3;
         }
-        if let Some(size) = gen_size(rng) {
-            children.push(format!("<Size>{size}</Size>"));
+        if let Some((v, s)) = gen_size(rng) {
+            children.push(format!("<Size>{s}</Size>"));
+            size = v;
         }
         if rng.chance(60) {
-            children.push(format!(
-                "<StorageClass>{}</StorageClass>",
-                rng.pick(&["STANDARD", "GLACIER", "DEEP_ARCHIVE", "X&amp;Y"])
-            ));
+            let &(raw_sc, xml_sc) = rng.pick(&[
+                ("STANDARD", "STANDARD"),
+                ("GLACIER", "GLACIER"),
+                ("DEEP_ARCHIVE", "DEEP_ARCHIVE"),
+                ("X&Y", "X&amp;Y"),
+            ]);
+            sc = crate::core::storage_class_code(raw_sc);
+            children.push(format!("<StorageClass>{xml_sc}</StorageClass>"));
         }
     }
     if rng.chance(15) {
-        children.push(format!("<FutureField>{}</FutureField>", gen_key(rng)));
+        children.push(format!("<FutureField>{}</FutureField>", gen_key(rng).1));
     }
     for i in (1..children.len()).rev() {
         let j = rng.below(i as u64 + 1) as usize;
         children.swap(i, j);
     }
+
+    if marker {
+        let mut rf = crate::core::ROW_FLAG_DELETE_MARKER;
+        if is_latest {
+            rf |= crate::core::ROW_FLAG_LATEST;
+        }
+        expected.markers.push_columns_with_md5(
+            &raw_key,
+            0,
+            crate::core::epoch_millis_u64(raw_ms) as i64,
+            [0; 16],
+            0,
+            false,
+            0,
+            rf,
+            None,
+            version_id.as_deref(),
+        );
+        expected.markers_raw_ms.push(raw_ms);
+    } else {
+        let rf = if is_latest {
+            crate::core::ROW_FLAG_LATEST
+        } else {
+            0
+        };
+        expected.versions.push_columns_with_md5(
+            &raw_key,
+            size,
+            crate::core::epoch_millis_u64(raw_ms) as i64,
+            md5,
+            parts,
+            has_md5,
+            sc,
+            rf,
+            other.as_deref(),
+            version_id.as_deref(),
+        );
+        expected.versions_raw_ms.push(raw_ms);
+    }
+
     let name = if marker { "DeleteMarker" } else { "Version" };
     let sep = if pretty { "\n    " } else { "" };
     let mut xml = format!("<{name}>");
@@ -686,9 +800,24 @@ fn gen_version(rng: &mut Rng, marker: bool, pretty: bool) -> String {
     xml
 }
 
-fn gen_versions_page(rng: &mut Rng) -> String {
+fn gen_versions_page(rng: &mut Rng) -> (ExpectedVersionsPage, String) {
     let pretty = rng.chance(30);
     let nl = if pretty { "\n  " } else { "" };
+    let mut versions = ObjectPage::with_capacity(25, 1024);
+    versions.versioned = true;
+    let mut markers = ObjectPage::with_capacity(10, 512);
+    markers.versioned = true;
+    let mut expected = ExpectedVersionsPage {
+        versions,
+        versions_raw_ms: Vec::new(),
+        markers,
+        markers_raw_ms: Vec::new(),
+        common_prefixes_len: 0,
+        is_truncated: false,
+        next_key_marker: None,
+        next_version_id_marker: None,
+    };
+
     let mut body = String::new();
     if rng.chance(80) {
         body.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -697,52 +826,52 @@ fn gen_versions_page(rng: &mut Rng) -> String {
     body.push_str(&format!(
         "{nl}<Name>bucket</Name>{nl}<Prefix></Prefix>{nl}<KeyMarker></KeyMarker>{nl}<VersionIdMarker></VersionIdMarker>{nl}<MaxKeys>1000</MaxKeys>"
     ));
-    match rng.below(3) {
-        0 => body.push_str(&format!("{nl}<IsTruncated>true</IsTruncated>")),
-        1 => body.push_str(&format!("{nl}<IsTruncated>false</IsTruncated>")),
-        _ => {}
-    }
+    expected.is_truncated = match rng.below(3) {
+        0 => {
+            body.push_str(&format!("{nl}<IsTruncated>true</IsTruncated>"));
+            true
+        }
+        1 => {
+            body.push_str(&format!("{nl}<IsTruncated>false</IsTruncated>"));
+            false
+        }
+        _ => false,
+    };
     for _ in 0..rng.below(25) {
         let marker = rng.chance(25);
         body.push_str(nl);
-        body.push_str(&gen_version(rng, marker, pretty));
+        body.push_str(&gen_version(rng, marker, pretty, &mut expected));
     }
     if rng.chance(20) {
         body.push_str(&format!(
             "{nl}<CommonPrefixes><Prefix>{}/</Prefix></CommonPrefixes>",
-            gen_key(rng)
+            gen_key(rng).1
         ));
+        expected.common_prefixes_len += 1;
     }
     if rng.chance(50) {
+        let (raw_km, xml_km) = gen_key(rng);
+        let (raw_vm, xml_vm) = gen_key(rng);
         body.push_str(&format!(
-            "{nl}<NextKeyMarker>{}</NextKeyMarker>{nl}<NextVersionIdMarker>{}</NextVersionIdMarker>",
-            gen_key(rng),
-            gen_key(rng)
+            "{nl}<NextKeyMarker>{xml_km}</NextKeyMarker>{nl}<NextVersionIdMarker>{xml_vm}</NextVersionIdMarker>"
         ));
+        expected.next_key_marker = Some(raw_km);
+        expected.next_version_id_marker = Some(raw_vm);
     }
     body.push_str(if pretty {
         "\n</ListVersionsResult>\n"
     } else {
         "</ListVersionsResult>"
     });
-    body
+    (expected, body)
 }
 
-#[tokio::test]
-async fn list_versions_differential_against_sdk_deserializer() {
+#[test]
+fn list_versions_matches_synthetic_ground_truth_across_chunk_splits() {
     let mut rng = Rng(0x0fed_cba9_8765_4321);
-    let generated: Vec<String> = (0..600).map(|_| gen_versions_page(&mut rng)).collect();
-    let client = sdk_test_client(generated.iter().map(|b| (200u16, b.clone())).collect());
-
     let mut rows_compared = 0usize;
-    for (index, body) in generated.iter().enumerate() {
-        let sdk = client
-            .list_object_versions()
-            .bucket("bucket")
-            .key_marker(index.to_string())
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("SDK rejected versions page {index}: {e}\n{body}"));
+    for index in 0..600 {
+        let (expected, body) = gen_versions_page(&mut rng);
 
         let mut parser = ListVersionsStreamParser::new(Some(100));
         let bytes = body.as_bytes();
@@ -760,96 +889,56 @@ async fn list_versions_differential_against_sdk_deserializer() {
             .finish()
             .unwrap_or_else(|e| panic!("versions page {index} finish failed: {e}\n{body}"));
 
-        let mut expected = Vec::new();
-        for v in sdk.versions() {
-            let Some(key) = v.key() else { continue };
-            let mut props = crate::core::ObjectProps::new_open(
-                0,
-                v.size().map_or(0, |s| s.max(0) as u64),
-                [0; 16],
-            );
-            if let Some(etag) = v.e_tag() {
-                props.set_etag(etag);
-            }
-            let ms = v
-                .last_modified()
-                .and_then(|t| t.to_millis().ok())
-                .unwrap_or(0);
-            props.set_last_modified_millis(crate::core::epoch_millis_u64(ms));
-            if let Some(class) = v.storage_class() {
-                props.set_storage_class(class.as_str());
-            }
-            props.set_version(
-                v.version_id().map(str::to_string),
-                v.is_latest() == Some(true),
-                false,
-            );
-            expected.push((
-                key.to_string(),
-                props_view(&props),
-                props.version_id().map(str::to_string),
-                props.etag_other().map(str::to_string),
-                ms,
-            ));
-        }
-        for m in sdk.delete_markers() {
-            let Some(key) = m.key() else { continue };
-            let mut props = crate::core::ObjectProps::new_open(0, 0, [0; 16]);
-            let ms = m
-                .last_modified()
-                .and_then(|t| t.to_millis().ok())
-                .unwrap_or(0);
-            props.set_last_modified_millis(crate::core::epoch_millis_u64(ms));
-            props.set_version(
-                m.version_id().map(str::to_string),
-                m.is_latest() == Some(true),
-                true,
-            );
-            expected.push((
-                key.to_string(),
-                props_view(&props),
-                props.version_id().map(str::to_string),
-                props.etag_other().map(str::to_string),
-                ms,
-            ));
-        }
+        let view = |vers: &ObjectPage, v_ms: &[i64], mks: &ObjectPage, m_ms: &[i64]| -> Vec<_> {
+            (0..vers.len())
+                .map(|i| {
+                    (
+                        vers.key(i).to_string(),
+                        page_row_view(vers, i),
+                        vers.version_id_at(i).map(str::to_string),
+                        vers.etag_other_at(i).map(str::to_string),
+                        v_ms[i],
+                    )
+                })
+                .chain((0..mks.len()).map(|i| {
+                    (
+                        mks.key(i).to_string(),
+                        page_row_view(mks, i),
+                        mks.version_id_at(i).map(str::to_string),
+                        mks.etag_other_at(i).map(str::to_string),
+                        m_ms[i],
+                    )
+                }))
+                .collect()
+        };
 
-        let actual: Vec<_> = page
-            .versions
-            .iter()
-            .zip(page.versions_raw_ms.iter())
-            .chain(page.markers.iter().zip(page.markers_raw_ms.iter()))
-            .map(|((k, p), ms)| {
-                (
-                    k.to_string(),
-                    props_view(&p),
-                    p.version_id().map(str::to_string),
-                    p.etag_other().map(str::to_string),
-                    *ms,
-                )
-            })
-            .collect();
+        let expected_rows = view(
+            &expected.versions,
+            &expected.versions_raw_ms,
+            &expected.markers,
+            &expected.markers_raw_ms,
+        );
+        let actual_rows = view(
+            &page.versions,
+            &page.versions_raw_ms,
+            &page.markers,
+            &page.markers_raw_ms,
+        );
 
-        rows_compared += expected.len();
-        assert_eq!(actual, expected, "versions page {index}: {body}");
+        rows_compared += expected_rows.len();
+        assert_eq!(actual_rows, expected_rows, "versions page {index}: {body}");
+        assert_eq!(page.is_truncated, expected.is_truncated, "page {index}");
         assert_eq!(
-            page.is_truncated,
-            sdk.is_truncated().unwrap_or(false),
+            page.next_key_marker, expected.next_key_marker,
             "page {index}"
         );
         assert_eq!(
-            page.next_key_marker.as_deref(),
-            sdk.next_key_marker(),
-            "page {index}"
-        );
-        assert_eq!(
-            page.next_version_id_marker.as_deref(),
-            sdk.next_version_id_marker(),
+            page.next_version_id_marker, expected.next_version_id_marker,
             "page {index}"
         );
         assert_eq!(
             page.common_prefixes.len(),
-            sdk.common_prefixes().len(),
+            expected.common_prefixes_len,
             "page {index}"
         );
     }
@@ -916,17 +1005,15 @@ fn all_zero_md5_etag_is_preserved_distinct_from_missing_etag() {
     let page = parser.finish().unwrap();
     assert_eq!(page.objects.len(), 2);
     // Row 0 has valid all-zero single-part MD5 ETag (recorded in zero_md5_rows, NOT etag_other).
-    let mut buf = [0u8; 43];
     assert!(page.objects.is_zero_md5_at(0));
+    assert!(page.objects.has_etag_md5_at(0));
+    assert_eq!(page.objects.etag_md5_at(0), &[0u8; 16]);
+    assert_eq!(page.objects.etag_parts_at(0), 0);
     assert!(page.objects.etag_other_at(0).is_none());
-    assert_eq!(
-        page.objects.props_at(0).etag_text(&mut buf),
-        Some("00000000000000000000000000000000")
-    );
     // Row 1 has no ETag at all.
     assert!(!page.objects.is_zero_md5_at(1));
+    assert!(!page.objects.has_etag_md5_at(1));
     assert!(page.objects.etag_other_at(1).is_none());
-    assert_eq!(page.objects.props_at(1).etag_text(&mut buf), None);
 }
 
 #[test]
@@ -1037,11 +1124,7 @@ fn assert_pages_equal(a: &ObjectPage, b: &ObjectPage, ctx: &str) {
             "{ctx}: has_md5[{i}]"
         );
         assert_eq!(a.etag_other_at(i), b.etag_other_at(i), "{ctx}: other[{i}]");
-        assert_eq!(
-            a.storage_class_at(i),
-            b.storage_class_at(i),
-            "{ctx}: sc[{i}]"
-        );
+        assert_eq!(a.storage_class[i], b.storage_class[i], "{ctx}: sc[{i}]");
         assert_eq!(a.version_id_at(i), b.version_id_at(i), "{ctx}: vid[{i}]");
         assert_eq!(a.is_latest_at(i), b.is_latest_at(i), "{ctx}: latest[{i}]");
         assert_eq!(

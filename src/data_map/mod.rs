@@ -6,23 +6,12 @@ mod prefix_stats;
 
 pub(crate) use diff::DIFF_ORDER_VIOLATION;
 pub use diff::{
-    ChecksumVerifier, DiffMergeOutcome, DiffOptions, DiffProgress, DiffRanges, DiffSideSource,
-    DiffStreamSides, DiffTally, RangeOrder, RangeOut, data_map_task_diff_streaming,
-    data_map_task_diff_streaming_with_wal, merge_range, run_diff_merge, run_diff_merge_with,
-    run_diff_ranges,
+    ChecksumVerifier, DiffOptions, DiffProgress, DiffRanges, DiffTally, RangeOrder, RangeOut,
+    data_map_task_diff_streaming_with_wal, merge_range,
 };
-#[cfg(test)]
-use diff::{DiffRowSink, DiffSideStream, RowOut, merge_diff_streams};
-#[cfg(test)]
-use ndjson::{
-    DatePrefixCache, NdjsonSink, format_list_stdout_batch, push_rfc3339_millis_cached,
-    run_ndjson_pipeline,
-};
-pub use ndjson::{
-    data_map_task_list_blocking_writer, data_map_task_list_stdout, data_map_task_list_text_writer,
-};
-#[cfg(test)]
-use prefix_stats::PREFIX_SKETCH_CAPACITY;
+#[cfg(feature = "bench-internals")]
+pub use ndjson::data_map_task_list_blocking_writer_with;
+pub use ndjson::data_map_task_list_stdout;
 
 use log::info;
 use std::collections::HashMap;
@@ -91,19 +80,195 @@ fn open_list_parquet(
     )
 }
 
-/// Stream a list run into Parquet parts `first_index..` of `sink`
-/// (uncommitted until the run commits them).
-pub async fn data_map_task_list_streaming(
-    ctx: DataMapContext,
-    sink: PartSink,
-    first_index: usize,
-    output_config: OutputConfig,
-) {
-    data_map_task_list_streaming_with_wal(ctx, sink, first_index, output_config, None).await
-}
-
 /// Stream a list run into sequential Parquet parts of `sink`, encoding row
 /// groups across all CPU cores inside `AsyncParquetOutput` and optionally
+struct ListStreamState {
+    sink: PartSink,
+    output_config: OutputConfig,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+    is_s3_sink: bool,
+    s3_rotate_rows: usize,
+    parquet: Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
+    current_index: usize,
+    part_path: String,
+    parts: Vec<core::OutputPart>,
+    total_parquet_rows: usize,
+    stats: ListStreamingStats,
+    prefix_stats: PrefixStats,
+    prefix_folder: PrefixRunFolder,
+    seg_max_keys: HashMap<u32, String>,
+    seg_cursor_scratch: String,
+}
+
+impl ListStreamState {
+    async fn rotate_wal_part(&mut self, g_state: &core::GlobalState) -> bool {
+        let Some(wal_ref) = self.wal.as_ref() else {
+            return true;
+        };
+        let open_rows = self.parquet.as_ref().map_or(0, |p| p.total_rows());
+        if open_rows < wal_ref.rotate_rows() || self.seg_max_keys.is_empty() {
+            return true;
+        }
+        let closing = self.parquet.take().expect("open parquet writer");
+        if let Err(e) = closing.close().await {
+            self.sink.discard(self.current_index).await;
+            g_state.note_output_error(format!("{}: {}", self.part_path, e));
+            g_state.inc_output_error();
+            return false;
+        }
+        let wal_clone = Arc::clone(wal_ref);
+        let flushed_cursors = std::mem::take(&mut self.seg_max_keys);
+        let finished_idx = self.current_index;
+        let run_totals = crate::checkpoint::WalTotals {
+            objects: self.stats.non_folder_objects,
+            folders: self
+                .stats
+                .streamed_rows
+                .saturating_sub(self.stats.non_folder_objects),
+            bytes: self.stats.bytes_total,
+            ..Default::default()
+        };
+        let commit_res = tokio::task::spawn_blocking(move || {
+            wal_clone.publish_list_part_and_commit_with_totals(
+                finished_idx,
+                &flushed_cursors,
+                run_totals,
+            )
+        })
+        .await
+        .map_err(|e| format!("WAL commit task failed: {}", e))
+        .and_then(|r| r);
+        if let Err(e) = commit_res {
+            self.sink.discard(finished_idx).await;
+            g_state.note_output_error(e);
+            g_state.inc_output_error();
+            return false;
+        }
+        self.parts.push(core::OutputPart {
+            index: finished_idx,
+            rows: open_rows,
+        });
+        self.total_parquet_rows += open_rows;
+        self.current_index = wal_ref.alloc_part_index();
+        self.open_next_part(g_state).await
+    }
+
+    async fn rotate_s3_part(&mut self, g_state: &core::GlobalState) -> bool {
+        let open_rows = self.parquet.as_ref().map_or(0, |p| p.total_rows());
+        if open_rows < self.s3_rotate_rows {
+            return true;
+        }
+        let closing = self.parquet.take().expect("open S3 parquet writer");
+        if let Err(e) = closing.close().await {
+            if !g_state.is_quit() {
+                g_state.note_output_error(format!("{}: {}", self.part_path, e));
+                g_state.inc_output_error();
+            }
+            g_state.quit();
+            self.sink.discard(self.current_index).await;
+            return false;
+        }
+        self.parts.push(core::OutputPart {
+            index: self.current_index,
+            rows: open_rows,
+        });
+        self.total_parquet_rows += open_rows;
+        self.current_index += 1;
+        self.open_next_part(g_state).await
+    }
+
+    async fn open_next_part(&mut self, g_state: &core::GlobalState) -> bool {
+        self.part_path = self.sink.describe(self.current_index);
+        match self.sink.open(self.current_index).await {
+            Ok(w) => {
+                self.parquet = Some(open_list_parquet(w, &self.output_config));
+                true
+            }
+            Err(e) => {
+                g_state.note_output_error(e);
+                g_state.inc_output_error();
+                false
+            }
+        }
+    }
+
+    async fn process_batch(&mut self, batch: ObjectPage, g_state: &core::GlobalState) -> bool {
+        let seg_id_for_wal = if self.wal.is_some() {
+            batch.last_key().map(|k| {
+                self.seg_cursor_scratch.clear();
+                self.seg_cursor_scratch.push_str(k);
+                batch.segment_id
+            })
+        } else {
+            None
+        };
+        let res = ingest_list_streaming_batch(
+            self.parquet.as_mut().expect("open parquet writer"),
+            &mut self.prefix_stats,
+            &mut self.prefix_folder,
+            &mut self.stats,
+            batch,
+        )
+        .await;
+        if let Err(e) = res {
+            // Never swallow local disk write errors during quit — only S3 upload
+            // cancellation errors are expected when a run is interrupted.
+            if !self.is_s3_sink || !g_state.is_quit() {
+                g_state.note_output_error(format!("{}: {}", self.part_path, e));
+                g_state.inc_output_error();
+            }
+            return false;
+        }
+        if let Some(seg_id) = seg_id_for_wal {
+            match self.seg_max_keys.get_mut(&seg_id) {
+                Some(existing) => {
+                    if self.seg_cursor_scratch.as_str() > existing.as_str() {
+                        existing.clear();
+                        existing.push_str(&self.seg_cursor_scratch);
+                    }
+                }
+                None => {
+                    self.seg_max_keys
+                        .insert(seg_id, self.seg_cursor_scratch.clone());
+                }
+            }
+            return self.rotate_wal_part(g_state).await;
+        }
+        if self.is_s3_sink {
+            return self.rotate_s3_part(g_state).await;
+        }
+        true
+    }
+
+    async fn finalize_open_part(&mut self, g_state: &core::GlobalState, output_ok: &mut bool) {
+        let Some(closing) = self.parquet.take() else {
+            return;
+        };
+        let skip_s3_close_on_quit = self.is_s3_sink && g_state.is_quit();
+        if *output_ok && !skip_s3_close_on_quit {
+            let final_rows = closing.total_rows();
+            if let Err(e) = closing.close().await {
+                self.sink.discard(self.current_index).await;
+                *output_ok = false;
+                if !self.is_s3_sink || !g_state.is_quit() {
+                    g_state.note_output_error(format!("{}: {}", self.part_path, e));
+                    g_state.inc_output_error();
+                }
+            } else {
+                self.parts.push(core::OutputPart {
+                    index: self.current_index,
+                    rows: final_rows,
+                });
+                self.total_parquet_rows += final_rows;
+            }
+        } else {
+            *output_ok = false;
+            drop(closing);
+            self.sink.discard(self.current_index).await;
+        }
+    }
+}
+
 /// rotating and durably WAL-committing closed parts mid-run via `wal`.
 pub async fn data_map_task_list_streaming_with_wal(
     mut ctx: DataMapContext,
@@ -118,26 +283,16 @@ pub async fn data_map_task_list_streaming_with_wal(
     let started_at = Instant::now();
     let write_started_at = Instant::now();
     let mut last_heartbeat = Instant::now();
-    let mut stats = ListStreamingStats::default();
-    let mut prefix_stats = PrefixStats::default();
-    let mut prefix_folder = PrefixRunFolder::default();
-    let mut parts: Vec<core::OutputPart> = Vec::new();
-    let mut total_parquet_rows: usize = 0;
-    let mut output_ok = true;
-    let is_s3_sink = matches!(sink, PartSink::S3(_));
-    let s3_rotate_rows = crate::s3_output::s3_part_rows_from_env();
-
-    let mut current_index = wal.as_ref().map_or(first_index, |w| w.alloc_part_index());
-    let mut part_path = sink.describe(current_index);
-
-    let mut parquet = match sink.open(current_index).await {
+    let current_index = wal.as_ref().map_or(first_index, |w| w.alloc_part_index());
+    let part_path = sink.describe(current_index);
+    let parquet = match sink.open(current_index).await {
         Ok(w) => Some(open_list_parquet(w, &output_config)),
         Err(e) => {
             ctx.g_state.note_output_error(e);
             ctx.g_state.inc_output_error();
             ctx.g_state.record_data(list_summary(
-                &prefix_stats,
-                &stats,
+                &PrefixStats::default(),
+                &ListStreamingStats::default(),
                 0,
                 vec![core::OutputPart {
                     index: current_index,
@@ -149,151 +304,25 @@ pub async fn data_map_task_list_streaming_with_wal(
             return;
         }
     };
-    let mut seg_max_keys: HashMap<u32, String> = HashMap::new();
-    let mut seg_cursor_scratch = String::new();
-
-    let process_batch = async |batch: ObjectPage,
-                               parquet: &mut Option<
-        crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>,
-    >,
-                               current_index: &mut usize,
-                               part_path: &mut String,
-                               parts: &mut Vec<core::OutputPart>,
-                               total_parquet_rows: &mut usize,
-                               prefix_stats: &mut PrefixStats,
-                               prefix_folder: &mut PrefixRunFolder,
-                               stats: &mut ListStreamingStats,
-                               seg_max_keys: &mut HashMap<u32, String>,
-                               seg_cursor_scratch: &mut String|
-           -> bool {
-        let seg_id_for_wal = if wal.is_some() {
-            batch.last_key().map(|k| {
-                seg_cursor_scratch.clear();
-                seg_cursor_scratch.push_str(k);
-                batch.segment_id
-            })
-        } else {
-            None
-        };
-        let res = ingest_list_streaming_batch(
-            parquet.as_mut().expect("open parquet writer"),
-            prefix_stats,
-            prefix_folder,
-            stats,
-            batch,
-        )
-        .await;
-        if let Err(e) = res {
-            // Never swallow local disk write errors during quit — only S3 upload
-            // cancellation errors are expected when a run is interrupted.
-            if !is_s3_sink || !ctx.g_state.is_quit() {
-                ctx.g_state
-                    .note_output_error(format!("{}: {}", part_path, e));
-                ctx.g_state.inc_output_error();
-            }
-            return false;
-        }
-        if let (Some(wal_ref), Some(seg_id)) = (&wal, seg_id_for_wal) {
-            match seg_max_keys.get_mut(&seg_id) {
-                Some(existing) => {
-                    if seg_cursor_scratch.as_str() > existing.as_str() {
-                        existing.clear();
-                        existing.push_str(seg_cursor_scratch);
-                    }
-                }
-                None => {
-                    seg_max_keys.insert(seg_id, seg_cursor_scratch.clone());
-                }
-            }
-            let open_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
-            if open_rows >= wal_ref.rotate_rows() && !seg_max_keys.is_empty() {
-                let closing = parquet.take().expect("open parquet writer");
-                if let Err(e) = closing.close().await {
-                    sink.discard(*current_index).await;
-                    ctx.g_state
-                        .note_output_error(format!("{}: {}", part_path, e));
-                    ctx.g_state.inc_output_error();
-                    return false;
-                }
-                let wal_clone = Arc::clone(wal_ref);
-                let flushed_cursors = std::mem::take(seg_max_keys);
-                let finished_idx = *current_index;
-                let run_totals = crate::checkpoint::WalTotals {
-                    objects: stats.non_folder_objects,
-                    folders: stats.streamed_rows.saturating_sub(stats.non_folder_objects),
-                    bytes: stats.bytes_total,
-                    ..Default::default()
-                };
-                let commit_res = tokio::task::spawn_blocking(move || {
-                    wal_clone.publish_list_part_and_commit_with_totals(
-                        finished_idx,
-                        &flushed_cursors,
-                        run_totals,
-                    )
-                })
-                .await
-                .map_err(|e| format!("WAL commit task failed: {}", e))
-                .and_then(|r| r);
-                if let Err(e) = commit_res {
-                    sink.discard(finished_idx).await;
-                    ctx.g_state.note_output_error(e);
-                    ctx.g_state.inc_output_error();
-                    return false;
-                }
-                parts.push(core::OutputPart {
-                    index: finished_idx,
-                    rows: open_rows,
-                });
-                *total_parquet_rows += open_rows;
-
-                *current_index = wal_ref.alloc_part_index();
-                *part_path = sink.describe(*current_index);
-                match sink.open(*current_index).await {
-                    Ok(w) => {
-                        *parquet = Some(open_list_parquet(w, &output_config));
-                    }
-                    Err(e) => {
-                        ctx.g_state.note_output_error(e);
-                        ctx.g_state.inc_output_error();
-                        return false;
-                    }
-                }
-            }
-        } else if is_s3_sink {
-            let open_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
-            if open_rows >= s3_rotate_rows {
-                let closing = parquet.take().expect("open S3 parquet writer");
-                if let Err(e) = closing.close().await {
-                    if !ctx.g_state.is_quit() {
-                        ctx.g_state
-                            .note_output_error(format!("{}: {}", part_path, e));
-                        ctx.g_state.inc_output_error();
-                    }
-                    ctx.g_state.quit();
-                    sink.discard(*current_index).await;
-                    return false;
-                }
-                parts.push(core::OutputPart {
-                    index: *current_index,
-                    rows: open_rows,
-                });
-                *total_parquet_rows += open_rows;
-                *current_index += 1;
-                *part_path = sink.describe(*current_index);
-                match sink.open(*current_index).await {
-                    Ok(w) => {
-                        *parquet = Some(open_list_parquet(w, &output_config));
-                    }
-                    Err(e) => {
-                        ctx.g_state.note_output_error(e);
-                        ctx.g_state.inc_output_error();
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+    let is_s3_sink = matches!(sink, PartSink::S3(_));
+    let mut state = ListStreamState {
+        sink,
+        output_config,
+        wal,
+        is_s3_sink,
+        s3_rotate_rows: crate::s3_output::s3_part_rows_from_env(),
+        parquet,
+        current_index,
+        part_path,
+        parts: Vec::new(),
+        total_parquet_rows: 0,
+        stats: ListStreamingStats::default(),
+        prefix_stats: PrefixStats::default(),
+        prefix_folder: PrefixRunFolder::default(),
+        seg_max_keys: HashMap::new(),
+        seg_cursor_scratch: String::new(),
     };
+    let mut output_ok = true;
 
     loop {
         if is_s3_sink && ctx.is_quit() {
@@ -314,21 +343,7 @@ pub async fn data_map_task_list_streaming_with_wal(
                     );
                     break;
                 }
-                if !process_batch(
-                    batch,
-                    &mut parquet,
-                    &mut current_index,
-                    &mut part_path,
-                    &mut parts,
-                    &mut total_parquet_rows,
-                    &mut prefix_stats,
-                    &mut prefix_folder,
-                    &mut stats,
-                    &mut seg_max_keys,
-                    &mut seg_cursor_scratch,
-                )
-                .await
-                {
+                if !state.process_batch(batch, &ctx.g_state).await {
                     output_ok = false;
                     ctx.quit();
                     break;
@@ -349,29 +364,13 @@ pub async fn data_map_task_list_streaming_with_wal(
                 );
                 break;
             }
-            // Drain buffered batches before finalizing so an interrupt never
-            // drops batches from segments recorded as completed.
             close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
                 if is_s3_sink && ctx.is_quit() {
                     output_ok = false;
                     break;
                 }
-                if !process_batch(
-                    batch,
-                    &mut parquet,
-                    &mut current_index,
-                    &mut part_path,
-                    &mut parts,
-                    &mut total_parquet_rows,
-                    &mut prefix_stats,
-                    &mut prefix_folder,
-                    &mut stats,
-                    &mut seg_max_keys,
-                    &mut seg_cursor_scratch,
-                )
-                .await
-                {
+                if !state.process_batch(batch, &ctx.g_state).await {
                     output_ok = false;
                     break;
                 }
@@ -391,67 +390,41 @@ pub async fn data_map_task_list_streaming_with_wal(
             let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
             info!(
                 "Data Map Task — list streaming received batches {}, received objects {}, {:.0} objects/sec",
-                stats.received_batches,
-                stats.received_objects,
-                stats.received_objects as f64 / elapsed
+                state.stats.received_batches,
+                state.stats.received_objects,
+                state.stats.received_objects as f64 / elapsed
             );
             last_heartbeat = Instant::now();
         }
     }
 
-    prefix_folder.flush(&mut prefix_stats);
-
-    if let Some(closing) = parquet.take() {
-        let skip_s3_close_on_quit = is_s3_sink && ctx.g_state.is_quit();
-        if output_ok && !skip_s3_close_on_quit {
-            let final_rows = closing.total_rows();
-            if let Err(e) = closing.close().await {
-                sink.discard(current_index).await;
-                output_ok = false;
-                if !is_s3_sink || !ctx.g_state.is_quit() {
-                    ctx.g_state
-                        .note_output_error(format!("{}: {}", part_path, e));
-                    ctx.g_state.inc_output_error();
-                }
-            } else {
-                parts.push(core::OutputPart {
-                    index: current_index,
-                    rows: final_rows,
-                });
-                total_parquet_rows += final_rows;
-            }
-        } else {
-            output_ok = false;
-            drop(closing);
-            sink.discard(current_index).await;
-        }
-    }
-
+    state.prefix_folder.flush(&mut state.prefix_stats);
+    state.finalize_open_part(&ctx.g_state, &mut output_ok).await;
     if output_ok {
         ctx.g_state.set_list_output_complete();
     }
 
     let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
     let write_elapsed = write_started_at.elapsed().as_secs_f64();
-    parts.sort_by_key(|part| part.index);
+    state.parts.sort_by_key(|part| part.index);
     ctx.g_state.record_data(list_summary(
-        &prefix_stats,
-        &stats,
-        total_parquet_rows,
-        parts,
+        &state.prefix_stats,
+        &state.stats,
+        state.total_parquet_rows,
+        state.parts,
     ));
     info!(
         "Data Map Task — list streaming complete: streamed rows {}, received batches {}, received objects {}, unique prefixes {}, elapsed {:.3}s, {:.0} objects/sec",
-        stats.streamed_rows,
-        stats.received_batches,
-        stats.received_objects,
-        prefix_stats.len(),
+        state.stats.streamed_rows,
+        state.stats.received_batches,
+        state.stats.received_objects,
+        state.prefix_stats.len(),
         elapsed,
-        stats.received_objects as f64 / elapsed,
+        state.stats.received_objects as f64 / elapsed,
     );
     info!(
         "Data Map Task — list streaming output metrics: Parquet rows {}, write elapsed {:.3}s",
-        total_parquet_rows, write_elapsed,
+        state.total_parquet_rows, write_elapsed,
     );
     ctx.complete();
 }
@@ -614,5 +587,7 @@ fn finalize_list_summary_only(
     );
 }
 
+#[cfg(test)]
+mod pipeline_tests;
 #[cfg(test)]
 mod tests;

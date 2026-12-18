@@ -993,17 +993,17 @@ fn write_checkpoint(
     ranges: &[(&str, Option<&str>)],
 ) {
     std::fs::create_dir_all(dir).unwrap();
-    let remaining: Vec<s3tl::checkpoint::ResumeRange> = ranges
+    let remaining: Vec<s3tl::ResumeRange> = ranges
         .iter()
-        .map(|(start_after, end)| s3tl::checkpoint::ResumeRange {
+        .map(|(start_after, end)| s3tl::ResumeRange {
             start_after: (*start_after).to_string(),
             end: end.map(str::to_string),
             prefix: None,
             end_exclusive: false,
         })
         .collect();
-    let cp = s3tl::checkpoint::Checkpoint::new(
-        s3tl::checkpoint::CheckpointIdentity {
+    let cp = s3tl::Checkpoint::new(
+        s3tl::CheckpointIdentity {
             bucket: bucket.to_string(),
             prefix: prefix.to_string(),
             endpoint_url: Some(endpoint.to_string()),
@@ -3831,7 +3831,7 @@ fn local_mock_resume_removes_a_part_its_checkpoint_does_not_account_for() {
     let server = last_range_server();
     let dir = tempfile::tempdir().unwrap();
     let out = interrupted_dataset(dir.path(), &server);
-    let identity = s3tl::checkpoint::CheckpointIdentity {
+    let identity = s3tl::CheckpointIdentity {
         bucket: "mock-bucket".to_string(),
         prefix: String::new(),
         endpoint_url: Some(server.endpoint()),
@@ -3841,7 +3841,7 @@ fn local_mock_resume_removes_a_part_its_checkpoint_does_not_account_for() {
         target: None,
         compare: None,
     };
-    let mut checkpoint = s3tl::checkpoint::Checkpoint::load(&out, &identity).unwrap();
+    let mut checkpoint = s3tl::Checkpoint::load(&out, &identity).unwrap();
     checkpoint.parts = Some(vec!["part-00000.parquet".to_string()]);
     checkpoint.save(&out).unwrap();
     // The orphan (a copy of part 0 stands in for the crashed run's part).
@@ -8211,309 +8211,6 @@ fn local_mock_check_capabilities_report_start_after_and_versions() {
 }
 
 #[test]
-fn local_mock_s3_output_quit_flag_cancels_stalled_upload_promptly() {
-    let release = Arc::new(AtomicBool::new(false));
-    let release_srv = Arc::clone(&release);
-    let server = MockS3Server::start(move |request, _| {
-        match request.method.as_str() {
-        "POST" if request.query.contains_key("uploads") => MockResponse::ok_xml(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<InitiateMultipartUploadResult><Bucket>out</Bucket><Key>p/part-00000.parquet</Key><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"#
-                .to_string(),
-        ),
-        "PUT" if request.query.contains_key("uploadId") => {
-            // Stall until the test finishes so only quit_flag can unblock quickly.
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !release_srv.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            MockResponse::empty_ok()
-        }
-        "DELETE" => MockResponse::empty_ok(),
-        _ => MockResponse::empty_ok(),
-    }
-    });
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let elapsed = rt.block_on(async {
-        use aws_credential_types::Credentials;
-        use aws_credential_types::provider::SharedCredentialsProvider;
-        let creds = Arc::new(s3tl::s3::credentials::CredentialsCache::new(Some(
-            SharedCredentialsProvider::new(Credentials::new(
-                "test-access-key",
-                "test-secret-key",
-                None,
-                None,
-                "test",
-            )),
-        )));
-        let shared = s3tl::s3::S3Shared {
-            transport: s3tl::s3::S3Transport::new(Duration::from_secs(5)),
-            credentials: creds,
-            default_region: Some("us-east-1".to_string()),
-        };
-        let client = s3tl::s3::S3Client::new(
-            &shared,
-            "out",
-            Some("us-east-1"),
-            Some(&server.endpoint()),
-            true,
-        )
-        .unwrap();
-        let out = s3tl::s3_output::S3Output::new_with_retry(client, "out", "p/", 10, 1024, 3, 1);
-        let quit = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        out.set_quit_signal(Arc::clone(&quit), Arc::clone(&notify));
-
-        use s3tl::utils::AsyncByteSink;
-        let sink = s3tl::s3_output::PartSink::S3(Arc::clone(&out));
-        let mut writer = sink.open(0).await.unwrap();
-        let quit_trigger = Arc::clone(&quit);
-        let notify_trigger = Arc::clone(&notify);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            quit_trigger.store(true, Ordering::Relaxed);
-            notify_trigger.notify_waiters();
-        });
-        let started = std::time::Instant::now();
-        // Write > part_bytes to trigger multipart upload + stalled UploadPart.
-        let _ = writer.write(bytes::Bytes::from(vec![b'x'; 2048])).await;
-        let res = writer.complete().await;
-        assert!(res.is_err(), "expected interrupted upload error");
-        let elapsed = started.elapsed();
-        out.abort_all().await;
-        elapsed
-    });
-    release.store(true, Ordering::Relaxed);
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "quit_flag should cancel stalled S3 upload promptly, took {:?}",
-        elapsed
-    );
-}
-
-#[test]
-fn local_mock_s3_client_transparently_refreshes_expired_token() {
-    use aws_credential_types::Credentials;
-    use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
-
-    #[derive(Debug)]
-    struct TwoStepTokenProvider(Arc<AtomicUsize>);
-    impl ProvideCredentials for TwoStepTokenProvider {
-        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
-        where
-            Self: 'a,
-        {
-            let calls = Arc::clone(&self.0);
-            future::ProvideCredentials::new(async move {
-                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                let token = if n == 1 { "stale-token" } else { "fresh-token" };
-                Ok(Credentials::new(
-                    "test-access-key",
-                    "test-secret-key",
-                    Some(token.to_string()),
-                    None,
-                    "test",
-                ))
-            })
-        }
-    }
-
-    let server = MockS3Server::start(|request, _| {
-        let token = request
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-security-token"))
-            .map(|(_, v)| v.as_str());
-        if token == Some("fresh-token") {
-            MockResponse::ok_xml(list_bucket_xml(
-                "",
-                1,
-                &["after-refresh.txt"],
-                &[],
-                false,
-                None,
-            ))
-        } else {
-            MockResponse::error(400, "ExpiredToken", "The provided token has expired.")
-        }
-    });
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let provider_calls = Arc::new(AtomicUsize::new(0));
-        let creds = Arc::new(s3tl::s3::credentials::CredentialsCache::new(Some(
-            SharedCredentialsProvider::new(TwoStepTokenProvider(Arc::clone(&provider_calls))),
-        )));
-        let shared = s3tl::s3::S3Shared {
-            transport: s3tl::s3::S3Transport::new(Duration::from_secs(5)),
-            credentials: creds,
-            default_region: Some("us-east-1".to_string()),
-        };
-        let client = s3tl::s3::S3Client::new(
-            &shared,
-            "bkt",
-            Some("us-east-1"),
-            Some(&server.endpoint()),
-            true,
-        )
-        .unwrap();
-        let resp = client
-            .list_objects_v2(&s3tl::s3::ListObjectsV2Request {
-                prefix: "",
-                max_keys: Some(1),
-                ..Default::default()
-            })
-            .await
-            .expect("ExpiredToken must transparently refresh and succeed on 1x retry");
-        assert_eq!(resp.page.objects.len(), 1);
-        assert_eq!(resp.page.objects.first_key(), Some("after-refresh.txt"));
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(server.requests().len(), 2);
-    });
-}
-
-#[test]
-fn local_mock_post_multipart_refreshes_expired_token_and_tolerates_large_keepalive_ws() {
-    use aws_credential_types::Credentials;
-    use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
-
-    #[derive(Debug)]
-    struct RotatingPostProvider(Arc<AtomicUsize>);
-    impl ProvideCredentials for RotatingPostProvider {
-        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
-        where
-            Self: 'a,
-        {
-            let calls = Arc::clone(&self.0);
-            future::ProvideCredentials::new(async move {
-                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                let token = match n {
-                    1 => "tok-1",
-                    2 => "tok-2",
-                    _ => "tok-3",
-                };
-                Ok(Credentials::new(
-                    "test-access-key",
-                    "test-secret-key",
-                    Some(token.to_string()),
-                    None,
-                    "test",
-                ))
-            })
-        }
-    }
-
-    let create_attempts = Arc::new(AtomicUsize::new(0));
-    let complete_attempts = Arc::new(AtomicUsize::new(0));
-    let create_srv = Arc::clone(&create_attempts);
-    let complete_srv = Arc::clone(&complete_attempts);
-    let server = MockS3Server::start(move |request, _| {
-        let token = request
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-security-token"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
-        if request.method == "POST" && request.query.contains_key("uploads") {
-            let content_len = request
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                .map(|(_, v)| v.as_str());
-            assert_eq!(
-                content_len,
-                Some("0"),
-                "HTTP/1.1 POST CreateMultipartUpload must send Content-Length: 0 (avoids AWS S3 HTTP 411)"
-            );
-            let n = create_srv.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == 1 {
-                assert_eq!(token, "tok-1");
-                return MockResponse::error(400, "ExpiredToken", "token expired on create");
-            }
-            assert_eq!(token, "tok-2");
-            return MockResponse::ok_xml(
-                "<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
-                    .to_string(),
-            );
-        }
-        if request.method == "POST" && request.query.contains_key("uploadId") {
-            let n = complete_srv.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == 1 {
-                assert_eq!(token, "tok-2");
-                return MockResponse::error(
-                    403,
-                    "ExpiredTokenException",
-                    "token expired on complete",
-                );
-            }
-            assert_eq!(token, "tok-3");
-            // AWS S3 emits `<?xml ...?>\n` FIRST and then streams >= 64 KiB of
-            // periodic keep-alive spaces before `<CompleteMultipartUploadResult>`.
-            let mut body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n".to_string();
-            body.push_str(&" ".repeat(128 * 1024));
-            body.push_str(
-                "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>\"ok-1\"</ETag></CompleteMultipartUploadResult>",
-            );
-            return MockResponse::ok_xml(body);
-        }
-        MockResponse::empty_ok()
-    });
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let provider_calls = Arc::new(AtomicUsize::new(0));
-        let creds = Arc::new(s3tl::s3::credentials::CredentialsCache::new(Some(
-            SharedCredentialsProvider::new(RotatingPostProvider(Arc::clone(&provider_calls))),
-        )));
-        let shared = s3tl::s3::S3Shared {
-            transport: s3tl::s3::S3Transport::new(Duration::from_secs(5)),
-            credentials: creds,
-            default_region: Some("us-east-1".to_string()),
-        };
-        let client = s3tl::s3::S3Client::new(
-            &shared,
-            "bkt",
-            Some("us-east-1"),
-            Some(&server.endpoint()),
-            true,
-        )
-        .unwrap();
-
-        let upload_id = client
-            .create_multipart_upload("out/part-00000.parquet", "application/octet-stream")
-            .await
-            .expect("POST CreateMultipartUpload must refresh ExpiredToken and retry once");
-        assert_eq!(upload_id, "up-1");
-
-        client
-            .complete_multipart_upload(
-                "out/part-00000.parquet",
-                &upload_id,
-                &[s3tl::s3::CompletedPart {
-                    part_number: 1,
-                    etag: "\"etag1\"".to_string(),
-                }],
-            )
-            .await
-            .expect("POST CompleteMultipartUpload must refresh ExpiredToken and tolerate >=64 KiB keep-alive spaces");
-
-        assert_eq!(create_attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(complete_attempts.load(Ordering::SeqCst), 2);
-        assert_eq!(provider_calls.load(Ordering::SeqCst), 3);
-    });
-}
-
-#[test]
 fn local_mock_whitespace_endpoint_and_control_char_region_never_panic() {
     let server = MockS3Server::start(|_, _| {
         MockResponse::ok_xml(list_bucket_xml("", 1, &["a.txt"], &[], false, None))
@@ -8767,76 +8464,6 @@ fn local_mock_check_rejects_empty_or_ignored_pagination_token_and_407_proxy() {
     let doc: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(doc["ok"], false);
     assert_eq!(doc["exit_code"], 3);
-}
-
-#[test]
-fn local_mock_s3_output_commit_rolls_back_after_ambiguous_attempt_followed_by_503() {
-    let put_calls = Arc::new(AtomicUsize::new(0));
-    let deleted = Arc::new(AtomicBool::new(false));
-    let put_srv = Arc::clone(&put_calls);
-    let del_srv = Arc::clone(&deleted);
-    let server = MockS3Server::start(move |request, _| {
-        if request.method == "PUT" {
-            let n = put_srv.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == 1 {
-                // Attempt 1 committed server-side then lost the connection (ambiguous).
-                return MockResponse::drop_connection();
-            }
-            // Attempt 2 fails with 503 SlowDown (non-ambiguous final error).
-            return MockResponse::error(503, "SlowDown", "slow down");
-        }
-        if request.method == "DELETE" {
-            del_srv.store(true, Ordering::SeqCst);
-            return MockResponse::empty_ok();
-        }
-        MockResponse::empty_ok()
-    });
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let creds = Arc::new(s3tl::s3::credentials::CredentialsCache::new(Some(
-            aws_credential_types::provider::SharedCredentialsProvider::new(
-                aws_credential_types::Credentials::new("k", "s", None, None, "test"),
-            ),
-        )));
-        let shared = s3tl::s3::S3Shared {
-            transport: s3tl::s3::S3Transport::new(Duration::from_secs(5)),
-            credentials: creds,
-            default_region: Some("us-east-1".to_string()),
-        };
-        let client = s3tl::s3::S3Client::new(
-            &shared,
-            "bkt",
-            Some("us-east-1"),
-            Some(&server.endpoint()),
-            true,
-        )
-        .unwrap();
-        let out =
-            s3tl::s3_output::S3Output::new_with_retry(client, "bkt", "out/", 5, 1024 * 1024, 2, 0);
-        use s3tl::utils::AsyncByteSink;
-        let sink = s3tl::s3_output::PartSink::S3(Arc::clone(&out));
-        let mut writer = sink.open(0).await.unwrap();
-        writer
-            .write(bytes::Bytes::from_static(b"parquet-bytes"))
-            .await
-            .unwrap();
-        writer.complete().await.unwrap();
-
-        let err = out
-            .commit(&[s3tl::core::OutputPart { index: 0, rows: 1 }])
-            .await
-            .expect_err("commit should fail after attempt 1 drop + attempt 2 503");
-        assert!(err.contains("cannot commit"), "unexpected error: {err}");
-        assert_eq!(put_calls.load(Ordering::SeqCst), 2);
-        assert!(
-            deleted.load(Ordering::SeqCst),
-            "rollback MUST delete object when an earlier retry attempt had an ambiguous outcome"
-        );
-    });
 }
 
 #[test]
@@ -9903,7 +9530,7 @@ fn local_mock_dir_lock_rejects_concurrent_run_and_resume() {
     std::fs::create_dir_all(&out).unwrap();
 
     // Hold the exclusive advisory lock on `out/._s3tl.lock` to simulate an active run.
-    let lock = s3tl::checkpoint::DirLock::acquire(&out).unwrap();
+    let lock = s3tl::DirLock::acquire(&out).unwrap();
 
     // Fresh run into the locked directory must fail fast with exit 2 (`usage.output_locked`).
     let args = cli(
@@ -9934,7 +9561,7 @@ fn local_mock_dir_lock_rejects_concurrent_run_and_resume() {
     let res = ok_result(code_ok, &stdout_ok, &stderr_ok);
     assert_eq!(res["stats"]["objects"], 10);
     assert!(
-        !out.join(s3tl::checkpoint::DIR_LOCK_FILE).exists(),
+        !out.join(s3tl::DIR_LOCK_FILE).exists(),
         "completed run must clean up ._s3tl.lock"
     );
 }
@@ -10054,7 +9681,7 @@ fn local_mock_fresh_dir_reports_output_locked_even_with_temp_part_present() {
     // Hold the advisory directory lock AND drop a `.part-00000.parquet.tmp` file
     // like an active in-progress run: a concurrent fresh `list -o DIR` must report
     // `usage.output_locked` (NOT `usage.output_not_empty` with "delete this one").
-    let lock = s3tl::checkpoint::DirLock::acquire(&out).expect("acquire test lock");
+    let lock = s3tl::DirLock::acquire(&out).expect("acquire test lock");
     std::fs::write(out.join(".part-00000.parquet.tmp"), b"in-flight").unwrap();
 
     let args = cli(

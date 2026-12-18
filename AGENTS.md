@@ -19,10 +19,14 @@ non-trivial changes.
   pagination workarounds (AWS S3, MinIO, BOS, R2, B2, OSS all follow the
   standard S3 contract). Runtime splitting is gated only by listing shape
   (`--delimiter` listings are never split).
-- **Direct engine, zero Arrow runtime deps**: HTTP/2 + HTTP/1.1 direct S3
-  transport (`src/s3/`), direct native Parquet v2 encoder (`src/parquet_v2.rs`),
+- **Pure zero-SDK, zero-Arrow runtime engine**: HTTP/2 + HTTP/1.1 direct S3
+  transport (`src/s3/`), native zero-SDK AWS credential & region chain
+  (`src/s3/credentials/`), direct native Parquet v2 encoder (`src/parquet_v2.rs`),
   and single-file CRC32-framed crash-recovery WAL (`DIR/_checkpoint.wal`,
   `src/checkpoint.rs`).
+- **Narrow `src/lib.rs` facade & zero dead code**: keep internal engine modules
+  crate-private in `src/lib.rs` so `rustc` enforces strict `dead_code` hygiene
+  (`0` warnings, `0` `#[allow(dead_code)]`, tests in sibling `*_tests.rs` files).
 - **Atomic datasets & resume**: outputs are written via hidden temp files and
   renamed on commit; interrupted or mid-run failed local `-o DIR` runs keep
   committed parts + `_checkpoint.wal` for `--resume`.

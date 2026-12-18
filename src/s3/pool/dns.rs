@@ -15,7 +15,9 @@ use super::{
 };
 use arc_swap::ArcSwap;
 use foldhash::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -54,22 +56,15 @@ impl DnsEntry {
     }
 }
 
-#[cfg(test)]
-pub(super) type CustomDnsLookup =
-    Arc<dyn Fn(&str) -> Result<Vec<IpAddr>, std::io::Error> + Send + Sync>;
-
-#[derive(Clone)]
-enum DnsBackend {
-    System,
-    #[cfg(test)]
-    Custom(CustomDnsLookup),
-}
+pub(super) type DnsLookupFut =
+    Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, std::io::Error>> + Send>>;
+pub(super) type DnsLookupFn = Arc<dyn Fn(String) -> DnsLookupFut + Send + Sync>;
 
 #[derive(Clone)]
 pub(super) struct DnsCache {
     refresh_interval: Duration,
     vip_expire: Duration,
-    backend: DnsBackend,
+    lookup_fn: DnsLookupFn,
     pub(super) entries: Arc<ArcSwap<HashMap<String, Arc<DnsEntry>>>>,
     write_lock: Arc<Mutex<()>>,
     pub(super) cold_flights: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -77,26 +72,22 @@ pub(super) struct DnsCache {
 
 impl DnsCache {
     pub(super) fn new(refresh_interval: Duration) -> Self {
-        Self {
+        Self::with_lookup(
             refresh_interval,
-            vip_expire: DNS_VIP_EXPIRE,
-            backend: DnsBackend::System,
-            entries: Arc::new(ArcSwap::from_pointee(HashMap::default())),
-            write_lock: Arc::new(Mutex::new(())),
-            cold_flights: Arc::new(Mutex::new(HashMap::default())),
-        }
+            DNS_VIP_EXPIRE,
+            Arc::new(|host| Box::pin(blocking_lookup(host))),
+        )
     }
 
-    #[cfg(test)]
-    pub(super) fn with_custom_lookup(
+    pub(super) fn with_lookup(
         refresh_interval: Duration,
         vip_expire: Duration,
-        lookup: CustomDnsLookup,
+        lookup_fn: DnsLookupFn,
     ) -> Self {
         Self {
             refresh_interval,
             vip_expire,
-            backend: DnsBackend::Custom(lookup),
+            lookup_fn,
             entries: Arc::new(ArcSwap::from_pointee(HashMap::default())),
             write_lock: Arc::new(Mutex::new(())),
             cold_flights: Arc::new(Mutex::new(HashMap::default())),
@@ -104,11 +95,7 @@ impl DnsCache {
     }
 
     async fn lookup(&self, host: String) -> Result<Vec<IpAddr>, std::io::Error> {
-        match &self.backend {
-            DnsBackend::System => blocking_lookup(host).await,
-            #[cfg(test)]
-            DnsBackend::Custom(f) => f(&host),
-        }
+        (self.lookup_fn)(host).await
     }
 
     /// Resolve `host`, returning `(dial_candidates, healthy_vip_count)`.
@@ -120,10 +107,7 @@ impl DnsCache {
         host: &str,
         vip_loads: &[(IpAddr, usize)],
     ) -> Result<(Vec<IpAddr>, usize), std::io::Error> {
-        let trimmed = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
+        let trimmed = crate::utils::strip_ipv6_brackets(host);
         if let Ok(ip) = trimmed.parse::<IpAddr>() {
             return Ok((vec![ip], 1));
         }
@@ -176,13 +160,6 @@ impl DnsCache {
         }
         let lookup_res = self.lookup(host.to_string()).await;
         lookup_res.map(|fresh| self.store_balanced(host.to_string(), fresh, vip_loads))
-    }
-
-    #[cfg(test)]
-    pub(super) async fn resolve(&self, host: &str) -> Result<Vec<IpAddr>, std::io::Error> {
-        self.resolve_balanced(host, &[])
-            .await
-            .map(|(addrs, _)| addrs)
     }
 
     /// Demand-driven background refresh triggered coarsely from active request
@@ -352,11 +329,6 @@ impl DnsCache {
         self.store_at(host, addrs, Instant::now(), vip_loads)
     }
 
-    #[cfg(test)]
-    pub(super) fn store(&self, host: String, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
-        self.store_at(host, addrs, Instant::now(), &[]).0
-    }
-
     /// Quarantine (or evict if absent from the latest DNS reply) a failed or
     /// slow-losing VIP so subsequent connects prefer healthy VIPs.
     /// Returns the updated healthy VIP count (if host was cached).
@@ -510,11 +482,6 @@ pub(super) fn select_ips_balanced(
         healthy.truncate(DNS_MAX_DIAL_CANDIDATES);
     }
     healthy
-}
-
-#[cfg(test)]
-pub(super) fn select_ips(entry: &DnsEntry, now: Instant) -> Vec<IpAddr> {
-    select_ips_balanced(entry, now, &[])
 }
 
 async fn blocking_lookup(host: String) -> Result<Vec<IpAddr>, std::io::Error> {

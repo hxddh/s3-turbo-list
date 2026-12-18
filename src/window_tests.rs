@@ -1,5 +1,15 @@
 use super::*;
 
+const HEDGE_SAMPLES: usize = 64;
+
+fn open(max: usize) -> Arc<Window> {
+    open_with_trace(max, None)
+}
+
+fn open_auto(ceiling: usize) -> Arc<Window> {
+    open_auto_with_trace(ceiling, None)
+}
+
 #[tokio::test]
 async fn head_requests_share_the_cap_but_not_the_page_statistics() {
     let w = Window::new(2);

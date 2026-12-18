@@ -1,6 +1,8 @@
-// Library crate for s3-turbo-list.
-// Integration tests in tests/ import from here.
-// The binary in src/main.rs also uses this crate via `use s3tl::...`.
+//! High-performance S3-compatible bucket listing and diffing engine.
+//!
+//! In `4.0`, all internal engine modules remain crate-private so `rustc`
+//! enforces strict dead-code hygiene across the entire codebase. External
+//! callers and the `s3tl` binary consume the narrow high-level facade below.
 
 #![allow(
     clippy::collapsible_if,
@@ -14,28 +16,61 @@
     clippy::type_complexity
 )]
 
-// Public to integration tests (types needed to exercise pipelines):
-pub mod auto_hints;
-pub mod checkpoint;
-pub mod checksum;
-pub mod compat_probe;
-pub mod config;
-pub mod core; // ObjectKey, ObjectProps, MatchResult, KeySpaceHints, GlobalState, DataMapContext, MonContext, S3TaskContext
-pub mod data_map; // streaming list output + diff merge-join
-pub mod error; // FlatRuntimeError, error code constants
-mod flat_cut; // flat key-range cut search (startup bisection + runtime splits)
-mod hedge; // hedged listing requests (pages and probes)
-pub mod mon;
-mod parquet_thrift; // minimal zero-dependency Parquet Thrift Compact Protocol writer/reader
-mod parquet_v2; // direct native Parquet v2 columnar encoder (zero Arrow/parquet runtime dep)
-pub mod probe; // bounded, retried partitioning probes
-pub mod redact; // redact_url
-pub mod s3; // direct hyper/h2/rustls/SigV4/streaming-XML S3 transport
-pub mod s3_output; // Parquet part output (local dir or S3 prefix)
-pub mod segment_order; // a diff side's segment order under runtime splits
-pub mod startup; // startup partitioning probes (drives auto_hints)
-pub mod stats;
-pub mod tasks_s3;
-pub mod trace; // S3CompatEvent, S3TraceWriter, JsonlTraceWriter, trace_writer_for_target
-pub mod utils; // AsyncParquetOutput
-pub mod window; // the run's adaptive request window
+mod app;
+mod auto_hints;
+mod checkpoint;
+mod checksum;
+mod compat_probe;
+mod config;
+mod core;
+mod data_map;
+mod error;
+mod flat_cut;
+mod hedge;
+mod mon;
+mod parquet_thrift;
+mod parquet_v2;
+mod probe;
+mod redact;
+mod s3;
+mod s3_output;
+mod segment_order;
+mod startup;
+mod stats;
+mod tasks_s3;
+mod time_util;
+mod trace;
+mod utils;
+mod window;
+
+// ── High-level v4.0 public facade ──────────────────────────
+
+/// Run the `s3tl` command-line interface and return the process exit code.
+pub fn cli_main() -> i32 {
+    app::main()
+}
+
+pub use checkpoint::{Checkpoint, CheckpointIdentity, DIR_LOCK_FILE, DirLock, ResumeRange};
+pub use config::OutputConfig;
+pub use error::ErrorKind;
+pub use redact::{RedactedUri, is_valid_s3_bucket, redact_url};
+pub use trace::{JsonlTraceWriter, S3CompatEvent, S3TraceWriter, trace_writer_for_target};
+
+/// Internal benchmark hooks (disabled by default; used only by `examples/bench_local.rs`).
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod __bench {
+    pub use crate::config::OutputConfig;
+    pub use crate::core::{
+        CompareMode, DataMapContext, GlobalState, ObjectPage, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
+        storage_class_code,
+    };
+    pub use crate::data_map::{
+        DiffOptions, DiffRanges, DiffTally, RangeOrder, RangeOut,
+        data_map_task_diff_streaming_with_wal, data_map_task_list_blocking_writer_with,
+        data_map_task_list_streaming_with_wal, merge_range,
+    };
+    pub use crate::s3::xml::ListV2StreamParser;
+    pub use crate::s3_output::PartSink;
+    pub use crate::tasks_s3::DIFF_OUTPUT_BUDGET;
+}

@@ -1,5 +1,42 @@
 use super::*;
 
+trait SegmentOrderTestExt<T> {
+    fn acquire<'a>(
+        &'a self,
+        id: usize,
+        key: &'a str,
+        waiting: impl Fn(bool) + 'a,
+    ) -> impl std::future::Future<Output = PagePermit<'a, T>> + 'a
+    where
+        T: 'a;
+    fn release(&self);
+    fn pages(&self) -> usize;
+    fn bytes(&self) -> usize;
+}
+
+impl<T> SegmentOrderTestExt<T> for SegmentOrder<T> {
+    fn acquire<'a>(
+        &'a self,
+        id: usize,
+        key: &'a str,
+        waiting: impl Fn(bool) + 'a,
+    ) -> impl std::future::Future<Output = PagePermit<'a, T>> + 'a
+    where
+        T: 'a,
+    {
+        self.acquire_with_bytes(id, key, 0, waiting)
+    }
+    fn release(&self) {
+        self.release_bytes(0);
+    }
+    fn pages(&self) -> usize {
+        self.inner.lock().unwrap().pages
+    }
+    fn bytes(&self) -> usize {
+        self.inner.lock().unwrap().bytes
+    }
+}
+
 async fn walk(order: &SegmentOrder) -> Vec<usize> {
     let mut out = Vec::new();
     let mut cur = order.first();

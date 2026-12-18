@@ -73,7 +73,7 @@ pub(super) fn write_trace(ctx: &S3TaskContext, event: Option<S3CompatEvent>) {
     }
 }
 
-pub(super) fn handle_sdk_error(
+pub(super) fn handle_s3_error(
     err: S3Error,
     next_start: &str,
     ctx: &S3TaskContext,
@@ -92,7 +92,6 @@ pub(super) fn handle_sdk_error(
         ..
     } = err
     {
-        ctx.g_state.mark_answered();
         ctx.window.mark_answered();
         if kind.is_throttle() || is_throttle_response(code.as_deref(), Some(status)) {
             ctx.g_state.inc_throttled();

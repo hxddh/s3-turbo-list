@@ -1,4 +1,4 @@
-use super::{redact_uri_strict as strict, redact_url as r};
+use super::{redact_url as r, redact_url as strict};
 
 #[test]
 fn hides_userinfo_and_query() {
@@ -242,6 +242,8 @@ fn oracle3_uri_redaction_property_matrix() {
         ("alice", "80/RawSecretMultiAmp?a=1&b=part3"),
         ("alice", "443/RawSecretMultiFrag#frag/part3"),
         ("alice", "9000/RawSecretMix?a=1#b/c"),
+        ("alice", "443/RawSecretB64?part2/tok=="),
+        ("alice", "443/RawSecretB64Frag#tok=="),
     ];
 
     let rounds = oracle_seeds(600);
@@ -271,9 +273,18 @@ fn oracle3_uri_redaction_property_matrix() {
         assert!(!out_r.contains("frag@mentSECRET"));
 
         // 2) Unauthenticated valid http(s) URI (including `@` in path): verbatim
-        //    identity (with query/fragment stripped).
+        //    identity (with query/fragment stripped). Non-IP `host:port/path`
+        //    with `@domain` in query is syntactically ambiguous with a port-prefixed
+        //    password shift (`alice:443/Secret?a=1&b=p@domain`) and fails closed.
         let plain = format!("{scheme}://{host}{port}{path}{query}");
-        let expected_plain = format!("{scheme}://{host}{port}{path}");
+        let is_ip_host = host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok();
+        let ambiguous_query_shift =
+            !is_ip_host && !port.is_empty() && !path.is_empty() && query.contains("@qux.com");
+        let expected_plain = if ambiguous_query_shift {
+            format!("{scheme}://<redacted>")
+        } else {
+            format!("{scheme}://{host}{port}{path}")
+        };
         assert_eq!(r(&plain), expected_plain, "round={i} plain={plain}");
         assert_eq!(strict(&plain), expected_plain, "round={i} plain={plain}");
 
@@ -287,10 +298,17 @@ fn oracle3_uri_redaction_property_matrix() {
         } else {
             scheme
         };
-        // Use an explicit port when host is a bare DNS name so numeric-port
-        // credential shifts remain syntactically distinguishable from valid
-        // `@`-bearing gateway paths like `/tenant@org.example/s3`.
-        let target_port = if port.is_empty()
+        // Only path-only numeric-port shifts (`http://alice:80/Secret@domain`)
+        // are syntactically isomorphic to valid `@`-bearing gateway paths
+        // (`http://gw:9000/tenant@org.example/s3`); query/fragment shifts must
+        // fail closed even on portless bare hosts (`localhost`, `s3.example.com`).
+        let is_path_only_numeric = !rpw.contains('?')
+            && !rpw.contains('#')
+            && rpw
+                .split_once('/')
+                .is_some_and(|(p, _)| p.parse::<u16>().is_ok_and(|n| n > 0 && !p.starts_with('0')));
+        let target_port = if is_path_only_numeric
+            && port.is_empty()
             && !host.starts_with('[')
             && !host.contains("127.")
             && !host.contains("169.")
@@ -453,18 +471,25 @@ fn oracle3_uri_redaction_property_matrix() {
 
 #[test]
 fn multi_delimiter_query_fragment_credential_shift_is_redacted() {
-    // [P1-SEC-2]: password starting with `<valid-port>/` followed by `?` or `#`
-    // and secondary `/`, `&`, `?`, `#` before `@host[:port]` must fail closed.
+    // [P1-SEC-2] & [P1-SEC-3]: password starting with `<valid-port>/` followed
+    // by `?` or `#` and secondary delimiters, Base64 `=`/`==` padding, or
+    // portless hosts (`@s3.amazonaws.com`, `@s3.example.com`, `@localhost`)
+    // must fail closed.
     for bad in [
         "http://alice:80/SuperSecretPass1?part2/part3@127.0.0.1:9000",
         "http://alice:80/SuperSecretPass1?a=1&b=part3@127.0.0.1:9000",
         "http://alice:80/SuperSecretPass1#frag/part3@127.0.0.1:9000",
         "https://alice:443/SuperSecretPass1?k=v&x=y#z/w@s3.example.com",
         "http://alice:9000/SuperSecretPass1?a=1?b=2@[::1]:9000",
+        "https://alice:443/SuperSecretKeyPart1?part2/tok==@s3.amazonaws.com",
+        "https://alice:443/SuperSecretKeyPart1#tok==@s3.amazonaws.com",
+        "https://alice:443/SuperSecretKeyPart1?a=1&b=part3@s3.example.com",
+        "https://alice:443/SuperSecretKeyPart1?part2/part3@localhost",
+        "http://alice:80/SuperSecretKeyPart1#x=1@localhost",
     ] {
         let out = r(bad);
         assert!(
-            !out.contains("SuperSecretPass1"),
+            !out.contains("SuperSecret"),
             "leaked secret for '{bad}': {out}"
         );
         assert!(
@@ -477,11 +502,11 @@ fn multi_delimiter_query_fragment_credential_shift_is_redacted() {
         );
     }
 
-    // Legitimate gateway paths and query parameters containing `@` must NOT
-    // be false-positived.
+    // Legitimate gateway paths and non-ambiguous query parameters containing `@`
+    // must NOT be false-positived.
     assert_eq!(
-        r("http://minio-gw:9000/s3?cb=user@example.com/path"),
-        "http://minio-gw:9000/s3"
+        r("https://minio-gw.example.com/s3?cb=user@example.com/path"),
+        "https://minio-gw.example.com/s3"
     );
     assert_eq!(
         r("http://gw:9000/tenant@org.example/s3?x=1&y=2"),

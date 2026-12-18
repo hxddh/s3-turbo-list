@@ -3,12 +3,9 @@
 use log::info;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::AsyncWriteExt;
 
 use super::prefix_stats::{PrefixRunFolder, PrefixStats};
 use super::{ListStreamingStats, close_and_drain_start, record_list_stdout_metrics};
-#[cfg(test)]
-use crate::core::ObjectProps;
 use crate::core::{self, DataMapContext, ObjectPage};
 
 const NDJSON_POOL_MAX_BUF_BYTES: usize = 4 * 1024 * 1024;
@@ -134,22 +131,23 @@ impl NdjsonSink for BlockingWriteSink {
 /// Stream a list run as NDJSON rows on stdout via a dedicated blocking
 /// `StdoutLock` thread (avoids `tokio::io::stdout()` double buffering).
 pub async fn data_map_task_list_stdout(ctx: DataMapContext) {
-    run_ndjson_pipeline_with_pool(ctx, |pool, max_bufs| {
-        BlockingWriteSink::spawn(pool, max_bufs, "stdout", || std::io::stdout().lock())
-    })
-    .await;
+    data_map_task_list_blocking_writer_with(ctx, "stdout", || std::io::stdout().lock()).await;
 }
 
 /// Stream a list run as NDJSON rows into any synchronous `std::io::Write`
-/// (e.g. `std::fs::File`) via a dedicated blocking writer thread with
-/// buffer-ring recycling, eliminating `BufWriter` user-space copies and
-/// per-chunk `spawn_blocking` hand-offs.
-pub async fn data_map_task_list_blocking_writer<W>(ctx: DataMapContext, writer: W)
-where
-    W: std::io::Write + Send + 'static,
+/// constructed on the dedicated blocking writer thread with buffer-ring
+/// recycling, eliminating `BufWriter` user-space copies and per-chunk
+/// `spawn_blocking` hand-offs.
+pub async fn data_map_task_list_blocking_writer_with<W, F>(
+    ctx: DataMapContext,
+    label: &'static str,
+    make_writer: F,
+) where
+    W: std::io::Write,
+    F: FnOnce() -> W + Send + 'static,
 {
     run_ndjson_pipeline_with_pool(ctx, move |pool, max_bufs| {
-        BlockingWriteSink::spawn(pool, max_bufs, "output", move || writer)
+        BlockingWriteSink::spawn(pool, max_bufs, label, make_writer)
     })
     .await;
 }
@@ -182,48 +180,22 @@ struct FormattedNdjsonChunk {
     stats: ListStreamingStats,
 }
 
-#[cfg(test)]
-pub(super) async fn run_ndjson_pipeline<S: NdjsonSink>(ctx: DataMapContext, sink: S) {
-    run_ndjson_pipeline_with_pool(ctx, move |_, _| sink).await;
-}
-
 /// Multi-core NDJSON formatting pipeline: `W` parallel workers format batches
 /// into recycled 512 KiB buffers with thread-local `DatePrefixCache` and
-/// `PrefixStats`, while `sink` writes formatted buffers sequentially in exact
-/// arrival order.
-async fn run_ndjson_pipeline_with_pool<S, F>(ctx: DataMapContext, make_sink: F)
-where
-    S: NdjsonSink,
-    F: FnOnce(NdjsonBufPool, usize) -> S,
-{
-    ctx.start();
-    info!("Data Map Task — list stdout started");
-
-    let started_at = Instant::now();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8);
-    let pool_cap = workers * 2 + 4;
-    let buf_pool: NdjsonBufPool = Arc::new(std::sync::Mutex::new(Vec::with_capacity(pool_cap)));
-    let mut sink = make_sink(Arc::clone(&buf_pool), pool_cap);
-
-    // Channel of formatted 512 KiB buffers ready for sequential I/O write,
-    // paired with a lazy buffer recycling pool (buffers are allocated on
-    // demand rather than pre-allocating 16+ MiB up front on small buckets).
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<FormattedNdjsonChunk>(workers * 2 + 2);
-    // Bound total in-flight batches across workers + reorder map to prevent
-    // unbounded reorder buffering if one worker stalls on a slow batch.
-    let inflight_budget = Arc::new(tokio::sync::Semaphore::new(workers * 2));
-
-    let mut worker_txs: Vec<tokio::sync::mpsc::Sender<(u64, Vec<ObjectPage>)>> =
-        Vec::with_capacity(workers);
-    let mut worker_handles: Vec<tokio::task::JoinHandle<Result<PrefixStats, String>>> =
-        Vec::with_capacity(workers);
-
+fn spawn_ndjson_workers(
+    workers: usize,
+    out_tx: tokio::sync::mpsc::Sender<FormattedNdjsonChunk>,
+    buf_pool: &NdjsonBufPool,
+) -> (
+    Vec<tokio::sync::mpsc::Sender<(u64, Vec<ObjectPage>)>>,
+    Vec<tokio::task::JoinHandle<Result<PrefixStats, String>>>,
+) {
+    let mut worker_txs = Vec::with_capacity(workers);
+    let mut worker_handles = Vec::with_capacity(workers);
     for _ in 0..workers {
         let (w_tx, mut w_rx) = tokio::sync::mpsc::channel::<(u64, Vec<ObjectPage>)>(2);
         let out_tx_w = out_tx.clone();
-        let pool_w = Arc::clone(&buf_pool);
+        let pool_w = Arc::clone(buf_pool);
         let handle = tokio::task::spawn_blocking(move || {
             let mut prefix_stats = PrefixStats::default();
             let mut prefix_folder = PrefixRunFolder::default();
@@ -273,68 +245,91 @@ where
         worker_txs.push(w_tx);
         worker_handles.push(handle);
     }
-    drop(out_tx);
+    (worker_txs, worker_handles)
+}
 
-    // Dispatcher task drains `ctx.data_map_channel` (including buffered pages on
-    // quit), coalesces immediately-available pages up to `NDJSON_DISPATCH_ROWS`,
-    // and feeds formatting workers round-robin with monotonic sequence numbers.
-    let g_state = ctx.g_state.clone();
-    let mut rx_in = ctx.data_map_channel;
-    let disp_g = g_state.clone();
-    let disp_budget = Arc::clone(&inflight_budget);
-    let dispatcher = tokio::spawn(async move {
-        async fn dispatch(
-            worker_txs: &[tokio::sync::mpsc::Sender<(u64, Vec<ObjectPage>)>],
-            budget: &tokio::sync::Semaphore,
-            rr: &mut usize,
-            seq: &mut u64,
-            pages: Vec<ObjectPage>,
-        ) -> bool {
-            let Ok(permit) = budget.acquire().await else {
-                return false;
-            };
-            let n = worker_txs.len();
-            let s = *seq;
-            *seq += 1;
-            let sent = if n == 1 {
-                worker_txs[0].send((s, pages)).await.is_ok()
-            } else {
-                let mut pending = Some((s, pages));
-                let mut dispatched = false;
-                for off in 0..n {
-                    let idx = (*rr + off) % n;
-                    let item = pending.take().expect("pending batch");
-                    match worker_txs[idx].try_send(item) {
-                        Ok(()) => {
-                            *rr = (idx + 1) % n;
-                            dispatched = true;
-                            break;
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(back)) => {
-                            pending = Some(back);
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            return false;
-                        }
-                    }
-                }
-                if dispatched {
-                    true
-                } else if let Some(item) = pending {
-                    let idx = *rr % n;
+async fn dispatch_ndjson_batch(
+    worker_txs: &[tokio::sync::mpsc::Sender<(u64, Vec<ObjectPage>)>],
+    budget: &tokio::sync::Semaphore,
+    rr: &mut usize,
+    seq: &mut u64,
+    pages: Vec<ObjectPage>,
+) -> bool {
+    let Ok(permit) = budget.acquire().await else {
+        return false;
+    };
+    let n = worker_txs.len();
+    let s = *seq;
+    *seq += 1;
+    let sent = if n == 1 {
+        worker_txs[0].send((s, pages)).await.is_ok()
+    } else {
+        let mut pending = Some((s, pages));
+        let mut dispatched = false;
+        for off in 0..n {
+            let idx = (*rr + off) % n;
+            let item = pending.take().expect("pending batch");
+            match worker_txs[idx].try_send(item) {
+                Ok(()) => {
                     *rr = (idx + 1) % n;
-                    worker_txs[idx].send(item).await.is_ok()
-                } else {
-                    true
+                    dispatched = true;
+                    break;
                 }
-            };
-            if sent {
-                // Released by the consumer once `seq` is written in order.
-                permit.forget();
+                Err(tokio::sync::mpsc::error::TrySendError::Full(back)) => {
+                    pending = Some(back);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    return false;
+                }
             }
-            sent
         }
+        if dispatched {
+            true
+        } else if let Some(item) = pending {
+            let idx = *rr % n;
+            *rr = (idx + 1) % n;
+            worker_txs[idx].send(item).await.is_ok()
+        } else {
+            true
+        }
+    };
+    if sent {
+        // Released by the consumer once `seq` is written in order.
+        permit.forget();
+    }
+    sent
+}
 
+fn coalesce_ready_pages(
+    first: ObjectPage,
+    rx_in: &mut tokio::sync::mpsc::Receiver<ObjectPage>,
+    overflow: &mut Option<ObjectPage>,
+) -> Vec<ObjectPage> {
+    let mut rows = first.len();
+    let mut pages = vec![first];
+    while rows < NDJSON_DISPATCH_ROWS {
+        match rx_in.try_recv() {
+            Ok(next) => {
+                if rows > 0 && rows.saturating_add(next.len()) > NDJSON_DISPATCH_ROWS {
+                    *overflow = Some(next);
+                    break;
+                }
+                rows += next.len();
+                pages.push(next);
+            }
+            Err(_) => break,
+        }
+    }
+    pages
+}
+
+fn spawn_ndjson_dispatcher(
+    mut rx_in: tokio::sync::mpsc::Receiver<ObjectPage>,
+    worker_txs: Vec<tokio::sync::mpsc::Sender<(u64, Vec<ObjectPage>)>>,
+    disp_g: core::GlobalState,
+    disp_budget: Arc<tokio::sync::Semaphore>,
+) -> tokio::task::JoinHandle<u64> {
+    tokio::spawn(async move {
         let mut rr = 0usize;
         let mut seq = 0u64;
         let mut overflow: Option<ObjectPage> = None;
@@ -344,30 +339,10 @@ where
                 Some(p) => Some(p),
                 None => rx_in.recv().await,
             };
-            match first {
-                Some(first) => {
-                    let mut rows = first.len();
-                    let mut pages = vec![first];
-                    while rows < NDJSON_DISPATCH_ROWS {
-                        match rx_in.try_recv() {
-                            Ok(next) => {
-                                if rows > 0
-                                    && rows.saturating_add(next.len()) > NDJSON_DISPATCH_ROWS
-                                {
-                                    overflow = Some(next);
-                                    break;
-                                }
-                                rows += next.len();
-                                pages.push(next);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if !dispatch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages).await {
-                        break;
-                    }
-                }
-                None => break,
+            let Some(first) = first else { break };
+            let pages = coalesce_ready_pages(first, &mut rx_in, &mut overflow);
+            if !dispatch_ndjson_batch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages).await {
+                break;
             }
             if disp_g.is_quit() || !disp_g.all_list_tasks_is_running() {
                 close_and_drain_start(&mut rx_in);
@@ -377,24 +352,10 @@ where
                         None => rx_in.recv().await,
                     };
                     let Some(first) = first else { break };
-                    let mut rows = first.len();
-                    let mut pages = vec![first];
-                    while rows < NDJSON_DISPATCH_ROWS {
-                        match rx_in.try_recv() {
-                            Ok(next) => {
-                                if rows > 0
-                                    && rows.saturating_add(next.len()) > NDJSON_DISPATCH_ROWS
-                                {
-                                    overflow = Some(next);
-                                    break;
-                                }
-                                rows += next.len();
-                                pages.push(next);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if !dispatch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages).await {
+                    let pages = coalesce_ready_pages(first, &mut rx_in, &mut overflow);
+                    if !dispatch_ndjson_batch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages)
+                        .await
+                    {
                         break;
                     }
                 }
@@ -403,7 +364,47 @@ where
         }
         drop(worker_txs);
         seq
-    });
+    })
+}
+
+async fn abort_ndjson_sink<S: NdjsonSink>(g_state: &core::GlobalState, mut sink: S, msg: String) {
+    let confirmed = match sink.finish().await {
+        Ok(s) | Err((_, s)) => s,
+    };
+    record_list_stdout_metrics(g_state, &PrefixStats::default(), &confirmed);
+    g_state.note_output_error(msg);
+    g_state.inc_output_error();
+    g_state.data_map_task_complete();
+}
+
+/// `PrefixStats`, while `sink` writes formatted buffers sequentially in exact
+/// arrival order.
+pub(super) async fn run_ndjson_pipeline_with_pool<S, F>(ctx: DataMapContext, make_sink: F)
+where
+    S: NdjsonSink,
+    F: FnOnce(NdjsonBufPool, usize) -> S,
+{
+    ctx.start();
+    info!("Data Map Task — list stdout started");
+
+    let started_at = Instant::now();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8);
+    let pool_cap = workers * 2 + 4;
+    let buf_pool: NdjsonBufPool = Arc::new(std::sync::Mutex::new(Vec::with_capacity(pool_cap)));
+    let mut sink = make_sink(Arc::clone(&buf_pool), pool_cap);
+
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<FormattedNdjsonChunk>(workers * 2 + 2);
+    let inflight_budget = Arc::new(tokio::sync::Semaphore::new(workers * 2));
+    let (worker_txs, worker_handles) = spawn_ndjson_workers(workers, out_tx, &buf_pool);
+    let g_state = ctx.g_state.clone();
+    let dispatcher = spawn_ndjson_dispatcher(
+        ctx.data_map_channel,
+        worker_txs,
+        g_state.clone(),
+        Arc::clone(&inflight_budget),
+    );
 
     let mut queued_stats = ListStreamingStats::default();
     let mut write_failed = false;
@@ -419,9 +420,7 @@ where
             inflight_budget.add_permits(1);
             let chunk_stats = ready.stats;
             match sink.write_buf(ready.buf, chunk_stats).await {
-                Ok(()) => {
-                    queued_stats.add(&chunk_stats);
-                }
+                Ok(()) => queued_stats.add(&chunk_stats),
                 Err(()) => {
                     write_failed = true;
                     break 'outer;
@@ -442,7 +441,6 @@ where
         }
     }
 
-    // Close output channel & budget semaphore so dispatcher/workers unblock immediately.
     drop(out_rx);
     inflight_budget.close();
     if write_failed {
@@ -473,13 +471,7 @@ where
         }
     }
     if write_failed {
-        // Ensure the sink writer finishes draining and exposes strictly confirmed
-        // write counts (excluding any buffered chunks that never hit the sink).
         let label = sink.label();
-        let confirmed = match sink.finish().await {
-            Ok(s) | Err((_, s)) => s,
-        };
-        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
         let msg = if label == "stdout" {
             "writing rows to stdout failed (a closed pipe, e.g. `| head`, or a \
              full disk); the rows streamed before it are complete"
@@ -490,35 +482,22 @@ where
                  the rows streamed before it are complete"
             )
         };
-        g_state.note_output_error(msg);
-        g_state.inc_output_error();
-        g_state.data_map_task_complete();
+        abort_ndjson_sink(&g_state, sink, msg).await;
         return;
     }
     if let Some(err) = worker_error {
         g_state.quit();
-        let confirmed = match sink.finish().await {
-            Ok(s) | Err((_, s)) => s,
-        };
-        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
-        g_state.note_output_error(err);
-        g_state.inc_output_error();
-        g_state.data_map_task_complete();
+        abort_ndjson_sink(&g_state, sink, err).await;
         return;
     }
     if !reorder.is_empty() || dispatched_seqs.is_some_and(|sent| next_seq != sent) {
         g_state.quit();
-        let confirmed = match sink.finish().await {
-            Ok(s) | Err((_, s)) => s,
-        };
-        record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
-        g_state.note_output_error(format!(
+        let msg = format!(
             "NDJSON pipeline exited with missing or buffered chunks (written {next_seq}, dispatched {:?}, buffered {})",
             dispatched_seqs,
             reorder.len()
-        ));
-        g_state.inc_output_error();
-        g_state.data_map_task_complete();
+        );
+        abort_ndjson_sink(&g_state, sink, msg).await;
         return;
     }
     let sink_label = sink.label();
@@ -531,7 +510,6 @@ where
         Err((e, confirmed)) => {
             g_state.note_output_error(format!("{sink_label} flush failed: {}", e));
             g_state.inc_output_error();
-            // Do not leak worker-formatted prefix stats when output failed mid-drain.
             record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
             confirmed
         }
@@ -548,44 +526,6 @@ where
         total_stats.received_objects as f64 / elapsed,
     );
     g_state.data_map_task_complete();
-}
-
-/// Stream a list run as NDJSON rows into `writer`.
-pub async fn data_map_task_list_text_writer<W>(ctx: DataMapContext, writer: W)
-where
-    W: tokio::io::AsyncWrite + Unpin + Send,
-{
-    struct AsyncWriteSink<W> {
-        writer: W,
-        pool: NdjsonBufPool,
-        max_bufs: usize,
-        written: ListStreamingStats,
-    }
-    impl<W: tokio::io::AsyncWrite + Unpin + Send> NdjsonSink for AsyncWriteSink<W> {
-        async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()> {
-            let ok = flush_stdout_buf(&mut self.writer, &buf).await;
-            recycle_ndjson_buf(&self.pool, buf, self.max_bufs);
-            if ok {
-                self.written.add(&stats);
-                Ok(())
-            } else {
-                Err(())
-            }
-        }
-        async fn finish(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)> {
-            match self.writer.flush().await {
-                Ok(()) => Ok(self.written),
-                Err(e) => Err((e.to_string(), self.written)),
-            }
-        }
-    }
-    run_ndjson_pipeline_with_pool(ctx, move |pool, max_bufs| AsyncWriteSink {
-        writer,
-        pool,
-        max_bufs,
-        written: ListStreamingStats::default(),
-    })
-    .await;
 }
 
 pub(super) async fn ingest_list_streaming_batch<W: crate::utils::AsyncByteSink>(
@@ -707,27 +647,6 @@ pub(super) fn format_list_stdout_batch(
     true
 }
 
-async fn flush_stdout_buf<W: tokio::io::AsyncWrite + Unpin + Send>(
-    writer: &mut W,
-    out: &[u8],
-) -> bool {
-    if out.is_empty() {
-        return true;
-    }
-    if let Err(e) = writer.write_all(out).await {
-        if e.kind() == std::io::ErrorKind::BrokenPipe {
-            log::error!(
-                "Stdout closed by its reader (e.g. `| head`); stopping the listing. \
-                 The output is partial and the run is reported as failed."
-            );
-        } else {
-            log::error!("Stdout write error: {}", e);
-        }
-        return false;
-    }
-    true
-}
-
 /// SWAR 8-byte check: returns `true` iff any byte in `w` is `< 0x20`, `"` (`0x22`),
 /// or `\` (`0x5C`). Valid multi-byte UTF-8 (`>= 0x80`) never triggers a false positive.
 #[inline]
@@ -765,24 +684,6 @@ fn push_json_str(out: &mut Vec<u8>, s: &str) -> Result<(), serde_json::Error> {
     Ok(())
 }
 
-static HEX_PAIRS: &[u8; 512] = b"\
-000102030405060708090a0b0c0d0e0f\
-101112131415161718191a1b1c1d1e1f\
-202122232425262728292a2b2c2d2e2f\
-303132333435363738393a3b3c3d3e3f\
-404142434445464748494a4b4c4d4e4f\
-505152535455565758595a5b5c5d5e5f\
-606162636465666768696a6b6c6d6e6f\
-707172737475767778797a7b7c7d7e7f\
-808182838485868788898a8b8c8d8e8f\
-909192939495969798999a9b9c9d9e9f\
-a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\
-b0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
-c0c1c2c3c4c5c6c7c8c9cacbcccdcecf\
-d0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
-e0e1e2e3e4e5e6e7e8e9eaebecedeeef\
-f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
-
 static TWO_DIGITS: &[u8; 200] = b"\
 00010203040506070809\
 10111213141516171819\
@@ -800,9 +701,9 @@ fn push_md5_etag_quoted(out: &mut Vec<u8>, md5: &[u8; 16], parts: u32, ints: &mu
     let mut hex = [0u8; 34];
     hex[0] = b'"';
     for (i, &b) in md5.iter().enumerate() {
-        let p = (b as usize) * 2;
-        hex[1 + i * 2] = HEX_PAIRS[p];
-        hex[2 + i * 2] = HEX_PAIRS[p + 1];
+        let pair = crate::utils::HEX_LOWER_PAIRS[b as usize];
+        hex[1 + i * 2] = pair[0];
+        hex[2 + i * 2] = pair[1];
     }
     if parts == 0 {
         hex[33] = b'"';
@@ -819,7 +720,7 @@ fn push_md5_etag_quoted(out: &mut Vec<u8>, md5: &[u8; 16], parts: u32, ints: &mu
 /// `ObjectProps` materialization, pre-quoted storage classes, and direct ETag
 /// / timestamp writing into `out`.
 #[inline]
-fn render_text_row_at(
+pub(super) fn render_text_row_at(
     out: &mut Vec<u8>,
     batch: &ObjectPage,
     idx: usize,
@@ -894,18 +795,6 @@ fn render_text_row_at(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn render_text_row(
-    out: &mut Vec<u8>,
-    key: &str,
-    props: &ObjectProps,
-    date_cache: &mut DatePrefixCache,
-) -> Result<(), serde_json::Error> {
-    let mut page = ObjectPage::with_capacity(1, key.len());
-    page.push(key, props.clone());
-    render_text_row_at(out, &page, 0, date_cache)
-}
-
 #[inline]
 fn update_date_prefix_cache(secs: u64, cache: &mut DatePrefixCache) {
     let days = (secs / 86_400) as i64;
@@ -954,7 +843,11 @@ fn update_date_prefix_cache(secs: u64, cache: &mut DatePrefixCache) {
 
 /// `"YYYY-MM-DDTHH:MM:SS.mmmZ"` (quotes folded in) directly into `out`.
 #[inline]
-fn push_rfc3339_millis_quoted_cached(out: &mut Vec<u8>, ms: u64, cache: &mut DatePrefixCache) {
+pub(super) fn push_rfc3339_millis_quoted_cached(
+    out: &mut Vec<u8>,
+    ms: u64,
+    cache: &mut DatePrefixCache,
+) {
     let secs = ms / 1000;
     if secs != cache.sec {
         update_date_prefix_cache(secs, cache);
@@ -972,99 +865,5 @@ fn push_rfc3339_millis_quoted_cached(out: &mut Vec<u8>, ms: u64, cache: &mut Dat
 }
 
 #[cfg(test)]
-pub(super) fn push_rfc3339_millis_cached(out: &mut Vec<u8>, ms: u64, cache: &mut DatePrefixCache) {
-    let secs = ms / 1000;
-    if secs != cache.sec {
-        update_date_prefix_cache(secs, cache);
-    }
-    let frac = (ms % 1000) as usize;
-    let lo2 = (frac % 100) * 2;
-    out.extend_from_slice(&cache.prefix[1..]);
-    out.extend_from_slice(&[
-        b'0' + (frac / 100) as u8,
-        TWO_DIGITS[lo2],
-        TWO_DIGITS[lo2 + 1],
-        b'Z',
-    ]);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicBool;
-
-    #[tokio::test]
-    async fn blocking_writer_matches_async_text_writer_and_propagates_flush_errors() {
-        let make_page = || {
-            let mut page = ObjectPage::with_capacity(4, 128);
-            for i in 0..4u64 {
-                let mut props = ObjectProps::new_open(0, 10 + i, [0u8; 16]);
-                props.set_last_modified_millis(1_700_000_000_000 + i * 1000);
-                page.push(&format!("dir/file-{i}.txt"), props);
-            }
-            page
-        };
-
-        // 1) Byte-for-byte parity with `data_map_task_list_text_writer`.
-        let shared = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for SharedBuf {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let g1 = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
-        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
-        let ctx1 = DataMapContext::new(rx1, g1.clone());
-        g1.list_task_start(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
-        tx1.send(make_page()).await.unwrap();
-        drop(tx1);
-        g1.list_task_complete(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
-        data_map_task_list_blocking_writer(ctx1, SharedBuf(Arc::clone(&shared))).await;
-        assert!(g1.list_output_complete());
-        assert_eq!(g1.read_output_error(), 0);
-
-        let mut async_out = Vec::<u8>::new();
-        let g2 = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
-        let (tx2, rx2) = tokio::sync::mpsc::channel(4);
-        let ctx2 = DataMapContext::new(rx2, g2.clone());
-        g2.list_task_start(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
-        tx2.send(make_page()).await.unwrap();
-        drop(tx2);
-        g2.list_task_complete(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
-        data_map_task_list_text_writer(ctx2, &mut async_out).await;
-        assert_eq!(*shared.lock().unwrap(), async_out);
-
-        // 2) Flush failure records output error using "output" label (not "stdout").
-        struct FailingFlush;
-        impl std::io::Write for FailingFlush {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::other("disk full on flush"))
-            }
-        }
-        let g3 = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
-        let (tx3, rx3) = tokio::sync::mpsc::channel(4);
-        let ctx3 = DataMapContext::new(rx3, g3.clone());
-        g3.list_task_start(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
-        tx3.send(make_page()).await.unwrap();
-        drop(tx3);
-        g3.list_task_complete(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
-        data_map_task_list_blocking_writer(ctx3, FailingFlush).await;
-        assert!(!g3.list_output_complete());
-        assert_eq!(g3.read_output_error(), 1);
-        let err = g3
-            .first_output_error()
-            .expect("output error must be recorded");
-        assert!(
-            err.contains("output flush failed") && !err.contains("stdout"),
-            "unexpected error label: {err}"
-        );
-    }
-}
+#[path = "ndjson_tests.rs"]
+mod tests;

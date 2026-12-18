@@ -255,14 +255,10 @@ mod proxy;
 use conn::*;
 
 use self::dns::DnsCache;
-#[cfg(test)]
-use self::dns::select_ips;
 use self::proxy::{
     check_http_proxy_response, format_proxy_display, parse_proxy_target, perform_http_connect,
     read_env_no_proxy, resolve_proxy_intercept, strip_ipv6_brackets,
 };
-#[cfg(test)]
-use self::proxy::{is_aws_link_local_host, no_proxy_matches};
 
 // ── Per-origin HTTP/1.1 + HTTP/2 pool ──────────────────────
 
@@ -497,11 +493,6 @@ impl OriginPool {
             req_seq: AtomicU64::new(0),
             rotation,
         }
-    }
-
-    #[cfg(test)]
-    fn new() -> Self {
-        Self::new_for_host("127.0.0.1", RotationPolicy::default())
     }
 
     #[inline]
@@ -902,32 +893,23 @@ impl std::fmt::Debug for S3Transport {
 
 impl S3Transport {
     pub fn new(connect_timeout: Duration) -> Self {
-        let roots = load_native_root_store();
-        let tls_cfg = build_tls_config(
-            Arc::clone(&roots),
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-        );
-        Self {
-            inner: Arc::new(S3TransportInner {
-                dns: DnsCache::new(DNS_REFRESH_INTERVAL),
-                roots,
-                tls: TlsConnector::from(tls_cfg),
-                tls_h1: OnceLock::new(),
-                proxy: ProxyMatcher::from_env(),
-                no_proxy_raw: read_env_no_proxy(),
-                pools: RwLock::new(HashMap::default()),
-                rotation: RotationPolicy::default(),
-            }),
+        Self::with_components(
             connect_timeout,
-        }
+            DnsCache::new(DNS_REFRESH_INTERVAL),
+            RotationPolicy::default(),
+            load_native_root_store(),
+            ProxyMatcher::from_env(),
+            read_env_no_proxy(),
+        )
     }
 
-    #[cfg(test)]
-    fn new_for_test(
+    fn with_components(
         connect_timeout: Duration,
         dns: DnsCache,
         rotation: RotationPolicy,
         roots: Arc<rustls::RootCertStore>,
+        proxy: ProxyMatcher,
+        no_proxy_raw: String,
     ) -> Self {
         let tls_cfg = build_tls_config(
             Arc::clone(&roots),
@@ -939,8 +921,8 @@ impl S3Transport {
                 roots,
                 tls: TlsConnector::from(tls_cfg),
                 tls_h1: OnceLock::new(),
-                proxy: ProxyMatcher::builder().build(),
-                no_proxy_raw: String::new(),
+                proxy,
+                no_proxy_raw,
                 pools: RwLock::new(HashMap::default()),
                 rotation,
             }),
@@ -1192,18 +1174,6 @@ impl S3Transport {
     /// (`>= H2_MAX_STREAMS_PER_CONN`) has parallel scale-out dials in flight
     /// so burst fan-outs distribute across new connections instead of pinning
     /// hundreds of requests behind Connection #0's `MAX_CONCURRENT_STREAMS`.
-    #[cfg(test)]
-    async fn pick_h2_balanced(
-        &self,
-        pool: &Arc<OriginPool>,
-        host: &str,
-        port: u16,
-        proxy_intercept: Option<&Intercept>,
-    ) -> Option<Arc<H2Conn>> {
-        self.pick_h2_balanced_excluding(pool, host, port, proxy_intercept, &[])
-            .await
-    }
-
     async fn pick_h2_balanced_excluding(
         &self,
         pool: &Arc<OriginPool>,

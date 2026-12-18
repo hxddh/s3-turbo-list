@@ -1,5 +1,68 @@
 use super::*;
 
+async fn discover_with_probe<F, Fut>(
+    prefix: &str,
+    target_boundaries: usize,
+    probe: F,
+) -> StartupDiscovery
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<ProbePage, String>>,
+{
+    let no_first_key = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+    discover_with_paged_probe(
+        prefix,
+        &move || target_boundaries,
+        &|_| {},
+        |p, _pages| probe(p),
+        Some(&no_first_key),
+    )
+    .await
+}
+
+async fn discover_flat_boundaries<F, Fut>(
+    prefix: &str,
+    target_boundaries: usize,
+    first_key: Option<String>,
+    probe: F,
+) -> Vec<String>
+where
+    F: Fn(Option<String>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<Option<String>, String>> + Send,
+{
+    discover_flat_boundaries_emitting(prefix, target_boundaries, first_key, probe, |_| {}).await
+}
+
+async fn partition_wide_prefix_tail_emitting<F, Fut, E>(
+    prefix: &str,
+    first_prefix: &str,
+    last_prefix: &str,
+    page_prefixes: usize,
+    budget: usize,
+    probe: F,
+    emit: E,
+) -> Vec<String>
+where
+    F: Fn(Option<String>) -> Fut + Send + Sync,
+    Fut: Future<Output = Result<Option<String>, String>> + Send,
+    E: Fn(&[String]) + Send + Sync,
+{
+    let Some(scale) = crate::flat_cut::RunScale::new(first_prefix, last_prefix, prefix) else {
+        return Vec::new();
+    };
+    partition_wide_prefix_tail_with_scale_emitting(
+        prefix,
+        first_prefix,
+        last_prefix,
+        page_prefixes,
+        &scale,
+        budget,
+        probe,
+        emit,
+    )
+    .await
+}
+
 fn fake_tree(data: &[(&str, &[&str])]) -> std::collections::HashMap<String, Vec<String>> {
     data.iter()
         .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -2117,5 +2180,122 @@ async fn small_cross_window_tail_reclaim_streams_all_cuts_and_refines_tail() {
     assert!(
         total_probes <= 45,
         "<=1-page tail must skip Phase B blind bisection, got {total_probes} probes"
+    );
+}
+
+#[tokio::test]
+async fn cut_collector_enforces_hard_cap_and_streams_final_wave_and_wide_post_cuts() {
+    // [P3-PART-8]: CutCollector must never emit or return more than `max_cuts`.
+    let streamed = std::sync::Mutex::new(Vec::<String>::new());
+    let emit = |batch: &[String]| {
+        streamed.lock().unwrap().extend(batch.iter().cloned());
+    };
+    let collector = CutCollector::new(5, &emit);
+    let batch1: Vec<String> = (0..3).map(|i| format!("k{i:03}")).collect();
+    let batch2: Vec<String> = (2..12).map(|i| format!("k{i:03}")).collect();
+    collector.push_and_emit(&batch1);
+    collector.push_and_emit(&batch2);
+    assert!(!collector.push_one_and_emit("k999"));
+    let final_cuts = collector.into_sorted_vec();
+    let mut emitted = streamed.into_inner().unwrap();
+    emitted.sort();
+    assert_eq!(final_cuts.len(), 5);
+    assert_eq!(emitted, final_cuts);
+
+    // [P2-PART-7]: `discover_flat_boundaries_from_frontier` must stream its final
+    // wave via `emit` even when `boundaries.len() == target_boundaries`.
+    let keys: Vec<String> = (0..4_000).map(|i| format!("obj-{i:06}")).collect();
+    let probe_keys = keys.clone();
+    let probe = move |sa: Option<String>| {
+        let found = match sa {
+            Some(ref s) => {
+                let idx = probe_keys.partition_point(|k| k.as_str() <= s.as_str());
+                probe_keys.get(idx).cloned()
+            }
+            None => probe_keys.first().cloned(),
+        };
+        std::future::ready(Ok::<Option<String>, String>(found))
+    };
+    let frontier_emitted = std::sync::Mutex::new(Vec::<String>::new());
+    let frontier_cuts = discover_flat_boundaries_emitting(
+        "",
+        15,
+        Some(keys[0].clone()),
+        &probe,
+        |b: &[String]| frontier_emitted.lock().unwrap().extend(b.iter().cloned()),
+    )
+    .await;
+    let mut f_streamed = frontier_emitted.into_inner().unwrap();
+    let raw_len = f_streamed.len();
+    f_streamed.sort();
+    f_streamed.dedup();
+    assert_eq!(raw_len, f_streamed.len(), "no duplicate live emissions");
+    assert_eq!(
+        f_streamed, frontier_cuts,
+        "final wave of flat bisection must stream 100% of returned cuts"
+    );
+    assert!(frontier_cuts.len() <= 15);
+}
+
+#[tokio::test]
+async fn non_slash_dash_flat_avoids_stage_b2_sliver_storm() {
+    let words = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango",
+    ];
+    let mut keys = Vec::with_capacity(10_020);
+    for i in 0..10 {
+        keys.push(format!("dt=2025-12-01-item-{i:04}"));
+    }
+    for w in words {
+        for i in 0..500 {
+            keys.push(format!("dt=2025-12-02-{w}-{i:04}"));
+        }
+    }
+    for i in 0..10 {
+        keys.push(format!("dt=2025-12-03-item-{i:04}"));
+    }
+    keys.sort();
+
+    let probes = std::sync::atomic::AtomicUsize::new(0);
+    let probe_keys = keys.clone();
+    let probe = |sa: Option<String>| {
+        probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let found = match sa {
+            Some(ref s) => {
+                let idx = probe_keys.partition_point(|k| k.as_str() <= s.as_str());
+                probe_keys.get(idx).cloned()
+            }
+            None => probe_keys.first().cloned(),
+        };
+        std::future::ready(Ok::<Option<String>, String>(found))
+    };
+
+    let cuts =
+        discover_flat_boundaries_emitting("", 63, Some(keys[0].clone()), &probe, |_| {}).await;
+    let total_probes = probes.load(std::sync::atomic::Ordering::Relaxed);
+    let tango_cuts = cuts.iter().filter(|c| c.contains("-tango-")).count();
+    assert!(
+        tango_cuts <= 8,
+        "Stage B2 must not chop tango tail into 2-key slivers: tango_cuts={tango_cuts}, cuts={cuts:?}"
+    );
+    assert!(
+        total_probes <= 390,
+        "expected bounded probes, got {total_probes}"
+    );
+    let mut prev = 0usize;
+    let mut max_span = 0usize;
+    for c in &cuts {
+        let idx = keys.partition_point(|k| k.as_str() <= c.as_str());
+        max_span = max_span.max(idx.saturating_sub(prev));
+        prev = idx;
+    }
+    max_span = max_span.max(keys.len().saturating_sub(prev));
+    let segs = cuts.len() + 1;
+    let skew = (max_span as f64) / (keys.len() as f64 / segs as f64);
+    assert!(
+        skew <= 4.0,
+        "expected balanced skew <= 4.0x, got {skew:.2}x (max_span={max_span}, segs={segs}, probes={total_probes})"
     );
 }
