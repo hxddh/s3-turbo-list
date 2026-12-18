@@ -36,13 +36,54 @@ use crate::parquet_thrift::{
 };
 use crate::utils::Layout;
 
+/// Payload body for an [`EncodedColumnChunk`]: either empty (compressed
+/// payload lives in `prefix`), a single `Bytes` buffer, or zero-copy moved
+/// page slices (`Many`) streamed via vectored `writev` without an intermediate
+/// 1.6 MiB row-group concatenation copy.
+pub(crate) enum ChunkBody {
+    Empty,
+    One(Bytes),
+    Many(Vec<Bytes>),
+}
+
+impl ChunkBody {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(b) => b.len(),
+            Self::Many(v) => v.iter().map(Bytes::len).sum(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_into(self, out: &mut Vec<Bytes>) {
+        match self {
+            Self::Empty => {}
+            Self::One(b) => {
+                if !b.is_empty() {
+                    out.push(b);
+                }
+            }
+            Self::Many(v) => {
+                for b in v {
+                    if !b.is_empty() {
+                        out.push(b);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One pre-encoded column chunk ready to stream directly to the output sink:
 /// `prefix` carries the optional `DictionaryPage`, `DataPageV2` header, and
 /// definition levels; `body` carries the `DataPageV2` values payload (zero-copy
-/// `Bytes::from(values_raw)` for uncompressed columns such as random `etag_md5`).
+/// `ChunkBody::One` or `ChunkBody::Many` for uncompressed columns such as
+/// high-entropy `etag_md5`).
 pub(crate) struct EncodedColumnChunk {
     pub(crate) prefix: Vec<u8>,
-    pub(crate) body: Bytes,
+    pub(crate) body: ChunkBody,
     pub(crate) meta: ColumnChunkMeta,
 }
 
@@ -80,8 +121,9 @@ struct CachedZstd {
 }
 
 /// Maximum retained capacity of `LOCAL_COMPRESS_SCRATCH` per blocking thread
-/// so a rare huge column never permanently pins >32 MiB.
-const MAX_LOCAL_COMPRESS_SCRATCH_CAP: usize = 32 * 1024 * 1024;
+/// so 16 parallel encoding threads retain at most ~128 MiB steady-state
+/// instead of 512 MiB after a rare huge column.
+const MAX_LOCAL_COMPRESS_SCRATCH_CAP: usize = 8 * 1024 * 1024;
 
 thread_local! {
     static LOCAL_ZSTD: RefCell<Option<CachedZstd>> = const { RefCell::new(None) };
@@ -183,26 +225,8 @@ fn zstd_compress_slices_into(
 
 // ── Low-Level Parquet v2 Bit / Varint / RLE / Delta Encoders ─
 
-#[inline]
-fn put_uleb128(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let mut byte = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-            out.push(byte);
-        } else {
-            out.push(byte);
-            return;
-        }
-    }
-}
-
-#[inline]
-fn put_zigzag_i64(out: &mut Vec<u8>, v: i64) {
-    let zz = ((v << 1) ^ (v >> 63)) as u64;
-    put_uleb128(out, zz);
-}
+use crate::parquet_thrift::{put_uleb128, put_zigzag_i64};
+use crate::utils::common_prefix_len;
 
 #[inline]
 fn bit_width_u64(v: u64) -> u8 {
@@ -667,30 +691,6 @@ fn encode_delta_i32_all_zeros(n: usize) -> Vec<u8> {
     out
 }
 
-/// Word-wise `u64` common prefix length between two byte slices.
-#[inline]
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-    let len = a.len().min(b.len());
-    let mut i = 0;
-    while i + 8 <= len {
-        let wa = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
-        let wb = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
-        let diff = wa ^ wb;
-        if diff != 0 {
-            #[cfg(target_endian = "little")]
-            let tz = (diff.trailing_zeros() >> 3) as usize;
-            #[cfg(target_endian = "big")]
-            let tz = (diff.leading_zeros() >> 3) as usize;
-            return i + tz;
-        }
-        i += 8;
-    }
-    while i < len && a[i] == b[i] {
-        i += 1;
-    }
-    i
-}
-
 // ── Page & Column Chunk Finalizer ──────────────────────────
 
 /// Finalize a column chunk containing a single `DataPageV2` (optionally preceded
@@ -830,7 +830,7 @@ fn finalize_column_chunk(
 
     let data_compressed = compressed_out.is_some();
     let (prefix, body, val_len) = match compressed_out {
-        Some((combined, val_len)) => (combined, Bytes::new(), val_len),
+        Some((combined, val_len)) => (combined, ChunkBody::Empty, val_len),
         None => {
             let raw = values_opt.expect("values_raw retained when uncompressed");
             let val_len = raw.len();
@@ -855,7 +855,12 @@ fn finalize_column_chunk(
             }
             prefix.extend_from_slice(&data_hdr);
             prefix.extend_from_slice(&def_levels);
-            (prefix, Bytes::from(raw), val_len)
+            let body = if raw.is_empty() {
+                ChunkBody::Empty
+            } else {
+                ChunkBody::One(Bytes::from(raw))
+            };
+            (prefix, body, val_len)
         }
     };
     total_uncompressed_size += data_hdr.len() + uncomp_size;
@@ -1030,7 +1035,7 @@ where
             let total_uncompressed_size = hdr_len + uncomp_len;
             return Ok(EncodedColumnChunk {
                 prefix: combined,
-                body: Bytes::new(),
+                body: ChunkBody::Empty,
                 meta: ColumnChunkMeta {
                     col,
                     codec: compression.codec,
@@ -1201,13 +1206,15 @@ fn encode_list_last_modified(
 /// - Samples up to 64 non-null MD5s: if `<= 16` distinct values (repeated/mock ETags),
 ///   tries `RLE_DICTIONARY` (capped at 256 entries) + ZSTD for tiny output & <50µs encode.
 /// - Otherwise probes the first 4 KiB via reusable `LOCAL_ZSTD`: structured/repeated MD5s
-///   stay ZSTD-compressed, while high-entropy random MD5s write raw UNCOMPRESSED `PLAIN`.
+///   stay ZSTD-compressed (streamed directly across page slices without a 1.6 MiB concat copy),
+///   while high-entropy random MD5s move the page slices directly into `ChunkBody::Many` for
+///   zero-copy vectored `writev`.
 fn encode_adaptive_md5_slices(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
     def_levels: Vec<u8>,
     present_slices: Option<Vec<&[u8; 16]>>,
-    flat_all_present: Option<&[&[u8]]>,
+    flat_owned: Option<Vec<Vec<u8>>>,
     total_rows: usize,
     num_nulls: usize,
 ) -> Result<EncodedColumnChunk, String> {
@@ -1227,15 +1234,15 @@ fn encode_adaptive_md5_slices(
         );
     }
 
-    // Fast path when all rows are present (contiguous 16-byte slices per page/batch).
-    if let Some(chunks) = flat_all_present {
+    // Fast path when all rows are present (owned contiguous 16-byte Vecs per page/batch).
+    if let Some(owned_chunks) = flat_owned {
         // Sample up to 64 rows across chunks.
         let mut sample = [0u128; 17];
         let mut uniq = 0usize;
         let stride = (non_null / 64).max(1);
         let mut global_idx = 0usize;
         let mut next_pick = 0usize;
-        'sample: for ch in chunks {
+        'sample: for ch in &owned_chunks {
             let cnt = ch.len() / 16;
             while next_pick < global_idx + cnt {
                 let local = next_pick - global_idx;
@@ -1254,9 +1261,10 @@ fn encode_adaptive_md5_slices(
         }
 
         if uniq <= 16 {
+            let refs: Vec<&[u8]> = owned_chunks.iter().map(Vec::as_slice).collect();
             // Try RLE_DICTIONARY (abort cleanly if > 256 unique entries).
             if let Some((dict_bytes, dict_n, idx_bytes)) =
-                try_encode_md5_dict_chunks(chunks, non_null)
+                try_encode_md5_dict_chunks(&refs, non_null)
             {
                 return finalize_column_chunk(
                     col,
@@ -1273,22 +1281,16 @@ fn encode_adaptive_md5_slices(
             }
         }
 
-        let mut raw = Vec::with_capacity(non_null * 16);
-        for ch in chunks {
-            raw.extend_from_slice(ch);
-        }
-        let eff_comp = effective_md5_compression(&raw, compression);
-        return finalize_column_chunk(
+        let total_bytes = non_null * 16;
+        let eff_comp = effective_md5_compression_chunks(&owned_chunks, total_bytes, compression);
+        return finalize_plain_md5_chunks(
             col,
             eff_comp,
-            None,
             def_levels,
-            raw,
-            Encoding::Plain,
+            owned_chunks,
+            total_bytes,
             total_rows,
             num_nulls,
-            None,
-            None,
         );
     }
 
@@ -1344,6 +1346,188 @@ fn encode_adaptive_md5_slices(
         None,
         None,
     )
+}
+
+/// Finalize an optional `PLAIN` `FIXED_LEN_BYTE_ARRAY(16)` column directly from
+/// owned page-level `Vec<u8>` slices without concatenating a 1.6 MiB contiguous
+/// intermediate buffer:
+/// - When Zstd is selected, streams the page slices directly into Zstd via
+///   `zstd_compress_slices_into`.
+/// - When uncompressed (high-entropy MD5s or incompressible), moves the page
+///   `Vec<u8>`s zero-copy into `ChunkBody::Many` for vectored `writev`.
+fn finalize_plain_md5_chunks(
+    col: &'static ColumnSpec,
+    compression: CompressionConfig,
+    def_levels: Vec<u8>,
+    owned_chunks: Vec<Vec<u8>>,
+    val_len: usize,
+    total_rows: usize,
+    num_nulls: usize,
+) -> Result<EncodedColumnChunk, String> {
+    let def_len = def_levels.len();
+    let uncomp_size = def_len + val_len;
+    let uncomp_size_i32 =
+        i32::try_from(uncomp_size).map_err(|_| "Parquet data page exceeds i32::MAX".to_string())?;
+    let num_rows_i32 = i32::try_from(total_rows)
+        .map_err(|_| "Parquet row group exceeds i32::MAX rows".to_string())?;
+    let num_nulls_i32 =
+        i32::try_from(num_nulls).map_err(|_| "Parquet null count exceeds i32::MAX".to_string())?;
+    let def_len_i32 = i32::try_from(def_len)
+        .map_err(|_| "Parquet definition levels exceed i32::MAX".to_string())?;
+
+    let mut data_hdr = Vec::with_capacity(40);
+    let mut chunks_opt = Some(owned_chunks);
+    let mut compressed_out: Option<(Vec<u8>, usize)> = None;
+
+    if let Some(lvl) = compression.zstd_level
+        && val_len > 0
+    {
+        compressed_out =
+            LOCAL_COMPRESS_SCRATCH.with(|slot| -> Result<Option<(Vec<u8>, usize)>, String> {
+                let mut scratch = slot.borrow_mut();
+                let owned_ref = chunks_opt.as_ref().expect("owned_chunks present");
+                let refs: Vec<&[u8]> = owned_ref
+                    .iter()
+                    .map(Vec::as_slice)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                zstd_compress_slices_into(lvl, &refs, val_len, &mut scratch)?;
+                let out = if scratch.len() < val_len {
+                    drop(chunks_opt.take());
+                    let comp_val_len = scratch.len();
+                    write_data_page_v2_header(
+                        &mut data_hdr,
+                        uncomp_size_i32,
+                        i32::try_from(def_len + comp_val_len)
+                            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
+                        num_rows_i32,
+                        num_nulls_i32,
+                        num_rows_i32,
+                        Encoding::Plain,
+                        def_len_i32,
+                        true,
+                    );
+                    let mut combined = Vec::with_capacity(data_hdr.len() + def_len + comp_val_len);
+                    combined.extend_from_slice(&data_hdr);
+                    combined.extend_from_slice(&def_levels);
+                    combined.extend_from_slice(&scratch);
+                    Some((combined, comp_val_len))
+                } else {
+                    None
+                };
+                if scratch.capacity() > MAX_LOCAL_COMPRESS_SCRATCH_CAP {
+                    scratch.clear();
+                    scratch.shrink_to(4 * 1024 * 1024);
+                }
+                Ok(out)
+            })?;
+    }
+
+    let data_compressed = compressed_out.is_some();
+    let (prefix, body, final_val_len) = match compressed_out {
+        Some((combined, comp_val_len)) => (combined, ChunkBody::Empty, comp_val_len),
+        None => {
+            write_data_page_v2_header(
+                &mut data_hdr,
+                uncomp_size_i32,
+                uncomp_size_i32,
+                num_rows_i32,
+                num_nulls_i32,
+                num_rows_i32,
+                Encoding::Plain,
+                def_len_i32,
+                false,
+            );
+            let mut prefix = Vec::with_capacity(data_hdr.len() + def_len);
+            prefix.extend_from_slice(&data_hdr);
+            prefix.extend_from_slice(&def_levels);
+            let mut bufs: Vec<Bytes> = chunks_opt
+                .expect("owned_chunks retained when uncompressed")
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .map(Bytes::from)
+                .collect();
+            let body = match bufs.len() {
+                0 => ChunkBody::Empty,
+                1 => ChunkBody::One(bufs.pop().expect("len == 1")),
+                _ => ChunkBody::Many(bufs),
+            };
+            (prefix, body, val_len)
+        }
+    };
+
+    let total_uncompressed_size = data_hdr.len() + uncomp_size;
+    let total_compressed_size = data_hdr.len() + def_len + final_val_len;
+    let mut encodings = Vec::with_capacity(2);
+    if def_len > 0 {
+        encodings.push(Encoding::Rle);
+    }
+    encodings.push(Encoding::Plain);
+    let codec = if data_compressed {
+        compression.codec
+    } else {
+        CompressionCodec::Uncompressed
+    };
+    debug_assert_eq!(prefix.len() + body.len(), total_compressed_size);
+
+    Ok(EncodedColumnChunk {
+        prefix,
+        body,
+        meta: ColumnChunkMeta {
+            col,
+            codec,
+            encodings,
+            encoding_stats: vec![PageEncodingStat {
+                page_type: PageType::DataPageV2,
+                encoding: Encoding::Plain,
+                count: 1,
+            }],
+            num_values: total_rows as i64,
+            total_uncompressed_size: total_uncompressed_size as i64,
+            total_compressed_size: total_compressed_size as i64,
+            rel_data_page_offset: 0,
+            rel_dict_page_offset: None,
+            statistics: None,
+            unencoded_byte_array_data_bytes: None,
+        },
+    })
+}
+
+/// Probe the first 4 KiB across owned MD5 chunks via a stack sample buffer +
+/// thread-local `LOCAL_ZSTD` to decide whether Zstd saves meaningful space
+/// (>= 15% reduction) without concatenating the full row group.
+fn effective_md5_compression_chunks(
+    chunks: &[Vec<u8>],
+    total_bytes: usize,
+    requested: CompressionConfig,
+) -> CompressionConfig {
+    let Some(level) = requested.zstd_level else {
+        return requested;
+    };
+    if total_bytes < 4096 {
+        return requested;
+    }
+    let mut sample = [0u8; 4096];
+    let mut filled = 0usize;
+    for ch in chunks {
+        let take = (4096 - filled).min(ch.len());
+        sample[filled..filled + take].copy_from_slice(&ch[..take]);
+        filled += take;
+        if filled == 4096 {
+            break;
+        }
+    }
+    let compressible = LOCAL_PROBE_SCRATCH.with(|slot| {
+        let mut scratch = slot.borrow_mut();
+        scratch.clear();
+        zstd_compress_into(level, &sample[..filled], &mut scratch).is_ok()
+            && scratch.len() * 100 < filled * 85
+    });
+    if compressible {
+        requested
+    } else {
+        CompressionConfig::UNCOMPRESSED
+    }
 }
 
 /// Probe the first 4 KiB of raw 16-byte MD5 values via thread-local `LOCAL_ZSTD`
@@ -1493,20 +1677,23 @@ fn md5_is_zero(bytes: &[u8; 16]) -> bool {
 fn encode_list_etag_md5(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
-    pages: &[ObjectPage],
+    pages: &mut [ObjectPage],
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
     let any_null_hint = pages
         .iter()
         .any(|p| p.page_hints & PAGE_HINT_NULL_ETAG != 0);
     if !any_null_hint {
-        let chunks: Vec<&[u8]> = pages.iter().map(|p| p.etag_md5.as_slice()).collect();
+        let owned: Vec<Vec<u8>> = pages
+            .iter_mut()
+            .map(|p| std::mem::take(&mut p.etag_md5))
+            .collect();
         return encode_adaptive_md5_slices(
             col,
             compression,
             encode_constant_def_levels(total_rows, 1),
             None,
-            Some(&chunks),
+            Some(owned),
             total_rows,
             0,
         );
@@ -1515,7 +1702,7 @@ fn encode_list_etag_md5(
     let mut def = RleU8Encoder::new(1, 32);
     let mut num_nulls = 0usize;
     let mut present_slices: Vec<&[u8; 16]> = Vec::with_capacity(total_rows);
-    for p in pages {
+    for p in pages.iter() {
         let n = p.row_flags.len();
         let md5_chunks = p.etag_md5.as_chunks::<16>().0;
         for i in 0..n {
@@ -1537,13 +1724,16 @@ fn encode_list_etag_md5(
     let def_levels = def.finish();
     if num_nulls == 0 {
         drop(present_slices);
-        let chunks: Vec<&[u8]> = pages.iter().map(|p| p.etag_md5.as_slice()).collect();
+        let owned: Vec<Vec<u8>> = pages
+            .iter_mut()
+            .map(|p| std::mem::take(&mut p.etag_md5))
+            .collect();
         return encode_adaptive_md5_slices(
             col,
             compression,
             def_levels,
             None,
-            Some(&chunks),
+            Some(owned),
             total_rows,
             0,
         );
@@ -2143,7 +2333,7 @@ fn encode_diff_side_lm(
 fn encode_diff_side_md5(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
-    batches: &[DiffColumnBatch],
+    batches: &mut [DiffColumnBatch],
     is_left: bool,
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
@@ -2159,13 +2349,13 @@ fn encode_diff_side_md5(
     };
     let any_null = batches.iter().any(|b| b.hints & null_hint != 0);
     if !any_null {
-        let chunks: Vec<&[u8]> = batches
-            .iter()
+        let owned: Vec<Vec<u8>> = batches
+            .iter_mut()
             .map(|b| {
                 if is_left {
-                    b.left_etag_md5.as_slice()
+                    std::mem::take(&mut b.left_etag_md5)
                 } else {
-                    b.right_etag_md5.as_slice()
+                    std::mem::take(&mut b.right_etag_md5)
                 }
             })
             .collect();
@@ -2174,7 +2364,7 @@ fn encode_diff_side_md5(
             compression,
             encode_constant_def_levels(total_rows, 1),
             None,
-            Some(&chunks),
+            Some(owned),
             total_rows,
             0,
         );
@@ -2183,7 +2373,7 @@ fn encode_diff_side_md5(
     let mut def = RleU8Encoder::new(1, 64);
     let mut num_nulls = 0usize;
     let mut present_slices: Vec<&[u8; 16]> = Vec::with_capacity(total_rows);
-    for b in batches {
+    for b in batches.iter() {
         let md5s = if is_left {
             &b.left_etag_md5
         } else {
@@ -2216,13 +2406,13 @@ fn encode_diff_side_md5(
     let def_levels = def.finish();
     if num_nulls == 0 {
         drop(present_slices);
-        let chunks: Vec<&[u8]> = batches
-            .iter()
+        let owned: Vec<Vec<u8>> = batches
+            .iter_mut()
             .map(|b| {
                 if is_left {
-                    b.left_etag_md5.as_slice()
+                    std::mem::take(&mut b.left_etag_md5)
                 } else {
-                    b.right_etag_md5.as_slice()
+                    std::mem::take(&mut b.right_etag_md5)
                 }
             })
             .collect();
@@ -2231,7 +2421,7 @@ fn encode_diff_side_md5(
             compression,
             def_levels,
             None,
-            Some(&chunks),
+            Some(owned),
             total_rows,
             0,
         );
@@ -2436,12 +2626,12 @@ pub(crate) fn encode_list_row_group(
         p.last_modified = Vec::new();
     }
 
-    // 3. etag_md5 (adaptive dictionary vs 4 KiB Zstd probe vs raw PLAIN)
+    // 3. etag_md5 (adaptive dictionary vs 4 KiB Zstd probe vs zero-copy PLAIN)
     check_cancelled(cancelled)?;
     chunks.push(encode_list_etag_md5(
         &cols[3],
         compression,
-        &pages,
+        &mut pages,
         total_rows,
     )?);
     for p in &mut pages {
@@ -2598,7 +2788,7 @@ pub(crate) fn encode_diff_row_group(
     chunks.push(encode_diff_side_md5(
         &cols[4],
         compression,
-        &batches,
+        &mut batches,
         true,
         total_rows,
     )?);
@@ -2665,7 +2855,7 @@ pub(crate) fn encode_diff_row_group(
     chunks.push(encode_diff_side_md5(
         &cols[9],
         compression,
-        &batches,
+        &mut batches,
         false,
         total_rows,
     )?);
@@ -2705,507 +2895,5 @@ pub(crate) fn encode_diff_row_group(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::{ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE};
-    use parquet::file::reader::{FileReader, SerializedFileReader};
-    use parquet::record::RowAccessor;
-
-    fn read_uleb128(data: &[u8], pos: &mut usize) -> u64 {
-        let mut out = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let b = data[*pos];
-            *pos += 1;
-            out |= u64::from(b & 0x7F) << shift;
-            if b & 0x80 == 0 {
-                return out;
-            }
-            shift += 7;
-        }
-    }
-
-    fn decode_rle_u8(data: &[u8], bw: u8, expected_len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(expected_len);
-        let mut pos = 0;
-        let mask = if bw == 8 { 0xFFu64 } else { (1u64 << bw) - 1 };
-        while pos < data.len() && out.len() < expected_len {
-            let hdr = read_uleb128(data, &mut pos);
-            if hdr & 1 == 0 {
-                let count = (hdr >> 1) as usize;
-                let val = data[pos];
-                pos += 1;
-                out.extend(std::iter::repeat_n(val, count));
-            } else {
-                let groups = (hdr >> 1) as usize;
-                for _ in 0..groups {
-                    let mut acc = 0u64;
-                    for b in 0..bw as usize {
-                        acc |= u64::from(data[pos + b]) << (b * 8);
-                    }
-                    pos += bw as usize;
-                    for i in 0..8 {
-                        out.push(((acc >> (i * bw as usize)) & mask) as u8);
-                    }
-                }
-            }
-        }
-        assert_eq!(pos, data.len(), "RLE stream must be consumed cleanly");
-        out
-    }
-
-    #[test]
-    fn rle_u8_encoder_round_trips_all_bit_widths_and_edge_runs() {
-        for bw in 1u8..=8 {
-            let max_val = if bw == 8 { 255u8 } else { (1u8 << bw) - 1 };
-            let mut input = Vec::new();
-            // Short alternating literals (> 504 to force chunk split at 63 groups).
-            for i in 0..600usize {
-                input.push((i as u8) & max_val);
-            }
-            // Long RLE run (>= 8).
-            input.extend(std::iter::repeat_n(max_val, 37));
-            // Partial 5-value literal tail (non-multiple of 8) followed by another RLE run.
-            for i in 0..5u8 {
-                input.push(i & max_val);
-            }
-            input.extend(std::iter::repeat_n(0, 19));
-            // Trailing 3 literals.
-            for i in 1..=3u8 {
-                input.push(i & max_val);
-            }
-
-            let mut enc = RleU8Encoder::new(bw, input.len());
-            for &v in &input {
-                enc.put(v);
-            }
-            let bytes = enc.finish();
-            let decoded = decode_rle_u8(&bytes, bw, input.len());
-            assert_eq!(decoded, input, "mismatch at bit_width={bw}");
-        }
-    }
-
-    #[test]
-    fn bit_pack_32_u32_and_u64_exact_across_all_widths() {
-        for bw in 1u8..=32 {
-            let mask = if bw == 32 { u32::MAX } else { (1u32 << bw) - 1 };
-            let mut vals = [0u32; 32];
-            for (i, slot) in vals.iter_mut().enumerate() {
-                *slot = ((i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A) & mask;
-            }
-            let mut packed = Vec::new();
-            pack_32_u32(&mut packed, &vals, bw);
-            assert_eq!(packed.len(), 4 * bw as usize);
-            // Unpack LSB-first bit-by-bit and verify exact equality.
-            for (i, &expected) in vals.iter().enumerate() {
-                let bit_start = i * bw as usize;
-                let mut got = 0u32;
-                for b in 0..bw as usize {
-                    let byte = packed[(bit_start + b) / 8];
-                    let bit = (byte >> ((bit_start + b) % 8)) & 1;
-                    got |= u32::from(bit) << b;
-                }
-                assert_eq!(got, expected, "u32 unpack mismatch at bw={bw} idx={i}");
-            }
-        }
-
-        for bw in 1u8..=64 {
-            let mask = if bw == 64 { u64::MAX } else { (1u64 << bw) - 1 };
-            let mut vals = [0u64; 32];
-            for (i, slot) in vals.iter_mut().enumerate() {
-                *slot =
-                    ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5A5A_A5A5_1234_5678) & mask;
-            }
-            let mut packed = Vec::new();
-            pack_32_values(&mut packed, &vals, bw);
-            assert_eq!(packed.len(), 4 * bw as usize);
-            for (i, &expected) in vals.iter().enumerate() {
-                let bit_start = i * bw as usize;
-                let mut got = 0u64;
-                for b in 0..bw as usize {
-                    let byte = packed[(bit_start + b) / 8];
-                    let bit = (byte >> ((bit_start + b) % 8)) & 1;
-                    got |= u64::from(bit) << b;
-                }
-                assert_eq!(got, expected, "u64 unpack mismatch at bw={bw} idx={i}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
-        // Exercise both low-cardinality dictionary MD5 and high-entropy plain MD5,
-        // NULL timestamps (<= 1970), folder rows, multipart ETags, raw etag_other,
-        // and custom storage classes across multi-batch row groups.
-        let mut page = ObjectPage::with_capacity(6, 128);
-        let mut p0 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 0, [0x11; 16]);
-        p0.set_etag("\"11111111111111111111111111111111\"");
-        p0.set_last_modified_millis(1_700_000_000_000);
-        p0.set_storage_class("STANDARD");
-        page.push("a/zero.bin", p0);
-
-        let mut p1 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 123_456, [0; 16]);
-        p1.set_etag("\"22222222222222222222222222222222-7\"");
-        p1.set_last_modified_millis(0); // NULL timestamp sentinel
-        p1.set_storage_class("GLACIER");
-        page.push("a/multi.bin", p1);
-
-        let mut p2 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 42, [0; 16]);
-        p2.set_etag("\"non-md5-custom-etag\"");
-        p2.set_storage_class("CUSTOM_TIER");
-        page.push("b/custom.bin", p2);
-
-        page.push_common_prefix("c/dir/");
-
-        let mut buf: Vec<u8> = Vec::new();
-        let mut writer = crate::utils::AsyncParquetOutput::new(&mut buf, Layout::List);
-        writer.write_list_page(page).await.unwrap();
-        writer.close().await.unwrap();
-
-        let reader = SerializedFileReader::new(Bytes::from(buf)).unwrap();
-        let rows: Vec<_> = reader
-            .get_row_iter(None)
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].get_string(0).unwrap(), "a/zero.bin");
-        assert_eq!(rows[0].get_ulong(1).unwrap(), 0);
-        assert_eq!(rows[0].get_timestamp_millis(2).unwrap(), 1_700_000_000_000);
-        assert_eq!(rows[0].get_string(6).unwrap(), "STANDARD");
-
-        assert_eq!(rows[1].get_string(0).unwrap(), "a/multi.bin");
-        assert_eq!(rows[1].get_ulong(1).unwrap(), 123_456);
-        assert!(
-            rows[1].get_timestamp_millis(2).is_err(),
-            "0 sentinel must decode as NULL"
-        );
-        assert_eq!(rows[1].get_ushort(4).unwrap(), 7);
-        assert_eq!(rows[1].get_string(6).unwrap(), "GLACIER");
-
-        assert_eq!(rows[2].get_string(0).unwrap(), "b/custom.bin");
-        assert_eq!(rows[2].get_string(5).unwrap(), "non-md5-custom-etag");
-        assert_eq!(rows[2].get_string(6).unwrap(), "CUSTOM_TIER");
-
-        assert_eq!(rows[3].get_string(0).unwrap(), "c/dir/");
-        assert_eq!(rows[3].get_ulong(1).unwrap(), 0);
-        assert!(rows[3].get_timestamp_millis(2).is_err());
-
-        // Also test high-entropy random MD5 path (> 4 KiB raw, > 64 distinct values) uses Plain + Uncompressed.
-        let mut big = ObjectPage::with_capacity(400, 8192);
-        let splitmix64 = |mut x: u64| -> u64 {
-            x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            x ^ (x >> 31)
-        };
-        for i in 0..400u64 {
-            let mut md5 = [0u8; 16];
-            md5[..8].copy_from_slice(&splitmix64(i * 2 + 1).to_le_bytes());
-            md5[8..].copy_from_slice(&splitmix64(i * 2 + 2).to_le_bytes());
-            let mut p = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, i * 100, md5);
-            p.set_last_modified_millis(1_700_000_000_000 + i);
-            big.push(&format!("k/{i:05}"), p);
-        }
-        let cancelled = AtomicBool::new(false);
-        let rg = encode_list_row_group(
-            vec![big],
-            Layout::List,
-            CompressionConfig::zstd(3),
-            &cancelled,
-        )
-        .unwrap();
-        assert_eq!(rg.num_rows, 400);
-        // Column 3 is `etag_md5`: high-entropy random MD5 must choose Plain + Uncompressed.
-        assert_eq!(rg.chunks[3].meta.codec, CompressionCodec::Uncompressed);
-        assert!(rg.chunks[3].meta.rel_dict_page_offset.is_none());
-    }
-
-    #[test]
-    fn zstd_compress_into_safe_roundtrip_and_sparse_strings() {
-        let mut dst = vec![0xAA; 16];
-        let payload = b"s3tl-parquet-v2-zstd-safe-writebuf-".repeat(64);
-        zstd_compress_into(3, &payload, &mut dst).unwrap();
-        let decoded = zstd::bulk::decompress(&dst, payload.len() * 2).unwrap();
-        assert_eq!(decoded, payload);
-
-        // Reuse the same Vec across a smaller payload to ensure clear + set_len is exact.
-        zstd_compress_into(3, b"", &mut dst).unwrap();
-        assert_eq!(zstd::bulk::decompress(&dst, 64).unwrap(), b"");
-
-        // Sparse string column with mixed empty string, non-empty string, and nulls.
-        let mut arena = crate::core::SparseStringArena::default();
-        arena.push(1, "");
-        arena.push(4, "custom-etag-value");
-        let chunk = encode_sparse_string_column(
-            &columns_for(Layout::List)[5],
-            CompressionConfig::zstd(3),
-            [(6usize, Some(&arena))],
-            6,
-        )
-        .unwrap();
-        assert_eq!(chunk.meta.num_values, 6);
-        assert!(
-            chunk.meta.encodings.contains(&Encoding::Rle),
-            "nullable column with definition levels must list Encoding::Rle in chunk metadata"
-        );
-
-        // Multi-slice streaming Zstd must decode identically to concatenated slices.
-        let s1 = b"first-slice-prefix-lens-".repeat(128);
-        let s2 = b"second-slice-suffix-lens-".repeat(128);
-        let s3 = b"third-slice-suffix-bytes-".repeat(256);
-        let total = s1.len() + s2.len() + s3.len();
-        let mut streamed = Vec::new();
-        zstd_compress_slices_into(1, &[&s1, &s2, &s3], total, &mut streamed).unwrap();
-        let decoded = zstd::bulk::decompress(&streamed, total * 2).unwrap();
-        let mut expected = Vec::with_capacity(total);
-        expected.extend_from_slice(&s1);
-        expected.extend_from_slice(&s2);
-        expected.extend_from_slice(&s3);
-        assert_eq!(decoded, expected);
-
-        // When data page is incompressible and there is no dictionary page, chunk codec must be Uncompressed.
-        let mut incompressible = Vec::with_capacity(64);
-        let mut x: u64 = 0x1234_5678_9abc_def0;
-        for _ in 0..8 {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            incompressible.extend_from_slice(&x.to_le_bytes());
-        }
-        let raw_chunk = finalize_column_chunk(
-            &columns_for(Layout::List)[0],
-            CompressionConfig::zstd(1),
-            None,
-            Vec::new(),
-            incompressible,
-            Encoding::Plain,
-            1,
-            0,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            raw_chunk.meta.codec,
-            CompressionCodec::Uncompressed,
-            "incompressible fallback chunk must report Uncompressed in column metadata"
-        );
-
-        // Empty slice list must produce a valid empty Zstd frame (not garbage or error).
-        let mut empty_zstd = Vec::new();
-        zstd_compress_slices_into(1, &[], 0, &mut empty_zstd).unwrap();
-        assert_eq!(zstd::bulk::decompress(&empty_zstd, 64).unwrap(), b"");
-
-        // Tiny dictionary + tiny values (<= 64B each, e.g. constant `storage_class`)
-        // must skip Zstd and emit CompressionCodec::Uncompressed.
-        let mut tiny_dict = Vec::new();
-        tiny_dict.extend_from_slice(&(8u32).to_le_bytes());
-        tiny_dict.extend_from_slice(b"STANDARD");
-        let tiny_chunk = finalize_column_chunk(
-            &columns_for(Layout::List)[3],
-            CompressionConfig::zstd(1),
-            Some((tiny_dict, 1)),
-            Vec::new(),
-            vec![0u8, 0x02, 0x00],
-            Encoding::RleDictionary,
-            1,
-            0,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            tiny_chunk.meta.codec,
-            CompressionCodec::Uncompressed,
-            "tiny <=64B dict+values chunk must skip Zstd and report Uncompressed"
-        );
-    }
-
-    #[tokio::test]
-    async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds() {
-        use crate::core::{
-            DiffColumnBatch, ObjectPage, ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
-        };
-        use bytes::Bytes;
-        use parquet::file::reader::{FileReader, SerializedFileReader};
-        use parquet::record::RowAccessor;
-
-        let splitmix = |s: &mut u64| -> u64 {
-            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = *s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        };
-
-        let row_counts = [0usize, 1, 2, 7, 16, 63, 128, 129, 257, 300];
-        let storage_classes = ["STANDARD", "GLACIER", "DEEP_ARCHIVE", "CUSTOM_CLASS_A", ""];
-
-        for seed_idx in 0..40u64 {
-            let mut rng = 0xD1FF_0000_0000_0001u64 ^ seed_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let n = row_counts[(seed_idx as usize) % row_counts.len()];
-            let is_versions = seed_idx % 3 == 1;
-            let layout = if is_versions {
-                Layout::ListVersions
-            } else {
-                Layout::List
-            };
-
-            let mut page = ObjectPage::with_capacity(n, n * 24);
-            let mut expected_keys = Vec::with_capacity(n);
-            let mut expected_sizes = Vec::with_capacity(n);
-            let mut expected_lms = Vec::with_capacity(n);
-            let mut expected_md5s = Vec::with_capacity(n);
-            let mut expected_parts = Vec::with_capacity(n);
-            let mut expected_others = Vec::with_capacity(n);
-
-            for i in 0..n {
-                let kind = splitmix(&mut rng) % 6;
-                let key = if kind == 5 {
-                    format!("dir/utf8-中文-{seed_idx}-{i:04}/file")
-                } else {
-                    format!("p{:02}/k-{i:05}", splitmix(&mut rng) % 8)
-                };
-                if !is_versions && kind == 0 {
-                    let folder = format!("{key}/");
-                    page.push_common_prefix(&folder);
-                    expected_keys.push(folder);
-                    expected_sizes.push(0u64);
-                    expected_lms.push(None);
-                    expected_md5s.push(None);
-                    expected_parts.push(0u16);
-                    expected_others.push(None);
-                    continue;
-                }
-                let size = match splitmix(&mut rng) % 4 {
-                    0 => 0,
-                    1 => u64::MAX / 4,
-                    _ => splitmix(&mut rng) % 10_000_000,
-                };
-                let mut md5 = [0u8; 16];
-                let mut props =
-                    ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, size, md5);
-                let lm = if splitmix(&mut rng) % 3 == 0 {
-                    0
-                } else {
-                    1_700_000_000_000 + (splitmix(&mut rng) % 10_000_000)
-                };
-                props.set_last_modified_millis(lm);
-                let (exp_md5, exp_parts, exp_other) = match splitmix(&mut rng) % 5 {
-                    0 => {
-                        props.set_etag("\"00000000000000000000000000000000\"");
-                        (Some([0u8; 16]), 0u16, None)
-                    }
-                    1 => {
-                        md5[..8].copy_from_slice(&splitmix(&mut rng).to_le_bytes());
-                        md5[8..].copy_from_slice(&splitmix(&mut rng).to_le_bytes());
-                        let hex = hex::encode(md5);
-                        let parts = ((splitmix(&mut rng) % 500) + 1) as u16;
-                        props.set_etag(&format!("\"{hex}-{parts}\""));
-                        (Some(md5), parts, None)
-                    }
-                    2 => {
-                        let o = format!("opaque-etag-{seed_idx}-{i}");
-                        props.set_etag(&format!("\"{o}\""));
-                        (None, 0u16, Some(o))
-                    }
-                    3 => (None, 0u16, None),
-                    _ => {
-                        md5 = [((seed_idx + i as u64) & 0xFF) as u8; 16];
-                        if md5 == [0; 16] {
-                            md5[0] = 1;
-                        }
-                        let hex = hex::encode(md5);
-                        props.set_etag(&format!("\"{hex}\""));
-                        (Some(md5), 0u16, None)
-                    }
-                };
-                let sc = storage_classes[(splitmix(&mut rng) as usize) % storage_classes.len()];
-                if !sc.is_empty() {
-                    props.set_storage_class(sc);
-                }
-                if is_versions {
-                    let is_dm = splitmix(&mut rng) % 4 == 0;
-                    props.set_version(Some(format!("v-{i}")), i % 2 == 0, is_dm);
-                }
-                page.push(&key, props);
-                expected_keys.push(key);
-                expected_sizes.push(size);
-                expected_lms.push((lm != 0).then_some(lm as i64));
-                expected_md5s.push(exp_md5);
-                expected_parts.push(exp_parts);
-                expected_others.push(exp_other);
-            }
-
-            let mut buf: Vec<u8> = Vec::new();
-            let mut writer = crate::utils::AsyncParquetOutput::new(&mut buf, layout);
-            if n > 0 {
-                writer.write_list_page(page).await.unwrap();
-            }
-            writer.close().await.unwrap();
-            let reader = SerializedFileReader::new(Bytes::from(buf)).unwrap();
-            assert_eq!(reader.metadata().file_metadata().num_rows() as usize, n);
-            let rows: Vec<_> = reader
-                .get_row_iter(None)
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect();
-            assert_eq!(rows.len(), n);
-            for i in 0..n {
-                assert_eq!(rows[i].get_string(0).unwrap(), &expected_keys[i]);
-                assert_eq!(rows[i].get_ulong(1).unwrap(), expected_sizes[i]);
-                assert_eq!(rows[i].get_timestamp_millis(2).ok(), expected_lms[i]);
-                assert_eq!(
-                    rows[i].get_bytes(3).ok().map(|b| b.data()),
-                    expected_md5s[i].as_ref().map(|m| m.as_slice())
-                );
-                assert_eq!(rows[i].get_ushort(4).unwrap(), expected_parts[i]);
-                assert_eq!(rows[i].get_string(5).ok().cloned(), expected_others[i]);
-            }
-
-            // Also verify DiffColumnBatch round-trip for every 4th seed.
-            if seed_idx % 4 == 2 && n > 0 {
-                let mut lp = ObjectPage::with_capacity(n, n * 16);
-                let mut rp = ObjectPage::with_capacity(n, n * 16);
-                let mut diff = DiffColumnBatch::with_capacity(n, n * 16);
-                let mut statuses = Vec::with_capacity(n);
-                for i in 0..n {
-                    let k = format!("dk-{i:05}");
-                    let mut p1 = ObjectProps::new_open(0, (i as u64) * 10, [1; 16]);
-                    p1.set_etag("\"11111111111111111111111111111111\"");
-                    p1.set_last_modified_millis(1_700_000_000_000 + i as u64);
-                    let mut p2 = ObjectProps::new_open(0, (i as u64) * 20, [2; 16]);
-                    p2.set_etag("\"22222222222222222222222222222222-2\"");
-                    lp.push(&k, p1);
-                    rp.push(&k, p2);
-                    match splitmix(&mut rng) % 3 {
-                        0 => {
-                            diff.push_left_only(&lp, i, &k);
-                            statuses.push("left_only");
-                        }
-                        1 => {
-                            diff.push_right_only(&rp, i, &k);
-                            statuses.push("right_only");
-                        }
-                        _ => {
-                            diff.push_changed(&lp, i, &rp, i, &k);
-                            statuses.push("changed");
-                        }
-                    }
-                }
-                let mut dbuf: Vec<u8> = Vec::new();
-                let mut dw = crate::utils::AsyncParquetOutput::new(&mut dbuf, Layout::Diff);
-                dw.write_diff_batch(diff).await.unwrap();
-                dw.close().await.unwrap();
-                let dr = SerializedFileReader::new(Bytes::from(dbuf)).unwrap();
-                let drows: Vec<_> = dr.get_row_iter(None).unwrap().map(|r| r.unwrap()).collect();
-                assert_eq!(drows.len(), n);
-                for (i, &st) in statuses.iter().enumerate() {
-                    assert_eq!(drows[i].get_string(0).unwrap(), &format!("dk-{i:05}"));
-                    assert_eq!(drows[i].get_string(1).unwrap(), st);
-                }
-            }
-        }
-    }
-}
+#[path = "parquet_v2_tests.rs"]
+mod tests;

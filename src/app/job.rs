@@ -222,9 +222,7 @@ fn resolve_endpoint(explicit: Option<&str>) -> Result<Option<String>, Failure> {
         )
         .hint("e.g. --endpoint-url https://s3.example.com"));
     }
-    if let Err(err) =
-        s3tl::s3::BucketEndpoint::resolve("validate", "us-east-1", Some(trimmed), false)
-    {
+    if let Err(err) = s3tl::s3::BucketEndpoint::validate_custom_endpoint(trimmed) {
         return Err(Failure::usage(
             "usage.invalid_endpoint",
             format!(

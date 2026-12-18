@@ -128,6 +128,20 @@ impl BucketEndpoint {
         })
     }
 
+    /// Validate a custom `--endpoint-url` without fabricating a dummy bucket name.
+    pub fn validate_custom_endpoint(raw_ep: &str) -> Result<(), String> {
+        let safe_ep = || crate::redact::redact_url(raw_ep);
+        let parsed = crate::redact::parse_validated_http_uri(raw_ep.trim())
+            .map_err(|reason| format!("invalid endpoint URL '{}': {reason}", safe_ep()))?;
+        if parsed.has_query_or_fragment {
+            return Err(format!(
+                "endpoint URL '{}' must not contain a query string or fragment",
+                safe_ep()
+            ));
+        }
+        Ok(())
+    }
+
     fn resolve_custom(
         bucket: &str,
         region: &str,

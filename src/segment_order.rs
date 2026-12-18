@@ -48,6 +48,8 @@ struct Inner<T> {
     near_dirty: bool,
     /// Pages of the budget taken: requested, or buffered for the merge.
     pages: usize,
+    /// Approximate payload bytes currently buffered or in-flight across segments.
+    bytes: usize,
     /// Segments waiting for a page, by the key they list from.
     waiters: BTreeMap<(String, usize), Arc<Notify>>,
     waiting_keys: HashMap<usize, String>,
@@ -59,6 +61,14 @@ struct Inner<T> {
 /// budget; the segments past them share half of it. They are the ones the
 /// merge reaches next, including the children cut off its own segment.
 pub const NEAR_SEGMENTS: usize = 256;
+
+/// Dedicated headroom reserved above `budget` for the active merge-head
+/// segment (`reached.or(first)`): guarantees the head segment can ALWAYS make
+/// progress even when non-head segments consume 100% of `budget` (zero
+/// deadlock), while still halting the head segment if downstream Parquet/S3
+/// stalls (zero unbounded OOM).
+const HEAD_RESERVE_PAGES: usize = 32;
+const HEAD_RESERVE_BYTES: usize = 32 * 1024 * 1024;
 
 /// How many segments, finished ones included, `Inner::within` walks for
 /// each place: bounds the walk when finished segments pile up ahead of the
@@ -78,6 +88,7 @@ impl<T> Default for Inner<T> {
             near_cache: HashSet::new(),
             near_dirty: true,
             pages: 0,
+            bytes: 0,
             waiters: BTreeMap::new(),
             waiting_keys: HashMap::new(),
             closed: false,
@@ -147,28 +158,51 @@ impl<T> Inner<T> {
         false
     }
 
+    #[inline]
+    fn under_far_limit(&self, budget: usize, byte_budget: usize) -> bool {
+        (budget == 0 || self.pages < budget / 2)
+            && (byte_budget == 0 || self.bytes < byte_budget / 2)
+    }
+
+    #[inline]
+    fn under_near_limit(&self, budget: usize, byte_budget: usize) -> bool {
+        (budget == 0 || self.pages < budget) && (byte_budget == 0 || self.bytes < byte_budget)
+    }
+
+    #[inline]
+    fn under_head_limit(&self, budget: usize, byte_budget: usize) -> bool {
+        (budget == 0 || self.pages < budget.saturating_add(HEAD_RESERVE_PAGES))
+            && (byte_budget == 0 || self.bytes < byte_budget.saturating_add(HEAD_RESERVE_BYTES))
+    }
+
     /// Whether segment `id` is currently eligible to receive a page permit
-    /// under `budget`.
-    fn can_grant_lowest(&mut self, id: usize, budget: usize) -> bool {
-        budget == 0
-            || self.closed
-            || self.reached.or(self.first) == Some(id)
-            || self.pages < budget / 2
-            || (self.pages < budget && self.is_near(id))
+    /// under `(budget, byte_budget)`.
+    fn can_grant_lowest(&mut self, id: usize, budget: usize, byte_budget: usize) -> bool {
+        if (budget == 0 && byte_budget == 0) || self.closed {
+            return true;
+        }
+        if self.reached.or(self.first) == Some(id) {
+            return self.under_head_limit(budget, byte_budget);
+        }
+        self.under_far_limit(budget, byte_budget)
+            || (self.under_near_limit(budget, byte_budget) && self.is_near(id))
     }
 
     /// Wake the lowest waiting segment eligible to take a page right now.
-    /// When `pages < budget / 2` (or unbounded/closed), the minimum waiter is
-    /// always eligible; when `pages` sits in `[budget / 2, budget)`, scan for
-    /// the lowest eligible (`reached` / `is_near`) waiter so a far segment with
-    /// a low/empty key hint can never starve near segments behind it.
-    fn wake_lowest(&mut self, budget: usize) {
-        let eligible = if budget == 0 || self.closed || self.pages < budget / 2 {
+    /// When under the far limit (or unbounded/closed), the minimum waiter is
+    /// always eligible; when between far and near limits, scan for the lowest
+    /// eligible (`reached` / `is_near`) waiter so a far segment with a
+    /// low/empty key hint can never starve near segments behind it.
+    fn wake_lowest(&mut self, budget: usize, byte_budget: usize) {
+        let eligible = if (budget == 0 && byte_budget == 0)
+            || self.closed
+            || self.under_far_limit(budget, byte_budget)
+        {
             self.waiters
                 .iter()
                 .next()
                 .map(|((_, id), n)| (*id, Arc::clone(n)))
-        } else if self.pages < budget {
+        } else if self.under_near_limit(budget, byte_budget) {
             if self.near_dirty {
                 self.refresh_near_cache();
             }
@@ -185,16 +219,18 @@ impl<T> Inner<T> {
                 }
             }
             found.or(first_near)
-        } else {
+        } else if self.under_head_limit(budget, byte_budget) {
             self.reached.or(self.first).and_then(|target| {
                 self.waiters
                     .iter()
                     .find(|((_, id), _)| *id == target)
                     .map(|((_, id), n)| (*id, Arc::clone(n)))
             })
+        } else {
+            None
         };
         if let Some((id, n)) = eligible
-            && self.can_grant_lowest(id, budget)
+            && self.can_grant_lowest(id, budget, byte_budget)
         {
             n.notify_one();
         }
@@ -207,6 +243,7 @@ impl<T> Inner<T> {
 pub struct PagePermit<'a, T = Batch> {
     order: &'a SegmentOrder<T>,
     counted: bool,
+    bytes: usize,
 }
 
 /// A segment's place among the waiters, left when `acquire` ends or is
@@ -238,7 +275,7 @@ impl<T> Drop for Waiting<'_, T> {
             let mut inner = self.order.inner.lock().unwrap();
             self.leave(&mut inner);
             // It may have been woken for a page: pass it on.
-            inner.wake_lowest(self.order.budget);
+            inner.wake_lowest(self.order.budget, self.order.byte_budget);
         }
     }
 }
@@ -253,7 +290,7 @@ impl<T> PagePermit<'_, T> {
 impl<T> Drop for PagePermit<'_, T> {
     fn drop(&mut self) {
         if self.counted {
-            self.order.release();
+            self.order.release_bytes(self.bytes);
         }
     }
 }
@@ -262,19 +299,23 @@ impl<T> Drop for PagePermit<'_, T> {
 pub struct SegmentOrder<T = Batch> {
     inner: Mutex<Inner<T>>,
     changed: Notify,
-    /// Pages the side may have requested or buffered (0: no budget).
+    /// Pages the side may have requested or buffered (0: no page cap).
     budget: usize,
+    /// Payload bytes the side may have buffered (0: no byte cap).
+    byte_budget: usize,
 }
 
 impl<T> SegmentOrder<T> {
     /// `segments` static segments `0..segments`, in order.
     /// Per-segment channels are unbounded and strictly gated by the global
-    /// `with_page_budget` limit (zero per-segment semaphore/ring overhead).
+    /// `with_page_budget` / `with_byte_budget` limits (zero per-segment
+    /// semaphore/ring overhead).
     pub fn new(segments: usize) -> Self {
         let order = Self {
             inner: Mutex::new(Inner::default()),
             changed: Notify::new(),
             budget: 0,
+            byte_budget: 0,
         };
         {
             let mut inner = order.inner.lock().unwrap();
@@ -292,10 +333,17 @@ impl<T> SegmentOrder<T> {
         order
     }
 
-    /// Bound the pages the side has requested or buffered to `pages` (the
-    /// segment the merge reads aside, which never waits).
+    /// Bound the pages the side has requested or buffered to `pages` (plus a
+    /// dedicated `HEAD_RESERVE_PAGES` headroom for the active merge head).
     pub fn with_page_budget(mut self, pages: usize) -> Self {
         self.budget = pages;
+        self
+    }
+
+    /// Bound the buffered payload bytes across segments to `bytes` (plus a
+    /// dedicated `HEAD_RESERVE_BYTES` headroom for the active merge head).
+    pub fn with_byte_budget(mut self, bytes: usize) -> Self {
+        self.byte_budget = bytes;
         self
     }
 
@@ -324,7 +372,7 @@ impl<T> SegmentOrder<T> {
             inner.sealed.insert(id);
             inner.near_dirty = true;
             // A finished segment frees its place near the merge.
-            inner.wake_lowest(self.budget);
+            inner.wake_lowest(self.budget, self.byte_budget);
         }
         self.changed.notify_waiters();
     }
@@ -353,6 +401,18 @@ impl<T> SegmentOrder<T> {
         self.inner.lock().unwrap().within(id, n)
     }
 
+    /// True once buffered pages or payload bytes have reached half of the
+    /// configured budget, signalling the reactor to pause admitting new
+    /// far-ahead ranges and focus concurrency on unblocking the merge head.
+    pub fn is_pressured(&self) -> bool {
+        if self.budget == 0 && self.byte_budget == 0 {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap();
+        (self.budget > 0 && inner.pages >= self.budget / 2)
+            || (self.byte_budget > 0 && inner.bytes >= self.byte_budget / 2)
+    }
+
     /// The receiver of `id` (once).
     pub fn take_receiver(&self, id: usize) -> Option<UnboundedReceiver<T>> {
         let mut inner = self.inner.lock().unwrap();
@@ -367,14 +427,15 @@ impl<T> SegmentOrder<T> {
             inner.waiting_keys.remove(&prev);
         }
         inner.near_dirty = true;
-        // The merge moved: its new segment never waits, and segments may
-        // have come near it.
-        if let Some(key) = inner.waiting_keys.get(&id)
+        // The merge moved: wake its new head segment if under head reserve,
+        // and wake segments that may have come near it.
+        if inner.under_head_limit(self.budget, self.byte_budget)
+            && let Some(key) = inner.waiting_keys.get(&id)
             && let Some(n) = inner.waiters.get(&(key.clone(), id))
         {
             n.notify_one();
         }
-        inner.wake_lowest(self.budget);
+        inner.wake_lowest(self.budget, self.byte_budget);
         inner.receivers.remove(&id)
     }
 
@@ -382,11 +443,23 @@ impl<T> SegmentOrder<T> {
     /// after `key`, waiting while the side is at its budget. `waiting` is
     /// told when the segment starts and stops waiting.
     pub async fn acquire(&self, id: usize, key: &str, waiting: impl Fn(bool)) -> PagePermit<'_, T> {
+        self.acquire_with_bytes(id, key, 0, waiting).await
+    }
+
+    /// Take a page + `bytes` payload footprint of the budget before segment
+    /// `id` sends a batch after `key`.
+    pub async fn acquire_with_bytes(
+        &self,
+        id: usize,
+        key: &str,
+        bytes: usize,
+        waiting: impl Fn(bool),
+    ) -> PagePermit<'_, T> {
         let mut queued: Option<Waiting<'_, T>> = None;
         loop {
             let notify = {
                 let mut inner = self.inner.lock().unwrap();
-                if self.budget == 0 || inner.closed {
+                if (self.budget == 0 && self.byte_budget == 0) || inner.closed {
                     let was_queued = queued.as_mut().is_some_and(|q| {
                         q.leave(&mut inner);
                         true
@@ -398,6 +471,7 @@ impl<T> SegmentOrder<T> {
                     return PagePermit {
                         order: self,
                         counted: false,
+                        bytes: 0,
                     };
                 }
                 let lowest = inner
@@ -405,18 +479,20 @@ impl<T> SegmentOrder<T> {
                     .keys()
                     .next()
                     .is_none_or(|(k, w)| (k.as_str(), *w) >= (key, id));
-                let grant = inner.reached.or(inner.first) == Some(id)
-                    || (inner.pages < self.budget / 2 && lowest)
-                    || (inner.pages < self.budget && inner.is_near(id));
+                let is_head = inner.reached.or(inner.first) == Some(id);
+                let grant = (is_head && inner.under_head_limit(self.budget, self.byte_budget))
+                    || (inner.under_far_limit(self.budget, self.byte_budget) && lowest)
+                    || (inner.under_near_limit(self.budget, self.byte_budget) && inner.is_near(id));
                 if grant {
                     inner.pages += 1;
+                    inner.bytes = inner.bytes.saturating_add(bytes);
                     let was_queued = queued.as_mut().is_some_and(|q| {
                         q.leave(&mut inner);
                         true
                     });
                     // Room may be left for the next one.
-                    if inner.pages < self.budget {
-                        inner.wake_lowest(self.budget);
+                    if inner.under_near_limit(self.budget, self.byte_budget) {
+                        inner.wake_lowest(self.budget, self.byte_budget);
                     }
                     drop(inner);
                     if was_queued {
@@ -425,6 +501,7 @@ impl<T> SegmentOrder<T> {
                     return PagePermit {
                         order: self,
                         counted: true,
+                        bytes,
                     };
                 }
                 match &queued {
@@ -453,12 +530,18 @@ impl<T> SegmentOrder<T> {
     /// A page leaves the budget: the merge read its rows, or the request
     /// brought none.
     pub fn release(&self) {
-        if self.budget == 0 {
+        self.release_bytes(0);
+    }
+
+    /// A page + `bytes` payload leaves the budget.
+    pub fn release_bytes(&self, bytes: usize) {
+        if self.budget == 0 && self.byte_budget == 0 {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
         inner.pages = inner.pages.saturating_sub(1);
-        inner.wake_lowest(self.budget);
+        inner.bytes = inner.bytes.saturating_sub(bytes);
+        inner.wake_lowest(self.budget, self.byte_budget);
     }
 
     /// The merge is gone (finished or failed): pages are no longer limited
@@ -475,6 +558,11 @@ impl<T> SegmentOrder<T> {
     /// Pages of the budget taken now.
     pub fn pages(&self) -> usize {
         self.inner.lock().unwrap().pages
+    }
+
+    /// Approximate payload bytes currently buffered in the order.
+    pub fn bytes(&self) -> usize {
+        self.inner.lock().unwrap().bytes
     }
 
     /// The segment after `id`, once `id` is sealed.
@@ -505,333 +593,5 @@ impl<T> Drop for SealOnDrop<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn walk(order: &SegmentOrder) -> Vec<usize> {
-        let mut out = Vec::new();
-        let mut cur = order.first();
-        while let Some(id) = cur {
-            out.push(id);
-            cur = order.successor(id).await;
-        }
-        out
-    }
-
-    #[tokio::test]
-    async fn children_go_right_after_their_parent() {
-        let order = SegmentOrder::<Batch>::new(3);
-        order.insert_after(0, 10); // 0 splits: (cut, end0] -> 10
-        order.insert_after(0, 11); // 0 splits lower: 11 before 10
-        order.insert_after(10, 12); // 10 splits: 12 after 10
-        for id in [0, 1, 2, 10, 11, 12] {
-            order.seal(id);
-        }
-        assert_eq!(walk(&order).await, vec![0, 11, 10, 12, 1, 2]);
-    }
-
-    #[tokio::test]
-    async fn successor_waits_for_the_seal() {
-        let order = std::sync::Arc::new(SegmentOrder::<Batch>::new(2));
-        let waiter = {
-            let order = order.clone();
-            tokio::spawn(async move { order.successor(0).await })
-        };
-        tokio::task::yield_now().await;
-        order.insert_after(0, 5);
-        order.seal(0);
-        assert_eq!(waiter.await.unwrap(), Some(5));
-    }
-
-    #[tokio::test]
-    async fn seal_all_releases_waiters_and_closes_unstarted_channels() {
-        let order = std::sync::Arc::new(SegmentOrder::<Batch>::new(2));
-        let mut rx1 = order.take_receiver(1).unwrap();
-        {
-            let _guard = SealOnDrop(&order);
-        }
-        assert_eq!(order.successor(0).await, Some(1));
-        assert!(
-            rx1.recv().await.is_none(),
-            "unstarted segment reads as closed"
-        );
-    }
-
-    #[tokio::test]
-    async fn reach_counts_from_where_the_merge_reads() {
-        let order = SegmentOrder::<Batch>::new(3);
-        // 0 -> 5 -> 1 -> 2: a child cut from 0 comes right after it.
-        order.insert_after(0, 5);
-        assert!(order.within_reach(0, 1));
-        assert!(order.within_reach(5, 2) && !order.within_reach(1, 2));
-        // The merge moves on to 5: reach now counts from there.
-        let _ = order.take_receiver(0);
-        let _ = order.take_receiver(5);
-        assert!(order.within_reach(2, 3));
-        assert!(!order.within_reach(0, 3), "behind the merge");
-    }
-
-    #[tokio::test]
-    async fn finished_segments_take_no_place_in_reach() {
-        let order = SegmentOrder::<Batch>::new(10);
-        assert!(!order.within_reach(5, 3));
-        // 1 to 4 finished (holding pages for the merge): 5 is the third
-        // segment still listing.
-        for id in 1..5 {
-            order.seal(id);
-        }
-        assert!(order.within_reach(5, 3));
-        assert!(!order.within_reach(7, 3));
-        // The walk is bounded: past WITHIN_STEPS per place, nothing is near.
-        let many = SegmentOrder::<Batch>::new(100);
-        for id in 1..99 {
-            many.seal(id);
-        }
-        assert!(many.within_reach(99, 7), "98 finished, within 7 x 16");
-        assert!(!many.within_reach(99, 6), "past 6 x 16 steps");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_waiter_dropped_while_waiting_leaves_the_queue() {
-        let order = budgeted(200, 2);
-        let far = NEAR_SEGMENTS + 10;
-        assert!(take(&order, far, "m").await);
-        // The lowest key waits, then its task is aborted.
-        let low = {
-            let order = Arc::clone(&order);
-            tokio::spawn(async move { order.acquire(far + 1, "a", |_| {}).await.sent() })
-        };
-        tokio::task::yield_now().await;
-        let high = {
-            let order = Arc::clone(&order);
-            tokio::spawn(async move { order.acquire(far + 2, "z", |_| {}).await.sent() })
-        };
-        tokio::task::yield_now().await;
-        low.abort();
-        let _ = low.await;
-        order.release();
-        tokio::time::timeout(std::time::Duration::from_secs(1), high)
-            .await
-            .expect("the page goes to the next waiter, not to the aborted one")
-            .unwrap();
-    }
-
-    /// Segment `id` takes a page (and keeps it counted, as a sent batch),
-    /// unless that takes longer than a second of (paused) time.
-    async fn take(order: &Arc<SegmentOrder>, id: usize, key: &str) -> bool {
-        let order = Arc::clone(order);
-        let key = key.to_string();
-        let task = tokio::spawn(async move { order.acquire(id, &key, |_| {}).await.sent() });
-        tokio::time::timeout(std::time::Duration::from_secs(1), task)
-            .await
-            .is_ok()
-    }
-
-    fn budgeted(segments: usize, pages: usize) -> Arc<SegmentOrder> {
-        Arc::new(SegmentOrder::<Batch>::new(segments).with_page_budget(pages))
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn segments_far_from_the_merge_share_half_the_budget() {
-        let order = budgeted(200, 8);
-        let far = NEAR_SEGMENTS + 10;
-        for i in 0..4 {
-            assert!(take(&order, far + i, &format!("k{}", far + i)).await);
-        }
-        assert!(
-            !take(&order, far + 4, "k~").await,
-            "half the budget is taken"
-        );
-        // The segments the merge reaches next still get pages.
-        for i in 1..5 {
-            assert!(take(&order, i, &format!("a{i}")).await);
-        }
-        assert_eq!(order.pages(), 8);
-        assert!(!take(&order, 5, "a5").await, "the whole budget is taken");
-        // The segment the merge reads never waits.
-        assert!(take(&order, 0, "a0").await);
-        assert_eq!(order.pages(), 9);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_page_given_back_goes_to_the_lowest_key_waiting() {
-        let order = budgeted(200, 2);
-        let far = NEAR_SEGMENTS + 10;
-        assert!(take(&order, far, "m").await);
-        let waiter = |id: usize, key: &'static str| {
-            let order = Arc::clone(&order);
-            tokio::spawn(async move { order.acquire(id, key, |_| {}).await.sent() })
-        };
-        let high = waiter(far + 2, "z");
-        tokio::task::yield_now().await;
-        let low = waiter(far + 1, "n");
-        tokio::task::yield_now().await;
-        order.release();
-        tokio::time::timeout(std::time::Duration::from_secs(1), low)
-            .await
-            .expect("the lower key gets the page")
-            .unwrap();
-        assert!(!high.is_finished(), "the higher key still waits");
-        order.release();
-        tokio::time::timeout(std::time::Duration::from_secs(1), high)
-            .await
-            .expect("then the next")
-            .unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_page_that_brought_no_rows_is_given_back_on_drop() {
-        let order = budgeted(2, 4);
-        {
-            let _page = order.acquire(1, "a", |_| {}).await;
-            assert_eq!(order.pages(), 1);
-        }
-        assert_eq!(order.pages(), 0);
-        order.acquire(1, "a", |_| {}).await.sent();
-        assert_eq!(
-            order.pages(),
-            1,
-            "a sent page stays until the merge reads it"
-        );
-        order.release();
-        assert_eq!(order.pages(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_segment_the_merge_moves_to_stops_waiting() {
-        let order = budgeted(3, 2);
-        assert!(take(&order, 1, "b").await);
-        assert!(take(&order, 2, "c").await);
-        let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let task = {
-            let (order, waits) = (Arc::clone(&order), Arc::clone(&waits));
-            tokio::spawn(async move {
-                order
-                    .acquire(1, "b2", |w| waits.lock().unwrap().push(w))
-                    .await
-                    .sent()
-            })
-        };
-        tokio::task::yield_now().await;
-        assert!(!task.is_finished(), "at its budget");
-        let _ = order.take_receiver(0);
-        let _ = order.take_receiver(1);
-        tokio::time::timeout(std::time::Duration::from_secs(1), task)
-            .await
-            .expect("the merge's own segment never waits")
-            .unwrap();
-        assert_eq!(*waits.lock().unwrap(), vec![true, false]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_closed_order_lets_every_waiting_segment_go() {
-        let order = budgeted(200, 2);
-        let far = NEAR_SEGMENTS + 10;
-        assert!(take(&order, far, "m").await);
-        let task = {
-            let order = Arc::clone(&order);
-            tokio::spawn(async move { order.acquire(far + 1, "n", |_| {}).await.sent() })
-        };
-        tokio::task::yield_now().await;
-        assert!(!task.is_finished());
-        order.close();
-        tokio::time::timeout(std::time::Duration::from_secs(1), task)
-            .await
-            .expect("released")
-            .unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_order_without_a_budget_never_waits() {
-        let order = Arc::new(SegmentOrder::<Batch>::new(200));
-        for i in 0..100 {
-            assert!(take(&order, 150, &format!("k{i:03}")).await);
-        }
-        assert_eq!(order.pages(), 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn wake_lowest_does_not_starve_near_segment_behind_far_waiter() {
-        // budget = 2 -> far half-budget = 1.
-        // Fill 2 pages so both a far segment (key "a", id = NEAR_SEGMENTS + 5)
-        // and a near segment (key "z", id = 1) must wait. Because the far
-        // segment has a lexicographically lower key ("a" < "z"), it sits at
-        // waiters.iter().next()! Releasing 1 page brings pages from 2 -> 1
-        // (in [budget/2, budget)): the far waiter is ineligible, so wake_lowest
-        // MUST scan past it and wake the near segment instead of starving it.
-        let order = budgeted(NEAR_SEGMENTS + 10, 2);
-        let far = NEAR_SEGMENTS + 5;
-        assert!(take(&order, 1, "b1").await);
-        assert!(take(&order, 2, "b2").await);
-        assert_eq!(order.pages(), 2);
-
-        let far_task = {
-            let order = Arc::clone(&order);
-            tokio::spawn(async move { order.acquire(far, "a", |_| {}).await.sent() })
-        };
-        let near_task = {
-            let order = Arc::clone(&order);
-            tokio::spawn(async move { order.acquire(1, "z", |_| {}).await.sent() })
-        };
-        tokio::task::yield_now().await;
-        assert!(!far_task.is_finished());
-        assert!(!near_task.is_finished());
-
-        // Release 1 page -> pages drops to 1 (== budget / 2).
-        order.release();
-        tokio::time::timeout(std::time::Duration::from_secs(1), near_task)
-            .await
-            .expect("near segment must wake even when a far waiter has a lower key")
-            .unwrap();
-        assert!(
-            !far_task.is_finished(),
-            "far waiter must stay paused at half budget"
-        );
-
-        order.close();
-        let _ = far_task.await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn equal_key_waiters_never_deadlock_on_acquire() {
-        // budget = 4 -> half-budget = 2. Fill 2 pages so far segments wait.
-        // Two far segments (`id_lo < id_hi`) wait on the EXACT same key `"same"`.
-        // Releasing 1 page (pages -> 1 < budget/2) wakes `id_lo` (lowest in
-        // BTreeMap `(key, id)` order); a third caller with `id < id_lo` and
-        // key `"same"` must also compare `(key, id)` consistently, and `id_lo`
-        // must acquire immediately without deadlocking against `id_hi`.
-        let order = budgeted(NEAR_SEGMENTS + 20, 4);
-        let id_lo = NEAR_SEGMENTS + 5;
-        let id_hi = NEAR_SEGMENTS + 10;
-        assert!(take(&order, 1, "a1").await);
-        assert!(take(&order, 2, "a2").await);
-        assert_eq!(order.pages(), 2);
-
-        let t_hi = {
-            let order = Arc::clone(&order);
-            tokio::spawn(async move { order.acquire(id_hi, "same", |_| {}).await.sent() })
-        };
-        tokio::task::yield_now().await;
-        let t_lo = {
-            let order = Arc::clone(&order);
-            tokio::spawn(async move { order.acquire(id_lo, "same", |_| {}).await.sent() })
-        };
-        tokio::task::yield_now().await;
-        assert!(!t_hi.is_finished());
-        assert!(!t_lo.is_finished());
-
-        // Release 1 page: pages drops to 1 (< budget / 2 = 2), so `id_lo` must wake and succeed.
-        order.release();
-        tokio::time::timeout(std::time::Duration::from_secs(1), t_lo)
-            .await
-            .expect("lowest (key, id) waiter must acquire without deadlocking")
-            .unwrap();
-
-        // Release another page: `id_hi` must now acquire cleanly too.
-        order.release();
-        tokio::time::timeout(std::time::Duration::from_secs(1), t_hi)
-            .await
-            .expect("second equal-key waiter must acquire once budget frees")
-            .unwrap();
-    }
-}
+#[path = "segment_order_tests.rs"]
+mod tests;

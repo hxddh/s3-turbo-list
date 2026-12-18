@@ -80,96 +80,65 @@ pub(super) fn handle_sdk_error(
     traced: TracedRequest<'_>,
 ) -> Result<(), FlatRuntimeError> {
     let tracker = ctx.get_tracker();
+    let kind = err.classify(ctx.window.has_answered());
+    let retryable = kind.is_retryable();
 
-    match err {
-        S3Error::Service {
-            status,
-            code,
-            message,
-            request_id,
-            body_excerpt,
-            ..
-        } => {
-            ctx.g_state.mark_answered();
-            ctx.window.mark_answered();
-            let kind = ErrorKind::from_service_response(code.as_deref(), status);
-            let retryable = kind.is_retryable();
-
-            if kind.is_throttle() || is_throttle_response(code.as_deref(), Some(status)) {
-                ctx.g_state.inc_throttled();
-            }
-
-            write_trace(
-                ctx,
-                traced
-                    .failure(ctx, status, code.clone(), message.clone(), retryable)
-                    .map(|mut event| {
-                        event.request_id = request_id.clone();
-                        event.truncated_raw_body = body_excerpt.clone();
-                        event
-                    }),
-            );
-
-            debug!(
-                "Service error: code={:?}, msg={:?}, http={}",
-                code, message, status
-            );
-
-            Err(FlatRuntimeError::new(
-                kind,
-                message.unwrap_or_else(|| "Unknown S3 error".into()),
-                next_start.into(),
-            )
-            .with_s3_error_details(status, code, request_id, body_excerpt, tracker))
+    if let S3Error::Service {
+        status,
+        code,
+        message,
+        request_id,
+        body_excerpt,
+        ..
+    } = err
+    {
+        ctx.g_state.mark_answered();
+        ctx.window.mark_answered();
+        if kind.is_throttle() || is_throttle_response(code.as_deref(), Some(status)) {
+            ctx.g_state.inc_throttled();
         }
-        S3Error::MissingCredentials(_) => {
-            let msg = MISSING_CREDENTIALS_MESSAGE.to_string();
-            write_trace(
-                ctx,
-                traced.failure(
-                    ctx,
-                    0,
-                    Some("MissingCredentials".into()),
-                    Some(msg.clone()),
-                    false,
-                ),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::MissingCredentials,
-                msg,
-                next_start.into(),
-            ))
-        }
-        S3Error::Timeout(cause) => {
-            debug!("Transport timeout: {cause}");
-            ctx.g_state.inc_s3_client_timeout();
-            let msg = format!("connection timed out: {cause}");
-            write_trace(
-                ctx,
-                traced.failure(
-                    ctx,
-                    0,
-                    Some("ConnectionTimeout".into()),
-                    Some(msg.clone()),
-                    ErrorKind::ClientConnectionTimeout.is_retryable(),
-                ),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::ClientConnectionTimeout,
-                msg,
-                next_start.into(),
-            ))
-        }
+        write_trace(
+            ctx,
+            traced
+                .failure(ctx, status, code.clone(), message.clone(), retryable)
+                .map(|mut event| {
+                    event.request_id = request_id.clone();
+                    event.truncated_raw_body = body_excerpt.clone();
+                    event
+                }),
+        );
+        debug!(
+            "Service error: code={:?}, msg={:?}, http={}",
+            code, message, status
+        );
+        return Err(FlatRuntimeError::new(
+            kind,
+            message.unwrap_or_else(|| "Unknown S3 error".into()),
+            next_start.into(),
+        )
+        .with_s3_error_details(status, code, request_id, body_excerpt, tracker));
+    }
+
+    if matches!(kind, ErrorKind::ClientConnectionTimeout) {
+        ctx.g_state.inc_s3_client_timeout();
+    } else if matches!(
+        kind,
+        ErrorKind::ClientGeneric | ErrorKind::CredentialsTransient
+    ) {
+        ctx.g_state.inc_s3_client_generic_error();
+    }
+
+    let (trace_code, msg) = match err {
+        S3Error::MissingCredentials(_) => (
+            "MissingCredentials",
+            MISSING_CREDENTIALS_MESSAGE.to_string(),
+        ),
+        S3Error::Timeout(cause) => (
+            "ConnectionTimeout",
+            format!("connection timed out: {cause}"),
+        ),
         S3Error::Connect(cause) => {
-            debug!("Connect error: {cause}");
-            let kind = if !ctx.window.has_answered() {
-                ErrorKind::EndpointUnreachable
-            } else {
-                ctx.g_state.inc_s3_client_generic_error();
-                ErrorKind::ClientGeneric
-            };
-            let retryable = kind.is_retryable();
-            let (code, msg) = if kind == ErrorKind::EndpointUnreachable {
+            if kind == ErrorKind::EndpointUnreachable {
                 (
                     "EndpointUnreachable",
                     format!(
@@ -180,134 +149,27 @@ pub(super) fn handle_sdk_error(
                 )
             } else {
                 ("ConnectFailure", cause)
-            };
-            write_trace(
-                ctx,
-                traced.failure(ctx, 0, Some(code.into()), Some(msg.clone()), retryable),
-            );
-            Err(FlatRuntimeError::new(kind, msg, next_start.into()))
+            }
         }
-        S3Error::ProxyConfig(msg) => {
-            debug!("Proxy configuration/auth error: {msg}");
-            write_trace(
-                ctx,
-                traced.failure(
-                    ctx,
-                    0,
-                    Some("ProxyConfigError".into()),
-                    Some(msg.clone()),
-                    false,
-                ),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::EndpointUnreachable,
-                msg,
-                next_start.into(),
-            ))
-        }
-        S3Error::Tls(msg) => {
-            debug!("TLS configuration/certificate error: {msg}");
-            write_trace(
-                ctx,
-                traced.failure(ctx, 0, Some("TlsError".into()), Some(msg.clone()), false),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::TlsError,
-                msg,
-                next_start.into(),
-            ))
-        }
-        S3Error::InvalidRequest(msg) => {
-            debug!("Invalid HTTP request error: {msg}");
-            write_trace(
-                ctx,
-                traced.failure(
-                    ctx,
-                    0,
-                    Some("InvalidRequest".into()),
-                    Some(msg.clone()),
-                    false,
-                ),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::BadRequest,
-                msg,
-                next_start.into(),
-            ))
-        }
-        S3Error::UnsupportedResponse(msg) => {
-            debug!("Unsupported response root element: {msg}");
-            write_trace(
-                ctx,
-                traced.failure(
-                    ctx,
-                    0,
-                    Some("UnsupportedResponse".into()),
-                    Some(msg.clone()),
-                    false,
-                ),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::NotImplemented,
-                msg,
-                next_start.into(),
-            ))
-        }
-        S3Error::Credentials(msg) => {
-            debug!("Credential provider error: {msg}");
-            write_trace(
-                ctx,
-                traced.failure(
-                    ctx,
-                    0,
-                    Some("CredentialsProviderError".into()),
-                    Some(msg.clone()),
-                    false,
-                ),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::CredentialsProvider,
-                msg,
-                next_start.into(),
-            ))
-        }
-        S3Error::CredentialsTransient(msg) => {
-            debug!("Transient credential refresh error: {msg}");
-            ctx.g_state.inc_s3_client_generic_error();
-            write_trace(
-                ctx,
-                traced.failure(
-                    ctx,
-                    0,
-                    Some("CredentialsRefreshTransient".into()),
-                    Some(msg.clone()),
-                    true,
-                ),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::CredentialsTransient,
-                msg,
-                next_start.into(),
-            ))
-        }
-        S3Error::Transport(msg) | S3Error::XmlParse(msg) => {
-            debug!("Transport/XML error: {msg}");
-            ctx.g_state.inc_s3_client_generic_error();
-            write_trace(
-                ctx,
-                traced.failure(
-                    ctx,
-                    0,
-                    Some("TransportFailure".into()),
-                    Some(msg.clone()),
-                    ErrorKind::ClientGeneric.is_retryable(),
-                ),
-            );
-            Err(FlatRuntimeError::new(
-                ErrorKind::ClientGeneric,
-                msg,
-                next_start.into(),
-            ))
-        }
-    }
+        S3Error::ProxyConfig(msg) => ("ProxyConfigError", msg),
+        S3Error::Tls(msg) => ("TlsError", msg),
+        S3Error::InvalidRequest(msg) => ("InvalidRequest", msg),
+        S3Error::UnsupportedResponse(msg) => ("UnsupportedResponse", msg),
+        S3Error::Credentials(msg) => ("CredentialsProviderError", msg),
+        S3Error::CredentialsTransient(msg) => ("CredentialsRefreshTransient", msg),
+        S3Error::Transport(msg) | S3Error::XmlParse(msg) => ("TransportFailure", msg),
+        S3Error::Service { .. } => unreachable!("handled above"),
+    };
+    debug!("{trace_code}: {msg}");
+    write_trace(
+        ctx,
+        traced.failure(
+            ctx,
+            0,
+            Some(trace_code.into()),
+            Some(msg.clone()),
+            retryable,
+        ),
+    );
+    Err(FlatRuntimeError::new(kind, msg, next_start.into()))
 }

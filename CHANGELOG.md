@@ -3,6 +3,34 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.9] - 2026-12-18
+
+Full closure of 4 verified `v3.3.8` edge cases, zero-copy high-entropy MD5 streaming & `diff-random` LCP backoff, control-plane RPC de-monomorphization & `pool/conn.rs` modularization, byte-bounded `SegmentOrder` backpressure, lock-free HTTP status tracking, and physical test isolation.
+
+### Security & Bug Fixes
+- **Multi-Delimiter Query/Fragment Credential-Shift Redaction (`src/redact.rs`, `tests/cli_integration.rs`)**:
+  - Updated `query_or_fragment_has_credential_shift` to inspect every segment split by `['&', '/', '#', '?']` (catching both `@host:port` and bare-hostname `@host.tld` shifted authorities across multi-delimiter queries and fragments such as `http://alice:80/Secret?p2/p3@127.0.0.1:9000` and `https://alice:443/Secret?k=v#z/w@s3.example.com`) while preserving legitimate `key=email` query parameters and `@`-bearing gateway paths.
+- **Unified `CutCollector` Streaming & Small-Tail Budget Reclaim (`src/auto_hints.rs`)**:
+  - Introduced `CutCollector` as the single source of truth for cut deduplication and live streaming emission, pre-computed `potential_main_budget` before parallel `refine_fut` / `tail_page_fut` execution, recomputed `tail_added_budget` after `<= 1`-page tail budget reclaim, and coalesced Round-2 tail + extra cuts into a single sorted live emission (eliminating 76% missed streaming emissions while preserving 1-RTT WAN startup).
+- **2-VIP HTTP/2 Make-Before-Break Balance (`src/s3/pool/mod.rs`)**:
+  - Excluded retiring connections (`c.retiring`) from `OriginPool::h2_vip_loads()` and armed `H2RotateGuard` before `tokio::spawn` (with full-struct move) so dual-active 2-VIP HTTP/2 gateways stay balanced across make-before-break rotation.
+- **Blocking `merge_head` Page-1 `SplitWake` Alignment (`src/tasks_s3/split.rs`, `src/tasks_s3/reactor.rs`)**:
+  - Added `blocking_head` tracking to `SplitWake` so a blocking `merge_head` segment wakes the reactor immediately on page 1 instead of waiting up to `80 ms` for the periodic poll timer.
+
+### Performance & Memory Bounds
+- **Data-Plane Refinements (`src/data_map/diff.rs`, `src/parquet_v2.rs`, `examples/bench_local.rs`)**:
+  - Added adaptive zero-prefix sub-block LCP backoff (`zero_streak >= 2`) in `merge_unaligned_page`, recovering `diff-random` overhead with zero impact on deep-prefix unaligned diffs.
+  - Streamed uncompressed high-entropy plain `etag_md5` page slices zero-copy via `ChunkBody::Many` + `writev` (eliminating ~1.6 MiB/Row-Group intermediate copy) and lowered `MAX_LOCAL_COMPRESS_SCRATCH_CAP` from 32 MiB to 8 MiB.
+  - Generated synthetic `bench_local` inputs directly in columnar `ObjectPage`s, eliminating artificial AoS harness memory inflation.
+- **Byte-Bounded Global Backpressure (`src/segment_order.rs`, `src/core/page.rs`, `src/core/diff_batch.rs`, `src/utils.rs`, `src/tasks_s3/reactor.rs`, `src/app/run.rs`)**:
+  - Bounded `SegmentOrder`'s deadlock-free head reserve (`HEAD_RESERVE_PAGES = 32`, `HEAD_RESERVE_BYTES = 32 MiB`), added `DIFF_OUTPUT_BUDGET_BYTES = 128 MiB` byte accounting (`approx_heap_bytes()`), gated ahead-segment spawning on `ranges.is_pressured()`, and enforced exact `approx_heap_bytes()` admission in `ParallelRowGroups`.
+
+### Architecture & Code Hygiene
+- **Control-Plane De-Monomorphization & Modularization (`src/flat_cut.rs`, `src/auto_hints.rs`, `src/s3_output.rs`, `src/s3/pool/`, `src/tasks_s3/chain.rs`, `src/startup.rs`, `src/tasks_s3/split.rs`)**:
+  - De-monomorphized RPC-boundary async helpers (`flat_cut` via `KeyProbe<'_>`, `auto_hints` partitioners, `s3_output::retry_call_unit`, and `TlsUnderlay` in `s3/pool`) while keeping all per-row data-plane kernels (`XmlSink`, `parquet_v2`, `diff`, `ndjson`) strictly static and zero-overhead.
+  - Extracted wire framing/handshake helpers into `src/s3/pool/conn.rs`, deduplicated `fetch_hedged_page` / `deliver_shaped_batch` in `src/tasks_s3/chain.rs`, replaced `split.rs::local_short_normal` with self-expiring `defer_normal_at_page`, consolidated `spread`/`cap_boundaries`, collapsed `startup::bisect_tails`, converged `sdk_error.rs` and `checksum.rs` onto `S3Error::classify`, deduplicated SWAR `common_prefix_len` and `put_uleb128`/`put_zigzag_i64`, and added `BucketEndpoint::validate_custom_endpoint`.
+  - Replaced `HttpStatusCodeTracker`'s `Mutex<HashMap>` with a lock-free `Box<[AtomicUsize; 500]>` hot table and physically isolated 16 large inline test suites (>12,300 lines) into dedicated `*_tests.rs` / `tests.rs` sibling modules.
+
 ## [3.3.8] - 2026-12-17
 
 Single-source-of-truth custom endpoint validation & fail-closed URI redaction, structural-separator & ultra-wide Hive partitioning with bilateral diff head-of-line scheduling, multi-VIP DNS reservoir & seamless H1/H2 rotation (zero single-IP churn), inline `PAGE_HINT_SORTED`, sound block-LCP unaligned diff, and `+49%` direct blocking-writer file NDJSON.

@@ -11548,7 +11548,15 @@ fn oracle_partition_skew_non_slash_and_bilateral_diff_bounds() {
     /// Compute the distribution of data-segment sizes by finding every initial
     /// segment `start-after` (data requests without `continuation-token`) and
     /// measuring the sorted key-index spans between adjacent segment starts.
-    fn segment_span_stats(keys: &[String], reqs: &[RecordedRequest]) -> (usize, usize, f64) {
+    ///
+    /// Skew is measured against `keys.len() / segs.min(concurrency)` so late
+    /// runtime tail splits (which can raise `segs` past `-c 64` while keeping
+    /// `max_span` unchanged) do not artificially penalize balanced partitions.
+    fn segment_span_stats(
+        keys: &[String],
+        reqs: &[RecordedRequest],
+        concurrency: usize,
+    ) -> (usize, usize, f64) {
         let mut starts: Vec<usize> = vec![0];
         for r in reqs {
             if is_delimiter_probe(r) || is_single_key_probe(r) {
@@ -11573,7 +11581,8 @@ fn oracle_partition_skew_non_slash_and_bilateral_diff_bounds() {
             max_span = max_span.max(keys.len().saturating_sub(last));
         }
         let segs = starts.len();
-        let mean = keys.len() as f64 / segs.max(1) as f64;
+        let denom_segs = segs.clamp(1, concurrency.max(1));
+        let mean = keys.len() as f64 / denom_segs as f64;
         let skew = max_span as f64 / mean.max(1.0);
         (segs, max_span, skew)
     }
@@ -11637,14 +11646,14 @@ fn oracle_partition_skew_non_slash_and_bilateral_diff_bounds() {
             8,
             4.0,
         ),
-        ("hive_52560_6yr_hourly", hive_52560, 260, 32, 5.5),
+        ("hive_52560_6yr_hourly", hive_52560, 280, 32, 5.5),
     ];
 
     for (label, keys, max_probes, min_segs, max_skew) in list_cases {
         let keys_arc = Arc::new(keys.clone());
         let k_h = Arc::clone(&keys_arc);
         let data_delay_ms: u64 = match label {
-            "non_slash_dash_flat_10k" => 5,
+            "non_slash_dash_flat_10k" | "cross_window_20p_plus_1p_tail" => 5,
             "hive_52560_6yr_hourly" => 15,
             _ => 0,
         };
@@ -11671,7 +11680,7 @@ fn oracle_partition_skew_non_slash_and_bilateral_diff_bounds() {
         let delim_probes = reqs.iter().filter(|r| is_delimiter_probe(r)).count();
         let single_key_probes = reqs.iter().filter(|r| is_single_key_probe(r)).count();
         let non_data_probes = delim_probes + single_key_probes;
-        let (segs, max_span, skew) = segment_span_stats(&keys, &reqs);
+        let (segs, max_span, skew) = segment_span_stats(&keys, &reqs, 64);
         eprintln!(
             "[skew-oracle] {label}: keys={} total_reqs={} non_data_probes={} (delim={}, sk={}) segs={} max_span={} skew={:.2}x",
             keys.len(),

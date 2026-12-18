@@ -407,6 +407,27 @@ const CT_BINARY: u8 = 8;
 const CT_LIST: u8 = 9;
 const CT_STRUCT: u8 = 12;
 
+#[inline]
+pub(crate) fn put_uleb128(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn put_zigzag_i64(out: &mut Vec<u8>, v: i64) {
+    let z = ((v << 1) ^ (v >> 63)) as u64;
+    put_uleb128(out, z);
+}
+
 pub(crate) struct CompactWriter<'a> {
     out: &'a mut Vec<u8>,
 }
@@ -418,24 +439,19 @@ impl<'a> CompactWriter<'a> {
     }
 
     #[inline]
-    fn put_varint(&mut self, mut v: u64) {
-        while v >= 0x80 {
-            self.out.push((v as u8 & 0x7F) | 0x80);
-            v >>= 7;
-        }
-        self.out.push(v as u8);
+    fn put_varint(&mut self, v: u64) {
+        put_uleb128(self.out, v);
     }
 
     #[inline]
     fn put_zigzag_i32(&mut self, v: i32) {
         let z = ((v << 1) ^ (v >> 31)) as u32;
-        self.put_varint(z as u64);
+        put_uleb128(self.out, z as u64);
     }
 
     #[inline]
     fn put_zigzag_i64(&mut self, v: i64) {
-        let z = ((v << 1) ^ (v >> 63)) as u64;
-        self.put_varint(z);
+        put_zigzag_i64(self.out, v);
     }
 
     #[inline]

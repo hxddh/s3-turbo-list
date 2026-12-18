@@ -74,19 +74,21 @@ concurrently and hands cuts to running and queued segments as they arrive.
   (`merge_range`) using vectorized contiguous `memcmp` fast paths (for both
   `--compare etag` and `--compare size`), inline XML `PAGE_HINT_SORTED`
   validation (O(1) chain order check), and sound ultrametric page/64-row-block
-  LCP prefix skipping in unaligned merges (`#[inline(never)] merge_unaligned_page`),
-  with a 1-row boundary lookahead so cross-batch duplicate keys deterministically
-  keep the latest entry.
+  LCP prefix skipping with zero-prefix sub-block backoff in unaligned merges
+  (`#[inline(never)] merge_unaligned_page`), with a 1-row boundary lookahead so
+  cross-batch duplicate keys deterministically keep the latest entry.
 - Both left-heavy and right-heavy ranges split dynamically at runtime (including
   asymmetric right-side splitting when the right twin strongly outpaces left,
   and right-heavy discovery cut delegation after left finishes); when ahead
-  ranges block on `SegmentOrder`, split budget concentrates strictly within
-  reachable `merge_head` ranges (giving bilateral head-of-line precedence to
-  either blocked side with bounded spawn headroom) to break serialization stalls.
+  ranges block or `SegmentOrder` signals byte/slot pressure (`is_pressured()`),
+  split budget concentrates strictly within reachable `merge_head` ranges
+  (giving bilateral head-of-line precedence to either blocked side with bounded
+  spawn headroom and page-1 `SplitWake` signaling) to break serialization stalls.
 - Only differing rows enter `SegmentOrder` (`DIFF_RANGE_SIDE_CAP = 1`,
-  `DIFF_OUTPUT_BUDGET = 512` slots, 1,024-row batches with write-side
-  coalescing capped at 2 MiB key bytes) with bounded parallel Parquet writers
-  (`available_parallelism().clamp(2, 16)`).
+  `DIFF_OUTPUT_BUDGET = 512` slots, `DIFF_OUTPUT_BUDGET_BYTES = 128 MiB`,
+  deadlock-free bounded head reserve of `32` pages / `32 MiB`, 1,024-row
+  batches with write-side coalescing capped at 2 MiB key bytes) with bounded
+  parallel Parquet writers (`available_parallelism().clamp(2, 16)`).
 - `--compare checksum` issues `HeadObject` checksum checks only on same-size
   ETag mismatches, up to 1,024 concurrent pairs (or explicit `-c`, clamped
   `16..=4096`) with independent hedging and refusal verification.
@@ -140,17 +142,19 @@ concurrently and hands cuts to running and queued segments as they arrive.
   - Direct `RLE_DICTIONARY` for `storage_class` and `status`
   - **Adaptive `etag_md5`**: uses a 512-slot stack hash table + lazy index
     allocation for `RLE_DICTIONARY` when low-cardinality and switches
-    automatically to zero-copy raw uncompressed `PLAIN` for high-entropy random
-    MD5 hashes (avoiding futile Zstd compression CPU on random bytes)
+    automatically to zero-copy raw uncompressed `PLAIN` streamed via
+    `ChunkBody::Many` + `writev` for high-entropy random MD5 hashes (avoiding
+    both futile Zstd compression CPU and the ~1.6 MiB/Row-Group concat copy)
   - O(1) all-null chunk short-circuit for sparse optional columns (`etag_parts`,
     `etag_other`, `version_id`)
 - **Multi-core scaling**: Parquet encodes row groups concurrently across
   `available_parallelism().clamp(2, 16)` bounded in-flight workers
-  (`MAX_ROW_GROUPS_IN_FLIGHT = 16`, 256 MiB in-flight input byte cap, 32 MiB
-  pending key-byte flush cap) with `IOV_MAX`-chunked single-hop vectored file
-  writes and cooperative `Drop` cancellation; NDJSON (`-o -` and file output)
-  parallelizes formatting across cores with 4 MiB upfront-reserved buffer
-  pooling, bounded 4,000-row chunk coalescing, and a dedicated direct
+  (`MAX_ROW_GROUPS_IN_FLIGHT = 16`, exact `approx_heap_bytes()` 256 MiB
+  in-flight input cap, 8 MiB thread-local compression scratch retention cap,
+  32 MiB pending key-byte flush cap) with `IOV_MAX`-chunked single-hop vectored
+  file writes and cooperative `Drop` cancellation; NDJSON (`-o -` and file
+  output) parallelizes formatting across cores with 4 MiB upfront-reserved
+  buffer pooling, bounded 4,000-row chunk coalescing, and a dedicated direct
   `BlockingWriteSink` writer thread (eliminating double-buffered async copies).
 - **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally, a 256-slot
   L1-resident open-addressed hash table + 1-slot MRU cache + indexed binary

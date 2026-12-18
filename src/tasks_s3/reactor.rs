@@ -206,6 +206,11 @@ pub const DIFF_RANGE_SIDE_CAP: usize = 1;
 /// ahead of the writer at ~524K (~65 MiB) while keeping the Parquet encoder fed.
 pub const DIFF_OUTPUT_BUDGET: usize = 512;
 
+/// Global byte budget for differing rows buffered ahead of the merge head in
+/// `SegmentOrder` (in addition to `DIFF_OUTPUT_BUDGET` batch cap), preventing
+/// long-key diffs from accumulating gigabytes ahead of a stalled writer.
+pub const DIFF_OUTPUT_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
 /// How many ranges still listing, from the one the writer reads, a
 /// range-aligned diff runs: matches `window::AUTO_CEILING` (1,024) so equal
 /// and sparse diffs saturate high-RTT endpoints without being capped at 256.
@@ -471,7 +476,8 @@ async fn flat_reactor_task(
             && set.len() < hol_max_spawned
             && !ctx.is_quit()
         {
-            let hol_only = set.len() >= max_spawned;
+            let hol_only =
+                set.len() >= max_spawned || ranges.as_ref().is_some_and(|r| r.is_pressured());
             let child_admit = |idx: usize| {
                 if hol_only {
                     linked.within_reach(idx, spawn_cap)
@@ -522,7 +528,7 @@ async fn flat_reactor_task(
             let mut range = None;
             let mut control = fresh(end.clone())
                 .with_scoped_prefix(scoped_prefix.clone())
-                .with_split_wake(split_wake.clone())
+                .with_split_wake(split_wake.clone(), index)
                 .with_end_exclusive(end_exclusive)
                 .starting_at(&start);
             if let (Some(pairs), Some(ranges)) = (&pairs, &ranges) {
@@ -544,7 +550,7 @@ async fn flat_reactor_task(
                     } else {
                         SegmentControl::new_child(twin_end)
                     }
-                    .with_split_wake(split_wake.clone())
+                    .with_split_wake(split_wake.clone(), index)
                     .starting_at(&right_start),
                 );
                 control = control.with_twin(Arc::clone(&twin), pairs.keys.clone());
@@ -807,7 +813,12 @@ async fn flat_reactor_task(
             && (held.is_some()
                 || hints.is_empty()
                 || (set.len() >= max_spawned && active_now < set.len()));
-        split_wake.set_idle(idle_for_wake);
+        let blocking_head = if idle_for_wake && in_key_order && active_now < set.len() {
+            merge_head.as_ref().map(|h| *h.borrow())
+        } else {
+            None
+        };
+        split_wake.set_state(idle_for_wake, blocking_head);
         tokio::select! {
             _ = window.limit_grew(), if has_queued && !ctx.is_quit() => {},
             _ = async {

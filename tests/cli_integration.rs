@@ -920,6 +920,18 @@ fn invalid_endpoint_url_is_usage_error_and_redacts_credentials() {
             "  alice:SuperSecretPass99@host/x?next=http://example.com",
             &["alice", "SuperSecretPass99"][..],
         ),
+        (
+            "http://alice:80/SuperSecretPass1?part2/part3@127.0.0.1:9000",
+            &["alice", "SuperSecretPass1", "part2", "part3"][..],
+        ),
+        (
+            "https://alice:443/SuperSecretPass1?k=v&x=y#z/w@s3.example.com",
+            &["alice", "SuperSecretPass1"][..],
+        ),
+        (
+            "http://alice:80/SuperSecretPass1#a/b@127.0.0.1:9000",
+            &["alice", "SuperSecretPass1"][..],
+        ),
     ] {
         for args in [
             &["list", "s3://b/", "--endpoint-url", bad, "--dry-run"][..],
