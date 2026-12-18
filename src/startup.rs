@@ -921,13 +921,17 @@ pub async fn bisect_tails(
     );
     let found = futures_util::future::join_all(tails.iter().map(|tail| async move {
         if let Some((first_key, last_key, keys)) = &tail.scale_sample {
-            let cuts = if let Some(scale) = &tail.scale {
-                auto_hints::partition_wide_prefix_tail_with_scale_emitting(
+            let owned_scale = tail
+                .scale
+                .clone()
+                .or_else(|| crate::flat_cut::RunScale::new(first_key, last_key, &tail.prefix));
+            if let Some(scale) = owned_scale {
+                let cuts = auto_hints::partition_wide_prefix_tail_with_scale_emitting(
                     &tail.prefix,
                     first_key,
                     last_key,
                     *keys,
-                    scale,
+                    &scale,
                     share,
                     |start_after| {
                         single_key_probe(
@@ -942,31 +946,10 @@ pub async fn bisect_tails(
                     },
                     emit,
                 )
-                .await
-            } else {
-                auto_hints::partition_wide_prefix_tail_emitting(
-                    &tail.prefix,
-                    first_key,
-                    last_key,
-                    *keys,
-                    share,
-                    |start_after| {
-                        single_key_probe(
-                            client,
-                            bucket,
-                            window,
-                            tail.prefix.clone(),
-                            start_after,
-                            timeout_secs,
-                            versions,
-                        )
-                    },
-                    emit,
-                )
-                .await
-            };
-            if !cuts.is_empty() {
-                return cuts;
+                .await;
+                if !cuts.is_empty() {
+                    return cuts;
+                }
             }
         }
         // Cost-aware delimiter continuation for wide non-scale prefix tails

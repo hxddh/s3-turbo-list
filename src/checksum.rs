@@ -70,51 +70,50 @@ enum HeadError {
 /// 503: throttled).
 fn classify(err: &S3Error) -> HeadError {
     use crate::error::*;
-    match err {
-        S3Error::Service { status, code, .. } => {
-            let status = *status;
-            let code = code.as_deref();
-            if status == 404 {
-                return HeadError::Inconclusive;
-            }
-            if code.is_none() && matches!(status, 301 | 307 | 308) {
-                return HeadError::Setup(
-                    ErrorKind::PermanentRedirect,
-                    format!("wrong bucket region (HTTP {status})"),
-                );
-            }
-            if code.is_none() && matches!(status, 400 | 401 | 403) {
-                return HeadError::Refused(status);
-            }
-            let kind = ErrorKind::from_service_response(code, status);
-            let message = format!("{} (HTTP {})", code.unwrap_or("no error code"), status);
-            if kind.is_retryable() {
-                HeadError::Transient(kind, message)
-            } else if kind.is_setup_error() {
-                HeadError::Setup(kind, message)
-            } else {
-                HeadError::Inconclusive
-            }
+    if let S3Error::Service { status, code, .. } = err {
+        let status = *status;
+        let code = code.as_deref();
+        if status == 404 {
+            return HeadError::Inconclusive;
         }
-        S3Error::MissingCredentials(_) => HeadError::Setup(
-            ErrorKind::MissingCredentials,
-            MISSING_CREDENTIALS_MESSAGE.to_string(),
-        ),
-        S3Error::Credentials(m) => HeadError::Setup(ErrorKind::CredentialsProvider, m.clone()),
-        S3Error::CredentialsTransient(m) => {
-            HeadError::Transient(ErrorKind::CredentialsTransient, m.clone())
+        if code.is_none() && matches!(status, 301 | 307 | 308) {
+            return HeadError::Setup(
+                ErrorKind::PermanentRedirect,
+                format!("wrong bucket region (HTTP {status})"),
+            );
         }
-        S3Error::ProxyConfig(m) => HeadError::Setup(ErrorKind::EndpointUnreachable, m.clone()),
-        S3Error::Tls(m) => HeadError::Setup(ErrorKind::TlsError, m.clone()),
-        S3Error::InvalidRequest(m) => HeadError::Setup(ErrorKind::BadRequest, m.clone()),
-        S3Error::UnsupportedResponse(m) => HeadError::Setup(ErrorKind::NotImplemented, m.clone()),
-        S3Error::Timeout(_) => HeadError::Transient(
-            ErrorKind::ClientConnectionTimeout,
-            "connection timed out".to_string(),
-        ),
-        S3Error::Connect(m) | S3Error::Transport(m) | S3Error::XmlParse(m) => {
-            HeadError::Transient(ErrorKind::ClientGeneric, m.clone())
+        if code.is_none() && matches!(status, 400 | 401 | 403) {
+            return HeadError::Refused(status);
         }
+        let kind = ErrorKind::from_service_response(code, status);
+        let message = format!("{} (HTTP {})", code.unwrap_or("no error code"), status);
+        return if kind.is_retryable() {
+            HeadError::Transient(kind, message)
+        } else if kind.is_setup_error() {
+            HeadError::Setup(kind, message)
+        } else {
+            HeadError::Inconclusive
+        };
+    }
+    let kind = err.classify(true);
+    let message = match err {
+        S3Error::MissingCredentials(_) => MISSING_CREDENTIALS_MESSAGE.to_string(),
+        S3Error::Timeout(_) => "connection timed out".to_string(),
+        S3Error::Credentials(m)
+        | S3Error::CredentialsTransient(m)
+        | S3Error::ProxyConfig(m)
+        | S3Error::Tls(m)
+        | S3Error::InvalidRequest(m)
+        | S3Error::UnsupportedResponse(m)
+        | S3Error::Connect(m)
+        | S3Error::Transport(m)
+        | S3Error::XmlParse(m) => m.clone(),
+        S3Error::Service { .. } => unreachable!(),
+    };
+    if kind.is_setup_error() {
+        HeadError::Setup(kind, message)
+    } else {
+        HeadError::Transient(kind, message)
     }
 }
 

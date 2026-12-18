@@ -529,8 +529,9 @@ impl S3Output {
 
     async fn retry_call<T, F, Fut>(&self, timeout: Duration, make: F) -> Result<T, OutputCallError>
     where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, S3Error>>,
+        T: Send,
+        F: FnMut() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T, S3Error>> + Send,
     {
         self.retry_call_inner(
             timeout,
@@ -550,8 +551,9 @@ impl S3Output {
         make: F,
     ) -> Result<T, OutputCallError>
     where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, S3Error>>,
+        T: Send,
+        F: FnMut() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T, S3Error>> + Send,
     {
         // Commit calls must NEVER cancel an already-transmitted PutObject /
         // CompleteMultipartUpload on quit; sibling `abort` is checked before
@@ -575,8 +577,9 @@ impl S3Output {
         make: F,
     ) -> Result<T, OutputCallError>
     where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, S3Error>>,
+        T: Send,
+        F: FnMut() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T, S3Error>> + Send,
     {
         self.retry_call_inner(
             timeout,
@@ -596,9 +599,35 @@ impl S3Output {
         mut make: F,
     ) -> Result<T, OutputCallError>
     where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<T, S3Error>>,
+        T: Send,
+        F: FnMut() -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T, S3Error>> + Send,
     {
+        let slot = std::sync::Mutex::new(None);
+        let slot_ref = &slot;
+        let mut erased = || -> BoxFuture<'_, Result<(), S3Error>> {
+            let fut = make();
+            Box::pin(async move {
+                let val = fut.await?;
+                *slot_ref.lock().unwrap() = Some(val);
+                Ok(())
+            })
+        };
+        self.retry_call_unit(timeout, policy, &mut erased).await?;
+        Ok(slot
+            .into_inner()
+            .unwrap()
+            .expect("retry_call_unit Ok implies value stored"))
+    }
+
+    /// Non-generic retry/timeout/abort state machine shared across all S3
+    /// output RPCs (collapses 7 monomorphizations into one).
+    async fn retry_call_unit<'a>(
+        &self,
+        timeout: Duration,
+        policy: RetryPolicy<'a>,
+        make: &mut (dyn FnMut() -> BoxFuture<'a, Result<(), S3Error>> + Send + 'a),
+    ) -> Result<(), OutputCallError> {
         let mut attempt: u32 = 0;
         let mut ever_ambiguous = false;
         let is_aborted = || {
@@ -648,9 +677,9 @@ impl S3Output {
                 tokio::time::timeout(timeout, make()).await
             };
             let (retryable, throttled, err) = match call_res {
-                Ok(Ok(val)) => {
+                Ok(Ok(())) => {
                     self.mark_answered();
-                    return Ok(val);
+                    return Ok(());
                 }
                 Ok(Err(e)) => {
                     if matches!(e, S3Error::Service { .. }) {

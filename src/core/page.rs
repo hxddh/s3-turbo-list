@@ -29,6 +29,11 @@ impl SparseStringArena {
     }
 
     #[inline]
+    pub fn approx_bytes(&self) -> usize {
+        self.data.len() + self.entries.len() * std::mem::size_of::<(u32, u32, u32)>()
+    }
+
+    #[inline]
     pub fn push(&mut self, row_idx: usize, val: &str) {
         let start = u32::try_from(self.data.len()).expect("sparse arena fits u32");
         self.data.extend_from_slice(val.as_bytes());
@@ -324,6 +329,22 @@ impl ObjectPage {
     #[inline]
     pub fn key_bytes_len(&self) -> usize {
         self.key_data.len()
+    }
+
+    /// Deterministic payload byte footprint across all allocated column buffers
+    /// and sparse arenas.
+    #[inline]
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.key_data.len()
+            + self.key_offsets.len() * 4
+            + self.sizes.len() * 8
+            + self.last_modified.len() * 8
+            + self.etag_md5.len()
+            + self.etag_parts.len() * 2
+            + self.storage_class.len()
+            + self.row_flags.len()
+            + self.etag_other.as_ref().map_or(0, |a| a.approx_bytes())
+            + self.version_id.as_ref().map_or(0, |a| a.approx_bytes())
     }
 
     #[inline]

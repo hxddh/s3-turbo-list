@@ -26,9 +26,10 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use s3tl::config::OutputConfig;
-use s3tl::core::{self, ObjectKey, ObjectPage, ObjectProps};
+use s3tl::core::{self, ObjectPage, ObjectProps};
 use s3tl::data_map;
 use s3tl::s3::xml::ListV2StreamParser;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -46,8 +47,8 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn object(index: usize, dir: u8, variant: u8, high_entropy: bool) -> (ObjectKey, ObjectProps) {
-    let key = format!("prefix-{:04}/object-{:012}.dat", index % 512, index);
+#[inline]
+fn make_props(index: usize, dir: u8, variant: u8, high_entropy: bool) -> ObjectProps {
     let mut etag = if high_entropy {
         let mut out = [0u8; 16];
         let a = splitmix64((index as u64).wrapping_mul(2) ^ (variant as u64));
@@ -66,7 +67,7 @@ fn object(index: usize, dir: u8, variant: u8, high_entropy: bool) -> (ObjectKey,
     let mut props = ObjectProps::new_open(dir, 1024 + (index % 4096) as u64, etag);
     props.set_last_modified_millis(1_767_225_600_000 + index as u64);
     props.set_storage_class("STANDARD");
-    (ObjectKey::from(key), props)
+    props
 }
 
 fn batches(
@@ -76,23 +77,31 @@ fn batches(
     changed_every: usize,
     high_entropy: bool,
 ) -> Vec<Batch> {
-    let mut keys: Vec<usize> = (0..objects).collect();
-    keys.sort_by_key(|i| format!("prefix-{:04}/object-{:012}.dat", i % 512, i));
-    keys.chunks(batch)
-        .map(|chunk| {
-            chunk
-                .iter()
-                .map(|&i| {
-                    object(
-                        i,
-                        dir,
-                        u8::from(changed_every > 0 && i % changed_every == 0),
-                        high_entropy,
-                    )
-                })
-                .collect()
-        })
-        .collect()
+    let batch = batch.max(1);
+    let mut out = Vec::with_capacity(objects.div_ceil(batch));
+    let mut page = ObjectPage::with_capacity(batch.min(objects), batch.min(objects) * 36);
+    let mut key_buf = String::with_capacity(48);
+    // `prefix-{p:04}/object-{i:012}.dat` with `p = i % 512` is strictly sorted
+    // when iterating `p` in `0..512` and `i = p, p + 512, ... < objects`,
+    // avoiding a 1M-String sort vector.
+    for p in 0..512usize {
+        let mut i = p;
+        while i < objects {
+            key_buf.clear();
+            let _ = write!(&mut key_buf, "prefix-{p:04}/object-{i:012}.dat");
+            let variant = u8::from(changed_every > 0 && i % changed_every == 0);
+            page.push(&key_buf, make_props(i, dir, variant, high_entropy));
+            if page.len() == batch {
+                out.push(page);
+                page = ObjectPage::with_capacity(batch, batch * 36);
+            }
+            i += 512;
+        }
+    }
+    if !page.is_empty() {
+        out.push(page);
+    }
+    out
 }
 
 /// Deep 100-byte Hive-path batches, optionally shifting alignment by inserting
@@ -105,44 +114,51 @@ fn deep_hive_batches(
     changed_every: usize,
     insert_leading_key: bool,
 ) -> Vec<Batch> {
-    let mut all: Vec<(String, usize)> =
-        Vec::with_capacity(objects + usize::from(insert_leading_key));
+    let batch = batch.max(1);
+    let total = objects + usize::from(insert_leading_key);
+    let mut out = Vec::with_capacity(total.div_ceil(batch));
+    let mut page = ObjectPage::with_capacity(batch.min(total), batch.min(total) * 112);
+    let mut key_buf = String::with_capacity(128);
+    let push_row = |key: &str, idx: usize, out: &mut Vec<Batch>, page: &mut ObjectPage| {
+        let variant =
+            u8::from(idx != usize::MAX && changed_every > 0 && idx.is_multiple_of(changed_every));
+        let mut etag = [variant; 16];
+        etag[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+        let mut props = ObjectProps::new_open(dir, 1024 + (idx.wrapping_rem(4096)) as u64, etag);
+        props.set_last_modified_millis(1_767_225_600_000 + (idx as u64 & 0xffff));
+        props.set_storage_class("STANDARD");
+        page.push(key, props);
+        if page.len() == batch {
+            out.push(std::mem::replace(
+                page,
+                ObjectPage::with_capacity(batch, batch * 112),
+            ));
+        }
+    };
     if insert_leading_key {
-        all.push((
-            "warehouse/analytics/prod/region=us-east-1/service=payments/dt=2026-12-01/hr=00/0000-extra-inserted.parquet"
-                .to_string(),
+        push_row(
+            "warehouse/analytics/prod/region=us-east-1/service=payments/dt=2026-12-01/hr=00/0000-extra-inserted.parquet",
             usize::MAX,
-        ));
+            &mut out,
+            &mut page,
+        );
     }
     let per_hour = (objects / 64).max(1);
     for i in 0..objects {
         let bucket = (i / per_hour).min(63);
         let day = 1 + (bucket / 24);
         let hr = bucket % 24;
-        all.push((
-            format!(
-                "warehouse/analytics/prod/region=us-east-1/service=payments/dt=2026-12-{day:02}/hr={hr:02}/part-{i:010}.parquet"
-            ),
-            i,
-        ));
+        key_buf.clear();
+        let _ = write!(
+            &mut key_buf,
+            "warehouse/analytics/prod/region=us-east-1/service=payments/dt=2026-12-{day:02}/hr={hr:02}/part-{i:010}.parquet"
+        );
+        push_row(&key_buf, i, &mut out, &mut page);
     }
-    all.chunks(batch)
-        .map(|chunk| {
-            let mut page = ObjectPage::with_capacity(chunk.len(), chunk.len() * 112);
-            for (k, idx) in chunk {
-                let variant =
-                    u8::from(*idx != usize::MAX && changed_every > 0 && idx % changed_every == 0);
-                let mut etag = [variant; 16];
-                etag[..8].copy_from_slice(&(*idx as u64).to_le_bytes());
-                let mut props =
-                    ObjectProps::new_open(dir, 1024 + (idx.wrapping_rem(4096)) as u64, etag);
-                props.set_last_modified_millis(1_767_225_600_000 + (*idx as u64 & 0xffff));
-                props.set_storage_class("STANDARD");
-                page.push(k, props);
-            }
-            page
-        })
-        .collect()
+    if !page.is_empty() {
+        out.push(page);
+    }
+    out
 }
 
 /// Short 16-byte random hex-key batches (0-byte LCP across pages), shifted by
@@ -154,33 +170,44 @@ fn random_hex_batches(
     changed_every: usize,
     insert_leading_key: bool,
 ) -> Vec<Batch> {
+    let batch = batch.max(1);
     let mut vals: Vec<u64> = (0..objects).map(|i| splitmix64(i as u64 + 1)).collect();
     vals.sort_unstable();
     vals.dedup();
-    let mut all: Vec<String> = Vec::with_capacity(vals.len() + usize::from(insert_leading_key));
+    let total = vals.len() + usize::from(insert_leading_key);
+    let mut out = Vec::with_capacity(total.div_ceil(batch));
+    let mut page = ObjectPage::with_capacity(batch.min(total), batch.min(total) * 16);
+    let mut key_buf = String::with_capacity(16);
+    let mut idx = 0usize;
+    let push_row = |key: &str, idx: &mut usize, out: &mut Vec<Batch>, page: &mut ObjectPage| {
+        let cur = *idx;
+        *idx += 1;
+        let variant = u8::from(changed_every > 0 && cur.is_multiple_of(changed_every));
+        let mut etag = [variant; 16];
+        etag[..8].copy_from_slice(&(cur as u64).to_le_bytes());
+        let mut props = ObjectProps::new_open(dir, 1024, etag);
+        props.set_last_modified_millis(1_767_225_600_000);
+        props.set_storage_class("STANDARD");
+        page.push(key, props);
+        if page.len() == batch {
+            out.push(std::mem::replace(
+                page,
+                ObjectPage::with_capacity(batch, batch * 16),
+            ));
+        }
+    };
     if insert_leading_key {
-        all.push("0000000000000000".to_string());
+        push_row("0000000000000000", &mut idx, &mut out, &mut page);
     }
     for v in vals {
-        all.push(format!("{v:016x}"));
+        key_buf.clear();
+        let _ = write!(&mut key_buf, "{v:016x}");
+        push_row(&key_buf, &mut idx, &mut out, &mut page);
     }
-    all.chunks(batch)
-        .enumerate()
-        .map(|(ci, chunk)| {
-            let mut page = ObjectPage::with_capacity(chunk.len(), chunk.len() * 16);
-            for (j, k) in chunk.iter().enumerate() {
-                let idx = ci * batch + j;
-                let variant = u8::from(changed_every > 0 && idx.is_multiple_of(changed_every));
-                let mut etag = [variant; 16];
-                etag[..8].copy_from_slice(&(idx as u64).to_le_bytes());
-                let mut props = ObjectProps::new_open(dir, 1024, etag);
-                props.set_last_modified_millis(1_767_225_600_000);
-                props.set_storage_class("STANDARD");
-                page.push(k, props);
-            }
-            page
-        })
-        .collect()
+    if !page.is_empty() {
+        out.push(page);
+    }
+    out
 }
 
 /// Build one realistic `batch`-key ListObjectsV2 XML page (~260 KiB for 1,000 keys).

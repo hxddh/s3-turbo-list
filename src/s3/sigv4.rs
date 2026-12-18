@@ -100,18 +100,8 @@ pub struct SigV4Signer {
 /// Signed headers produced for an S3 HTTP request.
 #[derive(Debug, Clone)]
 pub struct SignedHeaders {
-    #[cfg(test)]
-    pub amz_date: [u8; 16],
     pub amz_date_header: HeaderValue,
     pub authorization: String,
-}
-
-#[cfg(test)]
-impl SignedHeaders {
-    #[inline]
-    pub fn amz_date_str(&self) -> &str {
-        unsafe { std::str::from_utf8_unchecked(&self.amz_date) }
-    }
 }
 
 /// Extra header to include in the SigV4 signed-header set (name must be
@@ -341,8 +331,6 @@ fn sign_with_daily(
     authorization.push_str(sig_str);
 
     SignedHeaders {
-        #[cfg(test)]
-        amz_date,
         amz_date_header,
         authorization,
     }
@@ -755,7 +743,7 @@ mod tests {
                             now,
                         );
                         assert_eq!(
-                            ours.amz_date_str(),
+                            ours.amz_date_header.to_str().unwrap(),
                             ref_date,
                             "amz_date mismatch for {full_uri}"
                         );

@@ -290,12 +290,16 @@ async fn flat_list(
 
     let window = &ctx.window;
     loop {
-        let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
         let token_ref = page_token.as_deref();
-        let sent = crate::hedge::send_page(
+        let (response, traced) = fetch_hedged_page(
+            ctx,
             window,
-            crate::window::Kind::List,
-            timeout_dur,
+            req_prefix,
+            start_after,
+            token_ref,
+            retry_attempt,
+            &next_start,
+            "ListObjectsV2",
             || {
                 let req = ListObjectsV2Request {
                     prefix: req_prefix,
@@ -312,201 +316,139 @@ async fn flat_list(
                 };
                 async move { ctx.s3_client.list_objects_v2(&req).await }
             },
-            page_outcome,
-            Result::is_ok,
-            page_rank,
         )
-        .await;
-        let traced = TracedRequest {
-            prefix: req_prefix,
+        .await?;
+        let page = response.page;
+        let is_truncated = page.is_truncated;
+        let is_truncated_reported = page.is_truncated_reported;
+        let next_token = page.next_continuation_token;
+        let key_count_opt = page.key_count;
+        let cp_count = page.common_prefixes.len() as i32;
+        common_prefixes_count = common_prefixes_count.saturating_add(page.common_prefixes.len());
+
+        write_trace(
+            ctx,
+            traced.event(ctx, response.status).map(|mut event| {
+                event.is_truncated = is_truncated;
+                event.next_continuation_token = next_token.clone();
+                event.next_continuation_token_present = Some(next_token.is_some());
+                event.key_count = key_count_opt;
+                event.contents_count = Some(page.objects.len() as i32);
+                event.common_prefixes_count = Some(cp_count);
+                event.first_key = page.objects.first_key().map(str::to_string);
+                event.last_key = page.objects.last_key().map(str::to_string);
+                event.request_id = response.request_id;
+                event
+            }),
+        );
+
+        let shaping = control.shaping();
+        let (until, end_exclusive) = control.current_end_spec();
+        let batch = page.objects;
+        let prefixes = page.common_prefixes;
+        let shaped = shape_page(
+            batch,
+            prefixes,
+            &mut next_start,
             start_after,
-            continuation_token: page_token.as_deref(),
-            retry_attempt,
-            latency_ms: sent.latency.as_millis() as u64,
-            hedged: sent.hedged,
-        };
-        record_discarded(ctx, sent.discarded, &next_start, traced);
-        let res = sent.answer;
+            until.as_deref(),
+            end_exclusive,
+            emit_common_prefixes,
+        )
+        .map_err(|violation| {
+            FlatRuntimeError::new(
+                ErrorKind::InconsistentListing,
+                format!(
+                    "ListObjectsV2 returned keys out of order ({}); the endpoint \
+                     breaks the S3 listing contract",
+                    violation
+                ),
+                next_start.clone(),
+            )
+        })?;
+        let batch = shaped.batch;
+        is_ended = shaped.ended;
+        object_count = object_count.saturating_add(shaped.objects);
+        control.record_page(&next_start);
+        control.record_sample(&batch);
+        drop(shaping);
 
-        match res {
-            None => {
-                debug!("flat_list timeout at next_start: {}", next_start);
-                ctx.g_state.inc_task_next_stream_timeout();
+        deliver_shaped_batch(ctx, segment_index, control, batch, &next_start, true).await?;
 
-                write_trace(
-                    ctx,
-                    traced.failure(
-                        ctx,
-                        0,
-                        Some("StreamTimeout".into()),
-                        Some("ListObjectsV2 stream timeout".into()),
-                        true,
-                    ),
-                );
+        page_count = page_count.saturating_add(1);
 
-                return Err(FlatRuntimeError::new(
-                    ErrorKind::StreamTimeout,
-                    "ListObjectsV2 stream timeout".into(),
-                    next_start,
-                ));
-            }
-            Some(Err(s3_err)) => {
-                return handle_sdk_error(s3_err, &next_start, ctx, traced);
-            }
-            Some(Ok(response)) => {
-                ctx.g_state.mark_answered();
-                ctx.window.mark_answered();
-                let page = response.page;
-                let is_truncated = page.is_truncated;
-                let is_truncated_reported = page.is_truncated_reported;
-                let next_token = page.next_continuation_token;
-                let key_count_opt = page.key_count;
-                let cp_count = page.common_prefixes.len() as i32;
-                common_prefixes_count =
-                    common_prefixes_count.saturating_add(page.common_prefixes.len());
-
-                write_trace(
-                    ctx,
-                    traced.event(ctx, response.status).map(|mut event| {
-                        event.is_truncated = is_truncated;
-                        event.next_continuation_token = next_token.clone();
-                        event.next_continuation_token_present = Some(next_token.is_some());
-                        event.key_count = key_count_opt;
-                        event.contents_count = Some(page.objects.len() as i32);
-                        event.common_prefixes_count = Some(cp_count);
-                        event.first_key = page.objects.first_key().map(str::to_string);
-                        event.last_key = page.objects.last_key().map(str::to_string);
-                        event.request_id = response.request_id;
-                        event
-                    }),
-                );
-
-                let shaping = control.shaping();
-                let (until, end_exclusive) = control.current_end_spec();
-                let batch = page.objects;
-                let prefixes = page.common_prefixes;
-                let shaped = shape_page(
-                    batch,
-                    prefixes,
-                    &mut next_start,
-                    start_after,
-                    until.as_deref(),
-                    end_exclusive,
-                    emit_common_prefixes,
-                )
-                .map_err(|violation| {
-                    FlatRuntimeError::new(
-                        ErrorKind::InconsistentListing,
-                        format!(
-                            "ListObjectsV2 returned keys out of order ({}); the endpoint \
-                             breaks the S3 listing contract",
-                            violation
-                        ),
-                        next_start.clone(),
-                    )
-                })?;
-                let batch = shaped.batch;
-                is_ended = shaped.ended;
-                object_count = object_count.saturating_add(shaped.objects);
-                control.record_page(&next_start);
-                control.record_sample(&batch);
-                drop(shaping);
-
-                // Send batch to data_map via bounded channel.
-                if !batch.is_empty() {
-                    let mut batch = batch;
-                    batch.segment_id = segment_index as u32;
-                    if let Err(e) = send_batch(ctx, control, batch).await {
-                        if !ctx.is_quit() {
-                            error!("Failed to send data to data_map channel: {}", e);
-                        }
-                        return Err(FlatRuntimeError::new(
-                            ErrorKind::ClientGeneric,
-                            format!("Data map channel closed: {}", e),
-                            next_start,
-                        ));
-                    }
-                }
-                if !next_start.is_empty() {
-                    control.record_sent(&next_start);
-                }
-
-                page_count = page_count.saturating_add(1);
-
-                if is_ended {
-                    break;
-                }
-
-                // Next page, or the end of the listing.  A fresh, non-empty
-                // token continues the chain unless the page said
-                // IsTruncated=false (an endpoint that hands out a token on
-                // every final page would otherwise page forever).  Without
-                // one the listing ends — unless
-                // the endpoint said there is more: IsTruncated=true with no
-                // usable token, or the token it was just sent handed back
-                // (not explicitly IsTruncated=false), is a truncated page that
-                // cannot be followed.  That must not pass for completion: fail
-                // the attempt at the last key seen, so the retry loop resumes
-                // with start-after — refunding the budget while it advances,
-                // failing the run if the endpoint is stuck.
-                let next_token = next_token.filter(|token| !token.is_empty());
-                if next_start != cycle_start {
-                    cycle_start.clone_from(&next_start);
-                    cycle_tokens.clear();
-                }
-                if let Some(token) = &page_token {
-                    cycle_tokens.insert(token.clone());
-                }
-                let repeated = next_token
-                    .as_ref()
-                    .is_some_and(|token| cycle_tokens.contains(token));
-                if !repeated && next_token.is_some() && is_truncated_reported != Some(false) {
-                    page_token = next_token;
-                    continue;
-                }
-                let unfollowable = if repeated {
-                    is_truncated_reported != Some(false)
-                } else {
-                    is_truncated_reported == Some(true)
-                };
-                if unfollowable {
-                    let reason = if repeated {
-                        "handed back a continuation token it had already sent without \
-                         listing anything since"
-                    } else {
-                        "reported IsTruncated=true without a NextContinuationToken"
-                    };
-                    warn!(
-                        "Segment {}: ListObjectsV2 {}; resuming after '{}' with start-after",
-                        segment_index, reason, next_start
-                    );
-                    return Err(FlatRuntimeError::new(
-                        ErrorKind::PaginationBroken,
-                        format!("truncated ListObjectsV2 page: endpoint {}", reason),
-                        next_start,
-                    ));
-                }
-
-                // Pagination complete — emit final trace event (the record
-                // the paginator's end of stream used to produce).
-                write_trace(
-                    ctx,
-                    TracedRequest {
-                        latency_ms: 0,
-                        hedged: false,
-                        ..traced
-                    }
-                    .event(ctx, 200)
-                    .map(|mut event| {
-                        event.key_count = Some(0);
-                        event.contents_count = Some(0);
-                        event.common_prefixes_count = Some(0);
-                        event
-                    }),
-                );
-                break;
-            }
+        if is_ended {
+            break;
         }
+
+        // Next page, or the end of the listing.  A fresh, non-empty
+        // token continues the chain unless the page said
+        // IsTruncated=false (an endpoint that hands out a token on
+        // every final page would otherwise page forever).  Without
+        // one the listing ends — unless
+        // the endpoint said there is more: IsTruncated=true with no
+        // usable token, or the token it was just sent handed back
+        // (not explicitly IsTruncated=false), is a truncated page that
+        // cannot be followed.  That must not pass for completion: fail
+        // the attempt at the last key seen, so the retry loop resumes
+        // with start-after — refunding the budget while it advances,
+        // failing the run if the endpoint is stuck.
+        let next_token = next_token.filter(|token| !token.is_empty());
+        if next_start != cycle_start {
+            cycle_start.clone_from(&next_start);
+            cycle_tokens.clear();
+        }
+        if let Some(token) = &page_token {
+            cycle_tokens.insert(token.clone());
+        }
+        let repeated = next_token
+            .as_ref()
+            .is_some_and(|token| cycle_tokens.contains(token));
+        if !repeated && next_token.is_some() && is_truncated_reported != Some(false) {
+            page_token = next_token;
+            continue;
+        }
+        let unfollowable = if repeated {
+            is_truncated_reported != Some(false)
+        } else {
+            is_truncated_reported == Some(true)
+        };
+        if unfollowable {
+            let reason = if repeated {
+                "handed back a continuation token it had already sent without \
+                         listing anything since"
+            } else {
+                "reported IsTruncated=true without a NextContinuationToken"
+            };
+            warn!(
+                "Segment {}: ListObjectsV2 {}; resuming after '{}' with start-after",
+                segment_index, reason, next_start
+            );
+            return Err(FlatRuntimeError::new(
+                ErrorKind::PaginationBroken,
+                format!("truncated ListObjectsV2 page: endpoint {}", reason),
+                next_start,
+            ));
+        }
+
+        // Pagination complete — emit final trace event (the record
+        // the paginator's end of stream used to produce).
+        write_trace(
+            ctx,
+            TracedRequest {
+                latency_ms: 0,
+                hedged: false,
+                ..traced
+            }
+            .event(ctx, 200)
+            .map(|mut event| {
+                event.key_count = Some(0);
+                event.contents_count = Some(0);
+                event.common_prefixes_count = Some(0);
+                event
+            }),
+        );
+        break;
     }
 
     let ended_by = if is_ended { "boundary" } else { "pagination" };
@@ -529,6 +471,102 @@ async fn flat_list(
         "Segment complete: start={}, end={:?}, pages={}",
         start_after, final_end, page_count
     );
+    Ok(())
+}
+
+/// Shared hedged page fetch, discard accounting, timeout trace/error, and
+/// SDK error classification used by both `flat_list` and `versions_list`.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_hedged_page<'a, T, F, Fut>(
+    ctx: &S3TaskContext,
+    window: &crate::window::Window,
+    req_prefix: &'a str,
+    start_after: &'a str,
+    continuation_token: Option<&'a str>,
+    retry_attempt: u32,
+    next_start: &str,
+    op_name: &'static str,
+    send: F,
+) -> Result<(T, TracedRequest<'a>), FlatRuntimeError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, S3Error>>,
+{
+    let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
+    let sent = crate::hedge::send_page(
+        window,
+        crate::window::Kind::List,
+        timeout_dur,
+        send,
+        page_outcome,
+        Result::is_ok,
+        page_rank,
+    )
+    .await;
+    let traced = TracedRequest {
+        prefix: req_prefix,
+        start_after,
+        continuation_token,
+        retry_attempt,
+        latency_ms: sent.latency.as_millis() as u64,
+        hedged: sent.hedged,
+    };
+    record_discarded(ctx, sent.discarded, next_start, traced);
+    match sent.answer {
+        None => {
+            debug!("{op_name} timeout at next_start: {next_start}");
+            ctx.g_state.inc_task_next_stream_timeout();
+            write_trace(
+                ctx,
+                traced.failure(
+                    ctx,
+                    0,
+                    Some("StreamTimeout".into()),
+                    Some(format!("{op_name} stream timeout")),
+                    true,
+                ),
+            );
+            Err(FlatRuntimeError::new(
+                ErrorKind::StreamTimeout,
+                format!("{op_name} stream timeout"),
+                next_start.to_string(),
+            ))
+        }
+        Some(Err(s3_err)) => Err(handle_sdk_error(s3_err, next_start, ctx, traced).unwrap_err()),
+        Some(Ok(response)) => {
+            ctx.g_state.mark_answered();
+            ctx.window.mark_answered();
+            Ok((response, traced))
+        }
+    }
+}
+
+/// Shared shaped-batch delivery and `record_sent` accounting for `flat_list`
+/// and `versions_list`.
+async fn deliver_shaped_batch(
+    ctx: &S3TaskContext,
+    segment_index: usize,
+    control: &SegmentControl,
+    mut batch: ObjectPage,
+    next_start: &str,
+    log_send_error: bool,
+) -> Result<(), FlatRuntimeError> {
+    if !batch.is_empty() {
+        batch.segment_id = segment_index as u32;
+        if let Err(e) = send_batch(ctx, control, batch).await {
+            if log_send_error && !ctx.is_quit() {
+                error!("Failed to send data to data_map channel: {}", e);
+            }
+            return Err(FlatRuntimeError::new(
+                ErrorKind::ClientGeneric,
+                format!("Data map channel closed: {}", e),
+                next_start.to_string(),
+            ));
+        }
+    }
+    if !next_start.is_empty() {
+        control.record_sent(next_start);
+    }
     Ok(())
 }
 
@@ -800,13 +838,17 @@ async fn versions_list(
     let segment_start = Instant::now();
     loop {
         let window = &ctx.window;
-        let timeout_dur = window.timeout(Duration::from_secs(ctx.operation_timeout_secs));
         let key_marker_opt = (!key_marker.is_empty()).then_some(key_marker.as_str());
         let version_marker_opt = version_marker.as_deref();
-        let sent = crate::hedge::send_page(
+        let (response, traced) = fetch_hedged_page(
+            ctx,
             window,
-            crate::window::Kind::List,
-            timeout_dur,
+            req_prefix,
+            start_after,
+            version_marker_opt,
+            retry_attempt,
+            next_start,
+            "ListObjectVersions",
             || {
                 let req = ListVersionsRequest {
                     prefix: req_prefix,
@@ -818,48 +860,8 @@ async fn versions_list(
                 };
                 async move { ctx.s3_client.list_object_versions(&req).await }
             },
-            page_outcome,
-            Result::is_ok,
-            page_rank,
         )
-        .await;
-        let traced = TracedRequest {
-            prefix: req_prefix,
-            start_after,
-            continuation_token: version_marker.as_deref(),
-            retry_attempt,
-            latency_ms: sent.latency.as_millis() as u64,
-            hedged: sent.hedged,
-        };
-        record_discarded(ctx, sent.discarded, next_start, traced);
-        let response = match sent.answer {
-            None => {
-                ctx.g_state.inc_task_next_stream_timeout();
-                write_trace(
-                    ctx,
-                    traced.failure(
-                        ctx,
-                        0,
-                        Some("StreamTimeout".into()),
-                        Some("ListObjectVersions stream timeout".into()),
-                        true,
-                    ),
-                );
-                return Err(FlatRuntimeError::new(
-                    ErrorKind::StreamTimeout,
-                    "ListObjectVersions stream timeout".into(),
-                    next_start.clone(),
-                ));
-            }
-            Some(Err(s3_err)) => {
-                return handle_sdk_error(s3_err, next_start, ctx, traced);
-            }
-            Some(Ok(resp)) => {
-                ctx.g_state.mark_answered();
-                ctx.window.mark_answered();
-                resp
-            }
-        };
+        .await?;
         let mut page = response.page;
         let truncated = page.is_truncated;
         let next_key_marker = page.next_key_marker.take();
@@ -937,20 +939,7 @@ async fn versions_list(
         control.record_sample(&batch);
         drop(shaping);
         row_count = row_count.saturating_add(batch.len());
-        if !batch.is_empty() {
-            let mut batch = batch;
-            batch.segment_id = segment_index as u32;
-            if let Err(e) = send_batch(ctx, control, batch).await {
-                return Err(FlatRuntimeError::new(
-                    ErrorKind::ClientGeneric,
-                    format!("Data map channel closed: {}", e),
-                    next_start.clone(),
-                ));
-            }
-        }
-        if !next_start.is_empty() {
-            control.record_sent(next_start);
-        }
+        deliver_shaped_batch(ctx, segment_index, control, batch, next_start, false).await?;
         page_count = page_count.saturating_add(1);
         if ended || !truncated {
             let final_end = control.current_end();

@@ -115,6 +115,31 @@ impl DiffColumnBatch {
         Self::with_capacity_for(rows, key_bytes, true)
     }
 
+    /// Deterministic payload byte footprint across all column buffers and
+    /// sparse arenas (uses `.len()` so acquire/release byte accounting matches
+    /// identically across channel hops).
+    #[inline]
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.key_data.len()
+            + self.key_offsets.len() * 4
+            + self.status.len()
+            + (self.left_size.len() + self.right_size.len()) * 8
+            + (self.left_last_modified.len() + self.right_last_modified.len()) * 8
+            + self.left_etag_md5.len()
+            + self.right_etag_md5.len()
+            + (self.left_etag_parts.len() + self.right_etag_parts.len()) * 2
+            + self.left_checksum_mask.len()
+            + self.right_checksum_mask.len()
+            + self
+                .left_etag_other
+                .as_ref()
+                .map_or(0, |a| a.approx_bytes())
+            + self
+                .right_etag_other
+                .as_ref()
+                .map_or(0, |a| a.approx_bytes())
+    }
+
     pub fn with_capacity_for(rows: usize, key_bytes: usize, track_checksum: bool) -> Self {
         let mut key_offsets = Vec::with_capacity(rows.saturating_add(1));
         key_offsets.push(0);
