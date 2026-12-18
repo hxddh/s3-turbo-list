@@ -9,14 +9,6 @@ use crate::s3::xml::{
     CompleteMultipartOutcome, CompleteMultipartStreamParser, ListV2Page, ListV2StreamParser,
     ListVersionsPage, ListVersionsStreamParser, parse_error_xml, parse_upload_id_xml,
 };
-use aws_smithy_runtime_api::client::http::{
-    HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpClient,
-    SharedHttpConnector,
-};
-use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
-use aws_smithy_runtime_api::client::result::ConnectorError;
-use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
-use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT};
 use http::uri::PathAndQuery;
@@ -33,8 +25,6 @@ const MAX_SMALL_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_DRAIN_BYTES: usize = 256 * 1024;
 const ERROR_EXCERPT_BYTES: usize = 512;
 const OFFLOAD_SHA256_MIN_BYTES: usize = 256 * 1024;
-/// Upper bound on credential-provider HTTP response bodies (IMDS/ECS/STS/SSO).
-const MAX_AUTH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 static H_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 static H_AMZ_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
@@ -44,142 +34,6 @@ static V_USER_AGENT: HeaderValue =
     HeaderValue::from_static(concat!("s3tl/", env!("CARGO_PKG_VERSION")));
 static V_CHECKSUM_ENABLED: HeaderValue = HeaderValue::from_static("ENABLED");
 static V_EMPTY_SHA256: HeaderValue = HeaderValue::from_static(EMPTY_PAYLOAD_SHA256);
-/// Default read timeout for `aws-config` calls (STS/SSO) when `BehaviorVersion`
-/// leaves `HttpConnectorSettings::read_timeout()` unset (`None`).
-const DEFAULT_AUTH_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Minimal `aws-smithy-runtime-api` `HttpClient` backed by our own [`S3Transport`].
-/// Allows `aws-config` (IMDSv2, ECS, STS, WebIdentity, SSO) to reuse our single
-/// rustls/hyper/DNS stack without pulling in `aws-smithy-http-client`/`hyper-rustls`/`tower`.
-#[derive(Debug, Clone)]
-struct S3TransportHttpClient {
-    transport: S3Transport,
-}
-
-impl S3TransportHttpClient {
-    fn shared(transport: S3Transport) -> SharedHttpClient {
-        SharedHttpClient::new(Self { transport })
-    }
-}
-
-impl HttpClient for S3TransportHttpClient {
-    fn http_connector(
-        &self,
-        settings: &HttpConnectorSettings,
-        _components: &RuntimeComponents,
-    ) -> SharedHttpConnector {
-        let connect_timeout = settings.connect_timeout();
-        let transport = match connect_timeout {
-            Some(ct) => self.transport.with_connect_timeout(ct),
-            None => self.transport.clone(),
-        };
-        SharedHttpConnector::new(S3TransportHttpConnector {
-            transport,
-            connect_timeout,
-            read_timeout: settings.read_timeout(),
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
-struct S3TransportHttpConnector {
-    transport: S3Transport,
-    connect_timeout: Option<Duration>,
-    read_timeout: Option<Duration>,
-}
-
-impl HttpConnector for S3TransportHttpConnector {
-    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let transport = self.transport.clone();
-        let connect_timeout = self.connect_timeout;
-        let read_timeout = self.read_timeout.unwrap_or(DEFAULT_AUTH_READ_TIMEOUT);
-        // `send_uri` covers both connect (enforced internally by `transport`)
-        // and waiting for response headers; budget connect + read so slow
-        // connects don't eat into `read_timeout` (e.g. IMDS 1s+1s).
-        let header_budget = connect_timeout
-            .map(|ct| ct.saturating_add(read_timeout))
-            .unwrap_or(read_timeout);
-        HttpConnectorFuture::new(async move {
-            let http_req = request
-                .try_into_http1x()
-                .map_err(|e| ConnectorError::user(e.into()))?;
-            let (parts, sdk_body) = http_req.into_parts();
-            let body_bytes = if let Some(b) = sdk_body.bytes() {
-                Bytes::copy_from_slice(b)
-            } else {
-                sdk_body
-                    .collect()
-                    .await
-                    .map_err(|e| ConnectorError::other(e, None))?
-                    .to_bytes()
-            };
-            let mut headers = Vec::with_capacity(parts.headers.len());
-            for (name, value) in &parts.headers {
-                headers.push((name.clone(), value.clone()));
-            }
-            let raw = tokio::time::timeout(
-                header_budget,
-                transport.send_uri(parts.method, parts.uri, &headers, body_bytes),
-            )
-            .await
-            .map_err(|_| ConnectorError::timeout("HTTP request timed out".into()))?
-            .map_err(transport_to_connector_error)?;
-
-            let resp_bytes = tokio::time::timeout(
-                read_timeout,
-                read_bounded_auth_body(raw.body, MAX_AUTH_RESPONSE_BYTES),
-            )
-            .await
-            .map_err(|_| ConnectorError::timeout("HTTP response body timed out".into()))??;
-
-            let mut builder = http::Response::builder().status(raw.status);
-            for (name, value) in &raw.headers {
-                builder = builder.header(name, value);
-            }
-            let http_resp = builder
-                .body(SdkBody::from(resp_bytes))
-                .map_err(|e| ConnectorError::other(e.into(), None))?;
-            HttpResponse::try_from(http_resp).map_err(|e| ConnectorError::other(e.into(), None))
-        })
-    }
-}
-
-fn transport_to_connector_error(err: TransportError) -> ConnectorError {
-    match err {
-        TransportError::InvalidRequest(m) => ConnectorError::user(m.into()),
-        TransportError::ConnectTimeout(m) => ConnectorError::timeout(m.into()).never_connected(),
-        TransportError::Connect(e) => ConnectorError::io(e.into()).never_connected(),
-        TransportError::ProxyConfig(m) | TransportError::TlsConfig(m) => {
-            ConnectorError::user(m.into())
-        }
-        TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
-            ConnectorError::io(m.into())
-        }
-    }
-}
-
-async fn read_bounded_auth_body(
-    mut body: PooledBody,
-    limit: usize,
-) -> Result<Bytes, ConnectorError> {
-    use http_body::Body as _;
-    let mut out = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|e| ConnectorError::io(e.into()))?;
-        if let Some(data) = frame.data_ref() {
-            if out.len().saturating_add(data.len()) > limit {
-                return Err(ConnectorError::io(
-                    format!("credential endpoint response exceeded {limit} bytes").into(),
-                ));
-            }
-            out.extend_from_slice(data);
-        }
-        if body.is_end_stream() {
-            break;
-        }
-    }
-    Ok(Bytes::from(out))
-}
 
 /// Shared runtime state across all `S3Client` instances of a run: one TLS
 /// config, one DNS cache, one connection pool, and one credential cache.
@@ -193,62 +47,17 @@ pub struct S3Shared {
 /// Resolve the ambient signing region strictly from local sources
 /// (non-blank `AWS_REGION` / `AWS_DEFAULT_REGION` and `~/.aws/config` profile)
 /// without hitting the EC2 IMDS network endpoint.
-pub async fn resolve_local_region() -> Option<String> {
-    for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
-        if let Ok(val) = std::env::var(var) {
-            if val.bytes().all(|b| b == b' ' || b == b'\t') {
-                continue;
-            }
-            let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
-            if super::endpoint::validate_region(trimmed).is_ok() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    use aws_config::meta::region::ProvideRegion as _;
-    let profile = aws_config::profile::ProfileFileRegionProvider::builder().build();
-    profile
-        .region()
-        .await
-        .map(|r| r.as_ref().trim().to_string())
-        .filter(|r| super::endpoint::validate_region(r).is_ok())
-}
-
-/// Synchronous wrapper around [`resolve_local_region`] for offline CLI
-/// validation and `--dry-run` planning (pure local env + `~/.aws/config` reads,
-/// zero network I/O).
 pub fn resolve_local_region_blocking() -> Option<String> {
-    for var in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
-        if let Ok(val) = std::env::var(var) {
-            if val.bytes().all(|b| b == b' ' || b == b'\t') {
-                continue;
-            }
-            let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
-            if super::endpoint::validate_region(trimmed).is_ok() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()
-        .and_then(|rt| rt.block_on(resolve_local_region()))
+    crate::s3::credentials::resolve_local_region()
 }
 
 impl S3Shared {
-    /// Load AWS credentials and local default region from the standard
-    /// `aws-config` provider chain (`env`, `~/.aws/credentials`, SSO,
-    /// WebIdentity, ECS, IMDS) using our shared [`S3Transport`].
-    pub async fn from_env(connect_timeout: Duration) -> Self {
-        Self::from_env_with_region(connect_timeout, None).await
-    }
-
-    /// Like [`Self::from_env`], accepting an optional AWS-only CLI `--region`
-    /// fallback for `aws-config` STS/SSO credential providers when no local
-    /// `AWS_REGION`/`~/.aws/config` region is set. `self.default_region` always
-    /// reflects only ambient local env/profile config so one side's `--region`
-    /// (e.g. R2 `auto` or BOS `bj`) never poisons another side's bucket region.
+    /// Load AWS credentials and local default region, accepting an optional
+    /// AWS-only CLI `--region` fallback for STS/SSO credential providers when
+    /// no local `AWS_REGION`/`~/.aws/config` region is set. `self.default_region`
+    /// always reflects only ambient local env/profile config so one side's
+    /// `--region` (e.g. R2 `auto` or BOS `bj`) never poisons another side's
+    /// bucket region.
     pub async fn from_env_with_region(
         connect_timeout: Duration,
         aws_region_hint: Option<&str>,
@@ -256,45 +65,29 @@ impl S3Shared {
         let transport = tokio::task::spawn_blocking(move || S3Transport::new(connect_timeout))
             .await
             .unwrap_or_else(|_| S3Transport::new(connect_timeout));
-        let default_region = resolve_local_region().await;
+        let default_region = resolve_local_region_blocking();
         let sanitized_hint = aws_region_hint
             .map(str::trim)
             .filter(|r| !r.is_empty() && super::endpoint::validate_region(r).is_ok())
             .map(str::to_string);
-        // Always pass a concrete `Region` into `aws_config` so `ConfigLoader`,
-        // `DefaultCredentialsChain`, and `DefaultTokenChain` never issue 3
-        // sequential IMDS region requests (~3-6s stall on non-IMDS machines).
-        // `self.default_region` preserves the true ambient local value (`None`
-        // when unset) so AWS S3 still auto-discovers bucket region via HeadBucket
-        // and cross-provider runs never leak one side's region to another.
-        let sdk_region = aws_config::Region::new(
-            default_region
-                .clone()
-                .or(sanitized_hint)
-                .unwrap_or_else(|| "us-east-1".to_string()),
-        );
-        let sdk = aws_config::from_env()
-            .region(sdk_region)
-            .http_client(S3TransportHttpClient::shared(transport.clone()))
-            .load()
-            .await;
-        let credentials = Arc::new(CredentialsCache::new(sdk.credentials_provider()));
-        Self {
-            transport,
-            credentials,
-            default_region,
-        }
+        let sts_region = default_region
+            .clone()
+            .or(sanitized_hint)
+            .unwrap_or_else(|| "us-east-1".to_string());
+        let provider =
+            crate::s3::credentials::default_credentials_provider(transport.clone(), sts_region);
+        let credentials = Arc::new(CredentialsCache::new(provider));
+        Self::from_parts(transport, credentials, default_region)
     }
 
-    /// Build a shared state with an explicit credential provider (tests).
-    #[cfg(test)]
-    pub fn with_credentials(
+    /// Construct shared S3 state from explicit transport, credentials, and default region.
+    pub fn from_parts(
+        transport: S3Transport,
         credentials: Arc<CredentialsCache>,
         default_region: Option<String>,
-        connect_timeout: Duration,
     ) -> Self {
         Self {
-            transport: S3Transport::new(connect_timeout),
+            transport,
             credentials,
             default_region,
         }
@@ -1402,56 +1195,5 @@ fn escape_xml_text(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn map_xml_parse_error_treats_unexpected_empty_root_as_unsupported() {
-        let err = map_xml_parse_error(
-            "unexpected empty root element <ListBucketResult/> (expected <ListVersionsResult>)"
-                .into(),
-        );
-        assert!(
-            matches!(err, S3Error::UnsupportedResponse(_)),
-            "expected UnsupportedResponse, got {err:?}"
-        );
-        let normal = map_xml_parse_error("malformed XML token".into());
-        assert!(matches!(normal, S3Error::XmlParse(_)));
-    }
-
-    #[tokio::test]
-    async fn send_signed_rejects_control_char_credentials_as_non_retryable() {
-        let shared = S3Shared::with_credentials(
-            Arc::new(CredentialsCache::static_creds(
-                "AKIA\r\nBADKEY",
-                "secret",
-                None,
-            )),
-            None,
-            Duration::from_secs(2),
-        );
-        let client = S3Client::new(
-            &shared,
-            "bucket",
-            Some("us-east-1"),
-            Some("http://127.0.0.1:1"),
-            true,
-        )
-        .unwrap();
-        let err = client.head_bucket().await.unwrap_err();
-        assert!(
-            matches!(err, S3Error::Credentials(ref m) if m.contains("AWS_ACCESS_KEY_ID")),
-            "expected non-retryable Credentials error, got {err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn from_env_with_region_does_not_overwrite_default_region_with_hint() {
-        let shared = S3Shared::from_env_with_region(Duration::from_secs(1), Some("auto")).await;
-        assert_ne!(
-            shared.default_region.as_deref(),
-            Some("auto"),
-            "CLI region hint must never poison ambient S3Shared::default_region"
-        );
-    }
-}
+#[path = "client_tests.rs"]
+mod tests;

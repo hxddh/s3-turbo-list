@@ -96,9 +96,12 @@ concurrently and hands cuts to running and queued segments as they arrive.
 ## 3. Direct S3 Transport, Congestion Window & Hedging
 
 - **Direct HTTP/2 + HTTP/1.1 engine (`src/s3/`)**: built directly on `hyper`,
-  `h2`, `rustls`, `aws-lc-rs`, and `socket2` (and bridged into `aws-config` via
-  `S3TransportHttpClient` with link-local IMDS/ECS/EKS proxy bypass and
-  IMDS-free local region resolution) with RFC 8305 Happy Eyeballs (and bad-VIP
+  `h2`, `rustls`, `aws-lc-rs`, and `socket2` with a native zero-SDK AWS
+  credential & region chain (`src/s3/credentials/`, supporting env, `~/.aws`
+  profiles, `credential_process`, STS `AssumeRole` / `AssumeRoleWithWebIdentity`,
+  ECS/EKS container roles with strict SSRF host validation, EC2 IMDSv2, and AWS
+  SSO with OIDC refresh; link-local IMDS/ECS/EKS proxy bypass and IMDS-free
+  local region resolution), RFC 8305 Happy Eyeballs (and bad-VIP
   quarantine), multi-VIP RAII single-flight DNS reservoir (10 s refresh, up to
   64 accumulated VIPs with 120 s expiry, single-IP backoff 10 s → 30 s → 60 s,
   and least-loaded VIP selection preserving dual-stack interleaving), seamless

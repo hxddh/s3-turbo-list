@@ -1,7 +1,21 @@
 use super::*;
-use crate::core::{ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE};
+use crate::core::{ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, storage_class_code};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::RowAccessor;
+
+fn default_parquet_writer<W: crate::utils::AsyncByteSink>(
+    buf_wr: W,
+    layout: Layout,
+) -> crate::utils::AsyncParquetOutput<W> {
+    let defaults = crate::config::OutputConfig::default();
+    crate::utils::AsyncParquetOutput::with_settings(
+        buf_wr,
+        layout,
+        defaults.row_group_size,
+        &defaults.compression,
+        defaults.compression_level,
+    )
+}
 
 fn read_uleb128(data: &[u8], pos: &mut usize) -> u64 {
     let mut out = 0u64;
@@ -129,27 +143,47 @@ async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
     // NULL timestamps (<= 1970), folder rows, multipart ETags, raw etag_other,
     // and custom storage classes across multi-batch row groups.
     let mut page = ObjectPage::with_capacity(6, 128);
-    let mut p0 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 0, [0x11; 16]);
-    p0.set_etag("\"11111111111111111111111111111111\"");
-    p0.set_last_modified_millis(1_700_000_000_000);
-    p0.set_storage_class("STANDARD");
-    page.push("a/zero.bin", p0);
-
-    let mut p1 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 123_456, [0; 16]);
-    p1.set_etag("\"22222222222222222222222222222222-7\"");
-    p1.set_last_modified_millis(0); // NULL timestamp sentinel
-    p1.set_storage_class("GLACIER");
-    page.push("a/multi.bin", p1);
-
-    let mut p2 = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 42, [0; 16]);
-    p2.set_etag("\"non-md5-custom-etag\"");
-    p2.set_storage_class("CUSTOM_TIER");
-    page.push("b/custom.bin", p2);
+    page.push_columns_with_md5(
+        "a/zero.bin",
+        0,
+        1_700_000_000_000,
+        [0x11; 16],
+        0,
+        true,
+        storage_class_code("STANDARD"),
+        0,
+        None,
+        None,
+    );
+    page.push_columns_with_md5(
+        "a/multi.bin",
+        123_456,
+        0, // NULL timestamp sentinel
+        [0x22; 16],
+        7,
+        true,
+        storage_class_code("GLACIER"),
+        0,
+        None,
+        None,
+    );
+    page.push_columns_with_md5(
+        "b/custom.bin",
+        42,
+        0,
+        [0; 16],
+        0,
+        false,
+        storage_class_code("CUSTOM_TIER"),
+        0,
+        Some("non-md5-custom-etag"),
+        None,
+    );
 
     page.push_common_prefix("c/dir/");
 
     let mut buf: Vec<u8> = Vec::new();
-    let mut writer = crate::utils::AsyncParquetOutput::new(&mut buf, Layout::List);
+    let mut writer = default_parquet_writer(&mut buf, Layout::List);
     writer.write_list_page(page).await.unwrap();
     writer.close().await.unwrap();
 
@@ -194,9 +228,18 @@ async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
         let mut md5 = [0u8; 16];
         md5[..8].copy_from_slice(&splitmix64(i * 2 + 1).to_le_bytes());
         md5[8..].copy_from_slice(&splitmix64(i * 2 + 2).to_le_bytes());
-        let mut p = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, i * 100, md5);
-        p.set_last_modified_millis(1_700_000_000_000 + i);
-        big.push(&format!("k/{i:05}"), p);
+        big.push_columns_with_md5(
+            &format!("k/{i:05}"),
+            i * 100,
+            1_700_000_000_000 + i as i64,
+            md5,
+            0,
+            true,
+            0,
+            0,
+            None,
+            None,
+        );
     }
     let cancelled = AtomicBool::new(false);
     let rg = encode_list_row_group(
@@ -315,9 +358,7 @@ fn zstd_compress_into_safe_roundtrip_and_sparse_strings() {
 
 #[tokio::test]
 async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds() {
-    use crate::core::{
-        DiffColumnBatch, ObjectPage, ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
-    };
+    use crate::core::{DiffColumnBatch, ObjectPage};
     use bytes::Bytes;
     use parquet::file::reader::{FileReader, SerializedFileReader};
     use parquet::record::RowAccessor;
@@ -344,6 +385,7 @@ async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds()
         };
 
         let mut page = ObjectPage::with_capacity(n, n * 24);
+        page.versioned = is_versions;
         let mut expected_keys = Vec::with_capacity(n);
         let mut expected_sizes = Vec::with_capacity(n);
         let mut expected_lms = Vec::with_capacity(n);
@@ -374,62 +416,74 @@ async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds()
                 1 => u64::MAX / 4,
                 _ => splitmix(&mut rng) % 10_000_000,
             };
-            let mut md5 = [0u8; 16];
-            let mut props = ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, size, md5);
             let lm = if splitmix(&mut rng) % 3 == 0 {
-                0
+                0i64
             } else {
-                1_700_000_000_000 + (splitmix(&mut rng) % 10_000_000)
+                (1_700_000_000_000 + (splitmix(&mut rng) % 10_000_000)) as i64
             };
-            props.set_last_modified_millis(lm);
             let (exp_md5, exp_parts, exp_other) = match splitmix(&mut rng) % 5 {
-                0 => {
-                    props.set_etag("\"00000000000000000000000000000000\"");
-                    (Some([0u8; 16]), 0u16, None)
-                }
+                0 => (Some([0u8; 16]), 0u16, None),
                 1 => {
+                    let mut md5 = [0u8; 16];
                     md5[..8].copy_from_slice(&splitmix(&mut rng).to_le_bytes());
                     md5[8..].copy_from_slice(&splitmix(&mut rng).to_le_bytes());
-                    let hex = hex::encode(md5);
                     let parts = ((splitmix(&mut rng) % 500) + 1) as u16;
-                    props.set_etag(&format!("\"{hex}-{parts}\""));
                     (Some(md5), parts, None)
                 }
                 2 => {
                     let o = format!("opaque-etag-{seed_idx}-{i}");
-                    props.set_etag(&format!("\"{o}\""));
                     (None, 0u16, Some(o))
                 }
                 3 => (None, 0u16, None),
                 _ => {
-                    md5 = [((seed_idx + i as u64) & 0xFF) as u8; 16];
+                    let mut md5 = [((seed_idx + i as u64) & 0xFF) as u8; 16];
                     if md5 == [0; 16] {
                         md5[0] = 1;
                     }
-                    let hex = hex::encode(md5);
-                    props.set_etag(&format!("\"{hex}\""));
                     (Some(md5), 0u16, None)
                 }
             };
             let sc = storage_classes[(splitmix(&mut rng) as usize) % storage_classes.len()];
-            if !sc.is_empty() {
-                props.set_storage_class(sc);
-            }
-            if is_versions {
+            let sc_code = if sc.is_empty() {
+                0
+            } else {
+                storage_class_code(sc)
+            };
+            let mut rf = 0u8;
+            let version_id = if is_versions {
                 let is_dm = splitmix(&mut rng) % 4 == 0;
-                props.set_version(Some(format!("v-{i}")), i % 2 == 0, is_dm);
-            }
-            page.push(&key, props);
+                if i % 2 == 0 {
+                    rf |= ROW_FLAG_LATEST;
+                }
+                if is_dm {
+                    rf |= ROW_FLAG_DELETE_MARKER;
+                }
+                Some(format!("v-{i}"))
+            } else {
+                None
+            };
+            page.push_columns_with_md5(
+                &key,
+                size,
+                lm,
+                exp_md5.unwrap_or([0; 16]),
+                exp_parts,
+                exp_md5.is_some(),
+                sc_code,
+                rf,
+                exp_other.as_deref(),
+                version_id.as_deref(),
+            );
             expected_keys.push(key);
             expected_sizes.push(size);
-            expected_lms.push((lm != 0).then_some(lm as i64));
+            expected_lms.push((lm != 0).then_some(lm));
             expected_md5s.push(exp_md5);
             expected_parts.push(exp_parts);
             expected_others.push(exp_other);
         }
 
         let mut buf: Vec<u8> = Vec::new();
-        let mut writer = crate::utils::AsyncParquetOutput::new(&mut buf, layout);
+        let mut writer = default_parquet_writer(&mut buf, layout);
         if n > 0 {
             writer.write_list_page(page).await.unwrap();
         }
@@ -458,17 +512,34 @@ async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds()
         if seed_idx % 4 == 2 && n > 0 {
             let mut lp = ObjectPage::with_capacity(n, n * 16);
             let mut rp = ObjectPage::with_capacity(n, n * 16);
-            let mut diff = DiffColumnBatch::with_capacity(n, n * 16);
+            let mut diff = DiffColumnBatch::with_capacity_for(n, n * 16, true);
             let mut statuses = Vec::with_capacity(n);
             for i in 0..n {
                 let k = format!("dk-{i:05}");
-                let mut p1 = ObjectProps::new_open(0, (i as u64) * 10, [1; 16]);
-                p1.set_etag("\"11111111111111111111111111111111\"");
-                p1.set_last_modified_millis(1_700_000_000_000 + i as u64);
-                let mut p2 = ObjectProps::new_open(0, (i as u64) * 20, [2; 16]);
-                p2.set_etag("\"22222222222222222222222222222222-2\"");
-                lp.push(&k, p1);
-                rp.push(&k, p2);
+                lp.push_columns_with_md5(
+                    &k,
+                    (i as u64) * 10,
+                    1_700_000_000_000 + i as i64,
+                    [0x11; 16],
+                    0,
+                    true,
+                    0,
+                    0,
+                    None,
+                    None,
+                );
+                rp.push_columns_with_md5(
+                    &k,
+                    (i as u64) * 20,
+                    0,
+                    [0x22; 16],
+                    2,
+                    true,
+                    0,
+                    0,
+                    None,
+                    None,
+                );
                 match splitmix(&mut rng) % 3 {
                     0 => {
                         diff.push_left_only(&lp, i, &k);
@@ -485,7 +556,7 @@ async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds()
                 }
             }
             let mut dbuf: Vec<u8> = Vec::new();
-            let mut dw = crate::utils::AsyncParquetOutput::new(&mut dbuf, Layout::Diff);
+            let mut dw = default_parquet_writer(&mut dbuf, Layout::Diff);
             dw.write_diff_batch(diff).await.unwrap();
             dw.close().await.unwrap();
             let dr = SerializedFileReader::new(Bytes::from(dbuf)).unwrap();

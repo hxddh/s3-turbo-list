@@ -1,33 +1,230 @@
-// Integration tests for the streaming diff merge (data_map::run_diff_merge):
+// Integration tests for the streaming diff merge:
 // classification, ordering guard, and the diff Parquet's rows (differing
 // keys only, with both sides' values).
 
-use s3tl::core::{
-    ObjectKey, ObjectPage, ObjectProps, S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
-    S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
+use crate::core::{CompareMode, ObjectPage};
+use crate::data_map::diff::{
+    DIFF_WRITE_PIPELINE_CAP, DiffMergeOutcome, DiffOptions as ProdDiffOptions, DiffParquetOut,
+    DiffRowSink, DiffSideStream, merge_diff_streams, run_diff_pipeline,
 };
-use s3tl::data_map::{DiffMergeOutcome, DiffStreamSides, run_diff_merge};
-use s3tl::utils::{AsyncParquetOutput, Layout};
+use crate::utils::{AsyncByteSink, AsyncParquetOutput, Layout};
+use std::sync::Arc;
 
 type Batch = ObjectPage;
 
-fn left_obj(key: &str, size: u64, etag: [u8; 16]) -> (ObjectKey, ObjectProps) {
-    (
-        ObjectKey::from(key),
-        ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE, size, etag),
+#[derive(Clone)]
+struct TestObj {
+    key: String,
+    size: u64,
+    etag: [u8; 16],
+}
+
+fn left_obj(key: &str, size: u64, etag: [u8; 16]) -> TestObj {
+    TestObj {
+        key: key.to_string(),
+        size,
+        etag,
+    }
+}
+
+fn right_obj(key: &str, size: u64, etag: [u8; 16]) -> TestObj {
+    TestObj {
+        key: key.to_string(),
+        size,
+        etag,
+    }
+}
+
+fn page_of(rows: Vec<TestObj>) -> Batch {
+    let key_bytes: usize = rows.iter().map(|r| r.key.len()).sum();
+    let mut page = ObjectPage::with_capacity(rows.len(), key_bytes);
+    for r in rows {
+        let has_md5 = r.etag != [0; 16];
+        page.push_columns_with_md5(&r.key, r.size, 0, r.etag, 0, has_md5, 0, 0, None, None);
+    }
+    page
+}
+
+impl From<Vec<TestObj>> for ObjectPage {
+    fn from(rows: Vec<TestObj>) -> Self {
+        page_of(rows)
+    }
+}
+
+impl FromIterator<TestObj> for ObjectPage {
+    fn from_iter<T: IntoIterator<Item = TestObj>>(iter: T) -> Self {
+        page_of(iter.into_iter().collect())
+    }
+}
+
+trait IntoTestBatch {
+    fn into_batch(self) -> Batch;
+}
+
+impl IntoTestBatch for Batch {
+    fn into_batch(self) -> Batch {
+        self
+    }
+}
+
+impl IntoTestBatch for Vec<TestObj> {
+    fn into_batch(self) -> Batch {
+        page_of(self)
+    }
+}
+
+fn default_parquet<W: AsyncByteSink>(writer: W, layout: Layout) -> AsyncParquetOutput<W> {
+    let defaults = crate::config::OutputConfig::default();
+    AsyncParquetOutput::with_settings(
+        writer,
+        layout,
+        defaults.row_group_size,
+        &defaults.compression,
+        defaults.compression_level,
     )
 }
 
-fn right_obj(key: &str, size: u64, etag: [u8; 16]) -> (ObjectKey, ObjectProps) {
-    (
-        ObjectKey::from(key),
-        ObjectProps::new_open(S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE, size, etag),
+enum TestSideSource {
+    Receivers(Vec<tokio::sync::mpsc::Receiver<Batch>>),
+    Order(Arc<crate::segment_order::SegmentOrder>),
+}
+
+impl From<Arc<crate::segment_order::SegmentOrder>> for TestSideSource {
+    fn from(order: Arc<crate::segment_order::SegmentOrder>) -> Self {
+        Self::Order(order)
+    }
+}
+
+impl TestSideSource {
+    fn into_single_rx(self) -> tokio::sync::mpsc::Receiver<Batch> {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        match self {
+            Self::Receivers(rxs) => {
+                tokio::spawn(async move {
+                    for mut r in rxs {
+                        while let Some(b) = r.recv().await {
+                            if tx.send(b).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+            Self::Order(order) => {
+                tokio::spawn(async move {
+                    let mut cur = order.first();
+                    while let Some(id) = cur {
+                        if let Some(mut r) = order.take_receiver(id) {
+                            while let Some(b) = r.recv().await {
+                                order.release_bytes(0);
+                                if tx.send(b).await.is_err() {
+                                    order.close();
+                                    return;
+                                }
+                            }
+                        }
+                        cur = order.successor(id).await;
+                    }
+                    order.close();
+                });
+            }
+        }
+        rx
+    }
+}
+
+struct DiffStreamSides {
+    left: TestSideSource,
+    right: TestSideSource,
+    left_prefix: String,
+    right_prefix: String,
+}
+
+impl DiffStreamSides {
+    fn from_receivers(
+        left: Vec<tokio::sync::mpsc::Receiver<Batch>>,
+        right: Vec<tokio::sync::mpsc::Receiver<Batch>>,
+    ) -> Self {
+        Self {
+            left: TestSideSource::Receivers(left),
+            right: TestSideSource::Receivers(right),
+            left_prefix: String::new(),
+            right_prefix: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct DiffOptions {
+    compare: CompareMode,
+    verifier: Option<crate::data_map::ChecksumVerifier>,
+    verify_concurrency: usize,
+}
+
+async fn run_diff_merge<W: AsyncByteSink>(
+    sides: DiffStreamSides,
+    parquet: Option<&mut AsyncParquetOutput<W>>,
+    aborted: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<DiffMergeOutcome, String> {
+    run_diff_merge_with(sides, parquet, DiffOptions::default(), aborted).await
+}
+
+async fn run_diff_merge_with<W: AsyncByteSink>(
+    sides: DiffStreamSides,
+    parquet: Option<&mut AsyncParquetOutput<W>>,
+    options: DiffOptions,
+    aborted: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<DiffMergeOutcome, String> {
+    let (mut writer_tx, writer_rx) =
+        tokio::sync::mpsc::channel::<crate::core::DiffColumnBatch>(DIFF_WRITE_PIPELINE_CAP);
+    let strip = (sides.left_prefix.len(), sides.right_prefix.len());
+    let same_prefix = sides.left_prefix == sides.right_prefix;
+    let compare = options.compare;
+    let aborted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
+    let merge_aborted = Arc::clone(&aborted);
+    let lrx = sides.left.into_single_rx();
+    let rrx = sides.right.into_single_rx();
+    let merge_task = tokio::spawn(async move {
+        let mut left = DiffSideStream::of_range(lrx, "left");
+        let mut right = DiffSideStream::of_range(rrx, "right");
+        let mut sink = DiffRowSink::for_range(compare);
+        merge_diff_streams(
+            &mut left,
+            &mut right,
+            strip,
+            same_prefix,
+            compare,
+            &mut writer_tx,
+            &mut sink,
+            &*merge_aborted,
+        )
+        .await?;
+        sink.flush_all(&mut writer_tx).await?;
+        let mut tally = sink.tally;
+        tally.received_objects = left.received_objects + right.received_objects;
+        Ok::<_, String>(tally)
+    });
+    run_diff_pipeline(
+        writer_rx,
+        merge_task,
+        match parquet {
+            Some(p) => DiffParquetOut::Borrowed(p),
+            None => DiffParquetOut::None,
+        },
+        ProdDiffOptions {
+            verifier: options.verifier,
+            verify_concurrency: options.verify_concurrency,
+        },
+        aborted,
+        None,
+        None,
     )
+    .await
 }
 
 /// Run the merge over in-memory batches; returns the outcome plus the
 /// (key, status) rows read back from the Parquet bytes.
-async fn merge<B: Into<Batch> + Send + 'static>(
+async fn merge<B: IntoTestBatch + Send + 'static>(
     left_batches: Vec<B>,
     right_batches: Vec<B>,
 ) -> Result<(DiffMergeOutcome, Vec<(String, String)>), String> {
@@ -49,7 +246,7 @@ struct Row {
     right_etag: Option<String>,
 }
 
-async fn merge_full<B: Into<Batch> + Send + 'static>(
+async fn merge_full<B: IntoTestBatch + Send + 'static>(
     left_batches: Vec<B>,
     right_batches: Vec<B>,
 ) -> Result<(DiffMergeOutcome, Vec<Row>), String> {
@@ -60,7 +257,7 @@ async fn merge_full<B: Into<Batch> + Send + 'static>(
 
 /// `merge_full` with `row_group` rows a row group (the default when
 /// `None`); also returns the file's row group count.
-async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
+async fn merge_full_grouped<B: IntoTestBatch + Send + 'static>(
     left_batches: Vec<B>,
     right_batches: Vec<B>,
     row_group: Option<usize>,
@@ -69,14 +266,14 @@ async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
     let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(8);
     tokio::spawn(async move {
         for batch in left_batches {
-            if ltx.send(batch.into()).await.is_err() {
+            if ltx.send(batch.into_batch()).await.is_err() {
                 return;
             }
         }
     });
     tokio::spawn(async move {
         for batch in right_batches {
-            if rtx.send(batch.into()).await.is_err() {
+            if rtx.send(batch.into_batch()).await.is_err() {
                 return;
             }
         }
@@ -88,7 +285,7 @@ async fn merge_full_grouped<B: Into<Batch> + Send + 'static>(
     let writer = tokio::io::BufWriter::new(file);
     let mut parquet = match row_group {
         Some(rows) => AsyncParquetOutput::with_settings(writer, Layout::Diff, rows, "zstd", 1),
-        None => AsyncParquetOutput::new(writer, Layout::Diff),
+        None => default_parquet(writer, Layout::Diff),
     };
     let outcome = run_diff_merge(
         DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
@@ -239,7 +436,7 @@ async fn test_merge_classifies_all_diff_flags() {
     assert_eq!(outcome.astrisk, 2);
     assert_eq!(outcome.rows, 4, "equal keys are counted, not written");
     assert_eq!(outcome.received_objects, 8);
-    assert_eq!(outcome.unique_prefixes(), 3);
+    assert_eq!(outcome.prefix_stats.len(), 3);
 
     let s = |k: &str, f: &str| (k.to_string(), f.to_string());
     assert_eq!(
@@ -374,12 +571,23 @@ async fn test_merge_many_parallel_segments_does_not_deadlock() {
                 let mut batch = Batch::new();
                 for k in 0..KEYS_PER_SEGMENT {
                     let key = format!("seg-{:03}/key-{:03}", seg, k);
-                    let (k, p) = if is_left {
+                    let obj = if is_left {
                         left_obj(&key, 100, [7; 16])
                     } else {
                         right_obj(&key, 100, [7; 16])
                     };
-                    batch.push(k.as_str(), p);
+                    batch.push_columns_with_md5(
+                        &obj.key,
+                        obj.size,
+                        0,
+                        obj.etag,
+                        0,
+                        obj.etag != [0; 16],
+                        0,
+                        0,
+                        None,
+                        None,
+                    );
                     if batch.len() == BATCH && tx.send(std::mem::take(&mut batch)).await.is_err() {
                         return;
                     }
@@ -399,7 +607,7 @@ async fn test_merge_many_parallel_segments_does_not_deadlock() {
     let parquet_path = dir.path().join("diff.parquet");
     let file = tokio::fs::File::create(&parquet_path).await.unwrap();
     let writer = tokio::io::BufWriter::new(file);
-    let mut parquet = AsyncParquetOutput::new(writer, Layout::Diff);
+    let mut parquet = default_parquet(writer, Layout::Diff);
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -422,7 +630,7 @@ async fn test_merge_many_parallel_segments_does_not_deadlock() {
     );
     assert_eq!(outcome.received_objects, total * 2);
     assert_eq!(
-        outcome.unique_prefixes(),
+        outcome.prefix_stats.len(),
         0,
         "prefix stats cover differing keys"
     );
@@ -435,7 +643,7 @@ async fn test_merge_many_parallel_segments_does_not_deadlock() {
 /// can), so the merge finishes, whatever order the producers run in.
 #[tokio::test]
 async fn test_merge_under_a_tight_page_budget_does_not_deadlock() {
-    use s3tl::segment_order::{NEAR_SEGMENTS, SegmentOrder};
+    use crate::segment_order::{NEAR_SEGMENTS, SegmentOrder};
     use std::sync::Arc;
 
     const SEGMENTS: usize = NEAR_SEGMENTS * 2 + 8;
@@ -451,13 +659,13 @@ async fn test_merge_under_a_tight_page_budget_does_not_deadlock() {
             tokio::spawn(async move {
                 for b in 0..BATCHES {
                     let key = format!("seg-{:03}/key-{:03}", seg, b);
-                    order.acquire(seg, &key, |_| {}).await.sent();
+                    order.acquire_with_bytes(seg, &key, 0, |_| {}).await.sent();
                     let obj = if is_left {
                         left_obj(&key, 100, [7; 16])
                     } else {
                         right_obj(&key, 100, [7; 16])
                     };
-                    if tx.send(Batch::from(vec![obj])).is_err() {
+                    if tx.send(page_of(vec![obj])).is_err() {
                         return;
                     }
                 }
@@ -477,7 +685,7 @@ async fn test_merge_under_a_tight_page_budget_does_not_deadlock() {
     let file = tokio::fs::File::create(dir.path().join("diff.parquet"))
         .await
         .unwrap();
-    let mut parquet = AsyncParquetOutput::new(tokio::io::BufWriter::new(file), Layout::Diff);
+    let mut parquet = default_parquet(tokio::io::BufWriter::new(file), Layout::Diff);
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         run_diff_merge(sides, Some(&mut parquet), || false),
@@ -557,17 +765,10 @@ async fn test_merge_without_output_only_counts() {
 // batches before finalizing.
 #[tokio::test]
 async fn test_list_streaming_quit_drains_buffered_batches() {
-    use s3tl::config::OutputConfig;
-    use s3tl::core::{DataMapContext, GlobalState, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE};
+    use crate::config::OutputConfig;
+    use crate::core::{DataMapContext, GlobalState, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-
-    fn list_obj(key: &str) -> (ObjectKey, ObjectProps) {
-        (
-            ObjectKey::from(key),
-            ObjectProps::new_open(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, 1, [1; 16]),
-        )
-    }
 
     let quit = Arc::new(AtomicBool::new(false));
     // tasks_count = 1: only the data-map task participates in the barrier.
@@ -579,13 +780,12 @@ async fn test_list_streaming_quit_drains_buffered_batches() {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let mut expected: Vec<String> = Vec::new();
     for batch_index in 0..3 {
-        let batch: Batch = (0..4)
-            .map(|k| {
-                let key = format!("p/batch-{}-key-{}", batch_index, k);
-                expected.push(key.clone());
-                list_obj(&key)
-            })
-            .collect();
+        let mut batch = Batch::with_capacity(4, 96);
+        for k in 0..4 {
+            let key = format!("p/batch-{}-key-{}", batch_index, k);
+            expected.push(key.clone());
+            batch.push_columns_with_md5(&key, 1, 0, [1; 16], 0, true, 0, 0, None, None);
+        }
         tx.send(batch).await.unwrap();
     }
     // Quit is already set when the task starts: it processes the first
@@ -595,15 +795,16 @@ async fn test_list_streaming_quit_drains_buffered_batches() {
 
     let dir = tempfile::tempdir().unwrap();
     let ctx = DataMapContext::new(rx, g_state.clone());
-    s3tl::data_map::data_map_task_list_streaming(
+    crate::data_map::data_map_task_list_streaming_with_wal(
         ctx,
-        s3tl::s3_output::PartSink::Dir(dir.path().to_path_buf()),
+        crate::s3_output::PartSink::Dir(dir.path().to_path_buf()),
         0,
         OutputConfig::default(),
+        None,
     )
     .await;
     drop(tx);
-    let parquet_path = s3tl::data_map::tmp_part_path(dir.path(), 0);
+    let parquet_path = crate::data_map::tmp_part_path(dir.path(), 0);
 
     let std_file = std::fs::File::open(&parquet_path).unwrap();
     let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std_file)
@@ -643,7 +844,7 @@ async fn test_merge_stops_consuming_input_after_writer_failure() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailingWriter;
-    impl s3tl::utils::AsyncByteSink for FailingWriter {
+    impl crate::utils::AsyncByteSink for FailingWriter {
         fn write(
             &mut self,
             _bs: bytes::Bytes,
@@ -728,7 +929,7 @@ async fn test_merge_aborts_when_the_run_is_failing() {
             .await;
     });
 
-    let mut parquet = AsyncParquetOutput::new(tokio::io::sink(), Layout::Diff);
+    let mut parquet = default_parquet(tokio::io::sink(), Layout::Diff);
     let err = run_diff_merge(
         DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
         Some(&mut parquet),
@@ -751,7 +952,7 @@ async fn test_merge_completes_when_not_aborted() {
         let _ = ltx.send(vec![left_obj("a.txt", 1, [0u8; 16])].into()).await;
     });
 
-    let mut parquet = AsyncParquetOutput::new(tokio::io::sink(), Layout::Diff);
+    let mut parquet = default_parquet(tokio::io::sink(), Layout::Diff);
     let outcome = run_diff_merge(
         DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
         Some(&mut parquet),
@@ -783,7 +984,7 @@ async fn test_dropping_the_sender_delivers_buffered_batches_first() {
 
     let mut received = Vec::new();
     while let Some(batch) = rx.recv().await {
-        received.extend(batch.iter().map(|(key, _)| key.to_string()));
+        received.extend((0..batch.len()).map(|i| batch.key(i).to_string()));
     }
     assert_eq!(
         received.len(),
@@ -812,7 +1013,7 @@ async fn test_merge_fails_when_run_aborts_as_the_last_segment_ends() {
     let file = tokio::fs::File::create(dir.path().join("d.parquet"))
         .await
         .unwrap();
-    let mut parquet = AsyncParquetOutput::new(tokio::io::BufWriter::new(file), Layout::Diff);
+    let mut parquet = default_parquet(tokio::io::BufWriter::new(file), Layout::Diff);
     let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = aborted.clone();
     // The abort lands after the loop's last top-of-iteration check (calls 0
@@ -836,8 +1037,7 @@ async fn test_merge_fails_when_run_aborts_as_the_last_segment_ends() {
 
 #[tokio::test]
 async fn test_compare_modes_size_and_checksum() {
-    use s3tl::core::CompareMode;
-    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use crate::core::CompareMode;
     use std::sync::Arc;
 
     async fn run(options: DiffOptions) -> DiffMergeOutcome {
@@ -951,7 +1151,7 @@ fn hanging_verifier(
     answered: usize,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> s3tl::data_map::ChecksumVerifier {
+) -> crate::data_map::ChecksumVerifier {
     use std::sync::atomic::Ordering;
     struct Counted(std::sync::Arc<std::sync::atomic::AtomicUsize>);
     impl Drop for Counted {
@@ -974,13 +1174,12 @@ fn hanging_verifier(
 
 #[tokio::test(start_paused = true)]
 async fn test_checksum_verification_stops_when_the_writer_fails() {
-    use s3tl::core::CompareMode;
-    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use crate::core::CompareMode;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailingWriter;
-    impl s3tl::utils::AsyncByteSink for FailingWriter {
+    impl crate::utils::AsyncByteSink for FailingWriter {
         fn write(
             &mut self,
             _bs: bytes::Bytes,
@@ -996,9 +1195,10 @@ async fn test_checksum_verification_stops_when_the_writer_fails() {
         }
     }
 
-    // The first batch (8,192 pairs) is verified at once and its write
-    // fails; the second batch's verifications never answer, so its stage
-    // waits for a slot (1,024 out) when the writer stops.
+    // The first batch (1,024 pairs, matching `DIFF_RANGE_FLUSH_ROWS`) is
+    // verified at once and its write fails; the second batch's verifications
+    // never answer, so its stage waits for a slot (1,024 out) when the writer
+    // stops.
     let (calls, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (lrx, rrx) = checksum_pairs(40_000);
     let mut parquet =
@@ -1010,7 +1210,7 @@ async fn test_checksum_verification_stops_when_the_writer_fails() {
             Some(&mut parquet),
             DiffOptions {
                 compare: CompareMode::Checksum,
-                verifier: Some(hanging_verifier(8192, calls.clone(), dropped.clone())),
+                verifier: Some(hanging_verifier(1024, calls.clone(), dropped.clone())),
                 ..DiffOptions::default()
             },
             || false,
@@ -1024,21 +1224,20 @@ async fn test_checksum_verification_stops_when_the_writer_fails() {
     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     let calls = calls.load(Ordering::SeqCst);
     assert!(
-        calls <= 8192 + 1024,
+        calls <= 1024 + 1024,
         "verifications kept starting: {}",
         calls
     );
     assert_eq!(
         dropped.load(Ordering::SeqCst),
-        calls - 8192,
+        calls - 1024,
         "verifications left running"
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn test_checksum_verification_stops_when_the_run_aborts() {
-    use s3tl::core::CompareMode;
-    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use crate::core::CompareMode;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -1087,7 +1286,7 @@ async fn test_checksum_verification_stops_when_the_run_aborts() {
 
 /// A writer whose writes fail (`Some(..)`) or never complete (`None`).
 struct TestWriter(Option<&'static str>);
-impl s3tl::utils::AsyncByteSink for TestWriter {
+impl crate::utils::AsyncByteSink for TestWriter {
     fn write(
         &mut self,
         _bs: bytes::Bytes,
@@ -1146,8 +1345,7 @@ fn pairs_then_a_silent_side(
 
 #[tokio::test(start_paused = true)]
 async fn test_a_failed_write_does_not_wait_for_a_slow_side() {
-    use s3tl::core::CompareMode;
-    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use crate::core::CompareMode;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
@@ -1189,8 +1387,7 @@ async fn test_a_failed_write_does_not_wait_for_a_slow_side() {
 
 #[tokio::test(start_paused = true)]
 async fn test_a_stopping_run_does_not_wait_for_a_stalled_write() {
-    use s3tl::core::CompareMode;
-    use s3tl::data_map::{DiffOptions, run_diff_merge_with};
+    use crate::core::CompareMode;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 

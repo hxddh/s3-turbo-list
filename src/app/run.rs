@@ -7,12 +7,12 @@ use super::job::{Job, Output, SideSpec};
 use super::result::{
     ExitCode, Failure, FileInfo, OutputInfo, ResumeInfo, RunResult, Stats, Status,
 };
+use crate::checkpoint::{Checkpoint, ResumeProgress};
+use crate::config::EngineConfig;
+use crate::core::{self, RunMode};
+use crate::s3_output::{CommittedObject, PartSink, S3Output};
+use crate::{data_map, mon, startup, tasks_s3, trace};
 use log::info;
-use s3tl::checkpoint::{Checkpoint, ResumeProgress};
-use s3tl::config::EngineConfig;
-use s3tl::core::{self, RunMode};
-use s3tl::s3_output::{CommittedObject, PartSink, S3Output};
-use s3tl::{data_map, mon, startup, tasks_s3, trace};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,7 @@ pub fn plan(job: &Job, result: &mut RunResult) {
     result.status = Status::Planned;
     let local_region =
         if job.source.region.is_none() || job.target.as_ref().is_some_and(|t| t.region.is_none()) {
-            s3tl::s3::resolve_local_region_blocking()
+            crate::s3::resolve_local_region_blocking()
         } else {
             None
         };
@@ -196,9 +196,9 @@ struct Listing {
     /// The S3 prefix of `-o s3://` (its uploads await commit or abort).
     s3_output: Option<Arc<S3Output>>,
     /// Incremental WAL committer for local `-o DIR` runs.
-    wal: Option<Arc<s3tl::checkpoint::WalCommitter>>,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
     /// This run's request windows (one for `list`, two for `diff`).
-    windows: Vec<Arc<s3tl::window::Window>>,
+    windows: Vec<Arc<crate::window::Window>>,
     /// The run's runtime, for the S3 commit.
     rt: tokio::runtime::Handle,
 }
@@ -356,7 +356,7 @@ pub fn execute(mut job: Job, mut result: RunResult) -> Outcome {
 /// region or us-east-1; on AWS the bucket's own region, read from the
 /// `x-amz-bucket-region` header of one HeadBucket.
 pub(super) async fn resolve_region(
-    shared: &s3tl::s3::S3Shared,
+    shared: &crate::s3::S3Shared,
     side: &SideSpec,
     timeout_secs: u64,
     g_state: Option<&core::GlobalState>,
@@ -400,7 +400,7 @@ pub(super) async fn resolve_region(
     };
     let sanitize_region = |raw: Option<&str>| -> Option<String> {
         let trimmed = raw?.trim();
-        s3tl::s3::endpoint::validate_region(trimmed)
+        crate::s3::endpoint::validate_region(trimmed)
             .ok()
             .map(|()| trimmed.to_string())
     };
@@ -412,13 +412,13 @@ pub(super) async fn resolve_region(
             }
             if err.is_missing_credentials() {
                 return Err(Failure::from_error_kind(
-                    s3tl::error::ErrorKind::MissingCredentials,
-                    s3tl::error::MISSING_CREDENTIALS_MESSAGE,
+                    crate::error::ErrorKind::MissingCredentials,
+                    crate::error::MISSING_CREDENTIALS_MESSAGE,
                 ));
             }
             if err.http_status() == Some(404) {
                 return Err(Failure::from_error_kind(
-                    s3tl::error::ErrorKind::NoSuchBucket,
+                    crate::error::ErrorKind::NoSuchBucket,
                     format!("bucket '{}' does not exist", side.url.bucket),
                 ));
             }
@@ -437,13 +437,13 @@ fn open_trace(job: &Job) -> Result<Option<Arc<dyn trace::S3TraceWriter>>, Failur
 struct Contexts<'a> {
     job: &'a Job,
     cfg: &'a EngineConfig,
-    shared: &'a s3tl::s3::S3Shared,
+    shared: &'a crate::s3::S3Shared,
     trace: Option<Arc<dyn trace::S3TraceWriter>>,
     g_state: &'a core::GlobalState,
     /// Where Parquet parts go (`None`: no Parquet output).
     sink: Option<PartSink>,
     /// Incremental WAL committer for local `-o DIR` runs.
-    wal: Option<Arc<s3tl::checkpoint::WalCommitter>>,
+    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
 }
 
 impl Contexts<'_> {
@@ -453,7 +453,7 @@ impl Contexts<'_> {
         region: &str,
         channel: tokio::sync::mpsc::Sender<Batch>,
         dir: u8,
-        window: &Arc<s3tl::window::Window>,
+        window: &Arc<crate::window::Window>,
     ) -> core::S3TaskContext {
         let mut ctx = core::S3TaskContext::new(core::TaskContextParams {
             bucket: &side.url.bucket,
@@ -542,15 +542,15 @@ async fn run_listing(
             let base_totals = job
                 .resume_from
                 .as_ref()
-                .map_or_else(s3tl::checkpoint::WalTotals::default, |cp| cp.totals);
+                .map_or_else(crate::checkpoint::WalTotals::default, |cp| cp.totals);
             Some(Arc::new(
-                s3tl::checkpoint::WalCommitter::new(
+                crate::checkpoint::WalCommitter::new(
                     dir.clone(),
                     job.identity(),
                     job.first_part,
                     initial_seq,
                     existing_parts,
-                    s3tl::checkpoint::wal_part_rows_from_env(),
+                    crate::checkpoint::wal_part_rows_from_env(),
                 )
                 .with_base_totals(base_totals),
             ))
@@ -615,7 +615,7 @@ async fn run_listing(
 /// The S3 prefix of `-o s3://`: it must hold no object yet, so a dataset is
 /// never mixed into another one.
 async fn open_s3_output(
-    shared: &s3tl::s3::S3Shared,
+    shared: &crate::s3::S3Shared,
     spec: &SideSpec,
     cfg: &EngineConfig,
     g_state: &core::GlobalState,
@@ -650,7 +650,7 @@ async fn open_s3_output(
         // and a timeout read as they would for a listing; an interrupt returns
         // exit 130; anything else is the output failing.
         Err(_) if g_state.is_quit() => Err(Failure::interrupted("interrupted by a signal")),
-        Err((kind, message)) if kind != s3tl::error::ErrorKind::Unknown => {
+        Err((kind, message)) if kind != crate::error::ErrorKind::Unknown => {
             Err(Failure::from_error_kind(kind, message))
         }
         Err((_, message)) => Err(Failure::output(message)),
@@ -666,7 +666,7 @@ async fn open_s3_output(
 fn list_partition(
     contexts: &Contexts<'_>,
     region: &str,
-    window: &Arc<s3tl::window::Window>,
+    window: &Arc<crate::window::Window>,
 ) -> (core::KeySpaceHints, Option<tasks_s3::LateBoundaries>) {
     let job = contexts.job;
     if let Some(cp) = &job.resume_from {
@@ -726,11 +726,11 @@ fn list_partition(
 fn open_window(
     job: &Job,
     trace: Option<Arc<dyn trace::S3TraceWriter>>,
-) -> Arc<s3tl::window::Window> {
+) -> Arc<crate::window::Window> {
     if job.auto_concurrency {
-        s3tl::window::open_auto_with_trace(s3tl::window::AUTO_CEILING, trace)
+        crate::window::open_auto_with_trace(crate::window::AUTO_CEILING, trace)
     } else {
-        s3tl::window::open_with_trace(job.concurrency, trace)
+        crate::window::open_with_trace(job.concurrency, trace)
     }
 }
 
@@ -738,7 +738,7 @@ fn open_window(
 /// window decides how many of them send requests).
 fn concurrency_ceiling(job: &Job) -> usize {
     if job.auto_concurrency {
-        s3tl::window::AUTO_CEILING
+        crate::window::AUTO_CEILING
     } else {
         job.concurrency
     }
@@ -748,7 +748,7 @@ async fn spawn_list(
     set: &mut tokio::task::JoinSet<()>,
     contexts: &Contexts<'_>,
     region: &str,
-) -> (ResumeSlot, Vec<Arc<s3tl::window::Window>>) {
+) -> (ResumeSlot, Vec<Arc<crate::window::Window>>) {
     let job = contexts.job;
     let window = open_window(job, contexts.trace.clone());
     let (hints, late) = list_partition(contexts, region, &window);
@@ -807,7 +807,7 @@ async fn spawn_diff(
 ) -> (
     Option<Arc<std::sync::atomic::AtomicUsize>>,
     Option<ResumeSlot>,
-    Vec<Arc<s3tl::window::Window>>,
+    Vec<Arc<crate::window::Window>>,
 ) {
     let job = contexts.job;
     // A resume continues after its checkpoint's key (a diff checkpoint
@@ -920,8 +920,8 @@ async fn spawn_diff(
     let sink = contexts.sink.clone();
     let output = contexts.cfg.output.clone();
     let verifier = (job.compare == core::CompareMode::Checksum).then(|| {
-        let side = |spec: &SideSpec, region: &str, window: &Arc<s3tl::window::Window>| {
-            s3tl::checksum::Side {
+        let side = |spec: &SideSpec, region: &str, window: &Arc<crate::window::Window>| {
+            crate::checksum::Side {
                 client: core::build_s3_client(
                     contexts.shared,
                     &spec.url.bucket,
@@ -934,10 +934,10 @@ async fn spawn_diff(
                 window: Arc::clone(window),
             }
         };
-        s3tl::checksum::verifier(
+        crate::checksum::verifier(
             side(&job.source, source_region, &left_window),
             side(target, target_region, &right_window),
-            s3tl::checksum::Retry {
+            crate::checksum::Retry {
                 max_attempts: contexts.cfg.s3.max_attempts,
                 initial_backoff_secs: contexts.cfg.s3.initial_backoff_secs,
                 timeout: std::time::Duration::from_secs(contexts.cfg.s3.operation_timeout_secs),
@@ -947,7 +947,6 @@ async fn spawn_diff(
     });
     let (verifier, refused) = verifier.unzip();
     let options = data_map::DiffOptions {
-        compare: job.compare,
         verifier,
         verify_concurrency: if job.auto_concurrency {
             0
@@ -1027,7 +1026,7 @@ fn commit_parts(
         newly_published.push(target.clone());
         published.push(target);
     }
-    if let Err(e) = s3tl::utils::sync_dir(dir) {
+    if let Err(e) = crate::utils::sync_dir(dir) {
         unpublish(dir, &newly_published);
         return Err(format!("cannot sync {}: {}", dir.display(), e));
     }
@@ -1039,7 +1038,7 @@ fn unpublish(dir: &Path, published: &[PathBuf]) {
     for path in published {
         let _ = std::fs::remove_file(path);
     }
-    let _ = s3tl::utils::sync_dir(dir);
+    let _ = crate::utils::sync_dir(dir);
 }
 
 fn remove_temp_parts(dir: &Path, parts: &[core::OutputPart]) {
@@ -1112,26 +1111,26 @@ trait LocalCommitOps {
         allow_empty_part: bool,
     ) -> Result<Vec<PathBuf>, String>;
     fn unpublish(&mut self, dir: &Path, published: &[PathBuf]);
-    fn rollback_wal(&mut self) -> s3tl::checkpoint::RollbackOutcome;
+    fn rollback_wal(&mut self) -> crate::checkpoint::RollbackOutcome;
     fn close_wal_handle(&mut self);
     fn next_wal_seq(&self, fallback: u64) -> u64;
     fn load_checkpoint(
         &self,
         dir: &Path,
-        identity: &s3tl::checkpoint::CheckpointIdentity,
+        identity: &crate::checkpoint::CheckpointIdentity,
     ) -> Option<Checkpoint>;
     fn save_checkpoint(
         &mut self,
         dir: &Path,
-        identity: s3tl::checkpoint::CheckpointIdentity,
-        remaining: Vec<s3tl::checkpoint::ResumeRange>,
+        identity: crate::checkpoint::CheckpointIdentity,
+        remaining: Vec<crate::checkpoint::ResumeRange>,
         seq: u64,
-        totals: s3tl::checkpoint::WalTotals,
+        totals: crate::checkpoint::WalTotals,
     ) -> Result<Checkpoint, String>;
     fn remove_checkpoint(
         &mut self,
         dir: &Path,
-    ) -> Result<s3tl::checkpoint::WalRemoveOutcome, String>;
+    ) -> Result<crate::checkpoint::WalRemoveOutcome, String>;
     fn write_result(&mut self, dir: &Path, result: &RunResult) -> Result<(), String>;
     fn remove_result_file(&mut self, dir: &Path);
     fn remove_temp_parts(&mut self, dir: &Path, parts: &[core::OutputPart]);
@@ -1140,9 +1139,9 @@ trait LocalCommitOps {
 }
 
 struct RealLocalCommitOps<'a> {
-    wal: Option<&'a s3tl::checkpoint::WalCommitter>,
+    wal: Option<&'a crate::checkpoint::WalCommitter>,
     creates_dir: bool,
-    dir_lock: &'a mut Option<s3tl::checkpoint::DirLock>,
+    dir_lock: &'a mut Option<crate::checkpoint::DirLock>,
 }
 
 impl LocalCommitOps for RealLocalCommitOps<'_> {
@@ -1161,9 +1160,9 @@ impl LocalCommitOps for RealLocalCommitOps<'_> {
         }
     }
 
-    fn rollback_wal(&mut self) -> s3tl::checkpoint::RollbackOutcome {
+    fn rollback_wal(&mut self) -> crate::checkpoint::RollbackOutcome {
         self.wal
-            .map_or(s3tl::checkpoint::RollbackOutcome::Reverted, |w| {
+            .map_or(crate::checkpoint::RollbackOutcome::Reverted, |w| {
                 w.rollback()
             })
     }
@@ -1181,7 +1180,7 @@ impl LocalCommitOps for RealLocalCommitOps<'_> {
     fn load_checkpoint(
         &self,
         dir: &Path,
-        identity: &s3tl::checkpoint::CheckpointIdentity,
+        identity: &crate::checkpoint::CheckpointIdentity,
     ) -> Option<Checkpoint> {
         Checkpoint::load(dir, identity).ok()
     }
@@ -1189,10 +1188,10 @@ impl LocalCommitOps for RealLocalCommitOps<'_> {
     fn save_checkpoint(
         &mut self,
         dir: &Path,
-        identity: s3tl::checkpoint::CheckpointIdentity,
-        remaining: Vec<s3tl::checkpoint::ResumeRange>,
+        identity: crate::checkpoint::CheckpointIdentity,
+        remaining: Vec<crate::checkpoint::ResumeRange>,
         seq: u64,
-        totals: s3tl::checkpoint::WalTotals,
+        totals: crate::checkpoint::WalTotals,
     ) -> Result<Checkpoint, String> {
         let cp = Checkpoint::new(identity, remaining)
             .with_parts_of(dir)
@@ -1205,7 +1204,7 @@ impl LocalCommitOps for RealLocalCommitOps<'_> {
     fn remove_checkpoint(
         &mut self,
         dir: &Path,
-    ) -> Result<s3tl::checkpoint::WalRemoveOutcome, String> {
+    ) -> Result<crate::checkpoint::WalRemoveOutcome, String> {
         Checkpoint::remove(dir)
     }
 
@@ -1256,13 +1255,13 @@ enum LocalRollback {
 fn rollback_local(
     ops: &mut impl LocalCommitOps,
     dir: &Path,
-    identity: &s3tl::checkpoint::CheckpointIdentity,
+    identity: &crate::checkpoint::CheckpointIdentity,
     resumed: bool,
     published: &[PathBuf],
     temp_parts: &[core::OutputPart],
     premature_result_written: bool,
 ) -> LocalRollback {
-    use s3tl::checkpoint::RollbackOutcome;
+    use crate::checkpoint::RollbackOutcome;
     match ops.rollback_wal() {
         RollbackOutcome::Reverted => {
             ops.unpublish(dir, published);
@@ -1355,16 +1354,16 @@ struct RunProjectionInput<'a> {
     dir: Option<&'a Path>,
     is_s3_output: bool,
     resumed: bool,
-    prior_totals: s3tl::checkpoint::WalTotals,
-    run_totals: s3tl::checkpoint::WalTotals,
+    prior_totals: crate::checkpoint::WalTotals,
+    run_totals: crate::checkpoint::WalTotals,
     rows_written: usize,
     first_part: usize,
     has_diff_data: bool,
     elapsed_secs: f64,
     throttled: usize,
     timeouts: usize,
-    top_prefixes: &'a [s3tl::core::PrefixMetric],
-    window: &'a s3tl::window::WindowStats,
+    top_prefixes: &'a [crate::core::PrefixMetric],
+    window: &'a crate::window::WindowStats,
     segments_started: usize,
     refused_heads: usize,
 }
@@ -1533,7 +1532,7 @@ fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<
 
     let emit_diff = input.has_diff_data
         || (input.job_mode == RunMode::BiDir && (input.resumed || emit_diff_from_wal));
-    result.diff = emit_diff.then_some(s3tl::core::DiffCounts {
+    result.diff = emit_diff.then_some(crate::core::DiffCounts {
         left_only: reported_totals.left_only,
         right_only: reported_totals.right_only,
         changed: reported_totals.changed,
@@ -1645,11 +1644,11 @@ fn state_from_rollback(
 
 struct LocalFinalizeContext<'a> {
     dir: &'a Path,
-    identity: s3tl::checkpoint::CheckpointIdentity,
+    identity: crate::checkpoint::CheckpointIdentity,
     job_mode: RunMode,
     resumed: bool,
     prior_seq: Option<u64>,
-    cumulative_totals: s3tl::checkpoint::WalTotals,
+    cumulative_totals: crate::checkpoint::WalTotals,
     objects_plus_folders: usize,
     parts: &'a [core::OutputPart],
     progress: Option<ResumeProgress>,
@@ -1760,10 +1759,10 @@ fn finalize_local(
                         Ok(()) => {
                             ops.close_wal_handle();
                             match ops.remove_checkpoint(ctx.dir) {
-                                Ok(s3tl::checkpoint::WalRemoveOutcome::Removed) => {
+                                Ok(crate::checkpoint::WalRemoveOutcome::Removed) => {
                                     return (committed_result, false);
                                 }
-                                Ok(s3tl::checkpoint::WalRemoveOutcome::RemovedSyncFailed(e)) => {
+                                Ok(crate::checkpoint::WalRemoveOutcome::RemovedSyncFailed(e)) => {
                                     let warning = format!(
                                         "checkpoint removed but syncing output directory failed ({e})"
                                     );
@@ -1968,8 +1967,8 @@ fn finish(
     let prior_totals = job
         .resume_from
         .as_ref()
-        .map_or_else(s3tl::checkpoint::WalTotals::default, |cp| cp.totals);
-    let run_totals = s3tl::checkpoint::WalTotals {
+        .map_or_else(crate::checkpoint::WalTotals::default, |cp| cp.totals);
+    let run_totals = crate::checkpoint::WalTotals {
         objects: data.objects,
         folders: data.folders,
         bytes: data.bytes,
@@ -1981,9 +1980,9 @@ fn finish(
         unverified: data.diff.as_ref().map_or(0, |d| d.unverified),
     };
     let cumulative_totals = prior_totals.saturating_add(run_totals);
-    let window = s3tl::window::aggregate_stats(&listing.windows);
+    let window = crate::window::aggregate_stats(&listing.windows);
     let refused_heads = listing.refused_heads.as_ref().map_or(0, |n| {
-        s3tl::checksum::refused_head_count(n.load(Ordering::Acquire))
+        crate::checksum::refused_head_count(n.load(Ordering::Acquire))
     });
 
     let dir_buf = job.output.dir().map(Path::to_path_buf);

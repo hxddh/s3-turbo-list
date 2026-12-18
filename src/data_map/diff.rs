@@ -8,8 +8,6 @@ use std::time::{Duration, Instant};
 use super::TOP_PREFIXES;
 use super::prefix_stats::{PrefixRunFolder, PrefixStats};
 use crate::config::OutputConfig;
-#[cfg(test)]
-use crate::core::ObjectProps;
 use crate::core::{
     self, DIFF_STATUS_CHANGED, DIFF_STATUS_LEFT_ONLY, DIFF_STATUS_RIGHT_ONLY, DiffColumnBatch,
     ObjectPage,
@@ -23,60 +21,8 @@ const DIFF_SINK_MAX_KEY_BYTES: usize = 2 * 1024 * 1024;
 
 // ── Streaming diff (merge-join) ────────────────────────────
 
-/// One side of a `DiffStreamSides` merge: either a live `SegmentOrder` or a
-/// fixed sequence of receivers (used by tests and benchmarks).
-pub enum DiffSideSource {
-    Order(Arc<SegmentOrder>),
-    Receivers(std::collections::VecDeque<tokio::sync::mpsc::Receiver<ObjectPage>>),
-}
-
-impl From<Arc<SegmentOrder>> for DiffSideSource {
-    fn from(order: Arc<SegmentOrder>) -> Self {
-        Self::Order(order)
-    }
-}
-
-/// The two diff sides: each side's segments in key order (see
-/// `segment_order`), read one after another as one ascending stream.
-pub struct DiffStreamSides {
-    pub left: DiffSideSource,
-    pub right: DiffSideSource,
-    /// Each side's listing prefix: keys are compared, and written, relative
-    /// to it, so `s3://a/x/` diffs against `s3://b/y/` key by key.
-    pub left_prefix: String,
-    pub right_prefix: String,
-}
-
-impl DiffStreamSides {
-    /// Sides over fixed receivers, in order (tests, benchmarks).
-    pub fn from_receivers(
-        left: Vec<tokio::sync::mpsc::Receiver<ObjectPage>>,
-        right: Vec<tokio::sync::mpsc::Receiver<ObjectPage>>,
-    ) -> Self {
-        Self {
-            left: DiffSideSource::Receivers(left.into()),
-            right: DiffSideSource::Receivers(right.into()),
-            left_prefix: String::new(),
-            right_prefix: String::new(),
-        }
-    }
-}
-
-enum SideRx {
-    Order {
-        order: Arc<SegmentOrder>,
-        current: Option<usize>,
-        rx: Option<tokio::sync::mpsc::UnboundedReceiver<ObjectPage>>,
-    },
-    Receivers {
-        queue: std::collections::VecDeque<tokio::sync::mpsc::Receiver<ObjectPage>>,
-        rx: Option<tokio::sync::mpsc::Receiver<ObjectPage>>,
-    },
-    Range(tokio::sync::mpsc::Receiver<ObjectPage>),
-}
-
 pub(super) struct DiffSideStream {
-    source: SideRx,
+    rx: tokio::sync::mpsc::Receiver<ObjectPage>,
     buf: ObjectPage,
     cursor: usize,
     /// Next already-validated batch peeked when `cursor` reaches the final row
@@ -86,73 +32,24 @@ pub(super) struct DiffSideStream {
     closed: bool,
     last_key: Option<String>,
     name: &'static str,
-    received_batches: usize,
-    received_objects: usize,
-    /// Time the merge spent waiting for this side's listing.
-    waited: std::time::Duration,
-    /// One range of a diff (`merge_range`): no wait report per range.
-    quiet: bool,
-}
-
-impl Drop for DiffSideStream {
-    fn drop(&mut self) {
-        if let SideRx::Order { order, .. } = &self.source {
-            order.close();
-        }
-        if self.quiet {
-            return;
-        }
-        log::info!(
-            "Diff merge: waited {:.1}s for the {} listing ({} batches)",
-            self.waited.as_secs_f64(),
-            self.name,
-            self.received_batches
-        );
-    }
+    pub(super) received_objects: usize,
 }
 
 impl DiffSideStream {
-    pub(super) fn new(side: DiffSideSource, name: &'static str) -> Self {
-        let source = match side {
-            DiffSideSource::Order(order) => {
-                let current = order.first();
-                let rx = current.and_then(|id| order.take_receiver(id));
-                SideRx::Order { order, current, rx }
-            }
-            DiffSideSource::Receivers(mut queue) => {
-                let rx = queue.pop_front();
-                SideRx::Receivers { queue, rx }
-            }
-        };
-        Self {
-            source,
-            buf: ObjectPage::new(),
-            cursor: 0,
-            staged: None,
-            closed: false,
-            last_key: None,
-            name,
-            received_batches: 0,
-            received_objects: 0,
-            waited: std::time::Duration::ZERO,
-            quiet: false,
-        }
-    }
-
     /// One side of one diff range: direct channel without `SegmentOrder` overhead.
-    fn of_range(rx: tokio::sync::mpsc::Receiver<ObjectPage>, name: &'static str) -> Self {
+    pub(super) fn of_range(
+        rx: tokio::sync::mpsc::Receiver<ObjectPage>,
+        name: &'static str,
+    ) -> Self {
         Self {
-            source: SideRx::Range(rx),
+            rx,
             buf: ObjectPage::new(),
             cursor: 0,
             staged: None,
             closed: false,
             last_key: None,
             name,
-            received_batches: 0,
             received_objects: 0,
-            waited: std::time::Duration::ZERO,
-            quiet: true,
         }
     }
 
@@ -172,54 +69,11 @@ impl DiffSideStream {
         }
     }
 
-    /// Receive the next batch, moving to the next segment in key order as
-    /// each segment's channel closes.
+    /// Receive the next batch from this range's channel.
     async fn recv_next(&mut self) -> Option<ObjectPage> {
-        match &mut self.source {
-            SideRx::Range(rx) => match rx.try_recv() {
-                Ok(batch) => Some(batch),
-                Err(_) => rx.recv().await,
-            },
-            SideRx::Receivers { queue, rx } => loop {
-                if let Some(cur) = rx.as_mut() {
-                    let batch = match cur.try_recv() {
-                        Ok(batch) => Some(batch),
-                        Err(_) => {
-                            let started = std::time::Instant::now();
-                            let batch = cur.recv().await;
-                            self.waited += started.elapsed();
-                            batch
-                        }
-                    };
-                    if let Some(batch) = batch {
-                        return Some(batch);
-                    }
-                }
-                *rx = queue.pop_front();
-                rx.as_ref()?;
-            },
-            SideRx::Order { order, current, rx } => loop {
-                let id = (*current)?;
-                if let Some(cur) = rx.as_mut() {
-                    let batch = match cur.try_recv() {
-                        Ok(batch) => Some(batch),
-                        Err(_) => {
-                            let started = std::time::Instant::now();
-                            let batch = cur.recv().await;
-                            self.waited += started.elapsed();
-                            batch
-                        }
-                    };
-                    if let Some(batch) = batch {
-                        order.release();
-                        return Some(batch);
-                    }
-                }
-                let started = std::time::Instant::now();
-                *current = order.successor(id).await;
-                self.waited += started.elapsed();
-                *rx = current.and_then(|next| order.take_receiver(next));
-            },
+        match self.rx.try_recv() {
+            Ok(batch) => Some(batch),
+            Err(_) => self.rx.recv().await,
         }
     }
 
@@ -234,7 +88,6 @@ impl DiffSideStream {
                 self.closed = true;
                 return Ok(None);
             };
-            self.received_batches += 1;
             self.received_objects += batch.len();
             if batch.is_empty() {
                 continue;
@@ -357,9 +210,7 @@ impl DiffSideStream {
 /// columnar buffer, row flush threshold, and trailing-equal counter so merge
 /// loops can never bypass `DIFF_SINK_MAX_KEY_BYTES`.
 mod sink {
-    use super::{
-        DIFF_RANGE_FLUSH_ROWS, DIFF_SINK_FLUSH_ROWS, DIFF_SINK_MAX_KEY_BYTES, DiffTally, RowOut,
-    };
+    use super::{DIFF_RANGE_FLUSH_ROWS, DIFF_SINK_MAX_KEY_BYTES, DiffTally, RowOut};
     use crate::core::{self, DiffColumnBatch, ObjectPage};
 
     /// Buffered streaming row sink: differing rows accumulate in a columnar
@@ -377,10 +228,6 @@ mod sink {
     }
 
     impl DiffRowSink {
-        pub(in crate::data_map) fn for_compare(compare: core::CompareMode) -> Self {
-            Self::with_flush_rows(compare, DIFF_SINK_FLUSH_ROWS)
-        }
-
         pub(in crate::data_map) fn for_range(compare: core::CompareMode) -> Self {
             Self::with_flush_rows(compare, DIFF_RANGE_FLUSH_ROWS)
         }
@@ -602,7 +449,6 @@ pub struct DiffTally {
     pub minus: usize,
     pub astrisk: usize,
     pub equal: usize,
-    pub received_batches: usize,
     pub received_objects: usize,
 }
 
@@ -612,7 +458,6 @@ impl DiffTally {
         self.minus += other.minus;
         self.astrisk += other.astrisk;
         self.equal += other.equal;
-        self.received_batches += other.received_batches;
         self.received_objects += other.received_objects;
     }
 }
@@ -637,8 +482,6 @@ impl RowOut for tokio::sync::mpsc::Sender<DiffWriteBatch> {
     }
 }
 
-const DIFF_SINK_FLUSH_ROWS: usize = 8192;
-
 /// Rows a diff range's batch holds before flushing to SegmentOrder.
 const DIFF_RANGE_FLUSH_ROWS: usize = 1024;
 
@@ -646,7 +489,7 @@ const DIFF_RANGE_FLUSH_ROWS: usize = 1024;
 pub(crate) const DIFF_ORDER_VIOLATION: &str = "out of order";
 
 /// Batches queued between the merge task and the Parquet writer loop.
-const DIFF_WRITE_PIPELINE_CAP: usize = 4;
+pub(super) const DIFF_WRITE_PIPELINE_CAP: usize = 4;
 
 /// A flushed columnar diff batch on its way to the Parquet writer loop.
 type DiffWriteBatch = DiffColumnBatch;
@@ -1280,33 +1123,9 @@ pub struct DiffMergeOutcome {
     pub verified_equal: usize,
     /// Changed pairs the checksums could not settle.
     pub unverified: usize,
-    pub received_batches: usize,
     pub received_objects: usize,
     pub bytes_total: u64,
-    prefix_stats: PrefixStats,
-}
-
-impl DiffMergeOutcome {
-    pub fn unique_prefixes(&self) -> usize {
-        self.prefix_stats.len()
-    }
-}
-
-/// Merge two ordered diff streams into the Parquet writer (`None`: count
-/// only) and return the classification counters. Only differing keys are
-/// written. The caller owns the writer's lifecycle (close).
-///
-/// The merge runs as its own task while this task drives the Parquet writes,
-/// so classification/ingest overlaps encode+compress instead of serializing
-/// with it in one loop; the bounded channel between them is the pipeline
-/// depth. The `&mut parquet` contract is unchanged — all rows are written
-/// before this returns.
-pub async fn run_diff_merge<W: crate::utils::AsyncByteSink>(
-    sides: DiffStreamSides,
-    parquet: Option<&mut crate::utils::AsyncParquetOutput<W>>,
-    aborted: impl Fn() -> bool + Send + Sync + 'static,
-) -> Result<DiffMergeOutcome, String> {
-    run_diff_merge_with(sides, parquet, DiffOptions::default(), aborted).await
+    pub(super) prefix_stats: PrefixStats,
 }
 
 /// Settles a changed pair by its stored checksums, given the key relative
@@ -1315,10 +1134,9 @@ pub async fn run_diff_merge<W: crate::utils::AsyncByteSink>(
 pub type ChecksumVerifier =
     Arc<dyn Fn(String) -> futures_util::future::BoxFuture<'static, Option<bool>> + Send + Sync>;
 
-/// How the diff compares keys present on both sides.
+/// Post-merge diff verification options.
 #[derive(Clone, Default)]
 pub struct DiffOptions {
-    pub compare: core::CompareMode,
     /// Required for `CompareMode::Checksum`.
     pub verifier: Option<ChecksumVerifier>,
     /// Maximum concurrent checksum verification tasks (`0` uses default `AUTO_CEILING`).
@@ -1500,58 +1318,6 @@ impl VerifyingBatch {
     }
 }
 
-/// [`run_diff_merge`] with compare options set.
-pub async fn run_diff_merge_with<W: crate::utils::AsyncByteSink>(
-    sides: DiffStreamSides,
-    parquet: Option<&mut crate::utils::AsyncParquetOutput<W>>,
-    options: DiffOptions,
-    aborted: impl Fn() -> bool + Send + Sync + 'static,
-) -> Result<DiffMergeOutcome, String> {
-    let (mut writer_tx, writer_rx) =
-        tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
-
-    let strip = (sides.left_prefix.len(), sides.right_prefix.len());
-    let same_prefix = sides.left_prefix == sides.right_prefix;
-    let compare = options.compare;
-    let aborted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
-    let merge_aborted = Arc::clone(&aborted);
-    let merge_task = tokio::spawn(async move {
-        let mut left = DiffSideStream::new(sides.left, "left");
-        let mut right = DiffSideStream::new(sides.right, "right");
-        let mut sink = DiffRowSink::for_compare(compare);
-
-        merge_diff_streams(
-            &mut left,
-            &mut right,
-            strip,
-            same_prefix,
-            compare,
-            &mut writer_tx,
-            &mut sink,
-            &*merge_aborted,
-        )
-        .await?;
-        sink.flush_all(&mut writer_tx).await?;
-        let mut tally = sink.tally;
-        tally.received_batches = left.received_batches + right.received_batches;
-        tally.received_objects = left.received_objects + right.received_objects;
-        Ok::<_, String>(tally)
-    });
-    run_diff_pipeline(
-        writer_rx,
-        merge_task,
-        match parquet {
-            Some(p) => DiffParquetOut::Borrowed(p),
-            None => DiffParquetOut::None,
-        },
-        options,
-        aborted,
-        None,
-        None,
-    )
-    .await
-}
-
 fn open_diff_parquet(
     writer: crate::s3_output::PartWriter,
     output_config: &OutputConfig,
@@ -1565,7 +1331,7 @@ fn open_diff_parquet(
     )
 }
 
-struct DiffWalRotator<'a> {
+pub(super) struct DiffWalRotator<'a> {
     writer: &'a mut Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
     wal: Option<Arc<crate::checkpoint::WalCommitter>>,
     rotate_rows: usize,
@@ -1576,7 +1342,7 @@ struct DiffWalRotator<'a> {
     last_wal_after: String,
 }
 
-enum DiffParquetOut<'a, W: crate::utils::AsyncByteSink> {
+pub(super) enum DiffParquetOut<'a, W: crate::utils::AsyncByteSink> {
     None,
     Borrowed(&'a mut crate::utils::AsyncParquetOutput<W>),
     Rotating(DiffWalRotator<'a>),
@@ -1664,7 +1430,7 @@ impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
 /// The stages after the merge: checksum verification (`--compare
 /// checksum`), statistics and Parquet writes, in the order `producer` sent
 /// its batches to `writer_rx`; `producer` answers with what was classified.
-async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
+pub(super) async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
     writer_rx: tokio::sync::mpsc::Receiver<DiffWriteBatch>,
     merge_task: tokio::task::JoinHandle<Result<DiffTally, String>>,
     mut parquet: DiffParquetOut<'_, W>,
@@ -1868,7 +1634,6 @@ async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
                 equal: 0,
                 verified_equal,
                 unverified,
-                received_batches: 0,
                 received_objects: 0,
                 bytes_total,
                 prefix_stats: std::mem::take(&mut prefix_stats),
@@ -1891,44 +1656,96 @@ async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
         equal: tally.equal + verified_equal,
         verified_equal,
         unverified,
-        received_batches: tally.received_batches,
         received_objects: tally.received_objects,
         bytes_total,
         prefix_stats,
     })
 }
 
-/// The diff data map: merge both sides and write the differing keys to
-/// Parquet part `part` of `sink` (uncommitted until the run commits it), or
-/// only count them when `sink` is `None`.
-///
-/// With `resume` (a range-aligned diff into a local dataset), a run that
-/// stops part-way — interrupted, or a side failed — keeps the part up to
-/// the last batch it finished and publishes where a `--resume` continues.
-pub async fn data_map_task_diff_streaming(
-    g_state: core::GlobalState,
-    ranges: DiffRanges,
-    sink: Option<PartSink>,
-    output_config: OutputConfig,
-    options: DiffOptions,
-    part: usize,
-    resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
-) {
-    data_map_task_diff_streaming_with_wal(
-        g_state,
-        ranges,
-        sink,
-        output_config,
-        options,
-        part,
-        resume,
-        None,
-    )
-    .await
+fn diff_data_summary(
+    outcome: &DiffMergeOutcome,
+    rows_written: usize,
+    parts: Vec<core::OutputPart>,
+) -> core::DataSummary {
+    core::DataSummary {
+        objects: outcome.plus + outcome.minus + outcome.astrisk + outcome.equal,
+        folders: 0,
+        bytes: outcome.bytes_total,
+        rows_written,
+        top_prefixes: outcome.prefix_stats.top_prefixes(TOP_PREFIXES),
+        parts,
+        diff: Some(core::DiffCounts {
+            left_only: outcome.plus,
+            right_only: outcome.minus,
+            changed: outcome.astrisk,
+            equal: outcome.equal,
+            verified_equal: outcome.verified_equal,
+            unverified: outcome.unverified,
+        }),
+    }
 }
 
-/// Like [`data_map_task_diff_streaming`], optionally rotating and durably
-/// WAL-committing closed parts mid-run via `wal` on local `-o DIR` runs.
+#[allow(clippy::too_many_arguments)]
+async fn finalize_stopped_diff(
+    g_state: &core::GlobalState,
+    sink: &Option<PartSink>,
+    parquet: Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
+    current_part: usize,
+    mut committed_parts: Vec<core::OutputPart>,
+    committed_rows: usize,
+    partial: DiffMergeOutcome,
+    after: String,
+    resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
+) {
+    let rows = parquet.as_ref().map_or(0, |p| p.total_rows());
+    let closed = match parquet {
+        Some(parquet) if rows > 0 => parquet.close().await.map(|_| true),
+        _ => Ok(false),
+    };
+    match closed {
+        Err(e) => {
+            g_state.note_output_error(format!("diff output: {}", e));
+            g_state.inc_output_error();
+            g_state.quit();
+            if let Some(sink) = sink {
+                sink.discard(current_part).await;
+            }
+        }
+        Ok(kept) => {
+            if !kept && let Some(sink) = sink {
+                sink.discard(current_part).await;
+            }
+            if kept {
+                committed_parts.push(core::OutputPart {
+                    index: current_part,
+                    rows,
+                });
+            }
+            g_state.record_data(diff_data_summary(
+                &partial,
+                committed_rows + if kept { rows } else { 0 },
+                committed_parts,
+            ));
+            if let Some(slot) = resume {
+                *slot.lock().unwrap() = Some(crate::checkpoint::ResumeProgress {
+                    remaining: vec![crate::checkpoint::ResumeRange {
+                        start_after: after,
+                        end: None,
+                        prefix: None,
+                        end_exclusive: false,
+                    }],
+                });
+            }
+        }
+    }
+    g_state.data_map_task_complete();
+    g_state.quit();
+}
+
+/// The diff data map: merge both sides and write the differing keys to
+/// Parquet parts of `sink` (uncommitted until the run commits them), or only
+/// count them when `sink` is `None`. Optionally rotates and durably WAL-commits
+/// closed parts mid-run via `wal` on local `-o DIR` runs.
 #[allow(clippy::too_many_arguments)]
 pub async fn data_map_task_diff_streaming_with_wal(
     g_state: core::GlobalState,
@@ -1941,7 +1758,6 @@ pub async fn data_map_task_diff_streaming_with_wal(
     wal: Option<Arc<crate::checkpoint::WalCommitter>>,
 ) {
     g_state.data_map_task_start();
-
     info!("Data Map Task — diff streaming started");
 
     let mut current_part = wal.as_ref().map_or(part, |w| w.alloc_part_index());
@@ -1965,14 +1781,13 @@ pub async fn data_map_task_diff_streaming_with_wal(
     let is_s3_sink = matches!(sink, Some(PartSink::S3(_)));
     let abort_state = g_state.clone();
     let quit_notify = g_state.quit_notify();
-    let aborted = move || abort_state.is_quit();
+    let aborted_arc: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || abort_state.is_quit());
     let progress = ranges.progress.clone().filter(|_| resume.is_some());
-    let merged = if let (Some(wal_ref), Some(sink_ref), Some(prog_ref)) = (&wal, &sink, &progress) {
-        let (writer_tx, writer_rx) =
-            tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
-        let aborted_arc: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
-        let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted_arc)));
-        let rotator = DiffWalRotator {
+    let (writer_tx, writer_rx) =
+        tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
+    let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted_arc)));
+    let out = if let (Some(wal_ref), Some(sink_ref), Some(prog_ref)) = (&wal, &sink, &progress) {
+        DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(DiffWalRotator {
             writer: &mut parquet,
             wal: Some(Arc::clone(wal_ref)),
             rotate_rows: wal_ref.rotate_rows(),
@@ -1981,24 +1796,9 @@ pub async fn data_map_task_diff_streaming_with_wal(
             current_part: &mut current_part,
             committed_parts: &mut committed_parts,
             last_wal_after: prog_ref.started_after.clone(),
-        };
-        run_diff_pipeline(
-            writer_rx,
-            emitter,
-            DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(rotator),
-            options,
-            aborted_arc,
-            Some(quit_notify),
-            Some(Arc::clone(prog_ref)),
-        )
-        .await
+        })
     } else if is_s3_sink && let Some(sink_ref) = &sink {
-        let (writer_tx, writer_rx) =
-            tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
-        let aborted_arc: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
-        let progress_clone = progress.clone();
-        let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted_arc)));
-        let rotator = DiffWalRotator {
+        DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(DiffWalRotator {
             writer: &mut parquet,
             wal: None,
             rotate_rows: crate::s3_output::s3_part_rows_from_env(),
@@ -2007,46 +1807,29 @@ pub async fn data_map_task_diff_streaming_with_wal(
             current_part: &mut current_part,
             committed_parts: &mut committed_parts,
             last_wal_after: String::new(),
-        };
-        run_diff_pipeline(
-            writer_rx,
-            emitter,
-            DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(rotator),
-            options,
-            aborted_arc,
-            Some(quit_notify),
-            progress_clone,
-        )
-        .await
+        })
     } else {
-        let (writer_tx, writer_rx) =
-            tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
-        let aborted_arc: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
-        let progress_clone = progress.clone();
-        let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted_arc)));
-        run_diff_pipeline(
-            writer_rx,
-            emitter,
-            match parquet.as_mut() {
-                Some(p) => DiffParquetOut::Borrowed(p),
-                None => DiffParquetOut::None,
-            },
-            options,
-            aborted_arc,
-            Some(quit_notify),
-            progress_clone,
-        )
-        .await
+        match parquet.as_mut() {
+            Some(p) => DiffParquetOut::Borrowed(p),
+            None => DiffParquetOut::None,
+        }
     };
+    let merged = run_diff_pipeline(
+        writer_rx,
+        emitter,
+        out,
+        options,
+        aborted_arc,
+        Some(quit_notify),
+        progress.clone(),
+    )
+    .await;
+
     let mut stopped = None;
     let outcome = match merged {
         Ok(outcome) => Some(outcome),
         Err(e) => {
             log::debug!("Diff merge failed: {}", e);
-            // A merge stopped because the run is quitting (a side failed
-            // or the run was interrupted) is explained by that error. An
-            // ordering violation is the endpoint breaking the listing
-            // contract; anything else (a write or WAL error) is an output failure.
             if e.contains(DIFF_ORDER_VIOLATION) {
                 g_state.record_fatal_kind(crate::error::ErrorKind::InconsistentListing, e);
                 g_state.quit();
@@ -2054,7 +1837,6 @@ pub async fn data_map_task_diff_streaming_with_wal(
                 g_state.note_output_error(format!("diff merge failed: {}", e));
                 output_ok = false;
             } else if let Some(progress) = &progress {
-                // Stopped by the run: what it wrote stands.
                 stopped = progress.partial.lock().unwrap().take().map(|mut partial| {
                     let (after, covered_equal) = progress.resume_snapshot();
                     partial.equal = covered_equal + partial.verified_equal;
@@ -2064,8 +1846,6 @@ pub async fn data_map_task_diff_streaming_with_wal(
             None
         }
     };
-    // A stopped run that wrote nothing and got no further than where it
-    // started keeps nothing.
     if let Some((partial, after)) = stopped.take() {
         let start = progress
             .as_ref()
@@ -2077,68 +1857,22 @@ pub async fn data_map_task_diff_streaming_with_wal(
     }
     let committed_rows: usize = committed_parts.iter().map(|p| p.rows).sum();
     if let Some((partial, after)) = stopped {
-        let rows = parquet.as_ref().map_or(0, |p| p.total_rows());
-        let closed = match parquet.take() {
-            Some(parquet) if rows > 0 => parquet.close().await.map(|_| true),
-            _ => Ok(false),
-        };
-        match closed {
-            Err(e) => {
-                g_state.note_output_error(format!("diff output: {}", e));
-                g_state.inc_output_error();
-                g_state.quit();
-                if let Some(sink) = &sink {
-                    sink.discard(current_part).await;
-                }
-            }
-            Ok(kept) => {
-                if !kept && let Some(sink) = &sink {
-                    sink.discard(current_part).await;
-                }
-                let mut all_parts = committed_parts;
-                if kept {
-                    all_parts.push(core::OutputPart {
-                        index: current_part,
-                        rows,
-                    });
-                }
-                g_state.record_data(core::DataSummary {
-                    objects: partial.plus + partial.minus + partial.astrisk + partial.equal,
-                    folders: 0,
-                    bytes: partial.bytes_total,
-                    rows_written: committed_rows + if kept { rows } else { 0 },
-                    top_prefixes: partial.prefix_stats.top_prefixes(TOP_PREFIXES),
-                    parts: all_parts,
-                    diff: Some(core::DiffCounts {
-                        left_only: partial.plus,
-                        right_only: partial.minus,
-                        changed: partial.astrisk,
-                        equal: partial.equal,
-                        verified_equal: partial.verified_equal,
-                        unverified: partial.unverified,
-                    }),
-                });
-                if let Some(slot) = &resume {
-                    *slot.lock().unwrap() = Some(crate::checkpoint::ResumeProgress {
-                        remaining: vec![crate::checkpoint::ResumeRange {
-                            start_after: after,
-                            end: None,
-                            prefix: None,
-                            end_exclusive: false,
-                        }],
-                        ranges_with_progress: 1,
-                    });
-                }
-            }
-        }
-        g_state.data_map_task_complete();
-        g_state.quit();
+        finalize_stopped_diff(
+            &g_state,
+            &sink,
+            parquet.take(),
+            current_part,
+            committed_parts,
+            committed_rows,
+            partial,
+            after,
+            resume,
+        )
+        .await;
         return;
     }
 
     let open_rows = parquet.as_ref().map_or(0, |p| p.total_rows());
-    // A failed merge's part is discarded below: closing it first would only
-    // wait on its last writes (a stalled upload included).
     let parquet = parquet.filter(|_| outcome.is_some());
     if let Some(parquet) = parquet
         && let Err(e) = parquet.close().await
@@ -2155,9 +1889,6 @@ pub async fn data_map_task_diff_streaming_with_wal(
     if (outcome.is_none() || !output_ok)
         && let Some(sink) = &sink
     {
-        // A partial merge describes part of one side against an unfinished
-        // other side; it parses, which is what makes it dangerous. Likewise a
-        // failed final close leaves a corrupt/incomplete temp file.
         sink.discard(current_part).await;
     }
 
@@ -2170,22 +1901,11 @@ pub async fn data_map_task_diff_streaming_with_wal(
                 rows: open_rows,
             });
         }
-        g_state.record_data(core::DataSummary {
-            objects: outcome.plus + outcome.minus + outcome.astrisk + outcome.equal,
-            folders: 0,
-            bytes: outcome.bytes_total,
-            rows_written: committed_rows + if output_ok { open_rows } else { 0 },
-            top_prefixes: outcome.prefix_stats.top_prefixes(TOP_PREFIXES),
-            parts: all_parts,
-            diff: Some(core::DiffCounts {
-                left_only: outcome.plus,
-                right_only: outcome.minus,
-                changed: outcome.astrisk,
-                equal: outcome.equal,
-                verified_equal: outcome.verified_equal,
-                unverified: outcome.unverified,
-            }),
-        });
+        g_state.record_data(diff_data_summary(
+            &outcome,
+            committed_rows + if output_ok { open_rows } else { 0 },
+            all_parts,
+        ));
         info!(
             "Data Map Task — diff streaming complete: +{} -{} *{} ={}, received objects {}, elapsed {:.3}s, {:.0} objects/sec",
             outcome.plus,
@@ -2338,14 +2058,8 @@ impl DiffProgress {
     }
 
     /// The emitter moved to a range starting at `key`; `buffered`: rows of
-    /// earlier ranges wait in its next batch.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn moved_to(&self, key: String, buffered: bool) {
-        self.moved_to_with_equal(key, buffered, 0);
-    }
-
-    /// Like [`Self::moved_to`], also crediting `equal_count` equal keys covered
-    /// up to `key`.
+    /// earlier ranges wait in its next batch. Credits `equal_count` equal keys
+    /// covered up to `key`.
     fn moved_to_with_equal(&self, key: String, buffered: bool, equal_count: usize) {
         let mut marks = self.marks.lock().unwrap();
         let n = marks.sent + usize::from(buffered);
@@ -2386,12 +2100,6 @@ impl DiffProgress {
             None => String::new(),
         };
         (after, marks.covered_equal)
-    }
-
-    /// The left key a resume continues after: every key up to it is
-    /// accounted for (`""`: none).
-    pub fn resume_after(&self) -> String {
-        self.resume_snapshot().0
     }
 }
 
@@ -2497,13 +2205,11 @@ pub async fn merge_range(
     }
     merged?;
     let mut tally = sink.tally;
-    tally.received_batches = left.received_batches + right.received_batches;
     tally.received_objects = left.received_objects + right.received_objects;
     Ok(tally)
 }
 
-/// Read the ranges' rows in key order into `writer_tx`, regrouped into
-/// batches of `DIFF_SINK_FLUSH_ROWS`.
+/// Read the ranges' rows in key order into `writer_tx`.
 async fn emit_ranges(
     ranges: DiffRanges,
     mut writer_tx: tokio::sync::mpsc::Sender<DiffWriteBatch>,
@@ -2617,33 +2323,6 @@ async fn emit_ranges(
         return Err("run aborted before every range of the diff was merged".to_string());
     }
     Ok(*tally.lock().unwrap())
-}
-
-/// [`run_diff_merge_with`] over a range-aligned diff's ranges.
-pub async fn run_diff_ranges<W: crate::utils::AsyncByteSink>(
-    ranges: DiffRanges,
-    parquet: Option<&mut crate::utils::AsyncParquetOutput<W>>,
-    options: DiffOptions,
-    aborted: impl Fn() -> bool + Send + Sync + 'static,
-) -> Result<DiffMergeOutcome, String> {
-    let (writer_tx, writer_rx) =
-        tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
-    let aborted: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(aborted);
-    let progress = ranges.progress.clone();
-    let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted)));
-    run_diff_pipeline(
-        writer_rx,
-        emitter,
-        match parquet {
-            Some(p) => DiffParquetOut::Borrowed(p),
-            None => DiffParquetOut::None,
-        },
-        options,
-        aborted,
-        None,
-        progress,
-    )
-    .await
 }
 
 #[cfg(test)]

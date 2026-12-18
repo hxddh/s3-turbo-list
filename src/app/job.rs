@@ -3,8 +3,8 @@
 
 use super::cli::{Cli, Command, S3Url};
 use super::result::{Failure, FileInfo, OutputInfo, Side};
-use s3tl::checkpoint::{Checkpoint, CheckpointError, CheckpointIdentity};
-use s3tl::core::RunMode;
+use crate::checkpoint::{Checkpoint, CheckpointError, CheckpointIdentity};
+use crate::core::RunMode;
 use std::path::{Path, PathBuf};
 
 /// One side of a run: what to list and where.
@@ -25,7 +25,7 @@ impl SideSpec {
             bucket: self.url.bucket.clone(),
             prefix: self.url.prefix.clone(),
             region: region.map(str::to_string),
-            endpoint_url: self.endpoint.as_deref().map(s3tl::redact::redact_url),
+            endpoint_url: self.endpoint.as_deref().map(crate::redact::redact_url),
             path_style: self.path_style,
             delimiter: None,
         }
@@ -81,28 +81,28 @@ pub struct Job {
     /// failed run leaves it empty).
     pub creates_dir: bool,
     /// `diff --compare`.
-    pub compare: s3tl::core::CompareMode,
+    pub compare: crate::core::CompareMode,
     /// `list --versions`.
     pub versions: bool,
     /// Advisory exclusive lock on `DIR/._s3tl.lock` held for the lifetime of a
     /// local `-o DIR` run (released and removed after `_result.json` is written).
-    pub dir_lock: Option<s3tl::checkpoint::DirLock>,
+    pub dir_lock: Option<crate::checkpoint::DirLock>,
 }
 
 impl Job {
     pub fn identity(&self) -> CheckpointIdentity {
         let mut identity = identity_of(&self.source, &self.delimiter, self.max_keys, self.versions);
         if let Some(target) = &self.target {
-            identity.target = Some(s3tl::checkpoint::CheckpointTarget {
+            identity.target = Some(crate::checkpoint::CheckpointTarget {
                 bucket: target.url.bucket.clone(),
                 prefix: target.url.prefix.clone(),
-                endpoint_url: target.endpoint.as_deref().map(s3tl::redact::redact_url),
+                endpoint_url: target.endpoint.as_deref().map(crate::redact::redact_url),
             });
             identity.compare = Some(
                 match self.compare {
-                    s3tl::core::CompareMode::Etag => "etag",
-                    s3tl::core::CompareMode::Size => "size",
-                    s3tl::core::CompareMode::Checksum => "checksum",
+                    crate::core::CompareMode::Etag => "etag",
+                    crate::core::CompareMode::Size => "size",
+                    crate::core::CompareMode::Checksum => "checksum",
                 }
                 .to_string(),
             );
@@ -178,7 +178,7 @@ fn identity_of(
         prefix: side.url.prefix.clone(),
         // Authority-scoped redaction matching `http::Uri`: strips userinfo
         // without rewriting `@` inside a custom endpoint's base path.
-        endpoint_url: side.endpoint.as_deref().map(s3tl::redact::redact_url),
+        endpoint_url: side.endpoint.as_deref().map(crate::redact::redact_url),
         delimiter: delimiter.to_string(),
         max_keys,
         versions,
@@ -217,17 +217,17 @@ fn resolve_endpoint(explicit: Option<&str>) -> Result<Option<String>, Failure> {
             "usage.invalid_endpoint",
             format!(
                 "endpoint '{}' must start with http:// or https://",
-                s3tl::redact::redact_url(trimmed)
+                crate::redact::redact_url(trimmed)
             ),
         )
         .hint("e.g. --endpoint-url https://s3.example.com"));
     }
-    if let Err(err) = s3tl::s3::BucketEndpoint::validate_custom_endpoint(trimmed) {
+    if let Err(err) = crate::s3::BucketEndpoint::validate_custom_endpoint(trimmed) {
         return Err(Failure::usage(
             "usage.invalid_endpoint",
             format!(
                 "invalid endpoint '{}': {}",
-                s3tl::redact::redact_url(trimmed),
+                crate::redact::redact_url(trimmed),
                 err
             ),
         )
@@ -244,7 +244,7 @@ fn resolve_and_validate_region(
     explicit: Option<&str>,
 ) -> Result<(Option<String>, String), Failure> {
     if let Some(region) = explicit {
-        s3tl::s3::endpoint::validate_region(region).map_err(|err| {
+        crate::s3::endpoint::validate_region(region).map_err(|err| {
             Failure::usage("usage.invalid_region", format!("invalid --region: {err}"))
                 .hint("pass an ASCII region name such as us-east-1")
         })?;
@@ -256,14 +256,14 @@ fn resolve_and_validate_region(
                 continue;
             }
             let trimmed = val.trim_matches(|c| c == ' ' || c == '\t');
-            s3tl::s3::endpoint::validate_region(trimmed).map_err(|err| {
+            crate::s3::endpoint::validate_region(trimmed).map_err(|err| {
                 Failure::usage("usage.invalid_region", format!("invalid {var}: {err}"))
                     .hint("set AWS_REGION to a valid ASCII region name such as us-east-1")
             })?;
             return Ok((None, trimmed.to_string()));
         }
     }
-    let eff = s3tl::s3::resolve_local_region_blocking().unwrap_or_else(|| "us-east-1".to_string());
+    let eff = crate::s3::resolve_local_region_blocking().unwrap_or_else(|| "us-east-1".to_string());
     Ok((None, eff))
 }
 
@@ -273,7 +273,7 @@ fn needs_path_style(endpoint: Option<&str>) -> bool {
     let Some(endpoint) = endpoint.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let Ok(parsed) = s3tl::redact::parse_validated_http_uri(endpoint) else {
+    let Ok(parsed) = crate::redact::parse_validated_http_uri(endpoint) else {
         return false;
     };
     parsed.is_ipv6
@@ -287,7 +287,7 @@ fn validate_side_endpoint(
     endpoint: Option<&str>,
     path_style: bool,
 ) -> Result<bool, Failure> {
-    s3tl::s3::BucketEndpoint::resolve(bucket, eff_region, endpoint, path_style)
+    crate::s3::BucketEndpoint::resolve(bucket, eff_region, endpoint, path_style)
         .map(|resolved| resolved.path_style)
         .map_err(|err| {
             Failure::usage(
@@ -371,7 +371,7 @@ pub fn committed_parts(dir: &Path) -> Vec<FileInfo> {
 
 /// Row count from a Parquet footer (0 when unreadable).
 fn parquet_rows(path: &Path) -> usize {
-    s3tl::utils::read_parquet_num_rows(path)
+    crate::utils::read_parquet_num_rows(path)
 }
 
 fn next_part_index(dir: &Path) -> usize {
@@ -407,9 +407,9 @@ fn remove_stale_temp_parts(dir: &Path) {
 }
 
 /// Acquire the exclusive advisory lock on `DIR/._s3tl.lock`.
-pub(super) fn acquire_dir_lock(dir: &Path) -> Result<s3tl::checkpoint::DirLock, Failure> {
-    s3tl::checkpoint::DirLock::acquire(dir).map_err(|e| match e {
-        s3tl::checkpoint::DirLockError::Busy(_) => Failure::usage(
+pub(super) fn acquire_dir_lock(dir: &Path) -> Result<crate::checkpoint::DirLock, Failure> {
+    crate::checkpoint::DirLock::acquire(dir).map_err(|e| match e {
+        crate::checkpoint::DirLockError::Busy(_) => Failure::usage(
             "usage.output_locked",
             format!(
                 "output directory '{}' is locked by another running s3tl process",
@@ -417,7 +417,7 @@ pub(super) fn acquire_dir_lock(dir: &Path) -> Result<s3tl::checkpoint::DirLock, 
             ),
         )
         .hint("wait for the other s3tl process to finish or choose a different -o directory"),
-        s3tl::checkpoint::DirLockError::Io(io) => Failure::output(format!(
+        crate::checkpoint::DirLockError::Io(io) => Failure::output(format!(
             "cannot lock output directory '{}': {}",
             dir.display(),
             io
@@ -429,7 +429,7 @@ pub(super) fn acquire_dir_lock(dir: &Path) -> Result<s3tl::checkpoint::DirLock, 
 pub(super) fn dir_has_non_lock_entries(dir: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name() != s3tl::checkpoint::DIR_LOCK_FILE {
+        if entry.file_name() != crate::checkpoint::DIR_LOCK_FILE {
             return Ok(true);
         }
     }
@@ -644,21 +644,21 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
         );
         let stored_endpoint = stored["endpoint_url"]
             .as_str()
-            .map(s3tl::redact::redact_url);
-        let endpoint = spec.endpoint.as_deref().map(s3tl::redact::redact_url);
+            .map(crate::redact::redact_url);
+        let endpoint = spec.endpoint.as_deref().map(crate::redact::redact_url);
         check(
             &format!("{}endpoint_url", side_name),
-            s3tl::checkpoint::normalized_endpoint(&stored_endpoint)
-                == s3tl::checkpoint::normalized_endpoint(&endpoint),
+            crate::checkpoint::normalized_endpoint(&stored_endpoint)
+                == crate::checkpoint::normalized_endpoint(&endpoint),
             name(&stored_endpoint),
             name(&endpoint),
         );
     }
     if job.mode == RunMode::BiDir {
         let current_compare = match job.compare {
-            s3tl::core::CompareMode::Etag => "etag",
-            s3tl::core::CompareMode::Size => "size",
-            s3tl::core::CompareMode::Checksum => "checksum",
+            crate::core::CompareMode::Etag => "etag",
+            crate::core::CompareMode::Size => "size",
+            crate::core::CompareMode::Checksum => "checksum",
         };
         let stored_compare = value["compare"].as_str();
         check(
@@ -703,7 +703,7 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
 
 pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
     let g = &cli.global;
-    let mut compare_mode = s3tl::core::CompareMode::default();
+    let mut compare_mode = crate::core::CompareMode::default();
     let mut list_versions = false;
     let (mode, source, target, output, delimiter, resume) = match &cli.cmd {
         Command::List {
@@ -776,7 +776,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         delimiter,
         concurrency: g
             .concurrency
-            .map_or(s3tl::window::AUTO_START, |c| c as usize),
+            .map_or(crate::window::AUTO_START, |c| c as usize),
         auto_concurrency: g.concurrency.is_none(),
         max_keys: g.max_keys,
         no_auto_hints: g.no_auto_hints,
@@ -803,7 +803,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
             .hint("add -o DIR, the directory of the run to continue"));
         };
         if !cli.global.dry_run
-            && (dir.join(s3tl::checkpoint::DIR_LOCK_FILE).exists()
+            && (dir.join(crate::checkpoint::DIR_LOCK_FILE).exists()
                 || Checkpoint::path(&dir).exists())
         {
             job.dir_lock = Some(acquire_dir_lock(&dir)?);
@@ -883,7 +883,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         job.resume_from = Some(checkpoint);
     } else if let Some(dir) = job.output.dir().map(Path::to_path_buf) {
         let probed_lock =
-            if !cli.global.dry_run && dir.join(s3tl::checkpoint::DIR_LOCK_FILE).exists() {
+            if !cli.global.dry_run && dir.join(crate::checkpoint::DIR_LOCK_FILE).exists() {
                 Some(acquire_dir_lock(&dir)?)
             } else {
                 None
@@ -905,89 +905,5 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn path_style_is_automatic_for_ip_and_localhost() {
-        assert!(needs_path_style(Some("http://localhost:9000")));
-        assert!(needs_path_style(Some(" http://127.0.0.1:9000/ ")));
-        assert!(needs_path_style(Some("http://127.0.0.1?foo=bar")));
-        assert!(needs_path_style(Some("http://localhost#frag")));
-        assert!(needs_path_style(Some("http://user:pw@10.0.0.1")));
-        assert!(needs_path_style(Some("http://[::1]:9000")));
-        assert!(!needs_path_style(Some("https://s3.example.com")));
-        assert!(!needs_path_style(Some("https://minio.internal:9000")));
-        assert!(!needs_path_style(None));
-    }
-
-    #[test]
-    fn endpoint_must_be_a_url_and_is_trimmed() {
-        assert!(resolve_endpoint(Some("localhost:9000")).is_err());
-        assert_eq!(
-            resolve_endpoint(Some("  http://127.0.0.1:9000  "))
-                .unwrap()
-                .as_deref(),
-            Some("http://127.0.0.1:9000")
-        );
-        assert!(resolve_endpoint(Some("http://127.0.0.1:9000\n/bad")).is_err());
-    }
-
-    #[test]
-    fn region_validation_rejects_control_chars_and_whitespace() {
-        assert!(resolve_and_validate_region(Some("us-east-1")).is_ok());
-        assert!(resolve_and_validate_region(Some("us-east-1\n")).is_err());
-        assert!(resolve_and_validate_region(Some(" us-east-1")).is_err());
-        assert!(resolve_and_validate_region(Some("")).is_err());
-    }
-
-    #[test]
-    fn fresh_dir_rules() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(check_fresh_dir(&dir.path().join("new")).unwrap());
-        assert!(!check_fresh_dir(dir.path()).unwrap());
-        std::fs::write(dir.path().join("x"), "").unwrap();
-        let err = check_fresh_dir(dir.path()).unwrap_err();
-        assert_eq!(err.error.code, "usage.output_not_empty");
-        let err = check_fresh_dir(&dir.path().join("x")).unwrap_err();
-        assert_eq!(err.error.code, "usage.output_not_a_directory");
-    }
-
-    #[test]
-    fn part_indexes_continue_after_committed_parts() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(next_part_index(dir.path()), 0);
-        std::fs::write(dir.path().join("part-00000.parquet"), "").unwrap();
-        std::fs::write(dir.path().join("part-00003.parquet"), "").unwrap();
-        std::fs::write(dir.path().join(".part-00009.parquet.tmp"), "").unwrap();
-        std::fs::write(dir.path().join("._checkpoint.wal.tmp"), "").unwrap();
-        std::fs::write(dir.path().join("._result.json.tmp"), "").unwrap();
-        assert_eq!(next_part_index(dir.path()), 4);
-        remove_stale_temp_parts(dir.path());
-        assert!(!dir.path().join(".part-00009.parquet.tmp").exists());
-        assert!(!dir.path().join("._checkpoint.wal.tmp").exists());
-        assert!(!dir.path().join("._result.json.tmp").exists());
-        assert_eq!(committed_parts(dir.path()).len(), 2);
-    }
-
-    #[test]
-    fn check_trace_path_rejects_empty_and_whitespace() {
-        for bad in ["", "   ", "\t"] {
-            let err = check_trace_path(bad).unwrap_err();
-            assert_eq!(err.error.code, "usage.invalid_trace");
-        }
-        assert!(check_trace_path("-").is_ok());
-    }
-
-    #[test]
-    fn target_endpoint_identity_uses_strict_redaction() {
-        assert_eq!(
-            s3tl::redact::redact_uri_strict("http://user:secret@gw:9000/tenant@org.example/s3"),
-            "http://<redacted>@gw:9000/tenant@org.example/s3"
-        );
-        assert_eq!(
-            s3tl::redact::redact_uri_strict("http://gw:9000/tenant@org.example/s3"),
-            "http://gw:9000/tenant@org.example/s3"
-        );
-    }
-}
+#[path = "job_tests.rs"]
+mod tests;

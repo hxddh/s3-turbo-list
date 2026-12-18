@@ -68,10 +68,6 @@ impl DiffColumnBatch {
         Self::new_for(true)
     }
 
-    pub fn progress_marker(rel_key: String) -> Self {
-        Self::progress_marker_with_equal(rel_key, 0)
-    }
-
     pub fn progress_marker_with_equal(rel_key: String, equal_count: usize) -> Self {
         let mut b = Self::new_for(false);
         b.progress_key = Some(rel_key);
@@ -109,10 +105,6 @@ impl DiffColumnBatch {
             progress_key: None,
             equal_count: 0,
         }
-    }
-
-    pub fn with_capacity(rows: usize, key_bytes: usize) -> Self {
-        Self::with_capacity_for(rows, key_bytes, true)
     }
 
     /// Deterministic payload byte footprint across all column buffers and

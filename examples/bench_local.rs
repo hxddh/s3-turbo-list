@@ -10,8 +10,7 @@
 //! Scenarios:
 //! - `parquet` (default): local dir Parquet v2 dataset (synthetic sequential MD5)
 //! - `parquet-high-entropy`: local dir Parquet v2 dataset (high-entropy random 16B MD5)
-//! - `ndjson`: local file NDJSON via `data_map_task_list_blocking_writer`
-//! - `ndjson-async`: local file NDJSON via legacy `BufWriter<tokio::fs::File>`
+//! - `ndjson`: local file NDJSON via `data_map_task_list_blocking_writer_with`
 //! - `diff`: aligned 1% changed diff merge to Parquet
 //! - `diff-unaligned`: deep 100B Hive-path diff with 1 inserted key breaking page alignment
 //! - `diff-random`: short random 16B hex-key unaligned diff (0-byte LCP worst case)
@@ -25,17 +24,17 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use s3tl::config::OutputConfig;
-use s3tl::core::{self, ObjectPage, ObjectProps};
-use s3tl::data_map;
-use s3tl::s3::xml::ListV2StreamParser;
+use s3tl::__bench::{
+    CompareMode, DIFF_OUTPUT_BUDGET, DataMapContext, DiffOptions, DiffRanges, DiffTally,
+    GlobalState, ListV2StreamParser, ObjectPage, OutputConfig, PartSink, RangeOrder, RangeOut,
+    S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, data_map_task_diff_streaming_with_wal,
+    data_map_task_list_blocking_writer_with, data_map_task_list_streaming_with_wal, merge_range,
+    storage_class_code,
+};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
-
-/// Matches `LOCAL_WRITER_BUF_BYTES` in `src/s3_output.rs`.
-const WRITER_BUF_BYTES: usize = 8 * 1024 * 1024;
 
 type Batch = ObjectPage;
 
@@ -48,7 +47,14 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 #[inline]
-fn make_props(index: usize, dir: u8, variant: u8, high_entropy: bool) -> ObjectProps {
+fn push_synthetic_row(
+    page: &mut ObjectPage,
+    key: &str,
+    index: usize,
+    variant: u8,
+    high_entropy: bool,
+    sc_standard: u8,
+) {
     let mut etag = if high_entropy {
         let mut out = [0u8; 16];
         let a = splitmix64((index as u64).wrapping_mul(2) ^ (variant as u64));
@@ -64,20 +70,23 @@ fn make_props(index: usize, dir: u8, variant: u8, high_entropy: bool) -> ObjectP
     if high_entropy && variant != 0 {
         etag[0] ^= variant;
     }
-    let mut props = ObjectProps::new_open(dir, 1024 + (index % 4096) as u64, etag);
-    props.set_last_modified_millis(1_767_225_600_000 + index as u64);
-    props.set_storage_class("STANDARD");
-    props
+    page.push_columns_with_md5(
+        key,
+        1024 + (index % 4096) as u64,
+        1_767_225_600_000 + index as i64,
+        etag,
+        0,
+        etag != [0u8; 16],
+        sc_standard,
+        0,
+        None,
+        None,
+    );
 }
 
-fn batches(
-    objects: usize,
-    batch: usize,
-    dir: u8,
-    changed_every: usize,
-    high_entropy: bool,
-) -> Vec<Batch> {
+fn batches(objects: usize, batch: usize, changed_every: usize, high_entropy: bool) -> Vec<Batch> {
     let batch = batch.max(1);
+    let sc_standard = storage_class_code("STANDARD");
     let mut out = Vec::with_capacity(objects.div_ceil(batch));
     let mut page = ObjectPage::with_capacity(batch.min(objects), batch.min(objects) * 36);
     let mut key_buf = String::with_capacity(48);
@@ -90,7 +99,7 @@ fn batches(
             key_buf.clear();
             let _ = write!(&mut key_buf, "prefix-{p:04}/object-{i:012}.dat");
             let variant = u8::from(changed_every > 0 && i % changed_every == 0);
-            page.push(&key_buf, make_props(i, dir, variant, high_entropy));
+            push_synthetic_row(&mut page, &key_buf, i, variant, high_entropy, sc_standard);
             if page.len() == batch {
                 out.push(page);
                 page = ObjectPage::with_capacity(batch, batch * 36);
@@ -110,11 +119,11 @@ fn batches(
 fn deep_hive_batches(
     objects: usize,
     batch: usize,
-    dir: u8,
     changed_every: usize,
     insert_leading_key: bool,
 ) -> Vec<Batch> {
     let batch = batch.max(1);
+    let sc_standard = storage_class_code("STANDARD");
     let total = objects + usize::from(insert_leading_key);
     let mut out = Vec::with_capacity(total.div_ceil(batch));
     let mut page = ObjectPage::with_capacity(batch.min(total), batch.min(total) * 112);
@@ -124,10 +133,18 @@ fn deep_hive_batches(
             u8::from(idx != usize::MAX && changed_every > 0 && idx.is_multiple_of(changed_every));
         let mut etag = [variant; 16];
         etag[..8].copy_from_slice(&(idx as u64).to_le_bytes());
-        let mut props = ObjectProps::new_open(dir, 1024 + (idx.wrapping_rem(4096)) as u64, etag);
-        props.set_last_modified_millis(1_767_225_600_000 + (idx as u64 & 0xffff));
-        props.set_storage_class("STANDARD");
-        page.push(key, props);
+        page.push_columns_with_md5(
+            key,
+            1024 + (idx.wrapping_rem(4096)) as u64,
+            1_767_225_600_000 + (idx as u64 & 0xffff) as i64,
+            etag,
+            0,
+            true,
+            sc_standard,
+            0,
+            None,
+            None,
+        );
         if page.len() == batch {
             out.push(std::mem::replace(
                 page,
@@ -166,11 +183,11 @@ fn deep_hive_batches(
 fn random_hex_batches(
     objects: usize,
     batch: usize,
-    dir: u8,
     changed_every: usize,
     insert_leading_key: bool,
 ) -> Vec<Batch> {
     let batch = batch.max(1);
+    let sc_standard = storage_class_code("STANDARD");
     let mut vals: Vec<u64> = (0..objects).map(|i| splitmix64(i as u64 + 1)).collect();
     vals.sort_unstable();
     vals.dedup();
@@ -185,10 +202,18 @@ fn random_hex_batches(
         let variant = u8::from(changed_every > 0 && cur.is_multiple_of(changed_every));
         let mut etag = [variant; 16];
         etag[..8].copy_from_slice(&(cur as u64).to_le_bytes());
-        let mut props = ObjectProps::new_open(dir, 1024, etag);
-        props.set_last_modified_millis(1_767_225_600_000);
-        props.set_storage_class("STANDARD");
-        page.push(key, props);
+        page.push_columns_with_md5(
+            key,
+            1024,
+            1_767_225_600_000,
+            etag,
+            0,
+            true,
+            sc_standard,
+            0,
+            None,
+            None,
+        );
         if page.len() == batch {
             out.push(std::mem::replace(
                 page,
@@ -319,194 +344,88 @@ fn main() {
 
     // Inputs are generated before the clock starts.
     let (input, left, right) = match scenario.as_str() {
-        "parquet-high-entropy" => (
-            batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
-                0,
-                true,
-            ),
-            Vec::new(),
-            Vec::new(),
-        ),
+        "parquet-high-entropy" => (batches(objects, batch, 0, true), Vec::new(), Vec::new()),
         "diff" => (
             Vec::new(),
-            batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
-                0,
-                false,
-            ),
-            batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
-                100,
-                false,
-            ),
+            batches(objects, batch, 0, false),
+            batches(objects, batch, 100, false),
         ),
         "diff-unaligned" => (
             Vec::new(),
-            deep_hive_batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
-                0,
-                false,
-            ),
-            deep_hive_batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
-                100,
-                true,
-            ),
+            deep_hive_batches(objects, batch, 0, false),
+            deep_hive_batches(objects, batch, 100, true),
         ),
         "diff-random" => (
             Vec::new(),
-            random_hex_batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
-                0,
-                false,
-            ),
-            random_hex_batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
-                100,
-                true,
-            ),
+            random_hex_batches(objects, batch, 0, false),
+            random_hex_batches(objects, batch, 100, true),
         ),
         "diff-heavy" => (
             Vec::new(),
-            batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_LEFT_DIFF_MODE,
-                0,
-                false,
-            ),
-            batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_RIGHT_DIFF_MODE,
-                2,
-                false,
-            ),
+            batches(objects, batch, 0, false),
+            batches(objects, batch, 2, false),
         ),
-        _ => (
-            batches(
-                objects,
-                batch,
-                core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
-                0,
-                false,
-            ),
-            Vec::new(),
-            Vec::new(),
-        ),
+        _ => (batches(objects, batch, 0, false), Vec::new(), Vec::new()),
     };
     let started = Instant::now();
     let bytes = rt.block_on(async {
         match scenario.as_str() {
-            "parquet" | "parquet-high-entropy" | "ndjson" | "ndjson-async" => {
-                let g_state = core::GlobalState::new(Arc::new(AtomicBool::new(false)));
+            "parquet" | "parquet-high-entropy" | "ndjson" => {
+                let g_state = GlobalState::new(Arc::new(AtomicBool::new(false)));
                 let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(64);
-                let ctx = core::DataMapContext::new(rx, g_state.clone());
+                let ctx = DataMapContext::new(rx, g_state.clone());
                 let path = out.path().to_path_buf();
                 let mode = scenario.clone();
                 let writer = tokio::spawn(async move {
                     if mode == "ndjson" {
                         let file = std::fs::File::create(path.join("rows.ndjson")).unwrap();
-                        data_map::data_map_task_list_blocking_writer(ctx, file).await;
-                    } else if mode == "ndjson-async" {
-                        let file = tokio::fs::File::create(path.join("rows.ndjson"))
-                            .await
-                            .unwrap();
-                        data_map::data_map_task_list_text_writer(
-                            ctx,
-                            tokio::io::BufWriter::with_capacity(WRITER_BUF_BYTES, file),
-                        )
-                        .await;
+                        data_map_task_list_blocking_writer_with(ctx, "output", move || file).await;
                     } else {
-                        data_map::data_map_task_list_streaming(
+                        data_map_task_list_streaming_with_wal(
                             ctx,
-                            s3tl::s3_output::PartSink::Dir(path),
+                            PartSink::Dir(path),
                             0,
                             OutputConfig::default(),
+                            None,
                         )
                         .await;
                     }
                 });
-                g_state.list_task_start(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+                g_state.list_task_start(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
                 for b in input {
                     tx.send(b).await.unwrap();
                 }
                 drop(tx);
-                g_state.list_task_complete(core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
+                g_state.list_task_complete(S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE);
                 writer.await.unwrap();
                 dir_bytes(out.path())
             }
-            "diff" | "diff-unaligned" | "diff-random" => {
-                let (ltx, lrx) = tokio::sync::mpsc::channel::<Batch>(32);
-                let (rtx, rrx) = tokio::sync::mpsc::channel::<Batch>(32);
-                tokio::spawn(async move {
-                    for b in left {
-                        ltx.send(b).await.unwrap();
-                    }
-                });
-                tokio::spawn(async move {
-                    for b in right {
-                        rtx.send(b).await.unwrap();
-                    }
-                });
-                let file = tokio::fs::File::create(out.path().join("diff.parquet"))
-                    .await
-                    .unwrap();
-                let mut parquet = s3tl::utils::AsyncParquetOutput::new(
-                    tokio::io::BufWriter::with_capacity(WRITER_BUF_BYTES, file),
-                    s3tl::utils::Layout::Diff,
-                );
-                let outcome = data_map::run_diff_merge(
-                    data_map::DiffStreamSides::from_receivers(vec![lrx], vec![rrx]),
-                    Some(&mut parquet),
-                    || false,
-                )
-                .await
-                .unwrap();
-                parquet.close().await.unwrap();
-                if scenario == "diff" {
-                    assert_eq!(outcome.astrisk, objects.div_ceil(100));
-                } else if scenario == "diff-unaligned" {
-                    assert_eq!(outcome.minus, 1);
-                    assert_eq!(outcome.astrisk, objects.div_ceil(100));
+            "diff" | "diff-unaligned" | "diff-random" | "diff-heavy" => {
+                let n_ranges = if scenario == "diff-heavy" {
+                    left.len().clamp(1, 8)
                 } else {
-                    assert_eq!(outcome.minus, 1);
-                }
-                dir_bytes(out.path())
-            }
-            "diff-heavy" => {
-                // Production range-aligned diff path across 8 parallel ranges with 50%
-                // changed rows, exercising `RangeOrder`, `merge_range`, `run_diff_ranges`,
-                // and `ParallelRowGroups` when changed rows exceed one row group.
-                let n_ranges = left.len().clamp(1, 8);
+                    1
+                };
                 let order = Arc::new(
-                    data_map::RangeOrder::new(n_ranges)
-                        .with_page_budget(s3tl::tasks_s3::DIFF_OUTPUT_BUDGET),
+                    RangeOrder::new(n_ranges).with_page_budget(DIFF_OUTPUT_BUDGET),
                 );
-                let tally = Arc::new(std::sync::Mutex::new(data_map::DiffTally::default()));
+                let tally = Arc::new(std::sync::Mutex::new(DiffTally::default()));
 
                 let chunk_size = left.len().div_ceil(n_ranges).max(1);
                 let mut left_iter = left.into_iter();
                 let mut right_iter = right.into_iter();
                 let mut range_handles = Vec::with_capacity(n_ranges);
                 for id in 0..n_ranges {
-                    let l_chunk: Vec<Batch> = left_iter.by_ref().take(chunk_size).collect();
-                    let r_chunk: Vec<Batch> = right_iter.by_ref().take(chunk_size).collect();
+                    let l_chunk: Vec<Batch> = if id + 1 == n_ranges {
+                        left_iter.by_ref().collect()
+                    } else {
+                        left_iter.by_ref().take(chunk_size).collect()
+                    };
+                    let r_chunk: Vec<Batch> = if id + 1 == n_ranges {
+                        right_iter.by_ref().collect()
+                    } else {
+                        right_iter.by_ref().take(chunk_size).collect()
+                    };
                     let tx = order.take_sender(id).unwrap();
                     let range_order = Arc::clone(&order);
                     let range_tally = Arc::clone(&tally);
@@ -523,14 +442,13 @@ fn main() {
                                 rtx.send(b).await.unwrap();
                             }
                         });
-                        let mut out =
-                            data_map::RangeOut::new(range_order, id, tx, Arc::new(|_| {}));
-                        let t = data_map::merge_range(
+                        let mut out = RangeOut::new(range_order, id, tx, Arc::new(|_| {}));
+                        let t = merge_range(
                             lrx,
                             rrx,
                             (0, 0),
                             true,
-                            core::CompareMode::Etag,
+                            CompareMode::Etag,
                             &mut out,
                             &|| false,
                             &|_| {},
@@ -542,36 +460,42 @@ fn main() {
                 }
                 order.seal_all();
 
-                let file = tokio::fs::File::create(out.path().join("diff-heavy.parquet"))
-                    .await
-                    .unwrap();
-                let mut parquet = s3tl::utils::AsyncParquetOutput::new(
-                    tokio::io::BufWriter::with_capacity(WRITER_BUF_BYTES, file),
-                    s3tl::utils::Layout::Diff,
-                );
-                let ranges = data_map::DiffRanges {
+                let g_state = GlobalState::new(Arc::new(AtomicBool::new(false)));
+                let ranges = DiffRanges {
                     order,
                     head: None,
                     tally,
                     progress: None,
                 };
-                let outcome = data_map::run_diff_ranges(
+                data_map_task_diff_streaming_with_wal(
+                    g_state.clone(),
                     ranges,
-                    Some(&mut parquet),
-                    data_map::DiffOptions::default(),
-                    || false,
+                    Some(PartSink::Dir(out.path().to_path_buf())),
+                    OutputConfig::default(),
+                    DiffOptions::default(),
+                    0,
+                    None,
+                    None,
                 )
-                .await
-                .unwrap();
+                .await;
                 for h in range_handles {
                     h.await.unwrap();
                 }
-                parquet.close().await.unwrap();
-                assert_eq!(outcome.astrisk, objects.div_ceil(2));
+                let diff = g_state.metrics_snapshot().data.diff.expect("diff summary");
+                if scenario == "diff" {
+                    assert_eq!(diff.changed, objects.div_ceil(100));
+                } else if scenario == "diff-unaligned" {
+                    assert_eq!(diff.right_only, 1);
+                    assert_eq!(diff.changed, objects.div_ceil(100));
+                } else if scenario == "diff-random" {
+                    assert_eq!(diff.right_only, 1);
+                } else {
+                    assert_eq!(diff.changed, objects.div_ceil(2));
+                }
                 dir_bytes(out.path())
             }
             other => panic!(
-                "unknown scenario {other}: parquet, parquet-high-entropy, ndjson, ndjson-async, diff, diff-unaligned, diff-random, diff-heavy, xml-v2, or xml-v2-summary"
+                "unknown scenario {other}: parquet, parquet-high-entropy, ndjson, diff, diff-unaligned, diff-random, diff-heavy, xml-v2, or xml-v2-summary"
             ),
         }
     });

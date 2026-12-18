@@ -83,9 +83,6 @@ const QUIET_PAGES: usize = 4;
 const AUTO_SAMPLES: usize = 2;
 /// Pages after which the cap is set from whatever pages there were.
 const AUTO_FALLBACK_PAGES: usize = 32;
-/// Decay cadence for the O(1) latency histogram (effective rolling window ~128-256 samples).
-#[cfg(test)]
-const HEDGE_SAMPLES: usize = 64;
 const HIST_DECAY_EVERY: u32 = 128;
 /// Page latencies needed before any page is hedged.
 const MIN_HEDGE_SAMPLES: u32 = 8;
@@ -1121,12 +1118,7 @@ impl Window {
     }
 }
 
-/// A new window capped at `max` (`-c`), for one listing side.
-pub fn open(max: usize) -> Arc<Window> {
-    Arc::new(Window::new(max))
-}
-
-/// Like [`open`], attaching a per-run probe trace writer.
+/// A new window capped at `max` (`-c`), attaching an optional probe trace writer.
 pub fn open_with_trace(
     max: usize,
     trace: Option<Arc<dyn crate::trace::S3TraceWriter>>,
@@ -1137,11 +1129,6 @@ pub fn open_with_trace(
 /// A window for a run without `-c`: it opens at `AUTO_START`, and once the
 /// side's first quiet pages give the endpoint's latency, its cap rises to
 /// what keeps the client's cores busy at that latency, up to `ceiling`.
-pub fn open_auto(ceiling: usize) -> Arc<Window> {
-    open_auto_with_trace(ceiling, None)
-}
-
-/// Like [`open_auto`], attaching a per-run probe trace writer.
 pub fn open_auto_with_trace(
     ceiling: usize,
     trace: Option<Arc<dyn crate::trace::S3TraceWriter>>,

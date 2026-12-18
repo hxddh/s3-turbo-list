@@ -1,14 +1,7 @@
 //! Columnar `ObjectPage` (full-SoA layout) and sparse string/row arenas.
 
-use super::props::{
-    KNOWN_STORAGE_CLASSES, ObjectExtra, ObjectProps, VFLAG_DELETE_MARKER, VFLAG_LATEST,
-    VFLAG_VERSIONED, format_md5_etag, storage_class_name,
-};
+use super::props::{KNOWN_STORAGE_CLASSES, storage_class_name};
 use super::state::CompareMode;
-use super::{
-    OBJECT_PROPS_FLAG_COMMON_PREFIX, OBJECT_PROPS_FLAG_S3_GP_BUCKET, OBJECT_PROPS_FLAG_ZERO_MD5,
-    OBJECT_PROPS_STATUS_OPEN, ObjectKey,
-};
 
 // ── SparseStringArena ──────────────────────────────────────
 
@@ -379,18 +372,8 @@ impl ObjectPage {
     }
 
     #[inline]
-    pub fn storage_class_at(&self, idx: usize) -> u8 {
-        self.storage_class[idx]
-    }
-
-    #[inline]
     pub fn storage_class_name_at(&self, idx: usize) -> Option<std::borrow::Cow<'static, str>> {
         storage_class_name(self.storage_class[idx])
-    }
-
-    #[inline]
-    pub fn row_flags_at(&self, idx: usize) -> u8 {
-        self.row_flags[idx]
     }
 
     #[inline]
@@ -439,120 +422,13 @@ impl ObjectPage {
     }
 
     #[inline]
-    pub fn is_etag_not_avail_at(&self, idx: usize) -> bool {
-        !self.has_etag_md5_at(idx) && self.etag_other_at(idx).is_none()
-    }
-
-    /// Format the ETag of row `idx` as text (used for NDJSON and tests).
-    #[inline]
-    pub fn etag_text_at<'a>(&'a self, idx: usize, buf: &'a mut [u8; 43]) -> Option<&'a str> {
-        if self.is_common_prefix_at(idx) {
-            return None;
-        }
-        if let Some(other) = self.etag_other_at(idx) {
-            return Some(other);
-        }
-        if !self.has_etag_md5_at(idx) {
-            return None;
-        }
-        let md5 = self.etag_md5_at(idx);
-        let parts = self.etag_parts[idx];
-        Some(format_md5_etag(md5, parts as u32, buf))
-    }
-
-    /// Reconstruct an `ObjectProps` snapshot for row `idx` (tests / cold paths).
-    pub fn props_at(&self, idx: usize) -> ObjectProps {
-        let rf = self.row_flags[idx];
-        let mut flags = if self.versioned {
-            0
-        } else {
-            OBJECT_PROPS_FLAG_S3_GP_BUCKET
-        };
-        if rf & ROW_FLAG_COMMON_PREFIX != 0 {
-            flags |= OBJECT_PROPS_FLAG_COMMON_PREFIX;
-        }
-        if self.is_zero_md5_at(idx) {
-            flags |= OBJECT_PROPS_FLAG_ZERO_MD5;
-        }
-        let mut vflags = rf & ROW_FLAG_CHECKSUM_MASK;
-        if self.versioned {
-            vflags |= VFLAG_VERSIONED;
-        }
-        if rf & ROW_FLAG_LATEST != 0 {
-            vflags |= VFLAG_LATEST;
-        }
-        if rf & ROW_FLAG_DELETE_MARKER != 0 {
-            vflags |= VFLAG_DELETE_MARKER;
-        }
-        let etag_other = self.etag_other_at(idx).map(str::to_string);
-        let version_id = self.version_id_at(idx).map(str::to_string);
-        if version_id.is_some() || rf & (ROW_FLAG_LATEST | ROW_FLAG_DELETE_MARKER) != 0 {
-            vflags |= VFLAG_VERSIONED;
-        }
-        let extra = if etag_other.is_some() || version_id.is_some() {
-            Some(Box::new(ObjectExtra {
-                etag_other,
-                version_id,
-            }))
-        } else {
-            None
-        };
-        let etag_md5 = if self.etag_md5.len() >= (idx + 1) * 16 {
-            *self.etag_md5_at(idx)
-        } else {
-            [0u8; 16]
-        };
-        ObjectProps {
-            flags,
-            status: OBJECT_PROPS_STATUS_OPEN,
-            storage_class: self.storage_class.get(idx).copied().unwrap_or(0),
-            vflags,
-            etag_parts: self.etag_parts.get(idx).copied().unwrap_or(0) as u32,
-            last_modified: self.last_modified.get(idx).copied().unwrap_or(0).max(0) as u64,
-            size: self.sizes[idx],
-            etag_md5,
-            extra,
-        }
-    }
-
-    #[inline]
     pub fn key_data(&self) -> &[u8] {
         &self.key_data
     }
 
     #[inline]
-    pub fn key_offsets(&self) -> &[i32] {
-        &self.key_offsets
-    }
-
-    #[inline]
-    pub fn sizes(&self) -> &[u64] {
-        &self.sizes
-    }
-
-    #[inline]
-    pub fn last_modified_slice(&self) -> &[i64] {
-        &self.last_modified
-    }
-
-    #[inline]
-    pub fn etag_md5_bytes(&self) -> &[u8] {
-        &self.etag_md5
-    }
-
-    #[inline]
-    pub fn etag_parts_slice(&self) -> &[u16] {
-        &self.etag_parts
-    }
-
-    #[inline]
     pub fn storage_class_slice(&self) -> &[u8] {
         &self.storage_class
-    }
-
-    #[inline]
-    pub fn row_flags_slice(&self) -> &[u8] {
-        &self.row_flags
     }
 
     #[inline]
@@ -566,43 +442,12 @@ impl ObjectPage {
         (n > 0).then(|| self.key(n - 1))
     }
 
-    /// Zero-allocation push directly into columnar buffers.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn push_columns(
-        &mut self,
-        key: &str,
-        size: u64,
-        last_modified: i64,
-        etag_md5: [u8; 16],
-        etag_parts: u16,
-        storage_class: u8,
-        row_flags: u8,
-        etag_other: Option<&str>,
-        version_id: Option<&str>,
-    ) {
-        let has_md5 = (row_flags & ROW_FLAG_COMMON_PREFIX == 0)
-            && (etag_parts != 0 || u128::from_ne_bytes(etag_md5) != 0);
-        self.push_columns_with_md5(
-            key,
-            size,
-            last_modified,
-            etag_md5,
-            etag_parts,
-            has_md5,
-            storage_class,
-            row_flags,
-            etag_other,
-            version_id,
-        );
-    }
-
     /// Zero-allocation push directly into columnar buffers with explicit `has_md5`
     /// flag so valid all-zero single-part MD5 ETags (`0000...0000`) never collide
     /// with absent ETags.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub(crate) fn push_columns_with_md5(
+    pub fn push_columns_with_md5(
         &mut self,
         key: &str,
         size: u64,
@@ -677,52 +522,6 @@ impl ObjectPage {
             ROW_FLAG_COMMON_PREFIX,
             None,
             None,
-        );
-    }
-
-    #[inline]
-    pub fn push(&mut self, key: &str, props: ObjectProps) {
-        let mut rf = props.checksum_alg_mask();
-        if props.is_common_prefix() {
-            rf |= ROW_FLAG_COMMON_PREFIX;
-        }
-        if props.is_latest() {
-            rf |= ROW_FLAG_LATEST;
-        }
-        if props.is_delete_marker() {
-            rf |= ROW_FLAG_DELETE_MARKER;
-        }
-        let mut md5 = props.etag_md5;
-        let mut parts_u16 = 0u16;
-        let mut overflow_etag: Option<String> = None;
-        let mut has_md5 = !props.is_common_prefix()
-            && (props.etag_parts != 0
-                || u128::from_ne_bytes(md5) != 0
-                || (props.flags & OBJECT_PROPS_FLAG_ZERO_MD5 != 0));
-        if let Ok(p) = u16::try_from(props.etag_parts) {
-            parts_u16 = p;
-        } else {
-            let mut buf = [0u8; 43];
-            overflow_etag = Some(format_md5_etag(&md5, props.etag_parts, &mut buf).to_string());
-            md5 = [0; 16];
-            has_md5 = false;
-        }
-        let etag_other = overflow_etag.as_deref().or_else(|| props.etag_other());
-        let version_id = props.version_id();
-        if props.is_versioned() {
-            self.versioned = true;
-        }
-        self.push_columns_with_md5(
-            key,
-            props.size,
-            props.last_modified as i64,
-            md5,
-            parts_u16,
-            has_md5,
-            props.storage_class,
-            rf,
-            etag_other,
-            version_id,
         );
     }
 
@@ -1149,102 +948,5 @@ impl ObjectPage {
             out.copy_row_from(self, i);
         }
         out
-    }
-
-    /// Decode `encoding-type=url` keys in-place across the whole page. Fast
-    /// paths pages with no `%` or `+` in one vectorized `memchr2` scan over
-    /// the contiguous key arena.
-    pub fn url_decode_in_place(&mut self) {
-        if memchr::memchr2(b'%', b'+', &self.key_data).is_none() {
-            return;
-        }
-        let n = self.len();
-        let mut new_data = Vec::with_capacity(self.key_data.len());
-        let mut new_offsets = Vec::with_capacity(n + 1);
-        new_offsets.push(0i32);
-        for i in 0..n {
-            let k = self.key(i);
-            match crate::s3::url_decode_key(k) {
-                Some(decoded) => new_data.extend_from_slice(decoded.as_bytes()),
-                None => new_data.extend_from_slice(k.as_bytes()),
-            }
-            new_offsets.push(i32::try_from(new_data.len()).expect("page key arena fits i32"));
-        }
-        self.key_data = new_data;
-        self.key_offsets = new_offsets;
-        // URL decoding can change lexicographical order (e.g. "a!b" < "a%20b" vs "a!b" > "a b").
-        self.page_hints &= !PAGE_HINT_SORTED;
-    }
-
-    #[inline]
-    pub fn iter(&self) -> ObjectPageIter<'_> {
-        ObjectPageIter {
-            page: self,
-            front: 0,
-            back: self.len(),
-        }
-    }
-}
-
-pub struct ObjectPageIter<'a> {
-    page: &'a ObjectPage,
-    front: usize,
-    back: usize,
-}
-
-impl<'a> Iterator for ObjectPageIter<'a> {
-    type Item = (&'a str, ObjectProps);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
-        }
-        let idx = self.front;
-        self.front += 1;
-        Some((self.page.key(idx), self.page.props_at(idx)))
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.back - self.front;
-        (rem, Some(rem))
-    }
-}
-
-impl ExactSizeIterator for ObjectPageIter<'_> {}
-
-impl DoubleEndedIterator for ObjectPageIter<'_> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
-        }
-        self.back -= 1;
-        let idx = self.back;
-        Some((self.page.key(idx), self.page.props_at(idx)))
-    }
-}
-
-impl From<Vec<(ObjectKey, ObjectProps)>> for ObjectPage {
-    fn from(pairs: Vec<(ObjectKey, ObjectProps)>) -> Self {
-        let key_bytes: usize = pairs.iter().map(|(k, _)| k.as_str().len()).sum();
-        let mut page = ObjectPage::with_capacity(pairs.len(), key_bytes);
-        for (k, p) in pairs {
-            page.push(k.as_str(), p);
-        }
-        page
-    }
-}
-
-impl FromIterator<(ObjectKey, ObjectProps)> for ObjectPage {
-    fn from_iter<T: IntoIterator<Item = (ObjectKey, ObjectProps)>>(iter: T) -> Self {
-        let iter = iter.into_iter();
-        let (lower, _) = iter.size_hint();
-        let mut page = ObjectPage::with_capacity(lower, lower.saturating_mul(32));
-        for (k, p) in iter {
-            page.push(k.as_str(), p);
-        }
-        page
     }
 }

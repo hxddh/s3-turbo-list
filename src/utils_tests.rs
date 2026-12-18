@@ -1,28 +1,14 @@
-use super::{
-    CompressionConfig, SUPPORTED_COMPRESSION, compression_setting_error, is_supported_compression,
-    parse_compression,
-};
+use super::{AsyncByteSink, AsyncParquetOutput, CompressionConfig, Layout, parse_compression};
 
-#[test]
-fn test_supported_compression_matches_compiled_codecs() {
-    assert_eq!(SUPPORTED_COMPRESSION, &["uncompressed", "zstd"]);
-    assert!(is_supported_compression("zstd"));
-    assert!(is_supported_compression("UNCOMPRESSED"));
-    for disabled in ["snappy", "gzip", "lz4", "lz4_raw", "brotli", "unknown"] {
-        assert!(
-            !is_supported_compression(disabled),
-            "{disabled} must not be reported as supported"
-        );
-        assert!(
-            compression_setting_error(disabled, 1).is_some(),
-            "{disabled} must return a validation error"
-        );
-        assert_eq!(
-            parse_compression(disabled, 6),
-            CompressionConfig::zstd(1),
-            "{disabled} must fall back to compiled zstd(1)"
-        );
-    }
+fn default_parquet_out<W: AsyncByteSink>(buf_wr: W, layout: Layout) -> AsyncParquetOutput<W> {
+    let defaults = crate::config::OutputConfig::default();
+    AsyncParquetOutput::with_settings(
+        buf_wr,
+        layout,
+        defaults.row_group_size,
+        &defaults.compression,
+        defaults.compression_level,
+    )
 }
 
 #[test]
@@ -34,44 +20,57 @@ fn test_parse_compression_uncompressed_and_zstd() {
     assert_eq!(parse_compression("zstd", 3), CompressionConfig::zstd(3));
     assert_eq!(parse_compression("zstd", 0), CompressionConfig::zstd(1));
     assert_eq!(parse_compression("zstd", 99), CompressionConfig::zstd(1));
-}
-
-#[test]
-fn test_compression_setting_error_rejects_out_of_range_zstd_levels() {
-    assert!(compression_setting_error("zstd", 0).is_some());
-    assert!(compression_setting_error("zstd", 1).is_none());
-    assert!(compression_setting_error("zstd", 3).is_none());
-    assert!(compression_setting_error("zstd", 22).is_none());
-    assert!(compression_setting_error("zstd", 99).is_some());
-    assert!(compression_setting_error("uncompressed", 99).is_none());
+    for disabled in ["snappy", "gzip", "lz4", "lz4_raw", "brotli", "unknown"] {
+        assert_eq!(
+            parse_compression(disabled, 6),
+            CompressionConfig::zstd(1),
+            "{disabled} must fall back to compiled zstd(1)"
+        );
+    }
 }
 
 #[tokio::test]
 async fn test_append_preserves_page_hints_custom_storage_class_delete_markers_and_zero_md5() {
-    use crate::core::{ObjectPage, ObjectProps};
+    use crate::core::{ObjectPage, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, storage_class_code};
     use arrow::array::{Array, AsArray, FixedSizeBinaryArray};
     use arrow::datatypes::TimestampMillisecondType;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     let mut src = ObjectPage::with_capacity(3, 64);
+    src.versioned = true;
     // Row 0: vendor custom storage class (`COLDLINE`, code >= 12) + valid all-zero MD5 ETag.
-    let mut p0 = ObjectProps::new_open(0, 42, [0u8; 16]);
-    p0.set_last_modified_millis(1_700_000_000_000);
-    p0.set_etag("\"00000000000000000000000000000000\"");
-    p0.set_storage_class("COLDLINE");
-    p0.set_version(Some("v1".into()), true, false);
-    src.push("k/custom", p0);
+    src.push_columns_with_md5(
+        "k/custom",
+        42,
+        1_700_000_000_000,
+        [0u8; 16],
+        0,
+        true,
+        storage_class_code("COLDLINE"),
+        ROW_FLAG_LATEST,
+        None,
+        Some("v1"),
+    );
 
     // Row 1: DeleteMarker with missing storage_class, missing ETag, and 0 last_modified.
-    let mut dm = ObjectProps::new_open(0, 0, [0u8; 16]);
-    dm.set_version(Some("v2".into()), false, true);
-    src.push("k/deleted", dm);
+    src.push_columns_with_md5(
+        "k/deleted",
+        0,
+        0,
+        [0u8; 16],
+        0,
+        false,
+        0,
+        ROW_FLAG_DELETE_MARKER,
+        None,
+        Some("v2"),
+    );
 
     let mut dst = ObjectPage::default();
     dst.append(&mut src);
 
     let mut buf: Vec<u8> = Vec::new();
-    let mut out = super::AsyncParquetOutput::new(&mut buf, super::Layout::ListVersions);
+    let mut out = default_parquet_out(&mut buf, super::Layout::ListVersions);
     out.write_list_page(dst).await.unwrap();
     out.close().await.unwrap();
 
@@ -155,7 +154,7 @@ async fn test_native_parquet_v2_high_entropy_and_repeated_etags_roundtrip() {
         );
     }
     let mut buf = Vec::new();
-    let mut out = super::AsyncParquetOutput::new(&mut buf, super::Layout::List);
+    let mut out = default_parquet_out(&mut buf, super::Layout::List);
     out.write_list_page(page_rand).await.unwrap();
     out.close().await.unwrap();
 
@@ -223,7 +222,7 @@ async fn test_native_parquet_v2_high_entropy_and_repeated_etags_roundtrip() {
         );
     }
     let mut buf2 = Vec::new();
-    let mut out2 = super::AsyncParquetOutput::new(&mut buf2, super::Layout::List);
+    let mut out2 = default_parquet_out(&mut buf2, super::Layout::List);
     out2.write_list_page(page_rep).await.unwrap();
     out2.close().await.unwrap();
     assert!(
@@ -309,7 +308,7 @@ async fn test_parquet_v2_mixed_rle_literals_builtin_storage_classes_and_key_stat
     }
 
     let mut buf = Vec::new();
-    let mut out = super::AsyncParquetOutput::new(&mut buf, super::Layout::List);
+    let mut out = default_parquet_out(&mut buf, super::Layout::List);
     out.write_list_page(page).await.unwrap();
     out.close().await.unwrap();
 
@@ -367,7 +366,7 @@ async fn write_list_page_rejects_summary_page() {
     assert!(page.is_summary());
 
     let mut buf = Vec::new();
-    let mut out = super::AsyncParquetOutput::new(&mut buf, super::Layout::List);
+    let mut out = default_parquet_out(&mut buf, super::Layout::List);
     let err = out
         .write_list_page(page)
         .await

@@ -450,7 +450,6 @@ pub struct ResumeRange {
 #[derive(Debug, Clone, Default)]
 pub struct ResumeProgress {
     pub remaining: Vec<ResumeRange>,
-    pub ranges_with_progress: usize,
 }
 
 /// Recovered checkpoint state from `DIR/_checkpoint.wal`.
@@ -496,7 +495,7 @@ impl Checkpoint {
             schema: CHECKPOINT_WAL_SCHEMA.to_string(),
             identity,
             remaining,
-            updated_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: crate::time_util::format_rfc3339_now(),
             parts: None,
             seq: 0,
             totals: WalTotals::default(),
@@ -763,7 +762,7 @@ impl Checkpoint {
             let header = WalRecord::Header {
                 schema: CHECKPOINT_WAL_SCHEMA.to_string(),
                 identity: self.identity.clone(),
-                started_at: chrono::Utc::now().to_rfc3339(),
+                started_at: crate::time_util::format_rfc3339_now(),
             };
             buf.extend_from_slice(&encode_frame(&header).map_err(|e| e.to_string())?);
         }
@@ -1215,21 +1214,8 @@ impl WalCommitter {
             .finish_segment(index, sent_cursor);
     }
 
-    /// Publish a closed `list -o DIR` part file and append a synced WAL commit.
-    pub fn publish_list_part_and_commit(
-        &self,
-        part_index: usize,
-        seg_max_keys: &std::collections::HashMap<u32, String>,
-    ) -> Result<(), String> {
-        self.publish_list_part_and_commit_with_totals(
-            part_index,
-            seg_max_keys,
-            WalTotals::default(),
-        )
-    }
-
-    /// Like [`Self::publish_list_part_and_commit`], also persisting the run's
-    /// cumulative dataset totals (`base_totals + run_totals`).
+    /// Publish a closed `list -o DIR` part file and append a synced WAL commit
+    /// with cumulative dataset totals (`base_totals + run_totals`).
     pub fn publish_list_part_and_commit_with_totals(
         &self,
         part_index: usize,
@@ -1251,21 +1237,8 @@ impl WalCommitter {
         Ok(())
     }
 
-    /// Publish a closed `diff -o DIR` part file and append a synced WAL commit.
-    pub fn publish_diff_part_and_commit(
-        &self,
-        part_index: usize,
-        resume_after: &str,
-    ) -> Result<(), String> {
-        self.publish_diff_part_and_commit_with_totals(
-            part_index,
-            resume_after,
-            WalTotals::default(),
-        )
-    }
-
-    /// Like [`Self::publish_diff_part_and_commit`], also persisting cumulative
-    /// diff totals (`base_totals + run_totals`).
+    /// Publish a closed `diff -o DIR` part file and append a synced WAL commit
+    /// with cumulative diff totals (`base_totals + run_totals`).
     pub fn publish_diff_part_and_commit_with_totals(
         &self,
         part_index: usize,
@@ -1312,7 +1285,7 @@ impl WalCommitter {
             let header = WalRecord::Header {
                 schema: CHECKPOINT_WAL_SCHEMA.to_string(),
                 identity: self.identity.clone(),
-                started_at: chrono::Utc::now().to_rfc3339(),
+                started_at: crate::time_util::format_rfc3339_now(),
             };
             buf.extend_from_slice(&encode_frame(&header).map_err(|e| (e, true))?);
         }
@@ -1320,7 +1293,7 @@ impl WalCommitter {
             seq,
             parts: Some(parts.to_vec()),
             remaining: remaining.to_vec(),
-            committed_at: chrono::Utc::now().to_rfc3339(),
+            committed_at: crate::time_util::format_rfc3339_now(),
             totals,
         };
         buf.extend_from_slice(&encode_frame(&commit).map_err(|e| (e, true))?);

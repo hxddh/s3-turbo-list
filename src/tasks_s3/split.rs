@@ -255,11 +255,6 @@ impl SplitWake {
 }
 
 impl SegmentControl {
-    #[cfg(test)]
-    pub(super) fn new(end: Option<String>) -> Self {
-        Self::with_min_pages(end, SPLIT_MIN_PAGES)
-    }
-
     /// Latency-adaptive minimum pages before a segment becomes a split
     /// candidate: 4 on LAN (`< 50 ms`) to avoid probing short ranges, 2 on WAN
     /// (`>= 50 ms`) to cut straggler reaction latency in half.
@@ -574,11 +569,6 @@ impl SegmentControl {
         Some((cursor, right_end))
     }
 
-    #[cfg(test)]
-    fn is_split_candidate(&self) -> bool {
-        self.is_split_candidate_for(false, false)
-    }
-
     pub(super) fn is_split_candidate_for(&self, deep_tail: bool, is_head_blocking: bool) -> bool {
         if self.finished.load(Ordering::Acquire)
             || self.splitting.load(Ordering::Acquire)
@@ -606,11 +596,6 @@ impl SegmentControl {
             return true;
         }
         false
-    }
-
-    #[cfg(test)]
-    fn is_right_split_candidate(&self) -> bool {
-        self.is_right_split_candidate_for(false, false)
     }
 
     /// Whether this diff range's right side (`twin`) has a long tail eligible
@@ -698,20 +683,6 @@ impl SegmentControl {
             let _ = split_tx.send(child);
         }
         count
-    }
-
-    #[cfg(test)]
-    pub(super) fn apply_cuts_now(&self, cuts: &[String]) -> Vec<SplitRange> {
-        if cuts.is_empty() || self.finished.load(Ordering::Acquire) {
-            return Vec::new();
-        }
-        let _shaping = self.shaping();
-        let twin = self.twin.as_ref();
-        let _twin_shaping = twin.map(|t| t.control.shaping());
-        if self.finished.load(Ordering::Acquire) {
-            return Vec::new();
-        }
-        self.apply_cuts_locked(cuts.iter().cloned(), false)
     }
 
     /// Shared core of `accept_split_now_into` and `apply_cuts_now_into`. Caller
@@ -1250,26 +1221,6 @@ async fn cut_flat_run(
 /// trip. `None` when the keys have no number to read or the range ends past
 /// the run (the probes decide then); empty when the range is too short to
 /// cut now.
-#[cfg(test)]
-fn local_cuts(
-    sample: &(String, String, usize),
-    listing_prefix: &str,
-    cursor: &str,
-    end: &str,
-    k: usize,
-    page: usize,
-) -> Option<Vec<String>> {
-    local_cuts_with_min_span(
-        sample,
-        listing_prefix,
-        cursor,
-        end,
-        k,
-        page,
-        SPLIT_CHILD_MIN_SPAN_PAGES,
-    )
-}
-
 fn local_cuts_with_min_span(
     sample: &(String, String, usize),
     listing_prefix: &str,
@@ -1344,13 +1295,6 @@ fn quantile_cuts(mut keys: Vec<String>, k: usize) -> Vec<String> {
     let mut idx: Vec<usize> = (1..=k).map(|j| j * (n - 1) / (k + 1)).collect();
     idx.dedup();
     idx.into_iter().map(|i| keys[i].clone()).collect()
-}
-
-/// The median of a range's remaining keys, all of them in hand (the lower
-/// median, so both halves keep at least one key); `None` below two keys.
-#[cfg(test)]
-fn median_cut(keys: Vec<String>) -> Option<String> {
-    quantile_cuts(keys, 1).into_iter().next()
 }
 
 /// Near-maximal real key of the listing, shared by a run's split probes: an
@@ -1466,24 +1410,6 @@ fn same_parent_dir(a: &str, b: &str) -> bool {
 /// order, so the range it reads is cut first. When `head_blocking` is true
 /// and `priority_head` is eligible, concentrates the full budget onto
 /// `priority_head` alone so it clears `DIFF_OUTPUT_BUDGET` immediately.
-#[cfg(test)]
-fn select_split_targets(
-    controls: &HashMap<usize, Arc<SegmentControl>>,
-    idle_capacity: usize,
-    in_key_order: bool,
-) -> Vec<usize> {
-    let budget = unreserved_slots(controls, idle_capacity);
-    select_split_targets_with_budget(
-        controls,
-        budget,
-        SplitProbePolicy {
-            in_key_order,
-            ..Default::default()
-        },
-        |_| true,
-    )
-}
-
 fn select_split_targets_with_budget(
     controls: &HashMap<usize, Arc<SegmentControl>>,
     budget: usize,

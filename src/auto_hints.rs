@@ -429,31 +429,7 @@ fn flat_run(parent: &str, depth: usize, page: &ProbePage) -> Option<FlatRun> {
     })
 }
 
-/// BFS over CommonPrefixes via an injected probe (one request per call).
-/// Bounded by depth and per-level probe count, so a worst-case run issues
-/// at most 1 + 2×STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL requests.
-#[cfg(test)]
-async fn discover_with_probe<F, Fut>(
-    prefix: &str,
-    target_boundaries: usize,
-    probe: F,
-) -> StartupDiscovery
-where
-    F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = Result<ProbePage, String>>,
-{
-    let no_first_key = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
-    discover_with_paged_probe(
-        prefix,
-        &move || target_boundaries,
-        &|_| {},
-        |p, _pages| probe(p),
-        Some(&no_first_key),
-    )
-    .await
-}
-
-/// [`discover_with_probe`] with a page budget per probe: the root probe may
+/// BFS over CommonPrefixes with a page budget per probe: the root probe may
 /// follow up to `STARTUP_DISCOVERY_ROOT_MAX_PAGES` pages, deeper probes one.
 /// The boundaries found so far are handed to `emit` after each level, so the
 /// listing can fan out a round trip in instead of after the whole discovery.
@@ -832,26 +808,7 @@ const FLAT_CUTS_PER_RANGE: usize = 7;
 /// boundaries; empty means an empty range or no cuttable structure (single
 /// segment).
 ///
-/// Each cut lands near the middle of its range's keys (see `flat_cut`): the
-/// open-ended root range first estimates the namespace's high key, which
-/// later open-ended ranges reuse, and every bounded range cuts at the
-/// midpoint of its two real-key ends with a single probe.  Each bisection
-/// level probes all of its ranges concurrently: the ranges are disjoint, so
-/// their cuts are independent, and a wave costs about one round-trip.
-pub async fn discover_flat_boundaries<F, Fut>(
-    prefix: &str,
-    target_boundaries: usize,
-    first_key: Option<String>,
-    probe: F,
-) -> Vec<String>
-where
-    F: Fn(Option<String>) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Result<Option<String>, String>> + Send,
-{
-    discover_flat_boundaries_emitting(prefix, target_boundaries, first_key, probe, |_| {}).await
-}
-
-/// Like [`discover_flat_boundaries`], handing each wave's newly discovered
+/// Discover flat boundaries and hand each wave's newly discovered
 /// boundaries to `emit` as soon as the wave finishes so workers fan out
 /// immediately instead of waiting for the final wave.
 pub async fn discover_flat_boundaries_emitting<F, Fut, E>(
@@ -970,7 +927,7 @@ async fn discover_flat_boundaries_from_frontier_erased(
         Box::pin(probe(Some(start_after)))
     };
 
-    let mut boundaries: BTreeSet<String> = BTreeSet::new();
+    let collector = CutCollector::new(target_boundaries, emit);
     // Near-maximal real key of the namespace, once estimated.
     let mut known_high: Option<String> = None;
     // Ranges still to bisect: (start_key, end_boundary, collided_parent).
@@ -982,14 +939,14 @@ async fn discover_flat_boundaries_from_frontier_erased(
         .into_iter()
         .map(|(s, e)| (s, e, false))
         .collect();
-    while boundaries.len() < target_boundaries
+    while collector.remaining() > 0
         && !frontier.is_empty()
         && probes_spent.load(std::sync::atomic::Ordering::Relaxed) < max_probes
     {
         // Each successful cut adds one boundary, so when more ranges exist than
         // remaining budget, sample evenly across the frontier instead of
         // truncating (which would starve the rightmost tail of the key space).
-        let remaining = target_boundaries - boundaries.len();
+        let remaining = collector.remaining();
         if frontier.len() > remaining {
             frontier = spread(frontier, remaining);
         }
@@ -1056,9 +1013,7 @@ async fn discover_flat_boundaries_from_frontier_erased(
             let mut lo = start.clone();
             for cut in found {
                 if cut > lo && end.as_ref().is_none_or(|e| cut < *e) {
-                    if boundaries.insert(cut.clone()) {
-                        wave_added.push(cut.clone());
-                    }
+                    wave_added.push(cut.clone());
                     next.push((lo, Some(cut.clone()), collided));
                     lo = cut;
                 }
@@ -1070,59 +1025,82 @@ async fn discover_flat_boundaries_from_frontier_erased(
         if wave_added.is_empty() {
             break;
         }
-        if boundaries.len() < target_boundaries && !next.is_empty() {
-            wave_added.sort();
-            wave_added.dedup();
-            emit(&wave_added);
+        if collector.push_and_emit(&wave_added) == 0 {
+            break;
         }
         frontier = next;
     }
-    cap_boundaries(boundaries.into_iter().collect(), target_boundaries)
+    collector.into_sorted_vec()
 }
 
-/// Single source of truth for partitioning cut deduplication, live streaming
-/// to the reactor, and the final sorted boundary list.
+/// Single source of truth for partitioning cut deduplication, hard budget
+/// capping, live streaming to the reactor, and the final sorted boundary list.
 ///
-/// Any cut pushed into `CutCollector` is atomically deduplicated, emitted to
-/// the reactor callback on first sight, and retained for the final output so
-/// no fallback or budget-reclaim branch can silently drop live emissions.
+/// Any cut pushed into `CutCollector` is atomically deduplicated, capped to
+/// `max_cuts` (downsampling evenly via [`cap_boundaries`] when a wave exceeds
+/// remaining headroom), emitted to the reactor callback on first sight, and
+/// retained for the final output so no fallback, final wave, or budget-reclaim
+/// branch can ever drop live emissions or exceed the caller's cut budget.
 struct CutCollector<'a> {
     seen: std::sync::Mutex<BTreeSet<String>>,
+    max_cuts: usize,
     emit: CutEmit<'a>,
 }
 
 impl<'a> CutCollector<'a> {
-    fn new(emit: CutEmit<'a>) -> Self {
+    fn new(max_cuts: usize, emit: CutEmit<'a>) -> Self {
         Self {
             seen: std::sync::Mutex::new(BTreeSet::new()),
+            max_cuts,
             emit,
         }
     }
 
-    fn push_and_emit(&self, cuts: &[String]) {
-        if cuts.is_empty() {
-            return;
-        }
-        let mut fresh = Vec::new();
-        {
-            let mut seen = self.seen.lock().unwrap();
-            for c in cuts {
-                if seen.insert(c.clone()) {
-                    fresh.push(c.clone());
-                }
-            }
-        }
-        if !fresh.is_empty() {
-            fresh.sort();
-            (self.emit)(&fresh);
-        }
+    fn remaining(&self) -> usize {
+        self.max_cuts
+            .saturating_sub(self.seen.lock().unwrap().len())
     }
 
-    fn push_one_and_emit(&self, cut: &str) {
-        let inserted = self.seen.lock().unwrap().insert(cut.to_string());
+    fn push_and_emit(&self, cuts: &[String]) -> usize {
+        if cuts.is_empty() {
+            return 0;
+        }
+        let fresh = {
+            let mut seen = self.seen.lock().unwrap();
+            let remaining = self.max_cuts.saturating_sub(seen.len());
+            if remaining == 0 {
+                return 0;
+            }
+            let mut candidates: Vec<String> = cuts
+                .iter()
+                .filter(|c| !seen.contains(c.as_str()))
+                .cloned()
+                .collect();
+            candidates.sort();
+            candidates.dedup();
+            if candidates.len() > remaining {
+                candidates = spread(candidates, remaining);
+            }
+            for c in &candidates {
+                seen.insert(c.clone());
+            }
+            candidates
+        };
+        if !fresh.is_empty() {
+            (self.emit)(&fresh);
+        }
+        fresh.len()
+    }
+
+    fn push_one_and_emit(&self, cut: &str) -> bool {
+        let inserted = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.len() < self.max_cuts && seen.insert(cut.to_string())
+        };
         if inserted {
             (self.emit)(&[cut.to_string()]);
         }
+        inserted
     }
 
     fn into_sorted_vec(self) -> Vec<String> {
@@ -1214,62 +1192,49 @@ where
     partition_flat_runs_erased(runs, budget, &probe_erased, tail_ref, &emit).await
 }
 
-async fn partition_flat_runs_erased(
-    runs: &[FlatRun],
-    budget: usize,
-    probe: PrefixKeyProbe<'_>,
-    tail_probe: Option<TailPageProbe<'_>>,
-    emit: CutEmit<'_>,
-) -> (Vec<String>, Option<String>) {
-    if budget == 0 || runs.is_empty() {
-        return (Vec::new(), None);
+enum RunSpan {
+    Dense(crate::flat_cut::DenseRunSizing),
+    Coarse(crate::flat_cut::CoarseRunSizing),
+}
+
+impl RunSpan {
+    fn bounds(&self) -> (u64, u64) {
+        match self {
+            Self::Dense(d) => (d.reached, d.next),
+            Self::Coarse(c) => (c.reached, c.next),
+        }
     }
-    let permits = tokio::sync::Semaphore::new(FLAT_SIZING_MAX_IN_FLIGHT);
-    let scoped = |run: &FlatRun| {
-        let permits = &permits;
+
+    fn post_scope_key(&self) -> Option<&str> {
+        match self {
+            Self::Dense(d) => d.post_scope_key.as_deref(),
+            Self::Coarse(c) => c.post_scope_key.as_deref(),
+        }
+    }
+}
+
+async fn size_flat_runs(
+    runs: &[FlatRun],
+    use_dense: bool,
+    permits: &tokio::sync::Semaphore,
+    probe: PrefixKeyProbe<'_>,
+) -> (Vec<Option<RunSpan>>, Option<String>, Vec<Option<u64>>) {
+    let spans: Vec<Option<RunSpan>> = futures_util::future::join_all(runs.iter().map(|run| {
         let prefix = run.prefix.clone();
-        move |start_after: String| -> crate::flat_cut::KeyProbeFut<'_> {
+        let scoped = move |start_after: String| -> crate::flat_cut::KeyProbeFut<'_> {
             let request = probe(prefix.clone(), Some(start_after));
             Box::pin(async move {
                 let _permit = permits.acquire().await.ok();
                 request.await
             })
-        }
-    };
-    // One concurrent round sizes every run: how far along its number it
-    // reaches. A single flat run uses ~1.3x dense points (covering up to 1B
-    // keys in one RTT) and proves contiguity/linearity so contiguous runs
-    // synthesize cuts directly in CPU memory (0 scale-round probes). Multiple
-    // flat directories use the 14-probe coarse grid instead so small multi-dir
-    // buckets do not multiply dense + tail probe counts.
-    let use_dense = runs.len() == 1;
-    enum RunSpan {
-        Dense(crate::flat_cut::DenseRunSizing),
-        Coarse(crate::flat_cut::CoarseRunSizing),
-    }
-    impl RunSpan {
-        fn bounds(&self) -> (u64, u64) {
-            match self {
-                Self::Dense(d) => (d.reached, d.next),
-                Self::Coarse(c) => (c.reached, c.next),
-            }
-        }
-        fn post_scope_key(&self) -> Option<&str> {
-            match self {
-                Self::Dense(d) => d.post_scope_key.as_deref(),
-                Self::Coarse(c) => c.post_scope_key.as_deref(),
-            }
-        }
-    }
-    let spans: Vec<Option<RunSpan>> = futures_util::future::join_all(runs.iter().map(|run| {
-        let probe = scoped(run);
+        };
         async move {
             if use_dense {
                 match crate::flat_cut::size_run_pages_dense(
                     &run.first_key,
                     &run.last_key,
                     &run.prefix,
-                    &probe,
+                    &scoped,
                 )
                 .await
                 {
@@ -1285,7 +1250,7 @@ async fn partition_flat_runs_erased(
                     &run.first_key,
                     &run.last_key,
                     &run.prefix,
-                    &probe,
+                    &scoped,
                 )
                 .await
                 {
@@ -1313,10 +1278,8 @@ async fn partition_flat_runs_erased(
         .zip(&spans)
         .map(|(run, span)| {
             span.as_ref().and_then(|s| {
-                // When an out-of-scope follow-on key was observed past this
-                // scale's ceiling (e.g. hyphenated UUIDv7 advancing into its
-                // next 65.5s window, or `2026-*` after `2025-*`), the first
-                // scope's page count does not upper-bound the full run.
+                // Out-of-scope follow-on keys or coarse varying suffixes mean
+                // the first scope's page count does not upper-bound the run.
                 if s.post_scope_key().is_some() {
                     return None;
                 }
@@ -1330,6 +1293,606 @@ async fn partition_flat_runs_erased(
             })
         })
         .collect();
+    (spans, proven_miss_key, sizes)
+}
+
+/// Phase A Path 1: Zero-RTT integer-page-aligned synthetic cuts for proven
+/// contiguous numeric/hex/UUID runs, overlapping tail refinement with optional
+/// post-scope tail probing in the same RTT.
+#[allow(clippy::too_many_arguments)]
+async fn phase_a_synthetic_dense_cuts(
+    run: &FlatRun,
+    dense: &crate::flat_cut::DenseRunSizing,
+    last_hit: &str,
+    share: usize,
+    scope_pages_est: usize,
+    scope_budget: &mut usize,
+    post_share: &mut usize,
+    post_scope_key: Option<&str>,
+    tail_probe: Option<TailPageProbe<'_>>,
+    scoped: crate::flat_cut::KeyProbe<'_>,
+    collector: &CutCollector<'_>,
+) -> (Vec<String>, bool, Option<Option<FlatRun>>) {
+    let reached_f = dense.reached as f64;
+    let next_f = dense.next as f64;
+    let mut main_budget = (*scope_budget).max(1);
+    let est_main_segs = ((main_budget as f64) * reached_f / next_f).floor().max(1.0);
+    let mut main_step = (reached_f / est_main_segs).floor().max(1.0);
+    let max_main_cuts = ((main_budget * 4) / 5)
+        .max(1)
+        .min(main_budget.saturating_sub(1).max(1));
+    while (reached_f / main_step).ceil() as usize > max_main_cuts {
+        main_step += 1.0;
+    }
+    let scale = crate::flat_cut::RunScale::new(&run.first_key, &run.last_key, &run.prefix);
+    let last_hit_pos = scale
+        .as_ref()
+        .and_then(|s| s.spans_to(last_hit))
+        .map_or(reached_f, |p| p.max(reached_f));
+    let Some(mut main_cuts) = crate::flat_cut::synthesize_scale_cuts_step(
+        &run.first_key,
+        &run.last_key,
+        &run.prefix,
+        0.0,
+        reached_f,
+        main_step,
+        max_main_cuts.saturating_sub(1),
+        Some(last_hit),
+    ) else {
+        return (Vec::new(), false, None);
+    };
+    if main_cuts.last().is_none_or(|c| c.as_str() < last_hit) {
+        main_cuts.push(last_hit.to_string());
+    }
+    if !main_cuts.is_empty() {
+        collector.push_and_emit(&main_cuts);
+    }
+    if let Some(post_first) = post_scope_key
+        && *post_share > 0
+        && main_cuts.last().is_none_or(|c| c.as_str() < post_first)
+    {
+        // Stream `post_first` immediately on RTT 2 so a worker starts listing
+        // the follow-on window at once (Hard Constraint A: 0 extra startup RTTs).
+        collector.push_one_and_emit(post_first);
+    }
+    let mut all = main_cuts;
+    let potential_main_budget =
+        if post_scope_key.is_some() && tail_probe.is_some() && *post_share > 1 {
+            share
+                .saturating_sub(1)
+                .min(scope_pages_est.saturating_sub(1))
+                .max(main_budget)
+        } else {
+            main_budget
+        };
+    let refine_fut = async {
+        if potential_main_budget > all.len() && dense.next.saturating_sub(dense.reached) > 2 {
+            crate::flat_cut::refine_contiguous_tail(
+                &run.first_key,
+                &run.last_key,
+                &run.prefix,
+                dense.reached,
+                dense.next,
+                scoped,
+            )
+            .await
+        } else {
+            None
+        }
+    };
+    let tail_page_fut = async {
+        if let (Some(tp), Some(post_first)) = (tail_probe, post_scope_key)
+            && *post_share > 1
+        {
+            Some(tp(run.prefix.clone(), post_first.to_string()).await)
+        } else {
+            None
+        }
+    };
+    let (tail, checked_tail) = tokio::join!(refine_fut, tail_page_fut);
+    if matches!(checked_tail, Some(None)) {
+        // Tail fits within <= 1 page: skip Phase B blind bisection and reclaim
+        // freed budget into Phase A's 0-RTT CPU synthesis.
+        *post_share = 0;
+        main_budget = potential_main_budget;
+        *scope_budget = potential_main_budget;
+    }
+    let tail_added_budget = main_budget.saturating_sub(all.len());
+    let mut tail_used = 0usize;
+    let mut round2: Vec<String> = Vec::new();
+    if let Some((tail_pos, tail_key)) = tail
+        && tail_key.as_str() > last_hit
+        && tail_added_budget > 0
+    {
+        let tail_span = (tail_pos - last_hit_pos).max(0.0);
+        let min_tail_step = (tail_span / (tail_added_budget as f64)).ceil().max(1.0);
+        let tail_step = min_tail_step.max((main_step - 1.0).max(1.0));
+        if let Some(mut tc) = crate::flat_cut::synthesize_scale_cuts_step(
+            &run.first_key,
+            &run.last_key,
+            &run.prefix,
+            last_hit_pos,
+            tail_pos,
+            tail_step,
+            tail_added_budget.saturating_sub(1),
+            Some(tail_key.as_str()),
+        ) {
+            if tc.last().is_none_or(|c| c.as_str() < tail_key.as_str()) {
+                tc.push(tail_key);
+            }
+            tc.sort();
+            tc.dedup();
+            if tc.len() > tail_added_budget {
+                tc.truncate(tail_added_budget);
+            }
+            tail_used = tc.len();
+            round2.extend(tc.iter().cloned());
+            all.extend(tc);
+        }
+    }
+    let extra_need = main_budget.saturating_sub(all.len());
+    if extra_need > 0 && !all.is_empty() && main_step >= 2.0 {
+        let extras = synthesize_extra_page_cuts(
+            run,
+            scale.as_ref(),
+            &all,
+            all.len().saturating_sub(tail_used).max(1),
+            main_step,
+            extra_need,
+        );
+        round2.extend(extras.iter().cloned());
+        all.extend(extras);
+    }
+    if !round2.is_empty() {
+        round2.sort();
+        round2.dedup();
+        collector.push_and_emit(&round2);
+    }
+    all.sort();
+    all.dedup();
+    let coarse_suffix = scale
+        .as_ref()
+        .is_some_and(|s| s.has_coarse_varying_suffix(&run.first_key, &run.last_key));
+    let first_min_needed = if coarse_suffix {
+        (main_budget.saturating_add(1) / 4).clamp(1, crate::flat_cut::MAX_SCALE_CANDIDATES - 1)
+    } else {
+        (main_budget.saturating_add(1) / 4)
+            .max(1)
+            .min(dense.reached as usize)
+            .min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1)
+    };
+    let done = all.len() >= first_min_needed;
+    (all, done, checked_tail)
+}
+
+fn synthesize_extra_page_cuts(
+    run: &FlatRun,
+    scale: Option<&crate::flat_cut::RunScale>,
+    all: &[String],
+    main_end: usize,
+    main_step: f64,
+    extra_need: usize,
+) -> Vec<String> {
+    let mut extras = Vec::with_capacity(extra_need);
+    let intervals_and_counts: Vec<(usize, usize)> = if extra_need <= main_end {
+        (0..extra_need)
+            .map(|j| (j * main_end / extra_need, 1))
+            .collect()
+    } else {
+        let base = extra_need / main_end;
+        let rem = extra_need % main_end;
+        (0..main_end)
+            .map(|idx| (idx, base + usize::from(idx < rem)))
+            .collect()
+    };
+    for (idx, count) in intervals_and_counts {
+        let lo = if idx == 0 {
+            run.first_key.as_str()
+        } else {
+            all[idx - 1].as_str()
+        };
+        let hi = all[idx].as_str();
+        if let Some(s) = scale {
+            let lo_p = if idx == 0 {
+                0.0
+            } else {
+                s.spans_to(lo).unwrap_or((idx as f64) * main_step)
+            };
+            let hi_p = s.spans_to(hi).unwrap_or(lo_p + main_step);
+            let span_pages = (hi_p - lo_p).round().max(0.0) as usize;
+            let mut prev = lo.to_string();
+            for page_off in align_extra_cut_pages(span_pages, count) {
+                let pos = lo_p + page_off as f64;
+                let scaled = (pos * 1000.0).round() as u128;
+                if let Some(c) = s
+                    .at_fraction(scaled, 1000)
+                    .filter(|c| c.as_str() > prev.as_str() && c.as_str() < hi)
+                {
+                    prev = c.clone();
+                    extras.push(c);
+                }
+            }
+        } else if let Some(mid) = crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi) {
+            extras.push(mid);
+        }
+    }
+    extras.sort();
+    extras.dedup();
+    if extras.len() > extra_need {
+        extras.truncate(extra_need);
+    }
+    extras
+}
+
+/// Phase A Path 2: Probe-verified scale rounds with optional midpoint fill.
+async fn phase_a_scale_probe_cuts(
+    run: &FlatRun,
+    span: &RunSpan,
+    scope_budget: usize,
+    scoped: crate::flat_cut::KeyProbe<'_>,
+    collector: &CutCollector<'_>,
+) -> (Vec<String>, bool) {
+    let (reached, upto) = span.bounds();
+    let scale_budget = scope_budget.max(1);
+    let enough = scale_budget.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
+    let first_round = crate::flat_cut::scale_candidates(scale_budget);
+    let scale_round = |upto: u64, candidates: usize| {
+        crate::flat_cut::scale_cuts_with_extent(
+            &run.first_key,
+            &run.last_key,
+            &run.prefix,
+            upto,
+            scale_budget,
+            candidates,
+            scoped,
+        )
+    };
+    let mut cuts = scale_round(upto, first_round).await;
+    if let Ok(Some((found, farthest_pos))) = &cuts
+        && !found.is_empty()
+        && found.len() < scale_budget
+    {
+        let n = first_round as u64;
+        let hit_span = (*farthest_pos).max(found.len()) as u64;
+        let extent = (upto * (hit_span + 1)).div_ceil(n + 1).max(reached);
+        let target_r2 = scale_budget.min(crate::flat_cut::MAX_SCALE_CANDIDATES);
+        if found.len() * 2 >= target_r2 && found.len() < target_r2 {
+            collector.push_and_emit(found);
+            let need = target_r2 - found.len();
+            let intervals = found.len();
+            let mut mid_candidates: Vec<String> = Vec::with_capacity(need + 1);
+            for j in 0..need {
+                let idx = j * intervals / need;
+                let lo = if idx == 0 {
+                    run.first_key.as_str()
+                } else {
+                    found[idx - 1].as_str()
+                };
+                let hi = found[idx].as_str();
+                if let Some(c) = crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi) {
+                    mid_candidates.push(c);
+                }
+            }
+            let scale = crate::flat_cut::RunScale::new(&run.first_key, &run.last_key, &run.prefix);
+            if let Some(s) = scale.as_ref()
+                && let Some(tail_hi) = s.at(extent)
+                && let Some(last_cut) = found.last()
+                && let Some(c) =
+                    crate::flat_cut::flat_cut_candidate(last_cut, &run.prefix, &tail_hi)
+            {
+                mid_candidates.push(c);
+            }
+            mid_candidates.sort();
+            mid_candidates.dedup();
+            let extra =
+                futures_util::future::join_all(mid_candidates.into_iter().map(scoped)).await;
+            let scope_prefix = scale.map(|s| s.scope);
+            let mut merged = found.clone();
+            for key in extra {
+                if let Some(k) = key.ok().flatten().filter(|k| {
+                    k.as_str() > run.first_key.as_str()
+                        && scope_prefix.as_deref().is_none_or(|sp| k.starts_with(sp))
+                }) {
+                    merged.push(k);
+                }
+            }
+            merged.sort();
+            merged.dedup();
+            if merged.len() > found.len() {
+                cuts = Ok(Some((merged, *farthest_pos)));
+            }
+        } else if extent < upto {
+            collector.push_and_emit(found);
+            if let Ok(Some((more, more_pos))) = scale_round(
+                extent,
+                crate::flat_cut::second_round_candidates(scale_budget),
+            )
+            .await
+                && more.len() > found.len()
+                && more.last() >= found.iter().nth_back(1)
+            {
+                let mut merged = found.clone();
+                merged.extend(more);
+                merged.sort();
+                merged.dedup();
+                cuts = Ok(Some((merged, more_pos)));
+            }
+        }
+    }
+    if let Ok(Some((mut found_cuts, _))) = cuts {
+        found_cuts.sort();
+        found_cuts.dedup();
+        collector.push_and_emit(&found_cuts);
+        let done = found_cuts.len() * 2 >= enough;
+        return (found_cuts, done);
+    }
+    (Vec::new(), false)
+}
+
+/// Phase A Path 3: Monotonic residual-range bisection over uncovered gaps.
+#[allow(clippy::too_many_arguments)]
+async fn phase_a_residual_bisection(
+    run: &FlatRun,
+    span: Option<&RunSpan>,
+    scope_budget: usize,
+    post_scope_key: Option<&str>,
+    phase_a_cuts: &mut Vec<String>,
+    probe: PrefixKeyProbe<'_>,
+    collector: &CutCollector<'_>,
+) {
+    let remaining = scope_budget.saturating_sub(phase_a_cuts.len());
+    if remaining == 0 {
+        return;
+    }
+    phase_a_cuts.sort();
+    phase_a_cuts.dedup();
+    let coarse_suffix = crate::flat_cut::RunScale::new(&run.first_key, &run.last_key, &run.prefix)
+        .is_some_and(|s| s.has_coarse_varying_suffix(&run.first_key, &run.last_key));
+    let mut frontier: Vec<(String, Option<String>)> = Vec::new();
+    let mut lo = if coarse_suffix {
+        run.last_key.clone()
+    } else {
+        run.first_key.clone()
+    };
+    let upper_bound = post_scope_key.map(str::to_string).or_else(|| match span {
+        Some(RunSpan::Dense(d)) => d.proven_miss_key.clone(),
+        _ => None,
+    });
+    for c in phase_a_cuts.iter() {
+        if c.as_str() > lo.as_str() && upper_bound.as_deref().is_none_or(|p| c.as_str() < p) {
+            frontier.push((lo, Some(c.clone())));
+            lo = c.clone();
+        }
+    }
+    if upper_bound.as_deref().is_none_or(|p| lo.as_str() < p) {
+        frontier.push((lo, upper_bound));
+    }
+    let run_probe = |start_after: Option<String>| -> OptKeyProbeFut<'_> {
+        probe(run.prefix.clone(), start_after)
+    };
+    let emit_collected = |cuts: &[String]| {
+        collector.push_and_emit(cuts);
+    };
+    let residual = discover_flat_boundaries_from_frontier_erased(
+        &run.prefix,
+        remaining,
+        frontier,
+        &run_probe,
+        &emit_collected,
+    )
+    .await;
+    collector.push_and_emit(&residual);
+    phase_a_cuts.extend(residual);
+}
+
+/// Phase B: Post-scope tail sizing, scale cuts, or bounded bisection (at most once).
+#[allow(clippy::too_many_arguments)]
+async fn phase_b_post_scope_tail(
+    run: &FlatRun,
+    post_first: &str,
+    post_share: usize,
+    mut tail_page_outcome: Option<Option<FlatRun>>,
+    tail_probe: Option<TailPageProbe<'_>>,
+    probe: PrefixKeyProbe<'_>,
+    scoped: crate::flat_cut::KeyProbe<'_>,
+    collector: &CutCollector<'_>,
+) {
+    collector.push_one_and_emit(post_first);
+    if post_share <= 1 {
+        return;
+    }
+    if tail_page_outcome.is_none()
+        && let Some(tp) = tail_probe
+    {
+        tail_page_outcome = Some(tp(run.prefix.clone(), post_first.to_string()).await);
+    }
+    let mut post_done = false;
+    let mut effective_post_budget = post_share.saturating_sub(1);
+    match tail_page_outcome.as_ref() {
+        Some(None) => {
+            post_done = true;
+        }
+        Some(Some(tail_run)) => {
+            if let Ok(Some(tail_span)) = crate::flat_cut::size_run_pages(
+                &tail_run.first_key,
+                &tail_run.last_key,
+                &tail_run.prefix,
+                scoped,
+            )
+            .await
+                && tail_span.post_scope_key.is_none()
+            {
+                let tail_pages = ((tail_span.reached as f64) * (tail_span.next as f64))
+                    .sqrt()
+                    .ceil() as usize;
+                let tail_cap = tail_pages.div_ceil(MIN_SEGMENT_PAGES).saturating_sub(1);
+                effective_post_budget = effective_post_budget.min(tail_cap);
+                if effective_post_budget == 0 {
+                    post_done = true;
+                } else if let Ok(Some((mut tc, _))) = crate::flat_cut::scale_cuts_with_extent(
+                    &tail_run.first_key,
+                    &tail_run.last_key,
+                    &tail_run.prefix,
+                    tail_span.next,
+                    effective_post_budget,
+                    crate::flat_cut::scale_candidates(effective_post_budget),
+                    scoped,
+                )
+                .await
+                    && !tc.is_empty()
+                {
+                    tc.sort();
+                    tc.dedup();
+                    if tc.len() > effective_post_budget {
+                        tc = cap_boundaries(tc, effective_post_budget);
+                    }
+                    collector.push_and_emit(&tc);
+                    post_done = true;
+                }
+            }
+        }
+        None => {}
+    }
+    if !post_done && effective_post_budget > 0 {
+        let run_probe =
+            |sa: Option<String>| -> OptKeyProbeFut<'_> { probe(run.prefix.clone(), sa) };
+        let emit_collected = |cuts: &[String]| {
+            collector.push_and_emit(cuts);
+        };
+        let post_cuts = discover_flat_boundaries_emitting_erased(
+            &run.prefix,
+            effective_post_budget,
+            Some(post_first.to_string()),
+            &run_probe,
+            &emit_collected,
+        )
+        .await;
+        collector.push_and_emit(&post_cuts);
+    }
+}
+
+async fn partition_single_flat_run(
+    run: &FlatRun,
+    share: usize,
+    span: Option<RunSpan>,
+    permits: &tokio::sync::Semaphore,
+    probe: PrefixKeyProbe<'_>,
+    tail_probe: Option<TailPageProbe<'_>>,
+    emit: CutEmit<'_>,
+) -> Vec<String> {
+    let prefix = run.prefix.clone();
+    let scoped = move |start_after: String| -> crate::flat_cut::KeyProbeFut<'_> {
+        let request = probe(prefix.clone(), Some(start_after));
+        Box::pin(async move {
+            let _permit = permits.acquire().await.ok();
+            request.await
+        })
+    };
+    let collector = CutCollector::new(share, emit);
+    let post_scope_key: Option<String> = span
+        .as_ref()
+        .and_then(RunSpan::post_scope_key)
+        .map(str::to_string);
+    let scope_pages_est = span.as_ref().map_or(0usize, |s| {
+        let (reached, next) = s.bounds();
+        ((reached as f64) * (next as f64)).sqrt().ceil() as usize
+    });
+    let (mut scope_budget, mut post_share) = if span.is_some() && post_scope_key.is_some() {
+        let scope_max_cuts = scope_pages_est
+            .div_ceil(MIN_SEGMENT_PAGES)
+            .saturating_sub(1);
+        let sb = scope_max_cuts.min(share / 2);
+        (sb, share.saturating_sub(sb))
+    } else {
+        (share, 0)
+    };
+    let mut tail_page_outcome: Option<Option<FlatRun>> = None;
+    let mut phase_a_cuts: Vec<String> = Vec::new();
+    let mut first_done = scope_budget == 0;
+
+    if !first_done
+        && let Some(RunSpan::Dense(ref dense)) = span
+        && dense.contiguous
+        && let Some(ref last_hit) = dense.last_hit_key
+    {
+        let (cuts, done, checked) = phase_a_synthetic_dense_cuts(
+            run,
+            dense,
+            last_hit,
+            share,
+            scope_pages_est,
+            &mut scope_budget,
+            &mut post_share,
+            post_scope_key.as_deref(),
+            tail_probe,
+            &scoped,
+            &collector,
+        )
+        .await;
+        phase_a_cuts = cuts;
+        first_done = done;
+        tail_page_outcome = checked;
+    }
+
+    if !first_done
+        && phase_a_cuts.is_empty()
+        && let Some(ref s) = span
+    {
+        let (cuts, done) =
+            phase_a_scale_probe_cuts(run, s, scope_budget, &scoped, &collector).await;
+        phase_a_cuts = cuts;
+        first_done = done;
+    }
+
+    if !first_done {
+        phase_a_residual_bisection(
+            run,
+            span.as_ref(),
+            scope_budget,
+            post_scope_key.as_deref(),
+            &mut phase_a_cuts,
+            probe,
+            &collector,
+        )
+        .await;
+    }
+
+    if let Some(post_first) = post_scope_key.as_deref()
+        && post_share > 0
+    {
+        phase_a_cuts.sort();
+        phase_a_cuts.dedup();
+        if phase_a_cuts.last().is_none_or(|c| c.as_str() < post_first) {
+            phase_b_post_scope_tail(
+                run,
+                post_first,
+                post_share,
+                tail_page_outcome,
+                tail_probe,
+                probe,
+                &scoped,
+                &collector,
+            )
+            .await;
+        }
+    }
+
+    collector.into_sorted_vec()
+}
+
+async fn partition_flat_runs_erased(
+    runs: &[FlatRun],
+    budget: usize,
+    probe: PrefixKeyProbe<'_>,
+    tail_probe: Option<TailPageProbe<'_>>,
+    emit: CutEmit<'_>,
+) -> (Vec<String>, Option<String>) {
+    if budget == 0 || runs.is_empty() {
+        return (Vec::new(), None);
+    }
+    let permits = tokio::sync::Semaphore::new(FLAT_SIZING_MAX_IN_FLIGHT);
+    let use_dense = runs.len() == 1;
+    let (spans, proven_miss_key, sizes) = size_flat_runs(runs, use_dense, &permits, probe).await;
     log::debug!(
         "Flat run size estimates: {}",
         runs.iter()
@@ -1340,564 +1903,13 @@ async fn partition_flat_runs_erased(
     );
     let pages: Vec<usize> = runs.iter().map(|run| run.keys).collect();
     let shares = share_budget(&sizes, &pages, budget);
-    let tail_probe_ref = tail_probe;
     let found = futures_util::future::join_all(
         runs.iter()
             .zip(shares)
             .zip(spans)
             .filter(|((_, share), _)| *share > 0)
             .map(|((run, share), span)| {
-                let scoped = scoped(run);
-                async move {
-                    // Single source of truth for cut deduplication, live
-                    // streaming to the reactor (preserving 0-stall WAN
-                    // streaming), and the final returned boundary list.
-                    let collector = CutCollector::new(emit);
-
-                    // When an out-of-scope follow-on key exists past the first
-                    // scale's ceiling, cap the first scope's cut budget to what
-                    // its own estimated page span warrants (preventing sliver
-                    // storms in tiny first windows such as UUIDv7's initial
-                    // 65.5s block) and route the rest to the follow-on space.
-                    let post_scope_key: Option<String> = span
-                        .as_ref()
-                        .and_then(RunSpan::post_scope_key)
-                        .map(str::to_string);
-                    let scope_pages_est = span.as_ref().map_or(0usize, |s| {
-                        let (reached, next) = s.bounds();
-                        ((reached as f64) * (next as f64)).sqrt().ceil() as usize
-                    });
-                    let (mut scope_budget, mut post_share) =
-                        if span.is_some() && post_scope_key.is_some() {
-                            let scope_max_cuts = scope_pages_est
-                                .div_ceil(MIN_SEGMENT_PAGES)
-                                .saturating_sub(1);
-                            let sb = scope_max_cuts.min(share / 2);
-                            (sb, share.saturating_sub(sb))
-                        } else {
-                            (share, 0)
-                        };
-                    let mut tail_page_outcome: Option<Option<FlatRun>> = None;
-
-                    // ── Phase A: First Scope (budget = scope_budget, upper = post_scope_key) ──
-                    let mut phase_a_cuts: Vec<String> = Vec::new();
-                    let mut first_done = scope_budget == 0;
-
-                    // Path 1: Zero-RTT Integer-Page-Aligned Synthetic Scale Cuts
-                    // for proven contiguous numeric/hex/UUID runs.
-                    if !first_done
-                        && let Some(RunSpan::Dense(ref dense)) = span
-                        && dense.contiguous
-                        && let Some(ref last_hit) = dense.last_hit_key
-                    {
-                        let reached_f = dense.reached as f64;
-                        let next_f = dense.next as f64;
-                        let mut main_budget = scope_budget.max(1);
-                        let est_main_segs =
-                            ((main_budget as f64) * reached_f / next_f).floor().max(1.0);
-                        let mut main_step = (reached_f / est_main_segs).floor().max(1.0);
-                        let max_main_cuts = ((main_budget * 4) / 5)
-                            .max(1)
-                            .min(main_budget.saturating_sub(1).max(1));
-                        while (reached_f / main_step).ceil() as usize > max_main_cuts {
-                            main_step += 1.0;
-                        }
-                        let scale = crate::flat_cut::RunScale::new(
-                            &run.first_key,
-                            &run.last_key,
-                            &run.prefix,
-                        );
-                        let last_hit_pos = scale
-                            .as_ref()
-                            .and_then(|s| s.spans_to(last_hit))
-                            .map_or(reached_f, |p| p.max(reached_f));
-                        if let Some(mut main_cuts) = crate::flat_cut::synthesize_scale_cuts_step(
-                            &run.first_key,
-                            &run.last_key,
-                            &run.prefix,
-                            0.0,
-                            reached_f,
-                            main_step,
-                            max_main_cuts.saturating_sub(1),
-                            Some(last_hit.as_str()),
-                        ) {
-                            if main_cuts
-                                .last()
-                                .is_none_or(|c| c.as_str() < last_hit.as_str())
-                            {
-                                main_cuts.push(last_hit.clone());
-                            }
-                            if !main_cuts.is_empty() {
-                                collector.push_and_emit(&main_cuts);
-                            }
-                            if let Some(ref post_first) = post_scope_key
-                                && post_share > 0
-                                && main_cuts
-                                    .last()
-                                    .is_none_or(|c| c.as_str() < post_first.as_str())
-                            {
-                                // Stream `post_first` immediately on RTT 2 so a
-                                // worker starts listing the follow-on window at
-                                // once (Hard Constraint A: 0 extra startup RTTs).
-                                collector.push_one_and_emit(post_first);
-                            }
-                            let mut all = main_cuts;
-                            // Compute the ceiling `main_budget` can grow to if
-                            // `tail_page_fut` proves the follow-on tail fits in
-                            // <= 1 page, so `refine_fut` runs in parallel in the
-                            // same RTT whenever reclaimed budget could use it.
-                            let potential_main_budget = if post_scope_key.is_some()
-                                && tail_probe_ref.is_some()
-                                && post_share > 1
-                            {
-                                share
-                                    .saturating_sub(1)
-                                    .min(scope_pages_est.saturating_sub(1))
-                                    .max(main_budget)
-                            } else {
-                                main_budget
-                            };
-                            let refine_fut = async {
-                                if potential_main_budget > all.len()
-                                    && dense.next.saturating_sub(dense.reached) > 2
-                                {
-                                    crate::flat_cut::refine_contiguous_tail(
-                                        &run.first_key,
-                                        &run.last_key,
-                                        &run.prefix,
-                                        dense.reached,
-                                        dense.next,
-                                        &scoped,
-                                    )
-                                    .await
-                                } else {
-                                    None
-                                }
-                            };
-                            let tail_page_fut = async {
-                                if let (Some(tp), Some(post_first)) =
-                                    (tail_probe_ref, post_scope_key.as_ref())
-                                    && post_share > 1
-                                {
-                                    Some(tp(run.prefix.clone(), post_first.clone()).await)
-                                } else {
-                                    None
-                                }
-                            };
-                            let (tail, checked_tail) = tokio::join!(refine_fut, tail_page_fut);
-                            tail_page_outcome = checked_tail;
-                            if matches!(tail_page_outcome, Some(None)) {
-                                // Tail fits within <= 1 page: skip Phase B
-                                // blind bisection completely and reclaim freed
-                                // budget into Phase A's 0-RTT CPU synthesis.
-                                post_share = 0;
-                                main_budget = potential_main_budget;
-                                scope_budget = potential_main_budget;
-                            }
-                            // Recompute `tail_added_budget` AFTER any reclaim so
-                            // reclaimed slots flow into tail refinement too.
-                            let tail_added_budget = main_budget.saturating_sub(all.len());
-                            let mut tail_used = 0usize;
-                            let mut round2: Vec<String> = Vec::new();
-                            if let Some((tail_pos, tail_key)) = tail
-                                && tail_key.as_str() > last_hit.as_str()
-                                && tail_added_budget > 0
-                            {
-                                let tail_span = (tail_pos - last_hit_pos).max(0.0);
-                                let min_tail_step =
-                                    (tail_span / (tail_added_budget as f64)).ceil().max(1.0);
-                                let sync_step = (main_step - 1.0).max(1.0);
-                                let tail_step = min_tail_step.max(sync_step);
-                                if let Some(mut tc) = crate::flat_cut::synthesize_scale_cuts_step(
-                                    &run.first_key,
-                                    &run.last_key,
-                                    &run.prefix,
-                                    last_hit_pos,
-                                    tail_pos,
-                                    tail_step,
-                                    tail_added_budget.saturating_sub(1),
-                                    Some(tail_key.as_str()),
-                                ) {
-                                    if tc.last().is_none_or(|c| c.as_str() < tail_key.as_str()) {
-                                        tc.push(tail_key);
-                                    }
-                                    tc.sort();
-                                    tc.dedup();
-                                    if tc.len() > tail_added_budget {
-                                        tc.truncate(tail_added_budget);
-                                    }
-                                    tail_used = tc.len();
-                                    round2.extend(tc.iter().cloned());
-                                    all.extend(tc);
-                                }
-                            }
-                            let extra_need = main_budget.saturating_sub(all.len());
-                            if extra_need > 0 && !all.is_empty() && main_step >= 2.0 {
-                                let main_end = all.len().saturating_sub(tail_used).max(1);
-                                let mut extras = Vec::with_capacity(extra_need);
-                                let intervals_and_counts: Vec<(usize, usize)> =
-                                    if extra_need <= main_end {
-                                        (0..extra_need)
-                                            .map(|j| (j * main_end / extra_need, 1))
-                                            .collect()
-                                    } else {
-                                        let base = extra_need / main_end;
-                                        let rem = extra_need % main_end;
-                                        (0..main_end)
-                                            .map(|idx| (idx, base + usize::from(idx < rem)))
-                                            .collect()
-                                    };
-                                for (idx, count) in intervals_and_counts {
-                                    let lo = if idx == 0 {
-                                        run.first_key.as_str()
-                                    } else {
-                                        all[idx - 1].as_str()
-                                    };
-                                    let hi = all[idx].as_str();
-                                    if let Some(s) = scale.as_ref() {
-                                        let lo_p = if idx == 0 {
-                                            0.0
-                                        } else {
-                                            s.spans_to(lo).unwrap_or((idx as f64) * main_step)
-                                        };
-                                        let hi_p = s.spans_to(hi).unwrap_or(lo_p + main_step);
-                                        let span_pages = (hi_p - lo_p).round().max(0.0) as usize;
-                                        let mut prev = lo.to_string();
-                                        for page_off in align_extra_cut_pages(span_pages, count) {
-                                            let pos = lo_p + page_off as f64;
-                                            let scaled = (pos * 1000.0).round() as u128;
-                                            if let Some(c) =
-                                                s.at_fraction(scaled, 1000).filter(|c| {
-                                                    c.as_str() > prev.as_str() && c.as_str() < hi
-                                                })
-                                            {
-                                                prev = c.clone();
-                                                extras.push(c);
-                                            }
-                                        }
-                                    } else if let Some(mid) =
-                                        crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi)
-                                    {
-                                        extras.push(mid);
-                                    }
-                                }
-                                extras.sort();
-                                extras.dedup();
-                                if extras.len() > extra_need {
-                                    extras.truncate(extra_need);
-                                }
-                                round2.extend(extras.iter().cloned());
-                                all.extend(extras);
-                            }
-                            if !round2.is_empty() {
-                                round2.sort();
-                                round2.dedup();
-                                collector.push_and_emit(&round2);
-                            }
-                            all.sort();
-                            all.dedup();
-                            // Judge first-scope sufficiency strictly against
-                            // `main_budget` (not full `share + 1`) so a bounded
-                            // first window with a short post-scope tail never
-                            // falls through to re-probe the first scope.
-                            // On coarse varying-suffix scales (e.g. day `01->02`
-                            // with varying sub-tokens), do not clamp down to
-                            // `dense.reached` because each step can hide a
-                            // multi-page subtree.
-                            let coarse_suffix = scale.as_ref().is_some_and(|s| {
-                                s.has_coarse_varying_suffix(&run.first_key, &run.last_key)
-                            });
-                            let first_min_needed = if coarse_suffix {
-                                (main_budget.saturating_add(1) / 4)
-                                    .clamp(1, crate::flat_cut::MAX_SCALE_CANDIDATES - 1)
-                            } else {
-                                (main_budget.saturating_add(1) / 4)
-                                    .max(1)
-                                    .min(dense.reached as usize)
-                                    .min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1)
-                            };
-                            phase_a_cuts = all;
-                            if phase_a_cuts.len() >= first_min_needed {
-                                first_done = true;
-                            }
-                        }
-                    }
-
-                    // Path 2: Probe-verified scale rounds (only if Path 1 did
-                    // not already emit synthetic cuts for this scope).
-                    if !first_done
-                        && phase_a_cuts.is_empty()
-                        && let Some(ref s) = span
-                    {
-                        let (reached, upto) = s.bounds();
-                        let scale_budget = scope_budget.max(1);
-                        let enough = scale_budget.min(crate::flat_cut::MAX_SCALE_CANDIDATES - 1);
-                        let first_round = crate::flat_cut::scale_candidates(scale_budget);
-                        let scale_round = |upto: u64, candidates: usize| {
-                            crate::flat_cut::scale_cuts_with_extent(
-                                &run.first_key,
-                                &run.last_key,
-                                &run.prefix,
-                                upto,
-                                scale_budget,
-                                candidates,
-                                &scoped,
-                            )
-                        };
-                        let mut cuts = scale_round(upto, first_round).await;
-                        if let Ok(Some((found, farthest_pos))) = &cuts
-                            && !found.is_empty()
-                            && found.len() < scale_budget
-                        {
-                            let n = first_round as u64;
-                            let hit_span = (*farthest_pos).max(found.len()) as u64;
-                            let extent = (upto * (hit_span + 1)).div_ceil(n + 1).max(reached);
-                            let target_r2 = scale_budget.min(crate::flat_cut::MAX_SCALE_CANDIDATES);
-                            if found.len() * 2 >= target_r2 && found.len() < target_r2 {
-                                collector.push_and_emit(found);
-                                let need = target_r2 - found.len();
-                                let intervals = found.len();
-                                let mut mid_candidates: Vec<String> = Vec::with_capacity(need + 1);
-                                for j in 0..need {
-                                    let idx = j * intervals / need;
-                                    let lo = if idx == 0 {
-                                        run.first_key.as_str()
-                                    } else {
-                                        found[idx - 1].as_str()
-                                    };
-                                    let hi = found[idx].as_str();
-                                    if let Some(c) =
-                                        crate::flat_cut::flat_cut_candidate(lo, &run.prefix, hi)
-                                    {
-                                        mid_candidates.push(c);
-                                    }
-                                }
-                                if let Some(scale) = crate::flat_cut::RunScale::new(
-                                    &run.first_key,
-                                    &run.last_key,
-                                    &run.prefix,
-                                ) && let Some(tail_hi) = scale.at(extent)
-                                    && let Some(last_cut) = found.last()
-                                    && let Some(c) = crate::flat_cut::flat_cut_candidate(
-                                        last_cut,
-                                        &run.prefix,
-                                        &tail_hi,
-                                    )
-                                {
-                                    mid_candidates.push(c);
-                                }
-                                mid_candidates.sort();
-                                mid_candidates.dedup();
-                                let extra = futures_util::future::join_all(
-                                    mid_candidates.into_iter().map(&scoped),
-                                )
-                                .await;
-                                let scope_prefix = crate::flat_cut::RunScale::new(
-                                    &run.first_key,
-                                    &run.last_key,
-                                    &run.prefix,
-                                )
-                                .map(|s| s.scope);
-                                let mut merged = found.clone();
-                                for key in extra {
-                                    if let Some(k) = key.ok().flatten().filter(|k| {
-                                        k.as_str() > run.first_key.as_str()
-                                            && scope_prefix
-                                                .as_deref()
-                                                .is_none_or(|sp| k.starts_with(sp))
-                                    }) {
-                                        merged.push(k);
-                                    }
-                                }
-                                merged.sort();
-                                merged.dedup();
-                                if merged.len() > found.len() {
-                                    cuts = Ok(Some((merged, *farthest_pos)));
-                                }
-                            } else if extent < upto {
-                                collector.push_and_emit(found);
-                                if let Ok(Some((more, more_pos))) = scale_round(
-                                    extent,
-                                    crate::flat_cut::second_round_candidates(scale_budget),
-                                )
-                                .await
-                                    && more.len() > found.len()
-                                    && more.last() >= found.iter().nth_back(1)
-                                {
-                                    let mut merged = found.clone();
-                                    merged.extend(more);
-                                    merged.sort();
-                                    merged.dedup();
-                                    cuts = Ok(Some((merged, more_pos)));
-                                }
-                            }
-                        }
-                        if let Ok(Some((mut found_cuts, _))) = cuts {
-                            found_cuts.sort();
-                            found_cuts.dedup();
-                            collector.push_and_emit(&found_cuts);
-                            if found_cuts.len() * 2 >= enough {
-                                phase_a_cuts = found_cuts;
-                                first_done = true;
-                            } else if !found_cuts.is_empty() {
-                                // Keep any already-emitted/verified cuts so
-                                // residual bisection refines only the gaps.
-                                phase_a_cuts = found_cuts;
-                            }
-                        }
-                    }
-
-                    // Path 3: Monotonic residual-range bisection for Phase A.
-                    // Never discards cuts already streamed to the reactor; seeds
-                    // the wave frontier exclusively from uncovered sub-intervals.
-                    if !first_done {
-                        let remaining = scope_budget.saturating_sub(phase_a_cuts.len());
-                        if remaining > 0 {
-                            phase_a_cuts.sort();
-                            phase_a_cuts.dedup();
-                            let coarse_suffix = crate::flat_cut::RunScale::new(
-                                &run.first_key,
-                                &run.last_key,
-                                &run.prefix,
-                            )
-                            .is_some_and(|s| {
-                                s.has_coarse_varying_suffix(&run.first_key, &run.last_key)
-                            });
-                            let mut frontier: Vec<(String, Option<String>)> = Vec::new();
-                            let mut lo = if coarse_suffix {
-                                run.last_key.clone()
-                            } else {
-                                run.first_key.clone()
-                            };
-                            let upper_bound =
-                                post_scope_key.clone().or_else(|| match span.as_ref() {
-                                    Some(RunSpan::Dense(d)) => d.proven_miss_key.clone(),
-                                    _ => None,
-                                });
-                            for c in &phase_a_cuts {
-                                if c.as_str() > lo.as_str()
-                                    && upper_bound.as_deref().is_none_or(|p| c.as_str() < p)
-                                {
-                                    frontier.push((lo, Some(c.clone())));
-                                    lo = c.clone();
-                                }
-                            }
-                            if upper_bound.as_deref().is_none_or(|p| lo.as_str() < p) {
-                                frontier.push((lo, upper_bound));
-                            }
-                            let run_probe = |start_after: Option<String>| -> OptKeyProbeFut<'_> {
-                                probe(run.prefix.clone(), start_after)
-                            };
-                            let emit_collected = |cuts: &[String]| collector.push_and_emit(cuts);
-                            let residual = discover_flat_boundaries_from_frontier_erased(
-                                &run.prefix,
-                                remaining,
-                                frontier,
-                                &run_probe,
-                                &emit_collected,
-                            )
-                            .await;
-                            collector.push_and_emit(&residual);
-                            phase_a_cuts.extend(residual);
-                        }
-                    }
-
-                    // ── Phase B: Post-Scope Tail (runs AT MOST ONCE) ──
-                    if let Some(post_first) = post_scope_key.as_ref()
-                        && post_share > 0
-                    {
-                        phase_a_cuts.sort();
-                        phase_a_cuts.dedup();
-                        if phase_a_cuts
-                            .last()
-                            .is_none_or(|c| c.as_str() < post_first.as_str())
-                        {
-                            collector.push_one_and_emit(post_first);
-                            if post_share > 1 {
-                                if tail_page_outcome.is_none()
-                                    && let Some(tp) = tail_probe_ref
-                                {
-                                    tail_page_outcome =
-                                        Some(tp(run.prefix.clone(), post_first.clone()).await);
-                                }
-                                let mut post_done = false;
-                                let mut effective_post_budget = post_share.saturating_sub(1);
-                                match tail_page_outcome.as_ref() {
-                                    Some(None) => {
-                                        post_done = true;
-                                    }
-                                    Some(Some(tail_run)) => {
-                                        if let Ok(Some(tail_span)) =
-                                            crate::flat_cut::size_run_pages(
-                                                &tail_run.first_key,
-                                                &tail_run.last_key,
-                                                &tail_run.prefix,
-                                                &scoped,
-                                            )
-                                            .await
-                                            && tail_span.post_scope_key.is_none()
-                                        {
-                                            let tail_pages = ((tail_span.reached as f64)
-                                                * (tail_span.next as f64))
-                                                .sqrt()
-                                                .ceil()
-                                                as usize;
-                                            let tail_cap = tail_pages
-                                                .div_ceil(MIN_SEGMENT_PAGES)
-                                                .saturating_sub(1);
-                                            effective_post_budget =
-                                                effective_post_budget.min(tail_cap);
-                                            if effective_post_budget == 0 {
-                                                post_done = true;
-                                            } else if let Ok(Some((mut tc, _))) =
-                                                crate::flat_cut::scale_cuts_with_extent(
-                                                    &tail_run.first_key,
-                                                    &tail_run.last_key,
-                                                    &tail_run.prefix,
-                                                    tail_span.next,
-                                                    effective_post_budget,
-                                                    crate::flat_cut::scale_candidates(
-                                                        effective_post_budget,
-                                                    ),
-                                                    &scoped,
-                                                )
-                                                .await
-                                                && !tc.is_empty()
-                                            {
-                                                tc.sort();
-                                                tc.dedup();
-                                                if tc.len() > effective_post_budget {
-                                                    tc = cap_boundaries(tc, effective_post_budget);
-                                                }
-                                                collector.push_and_emit(&tc);
-                                                post_done = true;
-                                            }
-                                        }
-                                    }
-                                    None => {}
-                                }
-                                if !post_done && effective_post_budget > 0 {
-                                    let run_probe = |sa: Option<String>| -> OptKeyProbeFut<'_> {
-                                        probe(run.prefix.clone(), sa)
-                                    };
-                                    let emit_collected =
-                                        |cuts: &[String]| collector.push_and_emit(cuts);
-                                    let post_cuts = discover_flat_boundaries_emitting_erased(
-                                        &run.prefix,
-                                        effective_post_budget,
-                                        Some(post_first.clone()),
-                                        &run_probe,
-                                        &emit_collected,
-                                    )
-                                    .await;
-                                    collector.push_and_emit(&post_cuts);
-                                }
-                            }
-                        }
-                    }
-
-                    collector.into_sorted_vec()
-                }
+                partition_single_flat_run(run, share, span, &permits, probe, tail_probe, emit)
             }),
     )
     .await;
@@ -1905,43 +1917,6 @@ async fn partition_flat_runs_erased(
     boundaries.sort();
     boundaries.dedup();
     (boundaries, proven_miss_key)
-}
-
-/// Partition a wide top-level numeric/hex prefix series (e.g. `0000/`..`ffff/`,
-/// where 1 span = ~1,000 CommonPrefixes rather than 1,000 objects) using the
-/// full `budget` with fractional span steps and 1 parallel probe past the
-/// scale alphabet ceiling to catch post-alphabet tails like `zzz/`.
-///
-/// Returns an empty `Vec` if the prefix series is not a linear `RunScale`
-/// (caller falls back to open-ended `discover_flat_boundaries_emitting`).
-pub async fn partition_wide_prefix_tail_emitting<F, Fut, E>(
-    prefix: &str,
-    first_prefix: &str,
-    last_prefix: &str,
-    page_prefixes: usize,
-    budget: usize,
-    probe: F,
-    emit: E,
-) -> Vec<String>
-where
-    F: Fn(Option<String>) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<Option<String>, String>> + Send,
-    E: Fn(&[String]) + Send + Sync,
-{
-    let Some(scale) = crate::flat_cut::RunScale::new(first_prefix, last_prefix, prefix) else {
-        return Vec::new();
-    };
-    partition_wide_prefix_tail_with_scale_emitting(
-        prefix,
-        first_prefix,
-        last_prefix,
-        page_prefixes,
-        &scale,
-        budget,
-        probe,
-        emit,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2084,35 +2059,28 @@ async fn partition_wide_prefix_tail_erased(
     if post_key.is_none() && achievable >= 4 && cuts.len() < achievable / 4 {
         return Vec::new();
     }
-    if !cuts.is_empty() {
-        emit(&cuts);
-    }
+    let collector = CutCollector::new(budget, emit);
+    collector.push_and_emit(&cuts);
 
     if let Some(post_first) = post_key {
-        let mut post_added = false;
-        if cuts.last().is_none_or(|c| c.as_str() < post_first.as_str()) {
-            cuts.push(post_first.clone());
-            post_added = true;
-        }
-        if post_added {
-            emit(std::slice::from_ref(&post_first));
-        }
-        if post_share > 1 {
-            let post_cuts = discover_flat_boundaries_emitting_erased(
+        collector.push_one_and_emit(&post_first);
+        let post_budget = post_share.saturating_sub(1).min(collector.remaining());
+        if post_budget > 0 {
+            let emit_post = |batch: &[String]| {
+                collector.push_and_emit(batch);
+            };
+            let _ = discover_flat_boundaries_emitting_erased(
                 prefix,
-                post_share.saturating_sub(1),
+                post_budget,
                 Some(post_first),
                 probe,
-                emit,
+                &emit_post,
             )
             .await;
-            cuts.extend(post_cuts);
         }
     }
 
-    cuts.sort();
-    cuts.dedup();
-    cuts
+    collector.into_sorted_vec()
 }
 
 /// Whole-page offsets strictly inside `(0, span_pages)` for `count` extra cuts,

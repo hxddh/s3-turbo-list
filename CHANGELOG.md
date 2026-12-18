@@ -3,6 +3,28 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.0.0] - 2026-12-18
+
+Pure zero-SDK, zero-Arrow, zero-external-time-crate architecture metamorphosis (`linux-x86_64` stripped Release binary reduced `-37.3%` from `13.89 MB` to `8.71 MB`; runtime dependency tree cut `-49.7%` from `173` to `87` crates), narrow `src/lib.rs` v4.0 facade with compiler-enforced zero dead code (`0` warnings, `0` `#[allow(dead_code)]`, `0` inline tests in production files), native full AWS credential & region chain, Release `panic = "abort"` with contract-preserving `internal.panic` JSON hook, high-cohesion decomposition of large control-plane functions, and closure of all 3 residual `v3.3.9` edge cases.
+
+### Breaking API Change (Library Crate Only; CLI & Data Contracts 100% Compatible)
+- **Narrow `src/lib.rs` v4.0 Facade**: Internal engine modules are now crate-private so `rustc` enforces strict dead-code hygiene across the entire codebase. External library callers use the curated high-level facade (`run_cli`, `OutputConfig`, `CompareMode`, `TraceEvent`, `TraceWriter`, `redact_url`, etc.). CLI flags, exit codes, error codes, `s3tl.result/1` JSON, Parquet `s3tl.*/2` Schema, `s3tl.checkpoint/2` WAL, and `_manifest.jsonl` remain 100% compatible with `3.x`.
+
+### Zero-SDK Native Credentials, Zero-Dep Time & Binary Footprint
+- **Native Zero-SDK AWS Credential & Region Chain (`src/s3/credentials/`)**: Replaced `aws-config`, `aws-credential-types`, `aws-smithy-*`, `aws-sdk-s3`, and `aws-sigv4` with a modular native chain built directly over `S3Transport`, `SigV4Signer` (`sign_for_service("sts")`), `s3/xml.rs`, `serde_json`, and `aws-lc-rs`:
+  - Full standard resolution order: explicit overrides -> environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`) -> Web Identity (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`, re-read on every refresh for K8s IRSA token rotation) -> `~/.aws/config` & `~/.aws/credentials` INI profiles (static keys, `role_arn` + `source_profile`/`credential_source`/`web_identity_token_file` with depth/cycle detection, `credential_process` with timeout & stderr URI redaction, AWS SSO `[sso-session]` / legacy SSO cache with `aws-lc-rs` SHA-1 and SSO-OIDC `refresh_token` refresh) -> ECS / EKS Pod Identity container credentials (with strict SSRF host validation) -> EC2 IMDSv2 (honoring `AWS_EC2_METADATA_DISABLED` with fast 1 s timeouts and automatic 401 token refresh).
+  - Preserves the lock-free `ArcSwapOption` hot path, proactive pre-expiry background refresh, 4 dedicated cooldown timers, and true single-flight wave sharing.
+- **Zero-Dep UTC / RFC 3339 Utilities (`src/time_util.rs`)**: Replaced `chrono` and `env_logger`'s `humantime` (`jiff`/`jiff-core`) with Howard Hinnant Gregorian calendar math (`days_from_civil` / `civil_from_days`), RFC 3339 parsing/formatting (including pre-1970, timezone offsets, and leap second `:60`), and SigV4 timestamps.
+- **Release `panic = "abort"` + Contract Panic Hook (`Cargo.toml`, `src/app/mod.rs`)**: Enabled `panic = "abort"` in `[profile.release]` (cutting `.eh_frame` by `-50.6%`) while upgrading `install_panic_hook` to emit the contract `internal.panic` `s3tl.result/1` JSON document (to stdout, or stderr under `-o -`) and exit cleanly with code `1`.
+
+### Security & Bug Fixes
+- **No-Port Credential-Shift Redaction (`src/redact.rs`, `src/s3/endpoint.rs`, `src/redact_tests.rs`)**: Fixed `query_or_fragment_has_credential_shift` to distinguish `#fragment`, `/`-nested tokens, Base64 `=`/`==` padding, and single-label/no-port hosts (`@localhost`, `@s3.amazonaws.com`), and expanded Oracle 3 to test portless shifted-authority vectors.
+- **Unified `CutCollector` Budget Cap & Live Streaming (`src/auto_hints.rs`)**: Enforced `max_cuts` hard cap inside `CutCollector` and routed `discover_flat_boundaries_from_frontier_erased` and `partition_wide_prefix_tail_erased` `post_cuts` through `CutCollector` so every branch emits monotonically and never exceeds budget.
+
+### Architecture & Code Hygiene
+- **Zero Dead Code & 100% Physical Test Separation**: Removed v2 AoS types (`ObjectKey`, `ObjectProps`, `ObjectExtra`), legacy non-range diff wrappers, legacy async file NDJSON writer, and unused helpers (`0` `dead_code` warnings, `0` `#[allow(dead_code)]`, `0` inline test lines in production files, `0` non-stub `#[cfg(test)]` hooks in production files).
+- **Consolidated Foundations & Decomposed Control Plane**: Unified Hex/IPv6/Host-Port/quantile-cut helpers, renamed `sdk_error.rs` -> `transport_error.rs`, and decomposed large control-plane & pipeline functions (`ReactorState`, `ListStreamState`, `partition_flat_runs_erased`, `diff_boundaries_pair_inner`, `check::run`, `run_ndjson_pipeline_with_pool`, `data_map_task_diff_streaming_with_wal`) while keeping hot data-plane loops (`XmlSink`, `parquet_v2`, `diff`, `ndjson`) strictly static and zero-regression.
+
 ## [3.3.9] - 2026-12-18
 
 Full closure of 4 verified `v3.3.8` edge cases, zero-copy high-entropy MD5 streaming & `diff-random` LCP backoff, control-plane RPC de-monomorphization & `pool/conn.rs` modularization, byte-bounded `SegmentOrder` backpressure, lock-free HTTP status tracking, and physical test isolation.

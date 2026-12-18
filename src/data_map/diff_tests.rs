@@ -5,13 +5,13 @@ mod progress_tests {
     #[test]
     fn progress_counts_only_what_the_writer_finished() {
         let p = DiffProgress::new("p/", "");
-        assert_eq!(p.resume_after(), "", "nothing yet");
+        assert_eq!(p.resume_snapshot().0, "", "nothing yet");
         p.record_start(1, "p/m");
-        p.moved_to(p.range_start(1).unwrap(), false);
-        assert_eq!(p.resume_after(), "p/m");
+        p.moved_to_with_equal(p.range_start(1).unwrap(), false, 0);
+        assert_eq!(p.resume_snapshot().0, "p/m");
         p.sending(Some("q".to_string()), 10);
         p.record_start(2, "p/t");
-        p.moved_to(p.range_start(2).unwrap(), true);
+        p.moved_to_with_equal(p.range_start(2).unwrap(), true, 0);
         assert_eq!(
             p.resume_snapshot(),
             ("p/m".to_string(), 0),
@@ -27,11 +27,11 @@ mod progress_tests {
     #[test]
     fn progress_of_a_resume_starts_at_its_checkpoint() {
         let p = DiffProgress::new("p/", "p/k");
-        assert_eq!(p.resume_after(), "p/k");
+        assert_eq!(p.resume_snapshot().0, "p/k");
         let q = DiffProgress::new("p/", "");
         q.sending(Some(String::new()), 0);
         q.finished_batch();
-        assert_eq!(q.resume_after(), "p/");
+        assert_eq!(q.resume_snapshot().0, "p/");
     }
 
     #[test]
@@ -48,13 +48,17 @@ mod verify_tests {
     use super::super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn push_md5(page: &mut ObjectPage, key: &str, size: u64, md5: [u8; 16], rf: u8) {
+        page.push_columns_with_md5(key, size, 0, md5, 0, true, 0, rf, None, None);
+    }
+
     fn changed_batch(keys: &[&str]) -> DiffWriteBatch {
         let mut lp = ObjectPage::new();
         let mut rp = ObjectPage::new();
         let mut batch = DiffColumnBatch::new();
         for (i, &k) in keys.iter().enumerate() {
-            lp.push(k, ObjectProps::new_open(0, 7, [1; 16]));
-            rp.push(k, ObjectProps::new_open(0, 7, [2; 16]));
+            push_md5(&mut lp, k, 7, [1; 16], 0);
+            push_md5(&mut rp, k, 7, [2; 16], 0);
             batch.push_changed(&lp, i, &rp, i, k);
         }
         batch
@@ -152,12 +156,20 @@ mod verify_tests {
             ("omitted", "CRC64NVME", ""),
         ];
         for (i, (key, l_alg, r_alg)) in specs.iter().enumerate() {
-            let mut left = ObjectProps::new_open(0, 7, [1; 16]);
-            left.set_checksum_alg_mask(crate::core::checksum_algorithm_bit(l_alg));
-            let mut right = ObjectProps::new_open(0, 7, [2; 16]);
-            right.set_checksum_alg_mask(crate::core::checksum_algorithm_bit(r_alg));
-            lp.push(key, left);
-            rp.push(key, right);
+            push_md5(
+                &mut lp,
+                key,
+                7,
+                [1; 16],
+                crate::core::checksum_algorithm_bit(l_alg),
+            );
+            push_md5(
+                &mut rp,
+                key,
+                7,
+                [2; 16],
+                crate::core::checksum_algorithm_bit(r_alg),
+            );
             batch.push_changed(&lp, i, &rp, i, key);
         }
         let calls = Arc::new(AtomicUsize::new(0));
@@ -173,8 +185,8 @@ mod verify_tests {
     async fn merge_diff_streams_enforces_2mib_key_byte_cap_on_long_keys() {
         // Test both (a) identical-key metadata diff (SoA fast path) and
         // (b) general interleaved merge with 1 KiB keys (6,000 differing rows =
-        // ~6 MiB < 8,192 rows). Without amortized key-byte enforcement, all 6,000
-        // rows would sit in a single ~6 MiB batch instead of flushing at ~2 MiB.
+        // ~6 MiB). Without amortized key-byte enforcement, batches could exceed
+        // DIFF_SINK_MAX_KEY_BYTES (2 MiB).
         for identical_keys in [true, false] {
             let (ltx, lrx) = tokio::sync::mpsc::channel::<ObjectPage>(16);
             let (rtx, rrx) = tokio::sync::mpsc::channel::<ObjectPage>(16);
@@ -186,12 +198,12 @@ mod verify_tests {
                 for j in 0..1000usize {
                     let idx = chunk * 1000 + j;
                     let k = format!("{pad}/{idx:08}");
-                    lp.push(&k, ObjectProps::new_open(0, 10, [1u8; 16]));
+                    push_md5(&mut lp, &k, 10, [1u8; 16], 0);
                     if identical_keys {
-                        rp.push(&k, ObjectProps::new_open(0, 20, [2u8; 16]));
+                        push_md5(&mut rp, &k, 20, [2u8; 16], 0);
                     } else {
                         let rk = format!("{pad}/{idx:08}-r");
-                        rp.push(&rk, ObjectProps::new_open(0, 20, [2u8; 16]));
+                        push_md5(&mut rp, &rk, 20, [2u8; 16], 0);
                     }
                 }
                 ltx.send(lp).await.unwrap();
@@ -202,7 +214,7 @@ mod verify_tests {
 
             let mut left = DiffSideStream::of_range(lrx, "left");
             let mut right = DiffSideStream::of_range(rrx, "right");
-            let mut sink = DiffRowSink::for_compare(crate::core::CompareMode::Etag);
+            let mut sink = DiffRowSink::for_range(crate::core::CompareMode::Etag);
             let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<DiffWriteBatch>(64);
             let mut out_tx_mut = out_tx;
 
@@ -257,13 +269,19 @@ mod verify_tests {
         let mut right = ObjectPage::with_capacity(4, 256);
         let base = "warehouse/prod/events/dt=2026-12-16/hr=00/中文前缀/";
         for i in 0..4 {
-            left.push(
+            push_md5(
+                &mut left,
                 &format!("src/{base}part-{i:04}.parquet"),
-                ObjectProps::new_open(0, 100, [0u8; 16]),
+                100,
+                [0u8; 16],
+                0,
             );
-            right.push(
+            push_md5(
+                &mut right,
                 &format!("dst_bk/{base}part-{i:04}.parquet"),
-                ObjectProps::new_open(0, 100, [0u8; 16]),
+                100,
+                [0u8; 16],
+                0,
             );
         }
         let lcp = bracket_lcp_stripped(&left, 0, 4, 4, &right, 0, 4, 7);
@@ -277,10 +295,10 @@ mod verify_tests {
         // Short random keys with no shared prefix return 0.
         let mut r1 = ObjectPage::with_capacity(2, 16);
         let mut r2 = ObjectPage::with_capacity(2, 16);
-        r1.push("aaa", ObjectProps::default());
-        r1.push("zzz", ObjectProps::default());
-        r2.push("bbb", ObjectProps::default());
-        r2.push("yyy", ObjectProps::default());
+        push_md5(&mut r1, "aaa", 0, [0; 16], 0);
+        push_md5(&mut r1, "zzz", 0, [0; 16], 0);
+        push_md5(&mut r2, "bbb", 0, [0; 16], 0);
+        push_md5(&mut r2, "yyy", 0, [0; 16], 0);
         assert_eq!(bracket_lcp_stripped(&r1, 0, 2, 0, &r2, 0, 2, 0), 0);
     }
 
@@ -326,7 +344,7 @@ mod verify_tests {
                         for (rel, sz) in ch {
                             let mut md5 = [0u8; 16];
                             md5[..8].copy_from_slice(&sz.to_le_bytes());
-                            p.push(&format!("{pfx}{rel}"), ObjectProps::new_open(0, *sz, md5));
+                            push_md5(&mut p, &format!("{pfx}{rel}"), *sz, md5, 0);
                         }
                         p.page_hints |= crate::core::PAGE_HINT_SORTED;
                         p
@@ -347,7 +365,7 @@ mod verify_tests {
 
             let mut left = DiffSideStream::of_range(lrx, "left");
             let mut right = DiffSideStream::of_range(rrx, "right");
-            let mut sink = DiffRowSink::for_compare(crate::core::CompareMode::Etag);
+            let mut sink = DiffRowSink::for_range(crate::core::CompareMode::Etag);
             let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<DiffWriteBatch>(64);
             let mut out_tx_mut = out_tx;
 

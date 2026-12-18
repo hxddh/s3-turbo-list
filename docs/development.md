@@ -14,36 +14,38 @@ cargo test
 | Path | Responsibility |
 |---|---|
 | `src/app/` | CLI (`cli.rs`), validation (`job.rs`), execution (`run.rs`), `check`, result contract (`result.rs`). |
-| `src/s3/` | Direct HTTP/2 + HTTP/1.1 transport (`pool/`, `client.rs`), SigV4 (`sigv4.rs`), endpoint & credentials (`endpoint.rs`, `credentials.rs`), streaming SWAR XML parser (`xml.rs`). |
+| `src/s3/` | Direct HTTP/2 + HTTP/1.1 transport (`pool/`, `client.rs`), SigV4 (`sigv4.rs`), endpoint (`endpoint.rs`), native zero-SDK credential chain (`credentials/`), streaming SWAR XML parser (`xml.rs`). |
 | `src/core/` | Columnar `ObjectPage` & `DiffColumnBatch` buffers, run state, and metadata helpers. |
-| `src/tasks_s3/` | Listing & range-aligned diff reactor (`reactor.rs`), continuation chains (`chain.rs`), adaptive splitting (`split.rs`), error mapping (`sdk_error.rs`). |
+| `src/tasks_s3/` | Listing & range-aligned diff reactor (`reactor.rs`), continuation chains (`chain.rs`), adaptive splitting (`split.rs`), error mapping (`transport_error.rs`). |
 | `src/startup.rs`, `auto_hints.rs`, `flat_cut.rs` | Startup structural discovery, synthetic flat scale cuts, and wave bisection. |
 | `src/window.rs`, `hedge.rs`, `probe.rs` | Per-side adaptive congestion window and tail-latency hedging. |
-| `src/parquet_v2.rs`, `utils.rs` | Direct native Parquet v2 encoder (zero Arrow runtime deps). |
+| `src/parquet_v2.rs`, `time_util.rs`, `utils.rs` | Direct native Parquet v2 encoder (zero Arrow runtime deps) and zero-dep UTC/RFC 3339 calendar utilities. |
 | `src/data_map/`, `segment_order.rs`, `s3_output.rs` | Parquet/NDJSON pipelines, vectorized diff merge, zero-alloc `PrefixStats`, S3 multipart output. |
 | `src/checkpoint.rs` | Single-file CRC32-framed crash-recovery WAL (`_checkpoint.wal`). |
 
 ## Test Suites
 
-- `cargo test --lib`: unit tests (including XML differential tests, Parquet v2
-  Arrow roundtrip tests, WAL crash-recovery tests, window/splitting tests).
+- `cargo test --lib`: unit tests (in dedicated sibling `*_tests.rs` / `tests.rs`
+  modules: streaming XML ground-truth & chunk-invariance tests, native
+  credential provider offline tests, Parquet v2 Arrow roundtrip tests, WAL
+  crash-recovery tests, window/splitting tests).
 - `tests/cli_integration.rs`: CLI validation, `--dry-run`, and result contract
   (no network).
-- `tests/data_map_integration.rs`: diff merge, checksum verification, and
-  Parquet writers.
 - `tests/s3_mock_integration.rs`: end-to-end binary tests against an in-process
   mock S3 server on `127.0.0.1` (pagination, partitioning, splits, retries,
-  `SIGKILL` WAL resume, `-o s3://`, diff, `check`, traces).
+  `SIGKILL` WAL resume, `-o s3://`, diff, `check`, traces, work-amplification
+  & skew Oracles).
+- `tests/trace_integration.rs`: JSONL trace event roundtrip and writer tests.
 
 ## Local Benchmarks
 
 **Output & diff pipeline (no S3)**:
 
 ```bash
-cargo run --release --example bench_local -- parquet 1000000
-cargo run --release --example bench_local -- ndjson 1000000
-cargo run --release --example bench_local -- diff 1000000
-cargo run --release --example bench_local -- diff-heavy 1000000
+cargo run --release --features bench-internals --example bench_local -- parquet 1000000
+cargo run --release --features bench-internals --example bench_local -- ndjson 1000000
+cargo run --release --features bench-internals --example bench_local -- diff 1000000
+cargo run --release --features bench-internals --example bench_local -- diff-heavy 1000000
 ```
 
 **End-to-end against local mock S3**:

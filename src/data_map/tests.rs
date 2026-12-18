@@ -1,5 +1,10 @@
-use super::ndjson::render_text_row;
+use super::diff::{DiffRowSink, DiffSideStream, RowOut, merge_diff_streams};
+use super::ndjson::{
+    DatePrefixCache, NdjsonSink, format_list_stdout_batch, push_rfc3339_millis_quoted_cached,
+    render_text_row_at, run_ndjson_pipeline_with_pool,
+};
 use super::part_file_name;
+use super::prefix_stats::PREFIX_SKETCH_CAPACITY;
 
 const AWKWARD_KEYS: &[&str] = &[
     "a/plain",
@@ -24,28 +29,39 @@ fn text_rows_match_serde_renderings_byte_for_byte() {
         etag: Option<String>,
         storage_class: Option<&'a str>,
     }
-    let dir = crate::core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE;
     for key in AWKWARD_KEYS {
         for (size, ms, class) in [
-            (0, 0, ""),
-            (1, 1_767_225_600_123, "STANDARD"),
-            (u64::MAX, 253_402_300_799_999, "GLACIER"),
+            (0, 0i64, ""),
+            (1, 1_767_225_600_123i64, "STANDARD"),
+            (u64::MAX, 253_402_300_799_999i64, "GLACIER"),
         ] {
-            let mut props = crate::core::ObjectProps::new_open(dir, size, [0xab; 16]);
-            props.set_last_modified_millis(ms);
-            props.set_storage_class(class);
+            let mut page = crate::core::ObjectPage::with_capacity(1, key.len());
+            let sc = if class.is_empty() {
+                0
+            } else {
+                crate::core::storage_class_code(class)
+            };
+            page.push_columns_with_md5(key, size, ms, [0xab; 16], 0, true, sc, 0, None, None);
             let mut ndjson = Vec::new();
-            let mut date_cache = super::DatePrefixCache::default();
-            render_text_row(&mut ndjson, key, &props, &mut date_cache).unwrap();
+            let mut date_cache = DatePrefixCache::default();
+            render_text_row_at(&mut ndjson, &page, 0, &mut date_cache).unwrap();
+            let format_ms = |v: i64| {
+                let secs = v.div_euclid(1_000);
+                let millis = v.rem_euclid(1_000) as u32;
+                let days = secs.div_euclid(86_400);
+                let sod = secs.rem_euclid(86_400) as u32;
+                let (year, month, day) = crate::time_util::civil_from_days(days);
+                format!(
+                    "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+                    sod / 3_600,
+                    (sod % 3_600) / 60,
+                    sod % 60
+                )
+            };
             let mut want = serde_json::to_vec(&Row {
                 key,
                 size,
-                last_modified: (ms != 0).then(|| {
-                    chrono::DateTime::from_timestamp_millis(ms as i64)
-                        .unwrap()
-                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                        .to_string()
-                }),
+                last_modified: (ms != 0).then(|| format_ms(ms)),
                 etag: Some("ab".repeat(16)),
                 storage_class: (!class.is_empty()).then_some(class),
             })
@@ -61,17 +77,19 @@ fn text_rows_match_serde_renderings_byte_for_byte() {
 }
 
 #[test]
-fn rfc3339_formatting_matches_chrono_across_the_calendar() {
+fn rfc3339_formatting_matches_calendar_roundtrip() {
     let mut ms: u64 = 0;
-    let mut cache = super::DatePrefixCache::default();
+    let mut cache = DatePrefixCache::default();
     while ms < 4_102_444_800_000 {
         let mut out = Vec::new();
-        super::push_rfc3339_millis_cached(&mut out, ms, &mut cache);
-        let want = chrono::DateTime::from_timestamp_millis(ms as i64)
-            .unwrap()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string();
-        assert_eq!(String::from_utf8(out).unwrap(), want);
+        push_rfc3339_millis_quoted_cached(&mut out, ms, &mut cache);
+        let formatted = String::from_utf8(out).unwrap();
+        let trimmed = formatted.trim_matches('"');
+        assert_eq!(trimmed.len(), 24, "{trimmed}");
+        assert_eq!(
+            crate::time_util::parse_rfc3339_millis(trimmed).unwrap(),
+            ms as i64
+        );
         ms += 86_399_997; // walks every day boundary and leap year
     }
 }
@@ -89,7 +107,6 @@ fn part_names_are_zero_padded_and_temp_paths_hidden() {
 #[test]
 fn prefix_stats_sketch_caps_memory_and_keeps_heavy_hitters() {
     let mut stats = super::PrefixStats::default();
-    // 10 heavy hitters interspersed with 10,000 one-off UUID prefixes.
     let mut expected_objects = 0usize;
     let mut expected_bytes = 0u64;
     for h in 0..10usize {
@@ -107,10 +124,10 @@ fn prefix_stats_sketch_caps_memory_and_keeps_heavy_hitters() {
         expected_bytes += 100;
     }
     assert!(
-        stats.len() <= super::PREFIX_SKETCH_CAPACITY,
+        stats.len() <= PREFIX_SKETCH_CAPACITY,
         "entries {} exceeded cap {}",
         stats.len(),
-        super::PREFIX_SKETCH_CAPACITY
+        PREFIX_SKETCH_CAPACITY
     );
     assert_eq!(stats.total_objects, expected_objects);
     assert_eq!(stats.total_bytes, expected_bytes);
@@ -128,14 +145,11 @@ fn prefix_stats_sketch_caps_memory_and_keeps_heavy_hitters() {
 #[test]
 fn prefix_stats_does_not_starve_late_giant_prefix_across_pages_or_merge() {
     let mut stats = super::PrefixStats::default();
-    // Fill all 256 slots with small prefixes, each accumulating 1,001 objects
-    // (two runs: 1,000 + 1) so every table entry exceeds a single 1,000-key page.
-    for i in 0..super::PREFIX_SKETCH_CAPACITY {
+    for i in 0..PREFIX_SKETCH_CAPACITY {
         let p = format!("a-small-{i:04}/");
         stats.add_run(&p, 1_000, 1_000);
         stats.add_run(&p, 1, 1);
     }
-    // Now a late giant prefix arrives in 50 pages of 1,000 objects each.
     for _ in 0..50 {
         stats.add_run("z-giant/", 1_000, 100_000);
     }
@@ -146,11 +160,9 @@ fn prefix_stats_does_not_starve_late_giant_prefix_across_pages_or_merge() {
     );
     assert_eq!(top[0].objects, 50_000);
 
-    // Multi-worker Cafaro-Tempesta merge also preserves a late giant prefix
-    // split across two workers.
     let mut w1 = super::PrefixStats::default();
     let mut w2 = super::PrefixStats::default();
-    for i in 0..super::PREFIX_SKETCH_CAPACITY {
+    for i in 0..PREFIX_SKETCH_CAPACITY {
         let p = format!("w1-small-{i:04}/");
         w1.add_run(&p, 1_001, 1_001);
     }
@@ -168,8 +180,8 @@ fn prefix_stats_does_not_starve_late_giant_prefix_across_pages_or_merge() {
 
 #[tokio::test]
 async fn all_verified_equal_batch_still_advances_diff_progress() {
-    use crate::core::{CompareMode, ObjectPage, ObjectProps};
-    use std::sync::Arc;
+    use crate::core::{CompareMode, GlobalState, ObjectPage};
+    use std::sync::{Arc, atomic::AtomicBool};
 
     let order = Arc::new(crate::segment_order::SegmentOrder::new(1).with_page_budget(16));
     let progress = Arc::new(super::DiffProgress::new("", ""));
@@ -180,16 +192,15 @@ async fn all_verified_equal_batch_still_advances_diff_progress() {
 
     let (l_tx, l_rx) = tokio::sync::mpsc::channel(4);
     let (r_tx, r_rx) = tokio::sync::mpsc::channel(4);
-    // 3 equal keys, 2 changed keys (verified equal by checksum).
     let mut lp = ObjectPage::new();
     let mut rp = ObjectPage::new();
     for k in ["a0", "a1", "a2"] {
-        lp.push(k, ObjectProps::new_open(0, 10, [1; 16]));
-        rp.push(k, ObjectProps::new_open(0, 10, [1; 16]));
+        lp.push_columns_with_md5(k, 10, 0, [1; 16], 0, true, 0, 0, None, None);
+        rp.push_columns_with_md5(k, 10, 0, [1; 16], 0, true, 0, 0, None, None);
     }
     for k in ["b0", "b1"] {
-        lp.push(k, ObjectProps::new_open(0, 10, [2; 16]));
-        rp.push(k, ObjectProps::new_open(0, 10, [3; 16]));
+        lp.push_columns_with_md5(k, 10, 0, [2; 16], 0, true, 0, 0, None, None);
+        rp.push_columns_with_md5(k, 10, 0, [3; 16], 0, true, 0, 0, None, None);
     }
     l_tx.send(lp).await.unwrap();
     r_tx.send(rp).await.unwrap();
@@ -214,39 +225,44 @@ async fn all_verified_equal_batch_still_advances_diff_progress() {
     order.seal(0);
 
     let verifier: super::ChecksumVerifier = Arc::new(|_k| Box::pin(async { Some(true) }));
+    let g_state = GlobalState::new(Arc::new(AtomicBool::new(false)));
+    let resume_slot = Arc::new(std::sync::Mutex::new(None));
     let ranges = super::DiffRanges {
         order,
         head: None,
         tally,
         progress: Some(Arc::clone(&progress)),
     };
-    let outcome = super::run_diff_ranges::<Vec<u8>>(
+    super::data_map_task_diff_streaming_with_wal(
+        g_state.clone(),
         ranges,
         None,
+        crate::config::OutputConfig::default(),
         super::DiffOptions {
-            compare: CompareMode::Checksum,
             verifier: Some(verifier),
             verify_concurrency: 0,
         },
-        || false,
+        0,
+        Some(resume_slot),
+        None,
     )
-    .await
-    .unwrap();
+    .await;
 
-    assert_eq!(outcome.verified_equal, 2);
-    assert_eq!(outcome.equal, 5);
+    let diff = g_state.metrics_snapshot().data.diff.unwrap();
+    assert_eq!(diff.verified_equal, 2);
+    assert_eq!(diff.equal, 5);
     // Even though the entire changed batch settled to n == 0, `finished_batch()`
-    // MUST have fired so `resume_after()` advances to `"b1"` and `covered_equal` == 3.
+    // MUST have fired so `resume_snapshot()` advances to `"b1"` and `covered_equal` == 3.
     assert_eq!(progress.resume_snapshot(), ("b1".to_string(), 3));
 }
 
 #[tokio::test]
 async fn ndjson_write_failure_counts_only_written_chunks() {
-    use crate::core::{GlobalState, ObjectPage, ObjectProps};
+    use crate::core::{GlobalState, ObjectPage};
     use std::sync::{Arc, atomic::AtomicBool};
 
     struct FailAfterFirst(usize, super::ListStreamingStats);
-    impl super::NdjsonSink for FailAfterFirst {
+    impl NdjsonSink for FailAfterFirst {
         async fn write_buf(
             &mut self,
             _buf: Vec<u8>,
@@ -270,15 +286,37 @@ async fn ndjson_write_failure_counts_only_written_chunks() {
     let g_state = GlobalState::new(Arc::new(AtomicBool::new(false)));
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let mut p1 = ObjectPage::new();
-    p1.push("a/obj1", ObjectProps::new_open(0, 100, [1; 16]));
+    p1.push_columns_with_md5("a/obj1", 100, 0, [1; 16], 0, true, 0, 0, None, None);
     p1.push_common_prefix("a/dir/");
     let mut p2 = ObjectPage::new();
     for i in 0..5_000 {
-        p2.push(&format!("b/k{i:05}"), ObjectProps::new_open(0, 10, [2; 16]));
+        p2.push_columns_with_md5(
+            &format!("b/k{i:05}"),
+            10,
+            0,
+            [2; 16],
+            0,
+            true,
+            0,
+            0,
+            None,
+            None,
+        );
     }
     let mut p3 = ObjectPage::new();
     for i in 0..5_000 {
-        p3.push(&format!("c/k{i:05}"), ObjectProps::new_open(0, 10, [3; 16]));
+        p3.push_columns_with_md5(
+            &format!("c/k{i:05}"),
+            10,
+            0,
+            [3; 16],
+            0,
+            true,
+            0,
+            0,
+            None,
+            None,
+        );
     }
     tx.send(p1).await.unwrap();
     tx.send(p2).await.unwrap();
@@ -286,7 +324,10 @@ async fn ndjson_write_failure_counts_only_written_chunks() {
     drop(tx);
 
     let ctx = super::DataMapContext::new(rx, g_state.clone());
-    super::run_ndjson_pipeline(ctx, FailAfterFirst(0, super::ListStreamingStats::default())).await;
+    run_ndjson_pipeline_with_pool(ctx, |_, _| {
+        FailAfterFirst(0, super::ListStreamingStats::default())
+    })
+    .await;
 
     let summary = g_state.metrics_snapshot().data;
     assert_eq!(
@@ -306,24 +347,30 @@ async fn ndjson_write_failure_counts_only_written_chunks() {
 
 #[tokio::test]
 async fn merge_diff_streams_size_mode_identical_keys_fast_path() {
-    use crate::core::{CompareMode, ObjectPage, ObjectProps};
+    use crate::core::{CompareMode, ObjectPage};
 
     let mut left = ObjectPage::new();
     let mut right = ObjectPage::new();
     for i in 0..16usize {
         let key = format!("obj-{i:04}");
-        // Different ETags everywhere, sizes match except at i == 5 and i == 12.
-        let mut lp = ObjectProps::new_open(0, 100 + i as u64, [1; 16]);
-        lp.set_etag("\"11111111111111111111111111111111\"");
         let rsize = if i == 5 || i == 12 {
             999
         } else {
             100 + i as u64
         };
-        let mut rp = ObjectProps::new_open(0, rsize, [2; 16]);
-        rp.set_etag("\"22222222222222222222222222222222\"");
-        left.push(&key, lp);
-        right.push(&key, rp);
+        left.push_columns_with_md5(
+            &key,
+            100 + i as u64,
+            0,
+            [0x11; 16],
+            0,
+            true,
+            0,
+            0,
+            None,
+            None,
+        );
+        right.push_columns_with_md5(&key, rsize, 0, [0x22; 16], 0, true, 0, 0, None, None);
     }
 
     let (l_tx, l_rx) = tokio::sync::mpsc::channel(4);
@@ -334,7 +381,7 @@ async fn merge_diff_streams_size_mode_identical_keys_fast_path() {
     drop(r_tx);
 
     struct Collect(Vec<String>);
-    impl super::RowOut for Collect {
+    impl RowOut for Collect {
         async fn send(&mut self, batch: crate::core::DiffColumnBatch) -> Result<(), String> {
             for i in 0..batch.len() {
                 self.0.push(batch.key(i).to_string());
@@ -345,18 +392,12 @@ async fn merge_diff_streams_size_mode_identical_keys_fast_path() {
             false
         }
     }
-    let mut l_stream = super::DiffSideStream::new(
-        super::DiffSideSource::Receivers(std::collections::VecDeque::from([l_rx])),
-        "left",
-    );
-    let mut r_stream = super::DiffSideStream::new(
-        super::DiffSideSource::Receivers(std::collections::VecDeque::from([r_rx])),
-        "right",
-    );
+    let mut l_stream = DiffSideStream::of_range(l_rx, "left");
+    let mut r_stream = DiffSideStream::of_range(r_rx, "right");
     let mut out = Collect(Vec::new());
-    let mut sink = super::DiffRowSink::for_compare(CompareMode::Size);
+    let mut sink = DiffRowSink::for_range(CompareMode::Size);
     let aborted = || false;
-    super::merge_diff_streams(
+    merge_diff_streams(
         &mut l_stream,
         &mut r_stream,
         (0, 0),
@@ -380,7 +421,7 @@ async fn merge_diff_streams_size_mode_identical_keys_fast_path() {
 async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_and_splits() {
     use crate::core::{
         CompareMode, DIFF_STATUS_CHANGED, DIFF_STATUS_LEFT_ONLY, DIFF_STATUS_RIGHT_ONLY,
-        ObjectPage, ObjectProps,
+        ObjectPage, parse_etag,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -404,8 +445,8 @@ async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_an
             ("left/", "right/")
         };
 
-        let mut left_items: Vec<(String, ObjectProps)> = Vec::new();
-        let mut right_items: Vec<(String, ObjectProps)> = Vec::new();
+        let mut left_items: Vec<(String, u64, Option<String>)> = Vec::new();
+        let mut right_items: Vec<(String, u64, Option<String>)> = Vec::new();
         let mut oracle_left: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
         let mut oracle_right: BTreeMap<String, (u64, Option<String>)> = BTreeMap::new();
 
@@ -436,19 +477,11 @@ async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_an
             };
 
             if present != 1 {
-                let mut p = ObjectProps::new_open(0, sz_l, [0; 16]);
-                if let Some(ref e) = et_l {
-                    p.set_etag(e);
-                }
-                left_items.push((format!("{lpfx}{rel}"), p));
+                left_items.push((format!("{lpfx}{rel}"), sz_l, et_l.clone()));
                 oracle_left.insert(rel.clone(), (sz_l, et_l.clone()));
             }
             if present != 0 {
-                let mut p = ObjectProps::new_open(0, sz_r, [0; 16]);
-                if let Some(ref e) = et_r {
-                    p.set_etag(e);
-                }
-                right_items.push((format!("{rpfx}{rel}"), p));
+                right_items.push((format!("{rpfx}{rel}"), sz_r, et_r.clone()));
                 oracle_right.insert(rel.clone(), (sz_r, et_r.clone()));
             }
         }
@@ -481,7 +514,23 @@ async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_an
             }
         }
 
-        let send_pages = |items: Vec<(String, ObjectProps)>, rng: &mut u64| {
+        let push_item = |page: &mut ObjectPage, k: &str, sz: u64, etag: Option<&str>| {
+            let p = etag.map(parse_etag).unwrap_or_default();
+            page.push_columns_with_md5(
+                k,
+                sz,
+                0,
+                p.md5,
+                p.parts as u16,
+                p.has_md5,
+                0,
+                0,
+                p.other.as_deref(),
+                None,
+            );
+        };
+
+        let send_pages = |items: Vec<(String, u64, Option<String>)>, rng: &mut u64| {
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             let mut pos = 0usize;
             while pos < items.len() {
@@ -491,13 +540,14 @@ async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_an
                 let chunk = ((splitmix(rng) % 9) + 1) as usize;
                 let end = (pos + chunk).min(items.len());
                 let mut page = ObjectPage::with_capacity(end - pos, (end - pos) * 16);
-                for (k, p) in &items[pos..end] {
-                    page.push(k, p.clone());
+                for (k, sz, etag) in &items[pos..end] {
+                    push_item(&mut page, k, *sz, etag.as_deref());
                 }
                 let _ = tx.try_send(page);
                 if end < items.len() && splitmix(rng) % 7 == 0 {
                     let mut dup = ObjectPage::new();
-                    dup.push(&items[end - 1].0, items[end - 1].1.clone());
+                    let (k, sz, etag) = &items[end - 1];
+                    push_item(&mut dup, k, *sz, etag.as_deref());
                     let _ = tx.try_send(dup);
                 }
                 pos = end;
@@ -510,7 +560,7 @@ async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_an
         let r_rx = send_pages(right_items, &mut rng);
 
         struct CollectMap(BTreeMap<String, u8>);
-        impl super::RowOut for CollectMap {
+        impl RowOut for CollectMap {
             async fn send(&mut self, batch: crate::core::DiffColumnBatch) -> Result<(), String> {
                 for i in 0..batch.len() {
                     let prev = self.0.insert(batch.key(i).to_string(), batch.status_at(i));
@@ -527,18 +577,12 @@ async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_an
             }
         }
 
-        let mut l_stream = super::DiffSideStream::new(
-            super::DiffSideSource::Receivers(std::collections::VecDeque::from([l_rx])),
-            "left",
-        );
-        let mut r_stream = super::DiffSideStream::new(
-            super::DiffSideSource::Receivers(std::collections::VecDeque::from([r_rx])),
-            "right",
-        );
+        let mut l_stream = DiffSideStream::of_range(l_rx, "left");
+        let mut r_stream = DiffSideStream::of_range(r_rx, "right");
         let mut out = CollectMap(BTreeMap::new());
-        let mut sink = super::DiffRowSink::for_compare(mode);
+        let mut sink = DiffRowSink::for_range(mode);
         let aborted = || false;
-        super::merge_diff_streams(
+        merge_diff_streams(
             &mut l_stream,
             &mut r_stream,
             (lpfx.len(), rpfx.len()),
@@ -574,8 +618,8 @@ fn format_page_ndjson_handles_summary_object_page_without_panicking() {
     let mut stats = super::ListStreamingStats::default();
     let mut ps = super::PrefixStats::default();
     let mut folder = super::PrefixRunFolder::default();
-    let mut dc = super::DatePrefixCache::default();
-    assert!(super::format_list_stdout_batch(
+    let mut dc = DatePrefixCache::default();
+    assert!(format_list_stdout_batch(
         &mut ps,
         &mut folder,
         &mut stats,

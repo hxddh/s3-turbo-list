@@ -1,6 +1,115 @@
+use super::dns::{DnsEntry, select_ips_balanced};
+use super::proxy::{is_aws_link_local_host, no_proxy_matches};
 use super::*;
 use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn select_ips(entry: &DnsEntry, now: Instant) -> Vec<IpAddr> {
+    select_ips_balanced(entry, now, &[])
+}
+
+trait DnsCacheTestExt {
+    fn with_custom_lookup(
+        refresh_interval: Duration,
+        vip_expire: Duration,
+        lookup: Arc<dyn Fn(&str) -> Result<Vec<IpAddr>, std::io::Error> + Send + Sync>,
+    ) -> Self;
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, std::io::Error>> + Send + 'a>,
+    >;
+    fn store(&self, host: String, addrs: Vec<IpAddr>) -> Vec<IpAddr>;
+}
+
+impl DnsCacheTestExt for DnsCache {
+    fn with_custom_lookup(
+        refresh_interval: Duration,
+        vip_expire: Duration,
+        lookup: Arc<dyn Fn(&str) -> Result<Vec<IpAddr>, std::io::Error> + Send + Sync>,
+    ) -> Self {
+        DnsCache::with_lookup(
+            refresh_interval,
+            vip_expire,
+            Arc::new(move |host| {
+                let res = lookup(&host);
+                Box::pin(async move { res })
+            }),
+        )
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<IpAddr>, std::io::Error>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.resolve_balanced(host, &[])
+                .await
+                .map(|(addrs, _)| addrs)
+        })
+    }
+
+    fn store(&self, host: String, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
+        self.store_balanced(host, addrs, &[]).0
+    }
+}
+
+trait OriginPoolTestExt {
+    fn new() -> Self;
+}
+
+impl OriginPoolTestExt for OriginPool {
+    fn new() -> Self {
+        OriginPool::new_for_host("127.0.0.1", RotationPolicy::default())
+    }
+}
+
+trait S3TransportTestExt {
+    fn new_for_test(
+        connect_timeout: Duration,
+        dns: DnsCache,
+        rotation: RotationPolicy,
+        roots: Arc<rustls::RootCertStore>,
+    ) -> Self;
+    fn pick_h2_balanced<'a>(
+        &'a self,
+        pool: &'a Arc<OriginPool>,
+        host: &'a str,
+        port: u16,
+        proxy_intercept: Option<&'a Intercept>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Arc<H2Conn>>> + Send + 'a>>;
+}
+
+impl S3TransportTestExt for S3Transport {
+    fn new_for_test(
+        connect_timeout: Duration,
+        dns: DnsCache,
+        rotation: RotationPolicy,
+        roots: Arc<rustls::RootCertStore>,
+    ) -> Self {
+        S3Transport::with_components(
+            connect_timeout,
+            dns,
+            rotation,
+            roots,
+            ProxyMatcher::builder().build(),
+            String::new(),
+        )
+    }
+
+    fn pick_h2_balanced<'a>(
+        &'a self,
+        pool: &'a Arc<OriginPool>,
+        host: &'a str,
+        port: u16,
+        proxy_intercept: Option<&'a Intercept>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Arc<H2Conn>>> + Send + 'a>> {
+        Box::pin(self.pick_h2_balanced_excluding(pool, host, port, proxy_intercept, &[]))
+    }
+}
 
 #[test]
 fn strip_ipv6_brackets_normalizes_proxy_literal_for_rustls() {

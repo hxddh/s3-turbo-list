@@ -1,5 +1,5 @@
 // Integration tests for S3CompatEvent JSONL roundtrip and truncated_raw_body fix.
-use s3tl::trace::{JsonlTraceWriter, S3CompatEvent, S3TraceWriter, trace_writer_for_target};
+use s3tl::{JsonlTraceWriter, S3CompatEvent, S3TraceWriter, trace_writer_for_target};
 
 // ── JSON roundtrip — all required fields present ──────────
 

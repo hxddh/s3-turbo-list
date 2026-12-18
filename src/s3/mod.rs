@@ -24,8 +24,7 @@ pub mod xml;
 pub use client::{
     CompletedPart, HeadBucketResponse, HeadChecksumsResponse, ListObjectsV2Request,
     ListObjectsV2Response, ListVersionsRequest, ListVersionsResponse, S3Client, S3Error, S3Shared,
-    resolve_local_region, resolve_local_region_blocking,
+    resolve_local_region_blocking,
 };
 pub use endpoint::{BucketEndpoint, resolve_request_url};
 pub use pool::S3Transport;
-pub use xml::{ListV2Page, ListVersionsPage, url_decode_key};

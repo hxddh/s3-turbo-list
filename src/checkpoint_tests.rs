@@ -1,5 +1,27 @@
 use super::*;
 
+trait WalCommitterTestExt {
+    fn publish_list_part_and_commit(
+        &self,
+        part_index: usize,
+        seg_max_keys: &std::collections::HashMap<u32, String>,
+    ) -> Result<(), String>;
+}
+
+impl WalCommitterTestExt for WalCommitter {
+    fn publish_list_part_and_commit(
+        &self,
+        part_index: usize,
+        seg_max_keys: &std::collections::HashMap<u32, String>,
+    ) -> Result<(), String> {
+        self.publish_list_part_and_commit_with_totals(
+            part_index,
+            seg_max_keys,
+            WalTotals::default(),
+        )
+    }
+}
+
 fn identity() -> CheckpointIdentity {
     CheckpointIdentity {
         bucket: "b".into(),

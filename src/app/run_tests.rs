@@ -56,8 +56,8 @@ struct FaultyCommitOps {
     commit_err: Option<String>,
     save_cp_err: Option<String>,
     write_result_err: Option<String>,
-    remove_cp_outcome: Result<s3tl::checkpoint::WalRemoveOutcome, String>,
-    rollback_outcome: s3tl::checkpoint::RollbackOutcome,
+    remove_cp_outcome: Result<crate::checkpoint::WalRemoveOutcome, String>,
+    rollback_outcome: crate::checkpoint::RollbackOutcome,
     surviving_cp: Option<Checkpoint>,
     prior_files: Vec<FileInfo>,
     new_files: Vec<FileInfo>,
@@ -77,8 +77,8 @@ impl FaultyCommitOps {
             commit_err: None,
             save_cp_err: None,
             write_result_err: None,
-            remove_cp_outcome: Ok(s3tl::checkpoint::WalRemoveOutcome::Removed),
-            rollback_outcome: s3tl::checkpoint::RollbackOutcome::Reverted,
+            remove_cp_outcome: Ok(crate::checkpoint::WalRemoveOutcome::Removed),
+            rollback_outcome: crate::checkpoint::RollbackOutcome::Reverted,
             surviving_cp: None,
             prior_files,
             new_files,
@@ -115,7 +115,7 @@ impl LocalCommitOps for FaultyCommitOps {
         self.unpublished.extend(published.iter().cloned());
     }
 
-    fn rollback_wal(&mut self) -> s3tl::checkpoint::RollbackOutcome {
+    fn rollback_wal(&mut self) -> crate::checkpoint::RollbackOutcome {
         self.rollback_outcome
     }
 
@@ -130,7 +130,7 @@ impl LocalCommitOps for FaultyCommitOps {
     fn load_checkpoint(
         &self,
         _dir: &Path,
-        _identity: &s3tl::checkpoint::CheckpointIdentity,
+        _identity: &crate::checkpoint::CheckpointIdentity,
     ) -> Option<Checkpoint> {
         self.surviving_cp.clone()
     }
@@ -138,10 +138,10 @@ impl LocalCommitOps for FaultyCommitOps {
     fn save_checkpoint(
         &mut self,
         _dir: &Path,
-        identity: s3tl::checkpoint::CheckpointIdentity,
-        remaining: Vec<s3tl::checkpoint::ResumeRange>,
+        identity: crate::checkpoint::CheckpointIdentity,
+        remaining: Vec<crate::checkpoint::ResumeRange>,
         seq: u64,
-        totals: s3tl::checkpoint::WalTotals,
+        totals: crate::checkpoint::WalTotals,
     ) -> Result<Checkpoint, String> {
         if let Some(e) = &self.save_cp_err {
             return Err(e.clone());
@@ -168,7 +168,7 @@ impl LocalCommitOps for FaultyCommitOps {
     fn remove_checkpoint(
         &mut self,
         _dir: &Path,
-    ) -> Result<s3tl::checkpoint::WalRemoveOutcome, String> {
+    ) -> Result<crate::checkpoint::WalRemoveOutcome, String> {
         self.remove_cp_outcome.clone()
     }
 
@@ -208,8 +208,8 @@ impl LocalCommitOps for FaultyCommitOps {
     }
 }
 
-fn test_identity() -> s3tl::checkpoint::CheckpointIdentity {
-    s3tl::checkpoint::CheckpointIdentity {
+fn test_identity() -> crate::checkpoint::CheckpointIdentity {
+    crate::checkpoint::CheckpointIdentity {
         bucket: "b".into(),
         prefix: String::new(),
         endpoint_url: None,
@@ -221,11 +221,11 @@ fn test_identity() -> s3tl::checkpoint::CheckpointIdentity {
     }
 }
 
-fn make_cp(parts: &[&str], totals: s3tl::checkpoint::WalTotals, ranges: usize) -> Checkpoint {
+fn make_cp(parts: &[&str], totals: crate::checkpoint::WalTotals, ranges: usize) -> Checkpoint {
     let mut cp = Checkpoint::new(
         test_identity(),
         (0..ranges)
-            .map(|i| s3tl::checkpoint::ResumeRange {
+            .map(|i| crate::checkpoint::ResumeRange {
                 start_after: format!("k{i}"),
                 end: None,
                 prefix: None,
@@ -284,11 +284,11 @@ fn assert_result_invariants(res: &RunResult, expect_resumable: bool, expect_refu
 
 #[test]
 fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
-    use s3tl::checkpoint::{RollbackOutcome, WalRemoveOutcome, WalTotals};
+    use crate::checkpoint::{RollbackOutcome, WalRemoveOutcome, WalTotals};
 
     let dir = Path::new("/tmp/s3tl-fault-matrix");
     let base_result = RunResult::new("diff");
-    let window = s3tl::window::WindowStats::default();
+    let window = crate::window::WindowStats::default();
     let prior_totals = WalTotals {
         objects: 100,
         bytes: 1000,
@@ -379,13 +379,12 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
             objects_plus_folders: 50,
             parts: &parts,
             progress: Some(ResumeProgress {
-                remaining: vec![s3tl::checkpoint::ResumeRange {
+                remaining: vec![crate::checkpoint::ResumeRange {
                     start_after: "m".into(),
                     end: None,
                     prefix: None,
                     end_exclusive: false,
                 }],
-                ranges_with_progress: 1,
             }),
         };
         finalize_local(ops, ctx, &proj, initial_failure)
@@ -544,7 +543,7 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
     {
         let mut ops = FaultyCommitOps::new(vec![], vec![new_file_1]);
         let access_denied = Failure::from_error_kind(
-            s3tl::error::ErrorKind::AccessDenied,
+            crate::error::ErrorKind::AccessDenied,
             "cannot HeadObject bucket",
         );
         let (res, _) = run_case(false, 5, Some(access_denied), &mut ops);

@@ -1,8 +1,8 @@
 //! One segment's ListObjectsV2 continuation chain, run to completion with
 //! retry.
 
-use super::sdk_error::{TracedRequest, handle_sdk_error, write_trace};
 use super::split::SegmentControl;
+use super::transport_error::{TracedRequest, handle_s3_error, write_trace};
 use crate::core;
 use crate::core::{ObjectPage, S3TaskContext};
 use crate::error::*;
@@ -381,74 +381,39 @@ async fn flat_list(
             break;
         }
 
-        // Next page, or the end of the listing.  A fresh, non-empty
-        // token continues the chain unless the page said
-        // IsTruncated=false (an endpoint that hands out a token on
-        // every final page would otherwise page forever).  Without
-        // one the listing ends — unless
-        // the endpoint said there is more: IsTruncated=true with no
-        // usable token, or the token it was just sent handed back
-        // (not explicitly IsTruncated=false), is a truncated page that
-        // cannot be followed.  That must not pass for completion: fail
-        // the attempt at the last key seen, so the retry loop resumes
-        // with start-after — refunding the budget while it advances,
-        // failing the run if the endpoint is stuck.
-        let next_token = next_token.filter(|token| !token.is_empty());
-        if next_start != cycle_start {
-            cycle_start.clone_from(&next_start);
-            cycle_tokens.clear();
-        }
-        if let Some(token) = &page_token {
-            cycle_tokens.insert(token.clone());
-        }
-        let repeated = next_token
-            .as_ref()
-            .is_some_and(|token| cycle_tokens.contains(token));
-        if !repeated && next_token.is_some() && is_truncated_reported != Some(false) {
-            page_token = next_token;
-            continue;
-        }
-        let unfollowable = if repeated {
-            is_truncated_reported != Some(false)
-        } else {
-            is_truncated_reported == Some(true)
-        };
-        if unfollowable {
-            let reason = if repeated {
-                "handed back a continuation token it had already sent without \
-                         listing anything since"
-            } else {
-                "reported IsTruncated=true without a NextContinuationToken"
-            };
-            warn!(
-                "Segment {}: ListObjectsV2 {}; resuming after '{}' with start-after",
-                segment_index, reason, next_start
-            );
-            return Err(FlatRuntimeError::new(
-                ErrorKind::PaginationBroken,
-                format!("truncated ListObjectsV2 page: endpoint {}", reason),
-                next_start,
-            ));
-        }
-
-        // Pagination complete — emit final trace event (the record
-        // the paginator's end of stream used to produce).
-        write_trace(
-            ctx,
-            TracedRequest {
-                latency_ms: 0,
-                hedged: false,
-                ..traced
+        match advance_v2_token(
+            segment_index,
+            &page_token,
+            next_token,
+            is_truncated_reported,
+            &next_start,
+            &mut cycle_start,
+            &mut cycle_tokens,
+        )? {
+            Some(tok) => {
+                page_token = Some(tok);
+                continue;
             }
-            .event(ctx, 200)
-            .map(|mut event| {
-                event.key_count = Some(0);
-                event.contents_count = Some(0);
-                event.common_prefixes_count = Some(0);
-                event
-            }),
-        );
-        break;
+            None => {
+                // Pagination complete — emit final trace event.
+                write_trace(
+                    ctx,
+                    TracedRequest {
+                        latency_ms: 0,
+                        hedged: false,
+                        ..traced
+                    }
+                    .event(ctx, 200)
+                    .map(|mut event| {
+                        event.key_count = Some(0);
+                        event.contents_count = Some(0);
+                        event.common_prefixes_count = Some(0);
+                        event
+                    }),
+                );
+                break;
+            }
+        }
     }
 
     let ended_by = if is_ended { "boundary" } else { "pagination" };
@@ -472,6 +437,57 @@ async fn flat_list(
         start_after, final_end, page_count
     );
     Ok(())
+}
+
+/// Validate and advance the `ListObjectsV2` continuation token, detecting
+/// empty-page token cycles and `IsTruncated=true` pages without a usable token.
+fn advance_v2_token(
+    segment_index: usize,
+    page_token: &Option<String>,
+    next_token: Option<String>,
+    is_truncated_reported: Option<bool>,
+    next_start: &str,
+    cycle_start: &mut String,
+    cycle_tokens: &mut std::collections::HashSet<String>,
+) -> Result<Option<String>, FlatRuntimeError> {
+    let next_token = next_token.filter(|token| !token.is_empty());
+    if next_start != cycle_start.as_str() {
+        cycle_start.clear();
+        cycle_start.push_str(next_start);
+        cycle_tokens.clear();
+    }
+    if let Some(token) = page_token {
+        cycle_tokens.insert(token.clone());
+    }
+    let repeated = next_token
+        .as_ref()
+        .is_some_and(|token| cycle_tokens.contains(token));
+    if !repeated && next_token.is_some() && is_truncated_reported != Some(false) {
+        return Ok(next_token);
+    }
+    let unfollowable = if repeated {
+        is_truncated_reported != Some(false)
+    } else {
+        is_truncated_reported == Some(true)
+    };
+    if unfollowable {
+        let reason = if repeated {
+            "handed back a continuation token it had already sent without \
+             listing anything since"
+        } else {
+            "reported IsTruncated=true without a NextContinuationToken"
+        };
+        warn!(
+            "Segment {}: ListObjectsV2 {}; resuming after '{}' with start-after",
+            segment_index, reason, next_start
+        );
+        return Err(FlatRuntimeError::new(
+            ErrorKind::PaginationBroken,
+            format!("truncated ListObjectsV2 page: endpoint {}", reason),
+            next_start.to_string(),
+        ));
+    }
+    Ok(None)
 }
 
 /// Shared hedged page fetch, discard accounting, timeout trace/error, and
@@ -532,9 +548,8 @@ where
                 next_start.to_string(),
             ))
         }
-        Some(Err(s3_err)) => Err(handle_sdk_error(s3_err, next_start, ctx, traced).unwrap_err()),
+        Some(Err(s3_err)) => Err(handle_s3_error(s3_err, next_start, ctx, traced).unwrap_err()),
         Some(Ok(response)) => {
-            ctx.g_state.mark_answered();
             ctx.window.mark_answered();
             Ok((response, traced))
         }
@@ -701,7 +716,7 @@ fn record_discarded<T>(
     traced: TracedRequest<'_>,
 ) {
     for err in discarded.into_iter().filter_map(Result::err) {
-        let _ = handle_sdk_error(
+        let _ = handle_s3_error(
             err,
             next_start,
             ctx,
@@ -1164,233 +1179,5 @@ fn order_violation(batch: &ObjectPage, cursor: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::{ObjectKey, ObjectProps};
-    use crate::s3::url_decode_key;
-
-    fn rows(keys: &[&str]) -> ObjectPage {
-        keys.iter()
-            .map(|k| (ObjectKey::from(*k), ObjectProps::default()))
-            .collect()
-    }
-
-    #[test]
-    fn version_markers_must_advance_past_the_ones_sent() {
-        // A bare key marker: the next page starts at a later key.
-        assert!(markers_advance("", None, "a", Some("a-2")).is_ok());
-        assert!(markers_advance("a", None, "b", Some("b-1")).is_ok());
-        // After a version marker: a later version of the same key, or a
-        // later key.
-        assert!(markers_advance("a", Some("a-2"), "a", Some("a-1")).is_ok());
-        assert!(markers_advance("a", Some("a-2"), "b", None).is_ok());
-        // Handed back unchanged: requested forever otherwise.
-        assert_eq!(
-            markers_advance("a", Some("a-2"), "a", Some("a-2")),
-            Err("repeated the markers it was sent")
-        );
-        assert_eq!(
-            markers_advance("a", None, "a", None),
-            Err("repeated the markers it was sent")
-        );
-        // Backwards, or the key a bare marker already passed.
-        assert_eq!(
-            markers_advance("b", Some("b-1"), "a", Some("a-1")),
-            Err("moved its markers backwards")
-        );
-        assert!(markers_advance("a", None, "a", Some("a-1")).is_err());
-        assert!(markers_advance("a", Some("a-2"), "a", None).is_err());
-        assert_eq!(
-            markers_advance("a", Some("a-2"), "", None),
-            Err("reported IsTruncated=true without a NextKeyMarker")
-        );
-    }
-
-    #[test]
-    fn versions_order_newest_first_and_latest_wins_a_tie() {
-        let mut page = ObjectPage::new();
-        let mut raw_ms = Vec::new();
-        let mut add = |key: &str, id: &str, ms: i64, latest: bool, marker: bool| {
-            let mut props = ObjectProps::default();
-            props.set_version(Some(id.to_string()), latest, marker);
-            page.push(key, props);
-            raw_ms.push(ms);
-        };
-        // As parsed: every version first, then every delete marker.
-        add("a", "a-old", 100, false, false);
-        add("b", "b-1", 50, false, false);
-        add("a", "a-new", 200, false, false);
-        add("a", "a-dm", 200, true, true);
-        order_versions(&mut page, &raw_ms);
-        let ids: Vec<_> = (0..page.len())
-            .map(|i| page.version_id_at(i).unwrap())
-            .collect();
-        assert_eq!(ids, ["a-dm", "a-new", "a-old", "b-1"]);
-    }
-
-    fn keys(page: &ShapedPage) -> Vec<&str> {
-        page.batch.iter().map(|(k, _)| k).collect()
-    }
-
-    #[test]
-    fn shape_page_cuts_after_the_segment_end_inclusively() {
-        let mut cursor = String::new();
-        let page = shape_page(
-            rows(&["a", "b", "c"]),
-            vec![],
-            &mut cursor,
-            "",
-            Some("b"),
-            false,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            keys(&page),
-            ["a", "b"],
-            "a key equal to the end belongs here"
-        );
-        assert!(page.ended);
-        assert_eq!(cursor, "b");
-    }
-
-    #[test]
-    fn shape_page_cuts_exclusively_before_exact_leaf_prefix() {
-        let mut cursor = String::new();
-        let page = shape_page(
-            rows(&["p000/", "p000/a", "p001/", "p001/a"]),
-            vec![],
-            &mut cursor,
-            "",
-            Some("p001/"),
-            true,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            keys(&page),
-            ["p000/", "p000/a"],
-            "0-byte marker equal to exclusive end belongs to the next scoped leaf child"
-        );
-        assert!(page.ended);
-        assert_eq!(cursor, "p000/a");
-    }
-
-    #[test]
-    fn shape_page_rejects_keys_not_after_the_cursor() {
-        let mut cursor = "b".to_string();
-        assert!(
-            shape_page(
-                rows(&["b", "c"]),
-                vec![],
-                &mut cursor,
-                "",
-                None,
-                false,
-                false
-            )
-            .is_err()
-        );
-        assert_eq!(cursor, "b", "a rejected page does not move the cursor");
-    }
-
-    #[test]
-    fn shape_page_merges_folders_and_skips_the_restart_prefix() {
-        let mut cursor = "a/".to_string();
-        let page = shape_page(
-            rows(&["b.txt"]),
-            vec!["a/".into(), "c/".into()],
-            &mut cursor,
-            "a/",
-            None,
-            false,
-            true,
-        )
-        .unwrap();
-        assert_eq!(keys(&page), ["b.txt", "c/"]);
-        assert_eq!(page.objects, 1);
-        assert_eq!(cursor, "c/");
-    }
-
-    #[test]
-    fn shape_page_advances_over_a_page_of_only_prefixes() {
-        let mut cursor = String::new();
-        let page = shape_page(
-            ObjectPage::new(),
-            vec!["x/".into(), "y/".into()],
-            &mut cursor,
-            "",
-            None,
-            false,
-            false,
-        )
-        .unwrap();
-        assert!(
-            page.batch.is_empty(),
-            "diff and recursive lists emit no folder rows"
-        );
-        assert_eq!(cursor, "y/");
-    }
-
-    #[test]
-    fn url_decode_key_follows_form_encoding() {
-        assert_eq!(url_decode_key("plain/key.txt"), None);
-        assert_eq!(url_decode_key("a+b").as_deref(), Some("a b"));
-        assert_eq!(url_decode_key("a%2Bb").as_deref(), Some("a+b"));
-        assert_eq!(url_decode_key("ctl%01x").as_deref(), Some("ctl\u{1}x"));
-        assert_eq!(url_decode_key("%E4%B8%AD").as_deref(), Some("中"));
-        assert_eq!(url_decode_key("100%").as_deref(), Some("100%"));
-        assert_eq!(url_decode_key("%zz%4").as_deref(), Some("%zz%4"));
-        assert_eq!(url_decode_key("%FF"), None, "not UTF-8: kept as sent");
-    }
-
-    #[test]
-    fn order_violation_checks_cursor_and_succession() {
-        assert_eq!(order_violation(&rows(&["b", "c"]), "a"), None);
-        assert_eq!(order_violation(&rows(&["a"]), ""), None);
-        assert!(
-            order_violation(&rows(&["a"]), "a").is_some(),
-            "repeat of the cursor"
-        );
-        assert!(order_violation(&rows(&["c", "b"]), "a").is_some());
-        assert!(order_violation(&rows(&["b", "b"]), "a").is_some());
-    }
-
-    #[test]
-    fn test_retry_backoff_grows_then_caps() {
-        // Deterministic ceiling doubles then caps at RETRY_BACKOFF_CAP.
-        assert_eq!(
-            retry_backoff_cap(1, 0),
-            Duration::ZERO,
-            "no pause before the first attempt"
-        );
-        assert_eq!(retry_backoff_cap(1, 1), Duration::from_secs(2));
-        assert_eq!(retry_backoff_cap(1, 2), Duration::from_secs(4));
-        assert_eq!(retry_backoff_cap(1, 3), Duration::from_secs(8));
-        assert_eq!(retry_backoff_cap(1, 20), RETRY_BACKOFF_CAP);
-        assert!(retry_backoff_cap(60, 4) <= RETRY_BACKOFF_CAP);
-
-        // Equal-jitter backoff stays strictly within [cap/2, cap] and spreads values.
-        assert_eq!(retry_backoff(1, 0), Duration::ZERO);
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..32 {
-            let d = retry_backoff(1, 2);
-            assert!(
-                d >= Duration::from_secs(2) && d <= Duration::from_secs(4),
-                "out of equal-jitter bounds: {d:?}"
-            );
-            seen.insert(d);
-        }
-        assert!(seen.len() > 1, "backoff should jitter across calls");
-        assert!(retry_backoff(60, 4) <= RETRY_BACKOFF_CAP);
-    }
-
-    #[test]
-    fn test_retry_backoff_honours_a_zero_seed() {
-        // `initial_backoff_secs = 0` is how the test config asks for no pause;
-        // it must stay exactly that rather than becoming a one-second floor.
-        for attempt in 0..6 {
-            assert_eq!(retry_backoff(0, attempt), Duration::ZERO);
-        }
-    }
-}
+#[path = "chain_tests.rs"]
+mod tests;

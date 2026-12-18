@@ -1,5 +1,79 @@
 use super::*;
 
+trait SegmentControlTestExt {
+    fn new(end: Option<String>) -> Self;
+    fn is_split_candidate(&self) -> bool;
+    fn is_right_split_candidate(&self) -> bool;
+    fn apply_cuts_now(&self, cuts: &[String]) -> Vec<SplitRange>;
+}
+
+impl SegmentControlTestExt for SegmentControl {
+    fn new(end: Option<String>) -> Self {
+        SegmentControl::with_min_pages(end, SPLIT_MIN_PAGES)
+    }
+
+    fn is_split_candidate(&self) -> bool {
+        self.is_split_candidate_for(false, false)
+    }
+
+    fn is_right_split_candidate(&self) -> bool {
+        self.is_right_split_candidate_for(false, false)
+    }
+
+    fn apply_cuts_now(&self, cuts: &[String]) -> Vec<SplitRange> {
+        if cuts.is_empty() || self.finished.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let _shaping = self.shaping();
+        let twin = self.twin.as_ref();
+        let _twin_shaping = twin.map(|t| t.control.shaping());
+        if self.finished.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.apply_cuts_locked(cuts.iter().cloned(), false)
+    }
+}
+
+fn local_cuts(
+    sample: &(String, String, usize),
+    listing_prefix: &str,
+    cursor: &str,
+    end: &str,
+    k: usize,
+    page: usize,
+) -> Option<Vec<String>> {
+    local_cuts_with_min_span(
+        sample,
+        listing_prefix,
+        cursor,
+        end,
+        k,
+        page,
+        SPLIT_CHILD_MIN_SPAN_PAGES,
+    )
+}
+
+fn median_cut(keys: Vec<String>) -> Option<String> {
+    quantile_cuts(keys, 1).into_iter().next()
+}
+
+fn select_split_targets(
+    controls: &HashMap<usize, Arc<SegmentControl>>,
+    idle_capacity: usize,
+    in_key_order: bool,
+) -> Vec<usize> {
+    let budget = unreserved_slots(controls, idle_capacity);
+    select_split_targets_with_budget(
+        controls,
+        budget,
+        SplitProbePolicy {
+            in_key_order,
+            ..Default::default()
+        },
+        |_| true,
+    )
+}
+
 #[test]
 fn test_a_segment_too_short_to_cut_waits_for_more_pages() {
     // Lowest in key order, it was picked again every round while its

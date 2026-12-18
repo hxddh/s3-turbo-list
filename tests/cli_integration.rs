@@ -137,17 +137,17 @@ fn plan(args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Value {
 /// Write `DIR/_checkpoint.wal` for `s3://b/<prefix>` against `ENDPOINT`.
 fn write_checkpoint(dir: &Path, prefix: &str, ranges: &[(&str, Option<&str>)]) {
     std::fs::create_dir_all(dir).unwrap();
-    let remaining: Vec<s3tl::checkpoint::ResumeRange> = ranges
+    let remaining: Vec<s3tl::ResumeRange> = ranges
         .iter()
-        .map(|(start_after, end)| s3tl::checkpoint::ResumeRange {
+        .map(|(start_after, end)| s3tl::ResumeRange {
             start_after: (*start_after).to_string(),
             end: end.map(str::to_string),
             prefix: None,
             end_exclusive: false,
         })
         .collect();
-    let cp = s3tl::checkpoint::Checkpoint::new(
-        s3tl::checkpoint::CheckpointIdentity {
+    let cp = s3tl::Checkpoint::new(
+        s3tl::CheckpointIdentity {
             bucket: "b".to_string(),
             prefix: prefix.to_string(),
             endpoint_url: Some(ENDPOINT.to_string()),
@@ -931,6 +931,22 @@ fn invalid_endpoint_url_is_usage_error_and_redacts_credentials() {
         (
             "http://alice:80/SuperSecretPass1#a/b@127.0.0.1:9000",
             &["alice", "SuperSecretPass1"][..],
+        ),
+        (
+            "https://alice:443/SuperSecretKeyPart1?part2/tok==@s3.amazonaws.com",
+            &["alice", "SuperSecretKeyPart1", "part2", "tok=="][..],
+        ),
+        (
+            "https://alice:443/SuperSecretKeyPart1#tok==@s3.amazonaws.com",
+            &["alice", "SuperSecretKeyPart1", "tok=="][..],
+        ),
+        (
+            "https://alice:443/SuperSecretKeyPart1?a=1&b=part3@s3.example.com",
+            &["alice", "SuperSecretKeyPart1", "part3"][..],
+        ),
+        (
+            "https://alice:443/SuperSecretKeyPart1?part2/part3@localhost",
+            &["alice", "SuperSecretKeyPart1", "part2", "part3"][..],
         ),
     ] {
         for args in [

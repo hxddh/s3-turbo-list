@@ -10,6 +10,90 @@ use crate::parquet_v2::{
     CompressionConfig, EncodedRowGroup, encode_diff_row_group, encode_list_row_group,
 };
 
+// ── Shared hex & host-port utilities ───────────────────────
+
+pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+pub(crate) const HEX_LOWER_PAIRS: [[u8; 2]; 256] = {
+    let mut t = [[0u8; 2]; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = [HEX_LOWER[i >> 4], HEX_LOWER[i & 0x0f]];
+        i += 1;
+    }
+    t
+};
+
+pub(crate) const HEX_DECODE: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        t[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut j = 0u8;
+    while j < 6 {
+        t[(b'a' + j) as usize] = 10 + j;
+        t[(b'A' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    t
+};
+
+#[inline]
+pub(crate) fn hex_nibble(b: u8) -> Option<u8> {
+    let v = HEX_DECODE[b as usize];
+    (v != 0xFF).then_some(v)
+}
+
+#[inline]
+pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let pair = HEX_LOWER_PAIRS[b as usize];
+        out.push(pair[0] as char);
+        out.push(pair[1] as char);
+    }
+    out
+}
+
+/// Strip surrounding IPv6 brackets (`"[::1]"` -> `"::1"`), leaving other hosts untouched.
+#[inline]
+pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Split a `[ipv6][:port]` or `host[:port]` authority hostport into
+/// `(host_without_brackets, optional_port_str, was_bracketed)`.
+#[inline]
+pub(crate) fn split_bracketed_host_port(
+    hostport: &str,
+) -> Result<(&str, Option<&str>, bool), &'static str> {
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or("endpoint IPv6 host is missing closing ']'")?;
+        let host = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(
+                tail.strip_prefix(':')
+                    .ok_or("endpoint IPv6 host has unexpected trailing characters")?,
+            )
+        };
+        Ok((host, port, true))
+    } else if let Some((host, port)) = hostport.split_once(':') {
+        Ok((host, Some(port), false))
+    } else {
+        Ok((hostport, None, false))
+    }
+}
+
 // ── Async byte sink for Parquet output ─────────────────────
 
 /// Minimal async byte sink for streaming Parquet output (local file, S3
@@ -364,18 +448,6 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
 }
 
 impl<W: AsyncByteSink> AsyncParquetOutput<W> {
-    /// A writer with the default settings (tests, benchmarks).
-    pub fn new(buf_wr: W, layout: Layout) -> Self {
-        let defaults = crate::config::OutputConfig::default();
-        Self::with_settings(
-            buf_wr,
-            layout,
-            defaults.row_group_size,
-            &defaults.compression,
-            defaults.compression_level,
-        )
-    }
-
     pub fn with_settings(
         buf_wr: W,
         layout: Layout,
@@ -401,15 +473,6 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
             pending_diff_rows: 0,
             pending_diff_key_bytes: 0,
         }
-    }
-
-    /// Cap how many row groups this writer encodes concurrently.
-    pub fn with_max_in_flight(self, max_in_flight: usize) -> Self {
-        self.writer.max_in_flight.store(
-            max_in_flight.clamp(1, MAX_ROW_GROUPS_IN_FLIGHT),
-            Ordering::Relaxed,
-        );
-        self
     }
 
     pub fn total_rows(&self) -> usize {
@@ -528,38 +591,8 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
     }
 }
 
-/// Codec names compiled into the Parquet writer (`zstd` and `uncompressed`).
-pub const SUPPORTED_COMPRESSION: &[&str] = &["uncompressed", "zstd"];
-
 const MIN_ZSTD_LEVEL: u32 = 1;
 const MAX_ZSTD_LEVEL: u32 = 22;
-
-pub fn is_supported_compression(name: &str) -> bool {
-    let normalized = name.trim().to_lowercase();
-    SUPPORTED_COMPRESSION.contains(&normalized.as_str())
-}
-
-pub fn compression_setting_error(name: &str, level: u32) -> Option<String> {
-    let normalized = name.trim().to_lowercase();
-    match normalized.as_str() {
-        "uncompressed" => None,
-        "zstd" => {
-            if (MIN_ZSTD_LEVEL..=MAX_ZSTD_LEVEL).contains(&level) {
-                None
-            } else {
-                Some(format!(
-                    "invalid zstd compression level {}; valid range is {}..={}",
-                    level, MIN_ZSTD_LEVEL, MAX_ZSTD_LEVEL
-                ))
-            }
-        }
-        _ => Some(format!(
-            "unsupported Parquet compression '{}'; supported codecs: {}",
-            name.trim(),
-            SUPPORTED_COMPRESSION.join(", ")
-        )),
-    }
-}
 
 fn parse_compression(name: &str, level: u32) -> CompressionConfig {
     let normalized = name.trim().to_lowercase();

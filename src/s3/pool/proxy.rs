@@ -6,11 +6,7 @@ use hyper_util::client::proxy::matcher::{Intercept, Matcher as ProxyMatcher};
 use std::net::{IpAddr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub(super) fn strip_ipv6_brackets(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host)
-}
+pub(super) use crate::utils::strip_ipv6_brackets;
 
 /// Returns `true` for AWS instance/container link-local metadata endpoints
 /// (`169.254.0.0/16` — EC2 IMDSv2, ECS, EKS Pod Identity — plus IPv6 EC2 IMDS
@@ -93,28 +89,21 @@ pub(super) fn no_proxy_matches(raw: &str, uri: &Uri) -> bool {
         if entry == "*" {
             return true;
         }
-        // Split optional `:port`, handling bracketed IPv6 `[::1]:port` cleanly.
-        // Skip malformed `:port` entries rather than treating them as wildcard ports.
-        let (entry_host, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
-            match rest.split_once(']') {
-                Some((h, "")) => (h, None),
-                Some((h, after)) => match after.strip_prefix(':') {
-                    Some(p_str) => match p_str.parse::<u16>() {
-                        Ok(p) => (h, Some(p)),
-                        Err(_) => continue,
-                    },
-                    None => continue,
-                },
-                None => continue,
-            }
-        } else if entry.matches(':').count() == 1 {
-            match entry.split_once(':') {
-                Some((h, p_str)) => match p_str.parse::<u16>() {
-                    Ok(p) => (h, Some(p)),
+        // Split optional `:port`, handling bracketed IPv6 `[::1]:port` and bare
+        // IPv6 `::1` cleanly; skip malformed `:port` entries.
+        let (entry_host, entry_port) = if entry.starts_with('[') || entry.matches(':').count() <= 1
+        {
+            let Ok((h, p_opt, _)) = crate::utils::split_bracketed_host_port(entry) else {
+                continue;
+            };
+            let parsed_port = match p_opt {
+                Some(p_str) => match p_str.parse::<u16>() {
+                    Ok(p) => Some(p),
                     Err(_) => continue,
                 },
-                None => (entry, None),
-            }
+                None => None,
+            };
+            (h, parsed_port)
         } else {
             (entry, None)
         };
