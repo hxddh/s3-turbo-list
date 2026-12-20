@@ -150,6 +150,11 @@ concurrently and hands cuts to running and queued segments as they arrive.
     both futile Zstd compression CPU and the ~1.6 MiB/Row-Group concat copy)
   - O(1) all-null chunk short-circuit for sparse optional columns (`etag_parts`,
     `etag_other`, `version_id`)
+  - Verified `RowGroup.sorting_columns` (`key ASC`) emitted on both `list` and
+    `diff` Row Groups whenever keys are verified non-decreasing during
+    `DELTA_BYTE_ARRAY` encoding (and honestly omitted for unsorted Row Groups
+    such as S3 Express directory buckets), enabling zero-sort merge/pruning in
+    DuckDB, Polars, Spark, and DataFusion
 - **Multi-core scaling**: Parquet encodes row groups concurrently across
   `available_parallelism().clamp(2, 16)` bounded in-flight workers
   (`MAX_ROW_GROUPS_IN_FLIGHT = 16`, exact `approx_heap_bytes()` 256 MiB

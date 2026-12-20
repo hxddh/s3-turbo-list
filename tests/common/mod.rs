@@ -30,6 +30,7 @@ const INHERITED_ENV_VARS: &[&str] = &[
     "AWS_DEFAULT_PROFILE",
     "AWS_CONFIG_FILE",
     "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CA_BUNDLE",
     "RUST_LOG",
 ];
 

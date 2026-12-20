@@ -536,11 +536,51 @@ fn classify_tls_handshake_error_separates_config_from_transient_io() {
         TransportError::TlsConfig(_)
     ));
 
+    let mismatch_err = std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName),
+    );
+    assert!(matches!(
+        classify_tls_handshake_error(&mismatch_err),
+        TransportError::TlsHostnameMismatch(_)
+    ));
+
     let eof_err = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof");
     assert!(matches!(
         classify_tls_handshake_error(&eof_err),
         TransportError::Tls(_)
     ));
+}
+
+#[test]
+fn load_pem_root_store_fails_fast_on_missing_or_invalid_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing-ca.pem");
+    let err = load_pem_root_store(missing.to_str().unwrap(), "AWS_CA_BUNDLE").unwrap_err();
+    assert!(
+        err.contains("failed to read AWS_CA_BUNDLE"),
+        "unexpected missing-file error: {err}"
+    );
+
+    let empty = dir.path().join("empty-ca.pem");
+    std::fs::write(&empty, b"# just a comment, no certs\n").unwrap();
+    let err = load_pem_root_store(empty.to_str().unwrap(), "AWS_CA_BUNDLE").unwrap_err();
+    assert!(
+        err.contains("contains no valid PEM certificates"),
+        "unexpected empty-bundle error: {err}"
+    );
+
+    let bad = dir.path().join("bad-ca.pem");
+    std::fs::write(
+        &bad,
+        b"-----BEGIN CERTIFICATE-----\nnot-valid-base64!!!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let err = load_pem_root_store(bad.to_str().unwrap(), "AWS_CA_BUNDLE").unwrap_err();
+    assert!(
+        err.contains("failed to parse PEM") || err.contains("invalid X.509 certificate"),
+        "unexpected bad-pem error: {err}"
+    );
 }
 
 #[test]

@@ -392,6 +392,7 @@ pub(crate) struct WrittenRowGroup {
     pub(crate) num_rows: i64,
     pub(crate) file_offset: i64,
     pub(crate) ordinal: usize,
+    pub(crate) sorted_by_key: bool,
 }
 
 // ── TCompactProtocol Writer ────────────────────────────────
@@ -731,7 +732,7 @@ fn write_column_chunk(w: &mut CompactWriter<'_>, chunk: &WrittenColumnChunk) {
     w.struct_end();
 }
 
-fn write_row_group(w: &mut CompactWriter<'_>, rg: &WrittenRowGroup, is_diff: bool) {
+fn write_row_group(w: &mut CompactWriter<'_>, rg: &WrittenRowGroup) {
     let mut last = 0i16;
     w.field_list_begin(1, &mut last, CT_STRUCT, rg.columns.len());
     for c in &rg.columns {
@@ -739,7 +740,7 @@ fn write_row_group(w: &mut CompactWriter<'_>, rg: &WrittenRowGroup, is_diff: boo
     }
     w.field_i64(2, &mut last, rg.total_byte_size);
     w.field_i64(3, &mut last, rg.num_rows);
-    if is_diff {
+    if rg.sorted_by_key && rg.num_rows > 0 {
         w.field_list_begin(4, &mut last, CT_STRUCT, 1);
         let mut slast = 0i16;
         w.field_i32(1, &mut slast, 0); // column_idx = 0 (`key`)
@@ -783,9 +784,8 @@ pub(crate) fn serialize_footer(
         w.field_i64(3, &mut last, total_rows);
         // 4: row_groups
         w.field_list_begin(4, &mut last, CT_STRUCT, row_groups.len());
-        let is_diff = layout == Layout::Diff;
         for rg in row_groups {
-            write_row_group(&mut w, rg, is_diff);
+            write_row_group(&mut w, rg);
         }
         // 5: key_value_metadata
         w.field_list_begin(5, &mut last, CT_STRUCT, 1);

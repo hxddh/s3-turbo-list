@@ -988,3 +988,87 @@ async fn sso_provider_refreshes_expired_token_via_oidc_and_fetches_portal_creds(
     assert_eq!(creds2.access_key_id, "ASIASSO1");
     assert_eq!(oidc_calls.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn sso_default_endpoints_respect_aws_partition_suffixes() {
+    assert_eq!(
+        sso::default_oidc_endpoint("us-east-1"),
+        "https://oidc.us-east-1.amazonaws.com"
+    );
+    assert_eq!(
+        sso::default_portal_endpoint("us-east-1"),
+        "https://portal.sso.us-east-1.amazonaws.com"
+    );
+    assert_eq!(
+        sso::default_oidc_endpoint("cn-north-1"),
+        "https://oidc.cn-north-1.amazonaws.com.cn"
+    );
+    assert_eq!(
+        sso::default_portal_endpoint("cn-northwest-1"),
+        "https://portal.sso.cn-northwest-1.amazonaws.com.cn"
+    );
+    assert_eq!(
+        sso::default_oidc_endpoint("us-iso-east-1"),
+        "https://oidc.us-iso-east-1.c2s.ic.gov"
+    );
+    assert_eq!(
+        sso::default_portal_endpoint("us-isob-east-1"),
+        "https://portal.sso.us-isob-east-1.sc2s.sgov.gov"
+    );
+}
+
+#[tokio::test]
+async fn sso_oidc_expires_in_overflow_returns_provider_error_without_panic() {
+    let base = spawn_mock_http(move |method, target, _headers, _body| {
+        if method == "POST" && target == "/token" {
+            return (
+                200,
+                "application/json",
+                format!(
+                    r#"{{"accessToken":"tok","expiresIn":{},"refreshToken":"rt2"}}"#,
+                    u64::MAX
+                ),
+            );
+        }
+        (404, "text/plain", "not found".to_string())
+    })
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let session_name = "overflow-sso";
+    let cache_file = dir.path().join(format!(
+        "{}.json",
+        sso::sha1_hex_lower(session_name.as_bytes())
+    ));
+    std::fs::write(
+        &cache_file,
+        r#"{
+  "accessToken": "expired-token",
+  "expiresAt": "2020-01-01T00:00:00Z",
+  "clientId": "cid-1",
+  "clientSecret": "csec-1",
+  "refreshToken": "rt-1"
+}"#,
+    )
+    .unwrap();
+
+    let transport = S3Transport::new(Duration::from_secs(2));
+    let provider = sso::SsoCredentialsProvider::new(
+        transport,
+        sso::SsoConfig {
+            cache_key: session_name.to_string(),
+            sso_region: "us-east-1".to_string(),
+            account_id: "123456789012".to_string(),
+            role_name: "ReadOnlyRole".to_string(),
+            cache_dir: dir.path().to_path_buf(),
+            portal_endpoint_override: Some(base.clone()),
+            oidc_endpoint_override: Some(base),
+        },
+    );
+
+    let err = provider.provide_credentials().await.unwrap_err();
+    assert!(
+        matches!(err, CredsError::Provider(ref m) if m.contains("out-of-range expiresIn")),
+        "expected out-of-range expiresIn provider error, got {err:?}"
+    );
+}

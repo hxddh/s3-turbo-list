@@ -346,6 +346,8 @@ async fn flat_list(
         let (until, end_exclusive) = control.current_end_spec();
         let batch = page.objects;
         let prefixes = page.common_prefixes;
+        let allow_unordered =
+            ctx.s3_client.is_s3_express() && until.is_none() && start_after.is_empty();
         let shaped = shape_page(
             batch,
             prefixes,
@@ -354,6 +356,7 @@ async fn flat_list(
             until.as_deref(),
             end_exclusive,
             emit_common_prefixes,
+            allow_unordered,
         )
         .map_err(|violation| {
             FlatRuntimeError::new(
@@ -1096,11 +1099,16 @@ fn shape_page(
     until: Option<&str>,
     end_exclusive: bool,
     emit_common_prefixes: bool,
+    allow_unordered: bool,
 ) -> Result<ShapedPage, String> {
-    if let Some(violation) = order_violation(&batch, cursor) {
-        return Err(violation);
+    if !allow_unordered {
+        if let Some(violation) = order_violation(&batch, cursor) {
+            return Err(violation);
+        }
+        batch.page_hints |= crate::core::PAGE_HINT_SORTED;
+    } else {
+        batch.page_hints &= !crate::core::PAGE_HINT_SORTED;
     }
-    batch.page_hints |= crate::core::PAGE_HINT_SORTED;
     let mut ended = false;
     if let Some(end) = until {
         let cut = page_cut_at(&batch, end, end_exclusive);

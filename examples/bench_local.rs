@@ -4,7 +4,7 @@
 //! parser, without contacting S3.
 //!
 //! ```text
-//! cargo run --release --example bench_local -- [SCENARIO] [OBJECTS] [BATCH]
+//! cargo run --release --features bench-internals --example bench_local -- [SCENARIO] [OBJECTS] [BATCH]
 //! ```
 //!
 //! Scenarios:
@@ -517,21 +517,33 @@ fn main() {
 mod tests {
     #[test]
     fn synthetic_batches_are_sorted() {
-        let all: Vec<String> = super::batches(5000, 700, 0, 0, false)
+        let all: Vec<String> = super::batches(5000, 700, 0, false)
             .into_iter()
-            .flat_map(|b| b.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>())
+            .flat_map(|b| {
+                (0..b.len())
+                    .map(|i| b.key(i).to_string())
+                    .collect::<Vec<_>>()
+            })
             .collect();
         assert!(all.windows(2).all(|w| w[0] < w[1]));
 
-        let hive: Vec<String> = super::deep_hive_batches(5000, 700, 0, 0, true)
+        let hive: Vec<String> = super::deep_hive_batches(5000, 700, 0, true)
             .into_iter()
-            .flat_map(|b| b.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>())
+            .flat_map(|b| {
+                (0..b.len())
+                    .map(|i| b.key(i).to_string())
+                    .collect::<Vec<_>>()
+            })
             .collect();
         assert!(hive.windows(2).all(|w| w[0] < w[1]));
 
-        let rand: Vec<String> = super::random_hex_batches(5000, 700, 0, 0, true)
+        let rand: Vec<String> = super::random_hex_batches(5000, 700, 0, true)
             .into_iter()
-            .flat_map(|b| b.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>())
+            .flat_map(|b| {
+                (0..b.len())
+                    .map(|i| b.key(i).to_string())
+                    .collect::<Vec<_>>()
+            })
             .collect();
         assert!(rand.windows(2).all(|w| w[0] < w[1]));
     }

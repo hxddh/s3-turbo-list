@@ -569,3 +569,145 @@ async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds()
         }
     }
 }
+
+#[tokio::test]
+async fn list_and_diff_emit_honest_sorting_columns_statistics_and_logical_types() {
+    use parquet::basic::LogicalType;
+    use parquet::file::metadata::SortingColumn;
+    use parquet::file::statistics::Statistics;
+
+    // 1. Sorted `list` Row Group emits `sorting_columns = [key ASC]`, Statistics, and LogicalTypes.
+    let mut sorted_page = ObjectPage::with_capacity(3, 48);
+    for (k, sz) in [("a/01", 10u64), ("a/02", 20), ("b/01", 30)] {
+        sorted_page.push_columns_with_md5(
+            k,
+            sz,
+            1_700_000_000_000,
+            [0xAB; 16],
+            0,
+            true,
+            0,
+            0,
+            None,
+            None,
+        );
+    }
+    let mut list_buf = Vec::new();
+    let mut w = default_parquet_writer(&mut list_buf, Layout::List);
+    w.write_list_page(sorted_page).await.unwrap();
+    w.close().await.unwrap();
+
+    let reader = SerializedFileReader::new(Bytes::from(list_buf)).unwrap();
+    let meta = reader.metadata();
+    let schema = meta.file_metadata().schema_descr();
+    assert_eq!(
+        schema.column(0).logical_type_ref(),
+        Some(&LogicalType::String)
+    );
+    assert_eq!(
+        schema.column(1).logical_type_ref(),
+        Some(&LogicalType::integer(64, false))
+    );
+    assert!(matches!(
+        schema.column(2).logical_type_ref(),
+        Some(LogicalType::Timestamp(ts)) if ts.is_adjusted_to_u_t_c
+    ));
+
+    let rg = meta.row_group(0);
+    assert_eq!(
+        rg.sorting_columns(),
+        Some(&vec![SortingColumn {
+            column_idx: 0,
+            descending: false,
+            nulls_first: false,
+        }])
+    );
+    match rg.column(0).statistics().expect("key statistics") {
+        Statistics::ByteArray(st) => {
+            assert_eq!(st.min_bytes_opt(), Some(b"a/01".as_slice()));
+            assert_eq!(st.max_bytes_opt(), Some(b"b/01".as_slice()));
+        }
+        other => panic!("unexpected key stats: {other:?}"),
+    }
+
+    // 2. Unsorted `list` Row Group (e.g. S3 Express / non-lexicographical store)
+    //    MUST honestly omit `sorting_columns` while keeping exact min/max Statistics.
+    let mut unsorted_page = ObjectPage::with_capacity(3, 48);
+    for (k, sz) in [("z/last", 10u64), ("a/first", 20), ("m/mid", 30)] {
+        unsorted_page.push_columns_with_md5(
+            k,
+            sz,
+            1_700_000_000_000,
+            [0xCD; 16],
+            0,
+            true,
+            0,
+            0,
+            None,
+            None,
+        );
+    }
+    let mut unsorted_buf = Vec::new();
+    let mut uw = default_parquet_writer(&mut unsorted_buf, Layout::List);
+    uw.write_list_page(unsorted_page).await.unwrap();
+    uw.close().await.unwrap();
+
+    let ureader = SerializedFileReader::new(Bytes::from(unsorted_buf)).unwrap();
+    let urg = ureader.metadata().row_group(0);
+    assert_eq!(
+        urg.sorting_columns(),
+        None,
+        "unsorted Row Group must NOT fabricate sorting_columns"
+    );
+    match urg.column(0).statistics().expect("unsorted key statistics") {
+        Statistics::ByteArray(st) => {
+            assert_eq!(st.min_bytes_opt(), Some(b"a/first".as_slice()));
+            assert_eq!(st.max_bytes_opt(), Some(b"z/last".as_slice()));
+        }
+        other => panic!("unexpected unsorted key stats: {other:?}"),
+    }
+
+    // 3. `diff` Row Group continues emitting `sorting_columns = [key ASC]`.
+    let mut lp = ObjectPage::with_capacity(2, 32);
+    let mut rp = ObjectPage::with_capacity(2, 32);
+    lp.push_columns_with_md5(
+        "k1",
+        1,
+        1_700_000_000_000,
+        [1; 16],
+        0,
+        true,
+        0,
+        0,
+        None,
+        None,
+    );
+    rp.push_columns_with_md5(
+        "k2",
+        2,
+        1_700_000_000_001,
+        [2; 16],
+        0,
+        true,
+        0,
+        0,
+        None,
+        None,
+    );
+    let mut diff = DiffColumnBatch::with_capacity_for(2, 32, true);
+    diff.push_left_only(&lp, 0, "k1");
+    diff.push_right_only(&rp, 0, "k2");
+    let mut diff_buf = Vec::new();
+    let mut dw = default_parquet_writer(&mut diff_buf, Layout::Diff);
+    dw.write_diff_batch(diff).await.unwrap();
+    dw.close().await.unwrap();
+    let dreader = SerializedFileReader::new(Bytes::from(diff_buf)).unwrap();
+    assert_eq!(
+        dreader.metadata().row_group(0).sorting_columns(),
+        Some(&vec![SortingColumn {
+            column_idx: 0,
+            descending: false,
+            nulls_first: false,
+        }])
+    );
+}

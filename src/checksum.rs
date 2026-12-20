@@ -102,9 +102,11 @@ fn classify(err: &S3Error) -> HeadError {
         S3Error::Credentials(m)
         | S3Error::CredentialsTransient(m)
         | S3Error::ProxyConfig(m)
+        | S3Error::TlsHostnameMismatch(m)
         | S3Error::Tls(m)
         | S3Error::InvalidRequest(m)
         | S3Error::UnsupportedResponse(m)
+        | S3Error::DnsNotFound(m)
         | S3Error::Connect(m)
         | S3Error::Transport(m)
         | S3Error::XmlParse(m) => m.clone(),

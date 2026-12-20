@@ -324,7 +324,7 @@ async fn ndjson_write_failure_counts_only_written_chunks() {
     drop(tx);
 
     let ctx = super::DataMapContext::new(rx, g_state.clone());
-    run_ndjson_pipeline_with_pool(ctx, |_, _| {
+    run_ndjson_pipeline_with_pool(ctx, false, |_, _, _, _| {
         FailAfterFirst(0, super::ListStreamingStats::default())
     })
     .await;

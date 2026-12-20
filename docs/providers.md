@@ -8,13 +8,14 @@ HeadObject checksums for `--compare checksum`). There are no provider presets.
 
 | Setting | Explicit | Default |
 |---|---|---|
-| Endpoint | `--endpoint-url` (`--target-endpoint-url` for diff right side) | `AWS_ENDPOINT_URL_S3` → `AWS_ENDPOINT_URL` → AWS S3 |
+| Endpoint | `--endpoint-url` (`--target-endpoint-url` for diff right side) | `AWS_ENDPOINT_URL_S3` → `AWS_ENDPOINT_URL` → AWS S3 (or S3 Express `s3express-{az_id}` for `--<az_id>--x-s3` buckets) |
 | Region | `--region` | AWS S3: auto-detected via `x-amz-bucket-region`; custom endpoint: `AWS_REGION` / profile → `us-east-1` |
-| Addressing | `--path-style` | Path-style for IP, `localhost`, or dotted buckets over HTTPS; virtual-hosted otherwise |
+| Addressing | `--path-style` | Path-style for IP or dotted buckets; virtual-hosted otherwise, with automatic one-shot path-style fallback on custom domains whose virtual subdomain fails DNS or TLS hostname verification |
+| Root CA | `AWS_CA_BUNDLE` → profile `ca_bundle` | System root certificate store (fails fast if an explicitly configured CA bundle is unreadable or invalid) |
+| Auth | `--no-sign-request` (unsigned public buckets) | Native AWS chain (`AWS_PROFILE`, env vars, SSO, web identity, container/instance roles); automatic `CreateSession` (`ReadOnly` for source, `ReadWrite` for `-o s3://`) on S3 Express directory buckets |
 
-Credentials come from the standard AWS chain (`AWS_PROFILE`, env vars, web
-identity, instance/container roles). Proxies honor `HTTPS_PROXY`, `HTTP_PROXY`,
-`ALL_PROXY`, and `NO_PROXY` (including `*` and IPv6 literals).
+Proxies honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`
+(including `*`, IPv6 literals, and automatic link-local IMDS/ECS/EKS bypass).
 
 ## Examples
 
@@ -22,9 +23,15 @@ identity, instance/container roles). Proxies honor `HTTPS_PROXY`, `HTTP_PROXY`,
 # AWS S3 (region auto-detected)
 s3tl list s3://my-bucket/ -o out/
 
-# MinIO (localhost/IP auto-selects path-style)
-s3tl list s3://my-bucket/ -o out/ --endpoint-url http://localhost:9000
-s3tl list s3://my-bucket/ -o out/ --endpoint-url https://minio.internal:9000 --path-style
+# AWS S3 Express One Zone directory bucket (auto endpoint + CreateSession)
+s3tl list s3://my-data--use1-az4--x-s3/ --region us-east-1 -o out/
+
+# Public / anonymous bucket (no credentials required)
+s3tl list s3://public-dataset/ --no-sign-request -o out/
+
+# Self-hosted MinIO with private enterprise CA (auto path-style fallback if no wildcard DNS/TLS)
+AWS_CA_BUNDLE=/etc/ssl/corp-ca.pem \
+  s3tl list s3://my-bucket/ -o out/ --endpoint-url https://minio.internal:9000
 
 # Cloudflare R2
 s3tl list s3://my-bucket/ -o out/ \
@@ -52,8 +59,13 @@ s3tl diff s3://src/data/ s3://dst/data/ -o d/ --target-endpoint-url http://10.0.
 s3tl check --dry-run                         # strictly offline config & proxy check
 s3tl check                                   # resolve AWS credentials & config (no S3 probes)
 s3tl check s3://my-bucket/ --endpoint-url https://endpoint
+s3tl check s3://public-bucket/ --no-sign-request
 ```
 
 `s3tl check` probes `HeadBucket`, `ListObjectsV2`, delimiter listing, two-page
-pagination, `start-after`, and `ListObjectVersions` in 2 RTTs. Endpoints that
-return keys out of order fail listings with `endpoint.inconsistent_listing`.
+pagination, `start-after`, and `ListObjectVersions` in 2 RTTs. Standard S3
+endpoints that return keys out of order fail listings with
+`endpoint.inconsistent_listing`. S3 Express One Zone directory buckets
+(`--<az_id>--x-s3`) are listed via single-chain continuation tokens without
+`start-after` splitting, omit `sorting_columns` in Parquet when unsorted, and
+reject unsupported `diff` / `--versions` upfront with `endpoint.unsupported`.

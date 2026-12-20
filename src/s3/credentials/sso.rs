@@ -158,7 +158,14 @@ impl CredentialsProvider for SsoCredentialsProvider {
                     if let Some(new_rt) = refreshed.refresh_token.filter(|s| !s.is_empty()) {
                         entry.refresh_token = Some(new_rt);
                     }
-                    let new_exp = now + Duration::from_secs(refreshed.expires_in);
+                    let new_exp = now
+                        .checked_add(Duration::from_secs(refreshed.expires_in))
+                        .ok_or_else(|| {
+                            CredsError::Provider(format!(
+                                "SSO OIDC token refresh returned out-of-range expiresIn ({})",
+                                refreshed.expires_in
+                            ))
+                        })?;
                     entry.expires_at = crate::time_util::format_rfc3339_utc(new_exp);
                     // Best-effort atomic cache update (mode 0600 on Unix).
                     let _ = write_cache_entry_atomic(&cache_path, &entry);
@@ -173,6 +180,18 @@ impl CredentialsProvider for SsoCredentialsProvider {
             self.fetch_portal_credentials(&entry.access_token).await
         })
     }
+}
+
+pub(crate) fn default_oidc_endpoint(sso_region: &str) -> String {
+    let region = sso_region.trim();
+    let suffix = crate::s3::endpoint::aws_dns_suffix(region);
+    format!("https://oidc.{region}.{suffix}")
+}
+
+pub(crate) fn default_portal_endpoint(sso_region: &str) -> String {
+    let region = sso_region.trim();
+    let suffix = crate::s3::endpoint::aws_dns_suffix(region);
+    format!("https://portal.sso.{region}.{suffix}")
 }
 
 impl SsoCredentialsProvider {
@@ -195,7 +214,7 @@ impl SsoCredentialsProvider {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| format!("https://oidc.{}.amazonaws.com", self.config.sso_region));
+            .unwrap_or_else(|| default_oidc_endpoint(&self.config.sso_region));
 
         let uri: Uri = format!("{}/token", base.trim_end_matches('/'))
             .parse()
@@ -255,12 +274,7 @@ impl SsoCredentialsProvider {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| {
-                format!(
-                    "https://portal.sso.{}.amazonaws.com",
-                    self.config.sso_region
-                )
-            });
+            .unwrap_or_else(|| default_portal_endpoint(&self.config.sso_region));
 
         let mut query = String::with_capacity(96);
         query.push_str("account_id=");

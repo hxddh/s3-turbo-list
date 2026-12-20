@@ -434,6 +434,7 @@ mod whitebox_s3_mock {
                 transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
                 credentials: creds,
                 default_region: Some("us-east-1".to_string()),
+                no_sign_request: false,
             };
             let client = crate::s3::S3Client::new(
                 &shared,
@@ -531,6 +532,7 @@ mod whitebox_s3_mock {
                 transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
                 credentials: creds,
                 default_region: Some("us-east-1".to_string()),
+                no_sign_request: false,
             };
             let client = crate::s3::S3Client::new(
                 &shared,
@@ -650,6 +652,7 @@ mod whitebox_s3_mock {
                 transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
                 credentials: creds,
                 default_region: Some("us-east-1".to_string()),
+                no_sign_request: false,
             };
             let client = crate::s3::S3Client::new(
                 &shared,
@@ -719,6 +722,7 @@ mod whitebox_s3_mock {
                 transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
                 credentials: creds,
                 default_region: Some("us-east-1".to_string()),
+                no_sign_request: false,
             };
             let client = crate::s3::S3Client::new(
                 &shared,

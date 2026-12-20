@@ -7,8 +7,9 @@ Machine-readable specification for scripts, CI jobs, and agents.
 - **stdout** carries one JSON result document (`s3tl.result/1`) for every
   invocation (success, failure, usage error, `--dry-run`, `check`).
 - With `list -o -`, stdout carries NDJSON rows (unordered) and the result JSON
-  is the **last line of stderr** (compact JSON). Closing the pipe early stops
-  the run with exit 5 (`output.write_failed`).
+  is the **last line of stderr** (compact JSON). The first frames flush early
+  so closing the pipe (e.g. `| head -n 1`) cancels pending S3 requests
+  immediately and stops the run with exit 5 (`output.write_failed`).
 - All other stderr output is human diagnostics (`-v` / `-vv`, failure summary).
 - `s3tl` never prompts. `--help` and `--version` print text and exit 0.
 
@@ -46,7 +47,7 @@ All top-level keys are always present (`null` when not applicable):
 | `stats` | object \| null | `{objects, folders, bytes, elapsed_secs, throttled, timeouts, top_prefixes, requests, probes, hedged, head_requests, segments, avg_concurrency, peak_concurrency}` (`objects`, `folders`, `bytes` are cumulative across `--resume` runs; timing/request metrics are per-run) |
 | `diff` | object \| null | `{left_only, right_only, changed, equal, verified_equal, unverified}` (cumulative across `--resume` runs) |
 | `resume` | object \| null | `{resumed, checkpoint, remaining_ranges}` |
-| `plan` | object \| null | `--dry-run` only: `{partitioning, partitioning_reason, concurrency, compare, versions, max_keys, resume_ranges, first_part, already_complete, region}` |
+| `plan` | object \| null | `--dry-run` only: `{partitioning, partitioning_reason, concurrency, compare, versions, no_sign_request, request_url, max_keys, resume_ranges, first_part, already_complete, region}` |
 | `check` | object \| null | `check` only: `{credentials, region, endpoint_url, path_style, request_url, proxy, probe}` |
 | `warnings` | string[] | Non-fatal warnings |
 
@@ -54,6 +55,7 @@ All top-level keys are always present (`null` when not applicable):
 addressing_style, overall_status: compatible|partial|incompatible, tests,
 capabilities: {start_after, versions}}`. `check --dry-run` is strictly offline
 (`status: planned`): it skips AWS credential-chain network calls and S3 probes.
+With `--no-sign-request`, `check.credentials` reports `{"found": null, "skipped": "no_sign_request"}`.
 
 ## Error Codes
 

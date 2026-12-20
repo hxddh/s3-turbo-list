@@ -84,6 +84,8 @@ pub struct Job {
     pub compare: crate::core::CompareMode,
     /// `list --versions`.
     pub versions: bool,
+    /// `--no-sign-request`: skip AWS credentials and send unsigned requests.
+    pub no_sign_request: bool,
     /// Advisory exclusive lock on `DIR/._s3tl.lock` held for the lifetime of a
     /// local `-o DIR` run (released and removed after `_result.json` is written).
     pub dir_lock: Option<crate::checkpoint::DirLock>,
@@ -128,6 +130,11 @@ impl Job {
             (
                 "single_segment",
                 Some("a --delimiter listing is one ListObjectsV2 chain"),
+            )
+        } else if crate::s3::parse_s3_express_az_id(&self.source.url.bucket).is_some() {
+            (
+                "single_segment",
+                Some("S3 Express directory buckets do not support start-after range splitting"),
             )
         } else if self.no_auto_hints {
             ("single_segment", Some("--no-auto-hints"))
@@ -768,6 +775,43 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         Some(dir) => Output::Dir(PathBuf::from(dir)),
     };
 
+    if g.no_sign_request && matches!(output, Output::S3(_)) {
+        return Err(Failure::usage(
+            "usage.invalid_argument",
+            "--no-sign-request cannot be combined with S3 output (-o s3://...)",
+        )
+        .hint("write to a local directory (-o DIR), stdout (-o -), or omit -o when using --no-sign-request"));
+    }
+
+    if list_versions && crate::s3::parse_s3_express_az_id(&source.url.bucket).is_some() {
+        return Err(Failure::setup(
+            "endpoint.unsupported",
+            format!(
+                "bucket '{}' is an S3 Express directory bucket, which does not support --versions (ListObjectVersions)",
+                source.url.bucket
+            ),
+        )
+        .hint("omit --versions when listing an S3 Express directory bucket"));
+    }
+
+    if mode == RunMode::BiDir {
+        let express_bucket = [&source]
+            .into_iter()
+            .chain(target.iter())
+            .find(|s| crate::s3::parse_s3_express_az_id(&s.url.bucket).is_some())
+            .map(|s| s.url.bucket.as_str());
+        if let Some(bucket) = express_bucket {
+            return Err(Failure::setup(
+                "endpoint.unsupported",
+                format!(
+                    "bucket '{}' is an S3 Express directory bucket, which returns keys in non-lexicographical order and cannot be streamed directly into `s3tl diff`",
+                    bucket
+                ),
+            )
+            .hint("run `s3tl list` to Parquet for each side and diff them in DuckDB or Polars"));
+        }
+    }
+
     let mut job = Job {
         mode,
         source,
@@ -787,6 +831,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         creates_dir: false,
         compare: compare_mode,
         versions: list_versions,
+        no_sign_request: g.no_sign_request,
         dir_lock: None,
     };
     if let Some(path) = &job.trace {

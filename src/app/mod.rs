@@ -479,16 +479,34 @@ fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default(info);
-        let ctx = PANIC_CONTEXT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(ctx) = ctx
-            && !PANIC_EMITTED.swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+        let (ctx, another_emitting) = {
+            let mut slot = PANIC_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctx) = slot.take()
+                && !PANIC_EMITTED.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                (Some(ctx), false)
+            } else {
+                (
+                    None,
+                    PANIC_EMITTED.load(std::sync::atomic::Ordering::Acquire),
+                )
+            }
+        };
+        if let Some(ctx) = ctx {
+            use std::io::Write as _;
             let outcome = build_panic_outcome(ctx.command, ctx.stdout_is_data, info.to_string());
             let code = emit(outcome);
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
             std::process::exit(code);
+        }
+        if another_emitting {
+            // Under `[profile.release] panic = "abort"`, returning from the
+            // panic hook immediately raises SIGABRT and would truncate the
+            // contract JSON being written by the first panicking thread.
+            loop {
+                std::thread::park();
+            }
         }
     }));
 }

@@ -347,9 +347,11 @@ fn commit_error_may_have_committed(err: &S3Error, retried: bool) -> bool {
         | S3Error::Credentials(_)
         | S3Error::CredentialsTransient(_)
         | S3Error::ProxyConfig(_)
+        | S3Error::TlsHostnameMismatch(_)
         | S3Error::Tls(_)
         | S3Error::InvalidRequest(_)
         | S3Error::UnsupportedResponse(_)
+        | S3Error::DnsNotFound(_)
         | S3Error::Connect(_) => false,
     }
 }

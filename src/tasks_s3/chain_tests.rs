@@ -84,6 +84,7 @@ fn shape_page_cuts_after_the_segment_end_inclusively() {
         Some("b"),
         false,
         false,
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -105,6 +106,7 @@ fn shape_page_cuts_exclusively_before_exact_leaf_prefix() {
         "",
         Some("p001/"),
         true,
+        false,
         false,
     )
     .unwrap();
@@ -128,11 +130,34 @@ fn shape_page_rejects_keys_not_after_the_cursor() {
             "",
             None,
             false,
-            false
+            false,
+            false,
         )
         .is_err()
     );
     assert_eq!(cursor, "b", "a rejected page does not move the cursor");
+}
+
+#[test]
+fn shape_page_allows_unordered_keys_for_s3_express_without_sorted_hint() {
+    let mut cursor = "m/mid".to_string();
+    let page = shape_page(
+        rows(&["z/last", "a/first", "b/second"]),
+        vec![],
+        &mut cursor,
+        "",
+        None,
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(keys(&page), ["z/last", "a/first", "b/second"]);
+    assert_eq!(
+        page.batch.page_hints & crate::core::PAGE_HINT_SORTED,
+        0,
+        "unordered S3 Express page must not claim PAGE_HINT_SORTED"
+    );
 }
 
 #[test]
@@ -146,6 +171,7 @@ fn shape_page_merges_folders_and_skips_the_restart_prefix() {
         None,
         false,
         true,
+        false,
     )
     .unwrap();
     assert_eq!(keys(&page), ["b.txt", "c/"]);
@@ -162,6 +188,7 @@ fn shape_page_advances_over_a_page_of_only_prefixes() {
         &mut cursor,
         "",
         None,
+        false,
         false,
         false,
     )

@@ -424,6 +424,7 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
             num_rows: rg.num_rows as i64,
             file_offset: rg_file_offset,
             ordinal,
+            sorted_by_key: rg.sorted_by_key,
         });
         Ok(())
     }

@@ -38,10 +38,49 @@ async fn send_signed_rejects_control_char_credentials_as_non_retryable() {
 
 #[tokio::test]
 async fn from_env_with_region_does_not_overwrite_default_region_with_hint() {
-    let shared = S3Shared::from_env_with_region(Duration::from_secs(1), Some("auto")).await;
+    let shared = S3Shared::try_from_env_with_options(Duration::from_secs(1), Some("auto"), false)
+        .await
+        .expect("load S3Shared");
     assert_ne!(
         shared.default_region.as_deref(),
         Some("auto"),
         "CLI region hint must never poison ambient S3Shared::default_region"
     );
+}
+
+#[test]
+fn virtual_host_fallback_signal_strictly_matches_subdomain_dns_and_tls_name_mismatch() {
+    assert!(S3Error::DnsNotFound("nxdomain".into()).is_virtual_host_fallback_signal());
+    assert!(
+        S3Error::TlsHostnameMismatch("not valid for name".into()).is_virtual_host_fallback_signal()
+    );
+    // Must NEVER trigger fallback on HTTP 403/404/5xx, untrusted CA, connect refused, or timeout.
+    for non_signal in [
+        S3Error::Service {
+            status: 403,
+            code: Some("AccessDenied".into()),
+            message: None,
+            request_id: None,
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: None,
+        },
+        S3Error::Service {
+            status: 404,
+            code: Some("NoSuchBucket".into()),
+            message: None,
+            request_id: None,
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: None,
+        },
+        S3Error::Tls("unknown issuer".into()),
+        S3Error::Timeout("connect timed out".into()),
+        S3Error::Connect("connection refused".into()),
+    ] {
+        assert!(
+            !non_signal.is_virtual_host_fallback_signal(),
+            "{non_signal:?} must not trigger path-style fallback"
+        );
+    }
 }

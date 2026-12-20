@@ -93,6 +93,18 @@ pub fn parse_sts_credentials_xml(body: &[u8]) -> Result<StsCredentialsXml, Strin
     Ok(sink.out)
 }
 
+/// Parse an AWS S3 Express `<CreateSessionResult><Credentials>...</Credentials></CreateSessionResult>` XML body.
+pub fn parse_create_session_xml(body: &[u8]) -> Result<StsCredentialsXml, String> {
+    let mut sink = CreateSessionSink::default();
+    let mut xml = XmlState::new();
+    xml.feed(body, &mut sink)?;
+    xml.finish(&mut sink)?;
+    if !sink.saw_root {
+        return Err("CreateSession response missing CreateSessionResult root element".to_string());
+    }
+    Ok(sink.out)
+}
+
 /// Parse an AWS STS `<ErrorResponse><Error><Code>/<Message>` XML body.
 pub fn parse_sts_error_xml(body: &[u8]) -> S3ErrorXml {
     let mut sink = StsErrorSink::default();
@@ -3086,6 +3098,65 @@ impl XmlSink for StsCredentialsSink {
             2 => self.in_result = false,
             3 => self.in_credentials = false,
             4 if self.in_credentials => {
+                let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                match name {
+                    b"AccessKeyId" => self.out.access_key_id = Some(s.to_string()),
+                    b"SecretAccessKey" => self.out.secret_access_key = Some(s.to_string()),
+                    b"SessionToken" => self.out.session_token = Some(s.to_string()),
+                    b"Expiration" => self.out.expiration = Some(s.to_string()),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CreateSessionSink {
+    saw_root: bool,
+    in_credentials: bool,
+    out: StsCredentialsXml,
+    scratch: String,
+}
+
+impl XmlSink for CreateSessionSink {
+    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
+        match depth {
+            1 => {
+                if name == b"CreateSessionResult" {
+                    self.saw_root = true;
+                }
+                Ok(false)
+            }
+            2 => {
+                self.in_credentials = self.saw_root && name == b"Credentials";
+                Ok(false)
+            }
+            3 => Ok(self.in_credentials
+                && matches!(
+                    name,
+                    b"AccessKeyId" | b"SecretAccessKey" | b"SessionToken" | b"Expiration"
+                )),
+            _ => Ok(false),
+        }
+    }
+
+    fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn on_end(
+        &mut self,
+        depth: usize,
+        name: &[u8],
+        text: &str,
+        already_unescaped: bool,
+    ) -> Result<(), String> {
+        match depth {
+            2 => self.in_credentials = false,
+            3 if self.in_credentials => {
                 let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
                 match name {
                     b"AccessKeyId" => self.out.access_key_id = Some(s.to_string()),

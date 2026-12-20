@@ -874,7 +874,8 @@ async fn flat_reactor_task(
         wal,
         // A --delimiter run is never split: a page's CommonPrefixes are not
         // range-bounded, so a split parent would keep paging past its cut.
-        allow_split: ctx.delimiter.as_deref().unwrap_or("").is_empty(),
+        allow_split: ctx.delimiter.as_deref().unwrap_or("").is_empty()
+            && !ctx.s3_client.is_s3_express(),
         in_key_order,
         max_spawned,
         hol_max_spawned,

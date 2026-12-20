@@ -8879,6 +8879,63 @@ fn local_mock_stdout_write_failure_exits_5_without_panic() {
 
 #[cfg(unix)]
 #[test]
+fn local_mock_stdout_broken_pipe_cancels_remaining_listing_requests() {
+    use std::io::{BufRead, BufReader};
+
+    // 40 pages (40,000 keys, 1,000/page) with a small per-page delay so a
+    // single-line pipe consumer (`| head -n 1`) triggers BrokenPipe well before
+    // the bucket could be drained.
+    let keys = sorted((0..40_000).map(|i| format!("k/{i:06}")).collect());
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = Arc::clone(&req_count);
+    let server = MockS3Server::start(move |request, _| {
+        let n = req_count_srv.fetch_add(1, Ordering::SeqCst);
+        if n >= 1 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        MockResponse::ok_xml(emulated_list(&keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket/", "-o", "-", "--no-auto-hints", "-c", "1"],
+    );
+    let mut child = mock_command(dir.path(), &[])
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn s3tl list -o -");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    let n = reader.read_line(&mut first_line).expect("read first line");
+    assert!(n > 0, "expected at least one NDJSON row on stdout");
+    let row: Value = serde_json::from_str(first_line.trim()).expect("valid NDJSON row");
+    assert_eq!(row["key"], "k/000000");
+
+    // Simulate `| head -n 1`: close stdout read end immediately after line 1.
+    drop(reader);
+
+    let output = child.wait_with_output().expect("wait s3tl");
+    let code = output.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code, 5, "expected exit 5 on BrokenPipe, stderr={stderr}");
+    assert!(
+        !stderr.contains("panicked"),
+        "BrokenPipe must not panic: {stderr}"
+    );
+    let total_reqs = req_count.load(Ordering::SeqCst);
+    assert!(
+        total_reqs <= 6,
+        "BrokenPipe should cancel remaining listing pages immediately (got {total_reqs} HTTP requests out of 40 pages)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn local_mock_trace_path_rejects_stdout_aliases_and_symlinks() {
     let server = MockS3Server::start(|_, _| {
         MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None))
@@ -11423,4 +11480,779 @@ fn oracle_partition_skew_non_slash_and_bilateral_diff_bounds() {
         !right_head_starts.is_empty(),
         "right-side blocking head (0000/) must be split without starvation"
     );
+}
+
+#[test]
+fn local_mock_no_sign_request_works_without_credentials_for_list_diff_check_and_rejects_s3_output()
+{
+    let left_keys = sorted(vec!["a/1".into(), "a/2".into()]);
+    let right_keys = sorted(vec!["a/1".into(), "a/3".into()]);
+    let l_arc = Arc::new(left_keys);
+    let r_arc = Arc::new(right_keys);
+    let server = MockS3Server::start(move |request, _| {
+        assert!(
+            !request.headers.contains_key("authorization"),
+            "--no-sign-request must NOT send Authorization header, got {:?}",
+            request.headers
+        );
+        assert!(
+            !request.headers.contains_key("x-amz-security-token"),
+            "--no-sign-request must NOT send x-amz-security-token"
+        );
+        assert!(
+            !request.headers.contains_key("x-amz-s3session-token"),
+            "--no-sign-request must NOT send x-amz-s3session-token"
+        );
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        let keys = if request.path.starts_with("/pub-right") {
+            &r_arc
+        } else {
+            &l_arc
+        };
+        MockResponse::ok_xml(emulated_list(keys, &request.query))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let run_unsigned = |args: &[String]| -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_s3tl"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args(args)
+            .output()
+            .expect("run s3tl with cleared env");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. list --no-sign-request
+    let list_args = cli(
+        &server,
+        "list",
+        &["s3://pub-left/", "--no-sign-request", "--no-auto-hints"],
+    );
+    let (code, stdout, stderr) = run_unsigned(&list_args);
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 2);
+
+    // 2. diff --no-sign-request
+    let diff_args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://pub-left/",
+            "s3://pub-right/",
+            "--no-sign-request",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) = run_unsigned(&diff_args);
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["diff"]["equal"], 1);
+    assert_eq!(res["diff"]["left_only"], 1);
+    assert_eq!(res["diff"]["right_only"], 1);
+
+    // 3. check --no-sign-request
+    let check_args = cli(&server, "check", &["s3://pub-left/", "--no-sign-request"]);
+    let (code, stdout, stderr) = run_unsigned(&check_args);
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["check"]["credentials"]["skipped"], "no_sign_request");
+    assert_eq!(res["check"]["probe"]["overall_status"], "compatible");
+
+    // 4. --no-sign-request + -o s3:// rejected cleanly with usage error (exit 2)
+    let before_reqs = server.requests().len();
+    let bad_args = cli(
+        &server,
+        "list",
+        &[
+            "s3://pub-left/",
+            "-o",
+            "s3://out-bucket/prefix/",
+            "--no-sign-request",
+        ],
+    );
+    let (code, stdout, stderr) = run_unsigned(&bad_args);
+    let res = failed_result(code, &stdout, &stderr, 2, "usage.invalid_argument");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--no-sign-request"),
+        "expected crisp --no-sign-request usage error: {res}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        before_reqs,
+        "rejected combination must not issue any S3 requests"
+    );
+}
+
+#[test]
+fn local_mock_s3_express_directory_bucket_session_unordered_list_parquet_and_guards() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let express_bucket = "my-data--use1-az4--x-s3";
+    let out_bucket = "my-out--use1-az4--x-s3";
+    let session_modes = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let session_modes_srv = Arc::clone(&session_modes);
+    let data_reqs = Arc::new(AtomicUsize::new(0));
+    let data_reqs_srv = Arc::clone(&data_reqs);
+
+    let server = MockS3Server::start(move |request, _| {
+        // Handle CreateSession: GET /<bucket>?session=
+        if request.method == "GET" && request.query.contains_key("session") {
+            let auth = request
+                .headers
+                .get("authorization")
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                auth.contains("/s3express/aws4_request"),
+                "CreateSession must sign with service=s3express, got: {auth}"
+            );
+            let mode = request
+                .headers
+                .get("x-amz-create-session-mode")
+                .cloned()
+                .unwrap_or_default();
+            session_modes_srv
+                .lock()
+                .unwrap()
+                .push((request.path.clone(), mode.clone()));
+            let tok = if mode == "ReadWrite" {
+                "express-rw-token"
+            } else {
+                "express-ro-token"
+            };
+            return MockResponse::ok_xml(format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<CreateSessionResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Credentials>
+    <AccessKeyId>ASIAEXPRESSKEY</AccessKeyId>
+    <SecretAccessKey>express-secret-key</SecretAccessKey>
+    <SessionToken>{tok}</SessionToken>
+    <Expiration>2099-01-01T00:00:00Z</Expiration>
+  </Credentials>
+</CreateSessionResult>"#
+            ));
+        }
+
+        // Verify data-plane requests carry x-amz-s3session-token and s3express scope.
+        let auth = request
+            .headers
+            .get("authorization")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            auth.contains("/s3express/aws4_request"),
+            "S3 Express data plane must sign with service=s3express, got: {auth}"
+        );
+        assert!(
+            !request.headers.contains_key("x-amz-security-token"),
+            "S3 Express data plane must use x-amz-s3session-token, not x-amz-security-token"
+        );
+        let sess_tok = request
+            .headers
+            .get("x-amz-s3session-token")
+            .cloned()
+            .unwrap_or_default();
+
+        if request.path.starts_with(&format!("/{out_bucket}")) {
+            assert_eq!(sess_tok, "express-rw-token");
+            if request.method == "PUT" {
+                return MockResponse::empty_ok().with_header("ETag", "\"deadbeef\"");
+            }
+            // Empty output prefix check
+            return MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None));
+        }
+
+        assert_eq!(sess_tok, "express-ro-token");
+        assert!(
+            !request.query.contains_key("start-after"),
+            "S3 Express must never send start-after: {:?}",
+            request.query
+        );
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        data_reqs_srv.fetch_add(1, Ordering::SeqCst);
+        // Deliberately non-lexicographical multi-page directory bucket order!
+        if request.query.get("continuation-token").map(String::as_str) == Some("tok-p2") {
+            MockResponse::ok_xml(list_bucket_xml(
+                "",
+                1000,
+                &["b/second.dat", "y/fifth.dat"],
+                &[],
+                false,
+                None,
+            ))
+        } else {
+            MockResponse::ok_xml(list_bucket_xml(
+                "",
+                1000,
+                &["z/last.dat", "a/first.dat", "m/mid.dat"],
+                &[],
+                true,
+                Some("tok-p2"),
+            ))
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. --dry-run resolves regional S3 Express endpoint & single_segment partitioning.
+    let dry_args = vec![
+        "list".to_string(),
+        format!("s3://{express_bucket}/"),
+        "--region".to_string(),
+        "us-east-1".to_string(),
+        "--dry-run".to_string(),
+    ];
+    let (code, stdout, stderr) = run_cli(&dry_args, dir.path());
+    assert_eq!(code, 0, "stderr={stderr}");
+    let dry: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(dry["status"], "planned");
+    assert_eq!(dry["plan"]["partitioning"], "single_segment");
+    assert_eq!(
+        dry["plan"]["request_url"],
+        format!("https://{express_bucket}.s3express-use1-az4.us-east-1.amazonaws.com/")
+    );
+
+    let check_dry_args = vec![
+        "check".to_string(),
+        format!("s3://{express_bucket}/"),
+        "--region".to_string(),
+        "us-east-1".to_string(),
+        "--dry-run".to_string(),
+    ];
+    let (code, stdout, stderr) = run_cli(&check_dry_args, dir.path());
+    assert_eq!(code, 0, "stderr={stderr}");
+    let cdry: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(cdry["status"], "planned");
+    assert_eq!(
+        cdry["check"]["request_url"],
+        format!("https://{express_bucket}.s3express-use1-az4.us-east-1.amazonaws.com/")
+    );
+
+    // 2. Live list to local Parquet dir: CreateSession(ReadOnly), unordered pages succeed,
+    //    and Parquet RowGroup honestly omits `sorting_columns` while preserving all 5 keys.
+    let out_dir = dir.path().join("express-parquet");
+    let list_args = cli(
+        &server,
+        "list",
+        &[
+            &format!("s3://{express_bucket}/"),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&list_args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 5);
+    assert_eq!(data_reqs.load(Ordering::SeqCst), 2);
+    {
+        let modes = session_modes.lock().unwrap();
+        assert_eq!(modes.len(), 1, "CreateSession must be cached per client");
+        assert_eq!(modes[0].1, "ReadOnly");
+    }
+
+    let part_path = out_dir.join("part-00000.parquet");
+    let pq_bytes = std::fs::read(&part_path).expect("read part-00000.parquet");
+    let reader = SerializedFileReader::new(bytes::Bytes::from(pq_bytes)).unwrap();
+    assert_eq!(reader.metadata().file_metadata().num_rows(), 5);
+    assert_eq!(
+        reader.metadata().row_group(0).sorting_columns(),
+        None,
+        "unsorted S3 Express Parquet Row Group must honestly omit sorting_columns"
+    );
+
+    // 3. List with `-o s3://<express-out>/out/` uses ReadWrite ONLY for the output bucket.
+    let s3out_args = cli(
+        &server,
+        "list",
+        &[
+            &format!("s3://{express_bucket}/"),
+            "-o",
+            &format!("s3://{out_bucket}/out/"),
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&s3out_args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 5);
+    {
+        let modes = session_modes.lock().unwrap();
+        assert!(
+            modes
+                .iter()
+                .any(|(p, m)| p.contains(out_bucket) && m == "ReadWrite"),
+            "S3 Express output must request ReadWrite session: {modes:?}"
+        );
+    }
+
+    // 4. `s3tl check` against S3 Express directory bucket succeeds and marks start_after & versions unsupported.
+    let check_args = cli(&server, "check", &[&format!("s3://{express_bucket}/")]);
+    let (code, stdout, stderr) = run_cli(&check_args, dir.path());
+    let cres = ok_result(code, &stdout, &stderr);
+    assert_eq!(cres["check"]["probe"]["overall_status"], "compatible");
+    assert_eq!(
+        cres["check"]["probe"]["capabilities"]["start_after"]["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        cres["check"]["probe"]["capabilities"]["versions"]["status"],
+        "unsupported"
+    );
+
+    // 5. `diff` and `list --versions` on S3 Express fail fast upfront with endpoint.unsupported.
+    let before = server.requests().len();
+    let diff_args = cli(
+        &server,
+        "diff",
+        &[&format!("s3://{express_bucket}/"), "s3://regular-bucket/"],
+    );
+    let (code, stdout, stderr) = run_cli(&diff_args, dir.path());
+    failed_result(code, &stdout, &stderr, 3, "endpoint.unsupported");
+
+    let ver_args = cli(
+        &server,
+        "list",
+        &[&format!("s3://{express_bucket}/"), "--versions"],
+    );
+    let (code, stdout, stderr) = run_cli(&ver_args, dir.path());
+    failed_result(code, &stdout, &stderr, 3, "endpoint.unsupported");
+    assert_eq!(
+        server.requests().len(),
+        before,
+        "unsupported S3 Express diff/--versions must fail before network I/O"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_mock_https_ca_bundle_and_smart_path_style_fallback() {
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_key = dir.path().join("ca.key");
+    let ca_pem = dir.path().join("ca.pem");
+    let srv_key = dir.path().join("srv.key");
+    let srv_csr = dir.path().join("srv.csr");
+    let srv_pem = dir.path().join("srv.pem");
+    let ext_cfg = dir.path().join("san.cnf");
+    // Server cert is valid for `127.0.0.1`, `minio.corp.internal`,
+    // `oss-bucket.minio.corp.internal`, and `denied-bucket.minio.corp.internal`
+    // (NOT `tls-bucket.minio.corp.internal`!).
+    std::fs::write(
+        &ext_cfg,
+        "subjectAltName=IP:127.0.0.1,DNS:minio.corp.internal,DNS:oss-bucket.minio.corp.internal,DNS:denied-bucket.minio.corp.internal\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
+    )
+    .unwrap();
+
+    let run_openssl = |args: &[&str]| {
+        let status = Command::new("openssl")
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .status()
+            .expect("invoke openssl");
+        assert!(status.success(), "openssl {:?} failed", args);
+    };
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        ca_key.to_str().unwrap(),
+        "-out",
+        ca_pem.to_str().unwrap(),
+        "-days",
+        "1",
+        "-subj",
+        "/CN=s3tl-test-ca",
+    ]);
+    run_openssl(&[
+        "req",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        srv_key.to_str().unwrap(),
+        "-out",
+        srv_csr.to_str().unwrap(),
+        "-subj",
+        "/CN=minio.corp.internal",
+    ]);
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-in",
+        srv_csr.to_str().unwrap(),
+        "-CA",
+        ca_pem.to_str().unwrap(),
+        "-CAkey",
+        ca_key.to_str().unwrap(),
+        "-CAcreateserial",
+        "-out",
+        srv_pem.to_str().unwrap(),
+        "-days",
+        "1",
+        "-extfile",
+        ext_cfg.to_str().unwrap(),
+    ]);
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&srv_pem)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(&srv_key).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_cfg = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let paths_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let paths_srv = Arc::clone(&paths_seen);
+
+    let handle = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((tcp, _)) => {
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                    let cfg = Arc::clone(&server_cfg);
+                    let paths = Arc::clone(&paths_srv);
+                    thread::spawn(move || {
+                        let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                            return;
+                        };
+                        let mut tls = rustls::StreamOwned::new(conn, tcp);
+                        let mut buf = [0u8; 8192];
+                        let Ok(n) = tls.read(&mut buf) else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req_text.lines().next().unwrap_or("");
+                        let host_hdr = req_text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("host").then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let target = parts.next().unwrap_or("/");
+                        paths
+                            .lock()
+                            .unwrap()
+                            .push(format!("{method} {host_hdr} {target}"));
+                        let resp = if host_hdr.starts_with("denied-bucket.")
+                            || target.starts_with("/denied-bucket")
+                        {
+                            let body = if method == "HEAD" {
+                                String::new()
+                            } else {
+                                "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>".to_string()
+                            };
+                            format!(
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        } else {
+                            let body = if method == "HEAD" {
+                                String::new()
+                            } else {
+                                list_bucket_xml("", 1000, &["tls/ok.dat"], &[], false, None)
+                            };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        };
+                        let _ = tls.write_all(resp.as_bytes());
+                        let _ = tls.flush();
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Local offline HTTP CONNECT proxy tunneling `*.minio.corp.internal` to `127.0.0.1:<port>`.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    proxy_listener.set_nonblocking(true).unwrap();
+    let stop_proxy = Arc::clone(&stop);
+    let proxy_handle = thread::spawn(move || {
+        while !stop_proxy.load(Ordering::Relaxed) {
+            match proxy_listener.accept() {
+                Ok((mut client, _)) => {
+                    thread::spawn(move || {
+                        let _ = client.set_nonblocking(false);
+                        let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = client.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut header_buf = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !header_buf.ends_with(b"\r\n\r\n") && header_buf.len() < 4096 {
+                            match client.read(&mut byte) {
+                                Ok(1) => header_buf.push(byte[0]),
+                                _ => return,
+                            }
+                        }
+                        if !header_buf.starts_with(b"CONNECT ") {
+                            return;
+                        }
+                        let Ok(upstream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+                            return;
+                        };
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = upstream.set_write_timeout(Some(Duration::from_secs(2)));
+                        if client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut c_read = client.try_clone().unwrap();
+                        let mut u_write = upstream.try_clone().unwrap();
+                        let mut u_read = upstream;
+                        let mut c_write = client;
+                        let t1 = thread::spawn(move || {
+                            let _ = std::io::copy(&mut c_read, &mut u_write);
+                            let _ = u_write.shutdown(std::net::Shutdown::Write);
+                        });
+                        let _ = std::io::copy(&mut u_read, &mut c_write);
+                        let _ = c_write.shutdown(std::net::Shutdown::Write);
+                        let _ = t1.join();
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let ip_ep = format!("https://127.0.0.1:{port}");
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let base_args_for = |bucket: &str, ep: &str| {
+        vec![
+            "list".to_string(),
+            format!("s3://{bucket}/"),
+            "--endpoint-url".to_string(),
+            ep.to_string(),
+            "--region".to_string(),
+            "us-east-1".to_string(),
+            "--no-auto-hints".to_string(),
+        ]
+    };
+
+    // (a) Without AWS_CA_BUNDLE: self-signed CA fails TLS cleanly (exit 3).
+    let out = mock_command(dir.path(), &[])
+        .args(base_args_for("tls-bucket", &ip_ep))
+        .output()
+        .unwrap();
+    let res = failed_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        3,
+        "endpoint.tls_error",
+    );
+    assert_eq!(res["error"]["retryable"], false);
+
+    // (b) With AWS_CA_BUNDLE=<ca.pem>: succeeds over HTTPS!
+    let out = mock_command(dir.path(), &[("AWS_CA_BUNDLE", ca_pem.to_str().unwrap())])
+        .args(base_args_for("tls-bucket", &ip_ep))
+        .output()
+        .unwrap();
+    let res = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(res["stats"]["objects"], 1);
+
+    // (c) With profile `ca_bundle` in AWS_CONFIG_FILE (and NO AWS_CA_BUNDLE env): succeeds!
+    let aws_cfg = dir.path().join("aws-config");
+    std::fs::write(
+        &aws_cfg,
+        format!("[default]\nca_bundle = {}\n", ca_pem.display()),
+    )
+    .unwrap();
+    let out = mock_command(
+        dir.path(),
+        &[("AWS_CONFIG_FILE", aws_cfg.to_str().unwrap())],
+    )
+    .args(base_args_for("tls-bucket", &ip_ep))
+    .output()
+    .unwrap();
+    let res = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(res["stats"]["objects"], 1);
+
+    // (d) Missing AWS_CA_BUNDLE fails fast (exit 3) without silently falling back to system roots!
+    let missing_ca = dir.path().join("does-not-exist.pem");
+    let out = mock_command(
+        dir.path(),
+        &[("AWS_CA_BUNDLE", missing_ca.to_str().unwrap())],
+    )
+    .args(base_args_for("tls-bucket", &ip_ep))
+    .output()
+    .unwrap();
+    failed_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        3,
+        "endpoint.tls_error",
+    );
+
+    // (e) Smart Path-Style fallback on custom domain `https://minio.corp.internal:9443`
+    //     whose cert matches `minio.corp.internal` (NOT `tls-bucket.minio.corp.internal`):
+    //     `--dry-run` stays deterministic (`path_style == false`, zero network I/O),
+    //     while real `list` and `check` detect TlsHostnameMismatch and lock to `path_style == true`.
+    let host_ep = "https://minio.corp.internal:9443";
+    let mut dry_args = base_args_for("tls-bucket", host_ep);
+    dry_args.push("--dry-run".to_string());
+    let out = mock_command(dir.path(), &[])
+        .args(&dry_args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let dry_res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dry_res["status"], "planned");
+    assert_eq!(dry_res["source"]["path_style"], false);
+
+    let out = mock_command(
+        dir.path(),
+        &[
+            ("AWS_CA_BUNDLE", ca_pem.to_str().unwrap()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+        ],
+    )
+    .args(base_args_for("tls-bucket", host_ep))
+    .output()
+    .unwrap();
+    let res = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(res["stats"]["objects"], 1);
+    assert_eq!(
+        res["source"]["path_style"], true,
+        "list must lock session to path_style=true after vhost TLS mismatch: {res}"
+    );
+
+    // `s3tl check` performs the same smart fallback cleanly.
+    let out = mock_command(
+        dir.path(),
+        &[
+            ("AWS_CA_BUNDLE", ca_pem.to_str().unwrap()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+        ],
+    )
+    .args([
+        "check",
+        "s3://tls-bucket/",
+        "--endpoint-url",
+        host_ep,
+        "--region",
+        "us-east-1",
+    ])
+    .output()
+    .unwrap();
+    let cres = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(cres["check"]["path_style"], true);
+    assert_eq!(cres["check"]["probe"]["addressing_style"], "path");
+
+    // (f) Virtual-hosted compatible endpoint (`oss-bucket.minio.corp.internal` in SAN)
+    //     stays virtual-hosted (`path_style == false`) without falling back.
+    let out = mock_command(
+        dir.path(),
+        &[
+            ("AWS_CA_BUNDLE", ca_pem.to_str().unwrap()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+        ],
+    )
+    .args(base_args_for("oss-bucket", host_ep))
+    .output()
+    .unwrap();
+    let ores = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(ores["stats"]["objects"], 1);
+    assert_eq!(ores["source"]["path_style"], false);
+
+    // (g) HTTP 403 AccessDenied on virtual-hosted MUST NOT trigger path-style fallback!
+    paths_seen.lock().unwrap().clear();
+    let out = mock_command(
+        dir.path(),
+        &[
+            ("AWS_CA_BUNDLE", ca_pem.to_str().unwrap()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+        ],
+    )
+    .args(base_args_for("denied-bucket", host_ep))
+    .output()
+    .unwrap();
+    let dres = failed_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        3,
+        "auth.access_denied",
+    );
+    assert_eq!(dres["source"]["path_style"], false);
+    assert!(
+        paths_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| !p.contains("/denied-bucket")),
+        "403 AccessDenied must not fall back to path-style: {:?}",
+        paths_seen.lock().unwrap()
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    let _ = proxy_handle.join();
 }

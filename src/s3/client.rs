@@ -1,13 +1,16 @@
 //! Direct typed S3 client over [`S3Transport`], [`CredentialsCache`],
 //! [`SigV4Signer`], and streaming [`xml`](super::xml) parsers.
 
-use crate::s3::credentials::{CredentialsCache, CredsError};
+use crate::s3::credentials::{
+    Credentials, CredentialsCache, CredentialsProvider, CredsError, CredsFuture,
+};
 use crate::s3::endpoint::BucketEndpoint;
 use crate::s3::pool::{OriginPool, PooledBody, RawResponse, S3Transport, TransportError};
 use crate::s3::sigv4::{EMPTY_PAYLOAD_SHA256, ExtraHeader, SigV4Signer, build_path_and_query};
 use crate::s3::xml::{
     CompleteMultipartOutcome, CompleteMultipartStreamParser, ListV2Page, ListV2StreamParser,
-    ListVersionsPage, ListVersionsStreamParser, parse_error_xml, parse_upload_id_xml,
+    ListVersionsPage, ListVersionsStreamParser, parse_create_session_xml, parse_error_xml,
+    parse_upload_id_xml,
 };
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT};
@@ -29,6 +32,8 @@ const OFFLOAD_SHA256_MIN_BYTES: usize = 256 * 1024;
 static H_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
 static H_AMZ_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
 static H_AMZ_SECURITY_TOKEN: HeaderName = HeaderName::from_static("x-amz-security-token");
+static H_AMZ_S3SESSION_TOKEN: HeaderName = HeaderName::from_static("x-amz-s3session-token");
+static H_AMZ_CREATE_SESSION_MODE: HeaderName = HeaderName::from_static("x-amz-create-session-mode");
 static H_AMZ_CHECKSUM_MODE: HeaderName = HeaderName::from_static("x-amz-checksum-mode");
 static V_USER_AGENT: HeaderValue =
     HeaderValue::from_static(concat!("s3tl/", env!("CARGO_PKG_VERSION")));
@@ -42,6 +47,7 @@ pub struct S3Shared {
     pub transport: S3Transport,
     pub credentials: Arc<CredentialsCache>,
     pub default_region: Option<String>,
+    pub no_sign_request: bool,
 }
 
 /// Resolve the ambient signing region strictly from local sources
@@ -52,32 +58,37 @@ pub fn resolve_local_region_blocking() -> Option<String> {
 }
 
 impl S3Shared {
-    /// Load AWS credentials and local default region, accepting an optional
-    /// AWS-only CLI `--region` fallback for STS/SSO credential providers when
-    /// no local `AWS_REGION`/`~/.aws/config` region is set. `self.default_region`
-    /// always reflects only ambient local env/profile config so one side's
-    /// `--region` (e.g. R2 `auto` or BOS `bj`) never poisons another side's
-    /// bucket region.
-    pub async fn from_env_with_region(
+    /// Load TLS root certificates (honoring `AWS_CA_BUNDLE` and active profile
+    /// `ca_bundle`), AWS credentials (skipped when `no_sign_request` is true),
+    /// and local default region. Fails fast if an explicitly configured CA
+    /// bundle cannot be read or contains no valid PEM certificates.
+    pub async fn try_from_env_with_options(
         connect_timeout: Duration,
         aws_region_hint: Option<&str>,
-    ) -> Self {
-        let transport = tokio::task::spawn_blocking(move || S3Transport::new(connect_timeout))
+        no_sign_request: bool,
+    ) -> Result<Self, String> {
+        let transport = tokio::task::spawn_blocking(move || S3Transport::try_new(connect_timeout))
             .await
-            .unwrap_or_else(|_| S3Transport::new(connect_timeout));
+            .map_err(|e| format!("TLS initialization task failed: {e}"))??;
         let default_region = resolve_local_region_blocking();
-        let sanitized_hint = aws_region_hint
-            .map(str::trim)
-            .filter(|r| !r.is_empty() && super::endpoint::validate_region(r).is_ok())
-            .map(str::to_string);
-        let sts_region = default_region
-            .clone()
-            .or(sanitized_hint)
-            .unwrap_or_else(|| "us-east-1".to_string());
-        let provider =
-            crate::s3::credentials::default_credentials_provider(transport.clone(), sts_region);
-        let credentials = Arc::new(CredentialsCache::new(provider));
-        Self::from_parts(transport, credentials, default_region)
+        let credentials = if no_sign_request {
+            Arc::new(CredentialsCache::new(None))
+        } else {
+            let sanitized_hint = aws_region_hint
+                .map(str::trim)
+                .filter(|r| !r.is_empty() && super::endpoint::validate_region(r).is_ok())
+                .map(str::to_string);
+            let sts_region = default_region
+                .clone()
+                .or(sanitized_hint)
+                .unwrap_or_else(|| "us-east-1".to_string());
+            let provider =
+                crate::s3::credentials::default_credentials_provider(transport.clone(), sts_region);
+            Arc::new(CredentialsCache::new(provider))
+        };
+        let mut shared = Self::from_parts(transport, credentials, default_region);
+        shared.no_sign_request = no_sign_request;
+        Ok(shared)
     }
 
     /// Construct shared S3 state from explicit transport, credentials, and default region.
@@ -90,6 +101,7 @@ impl S3Shared {
             transport,
             credentials,
             default_region,
+            no_sign_request: false,
         }
     }
 }
@@ -115,6 +127,8 @@ pub enum S3Error {
     CredentialsTransient(String),
     /// Non-retryable proxy configuration or authentication failure (e.g. 407, socks5).
     ProxyConfig(String),
+    /// Non-retryable TLS certificate hostname mismatch (`NotValidForName` / `UnrecognisedName`).
+    TlsHostnameMismatch(String),
     /// Non-retryable TLS certificate, SNI, or handshake configuration failure.
     Tls(String),
     /// Non-retryable malformed HTTP request construction error.
@@ -124,7 +138,9 @@ pub enum S3Error {
     UnsupportedResponse(String),
     /// Connect, DNS, TLS, or read timed out.
     Timeout(String),
-    /// TCP connect or DNS resolution failed (endpoint unreachable).
+    /// DNS hostname lookup failed (NXDOMAIN / unresolvable host).
+    DnsNotFound(String),
+    /// TCP connect failed (endpoint unreachable).
     Connect(String),
     /// Transient TLS, proxy, or HTTP stream transport error.
     Transport(String),
@@ -150,10 +166,12 @@ impl std::fmt::Display for S3Error {
             | S3Error::Credentials(m)
             | S3Error::CredentialsTransient(m)
             | S3Error::ProxyConfig(m)
+            | S3Error::TlsHostnameMismatch(m)
             | S3Error::Tls(m)
             | S3Error::InvalidRequest(m)
             | S3Error::UnsupportedResponse(m)
             | S3Error::Timeout(m)
+            | S3Error::DnsNotFound(m)
             | S3Error::Connect(m)
             | S3Error::Transport(m)
             | S3Error::XmlParse(m) => f.write_str(m),
@@ -193,6 +211,16 @@ impl S3Error {
         matches!(self, S3Error::MissingCredentials(_))
     }
 
+    /// Whether this error is an unambiguous virtual-hosted subdomain failure
+    /// (`{bucket}.{host}` NXDOMAIN or TLS certificate hostname mismatch) where
+    /// probing path-style on the base custom endpoint is safe and justified.
+    pub fn is_virtual_host_fallback_signal(&self) -> bool {
+        matches!(
+            self,
+            S3Error::DnsNotFound(_) | S3Error::TlsHostnameMismatch(_)
+        )
+    }
+
     /// Single canonical classification of an [`S3Error`] into [`crate::error::ErrorKind`].
     ///
     /// Exhaustive with no wildcard catch-all so adding an [`S3Error`] variant
@@ -204,14 +232,14 @@ impl S3Error {
             S3Error::Credentials(_) => ErrorKind::CredentialsProvider,
             S3Error::CredentialsTransient(_) => ErrorKind::CredentialsTransient,
             S3Error::ProxyConfig(_) => ErrorKind::EndpointUnreachable,
-            S3Error::Tls(_) => ErrorKind::TlsError,
+            S3Error::TlsHostnameMismatch(_) | S3Error::Tls(_) => ErrorKind::TlsError,
             S3Error::InvalidRequest(_) => ErrorKind::BadRequest,
             S3Error::UnsupportedResponse(_) => ErrorKind::NotImplemented,
             S3Error::Service { status, code, .. } => {
                 ErrorKind::from_service_response(code.as_deref(), *status)
             }
             S3Error::Timeout(_) => ErrorKind::ClientConnectionTimeout,
-            S3Error::Connect(_) => {
+            S3Error::DnsNotFound(_) | S3Error::Connect(_) => {
                 if endpoint_answered {
                     ErrorKind::ClientGeneric
                 } else {
@@ -236,7 +264,7 @@ impl S3Error {
             // `S3Error::Timeout` is only produced from `TransportError::ConnectTimeout`
             // (pre-connect, zero bytes transmitted).
             S3Error::Timeout(_) | S3Error::CredentialsTransient(_) => true,
-            S3Error::Connect(_) => endpoint_answered,
+            S3Error::DnsNotFound(_) | S3Error::Connect(_) => endpoint_answered,
             S3Error::Service { status, code, .. } => {
                 crate::error::ErrorKind::from_service_response(code.as_deref(), *status)
                     .is_retryable()
@@ -244,6 +272,7 @@ impl S3Error {
             S3Error::MissingCredentials(_)
             | S3Error::Credentials(_)
             | S3Error::ProxyConfig(_)
+            | S3Error::TlsHostnameMismatch(_)
             | S3Error::Tls(_)
             | S3Error::InvalidRequest(_)
             | S3Error::UnsupportedResponse(_)
@@ -321,6 +350,212 @@ pub struct CompletedPart {
     pub etag: String,
 }
 
+/// Session permission scope requested from S3 Express `CreateSession`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpressSessionMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl ExpressSessionMode {
+    const fn as_header_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "ReadOnly",
+            Self::ReadWrite => "ReadWrite",
+        }
+    }
+}
+
+/// Native AWS S3 Express One Zone `CreateSession` (`GET /?session`) provider
+/// backed by [`CredentialsCache`] for lock-free reads, single-flight refresh,
+/// and proactive pre-expiry renewal.
+struct S3ExpressSessionProvider {
+    transport: S3Transport,
+    pool: Arc<OriginPool>,
+    proxy_intercept: Option<Intercept>,
+    endpoint: BucketEndpoint,
+    base_credentials: Arc<CredentialsCache>,
+    mode: ExpressSessionMode,
+    signer: SigV4Signer,
+}
+
+impl std::fmt::Debug for S3ExpressSessionProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3ExpressSessionProvider")
+            .field("bucket", &self.endpoint.bucket)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+impl CredentialsProvider for S3ExpressSessionProvider {
+    fn provide_credentials(&self) -> CredsFuture<'_> {
+        Box::pin(async move {
+            let canonical_uri = self.endpoint.bucket_path();
+            let (path_and_query_str, query_start) =
+                build_path_and_query(canonical_uri, &[("session", "")]);
+            let path_and_query_bytes = Bytes::from(path_and_query_str);
+            let path_and_query = PathAndQuery::from_maybe_shared(path_and_query_bytes.clone())
+                .map_err(|e| {
+                    CredsError::Provider(format!("invalid CreateSession path/query: {e}"))
+                })?;
+            let canonical_query = std::str::from_utf8(&path_and_query_bytes[query_start..])
+                .expect("canonical query is valid ASCII");
+
+            let mode_str = self.mode.as_header_str();
+            let extra = [ExtraHeader {
+                name: "x-amz-create-session-mode",
+                value: mode_str,
+            }];
+
+            for attempt in 0..2 {
+                let now = SystemTime::now();
+                let base_creds = self.base_credentials.get_at(now).await?;
+                let signed = self.signer.sign(
+                    "GET",
+                    canonical_uri,
+                    canonical_query,
+                    &self.endpoint.host_header,
+                    &self.endpoint.region,
+                    &base_creds,
+                    EMPTY_PAYLOAD_SHA256,
+                    &extra,
+                    now,
+                );
+
+                let auth_val = HeaderValue::from_maybe_shared(Bytes::from(signed.authorization))
+                    .map_err(|e| {
+                        CredsError::Provider(format!(
+                            "invalid Authorization header for S3 Express CreateSession: {e}"
+                        ))
+                    })?;
+                let mut headers = Vec::with_capacity(6);
+                headers.push((USER_AGENT, V_USER_AGENT.clone()));
+                headers.push((H_AMZ_DATE.clone(), signed.amz_date_header));
+                headers.push((H_AMZ_CONTENT_SHA256.clone(), V_EMPTY_SHA256.clone()));
+                headers.push((
+                    H_AMZ_CREATE_SESSION_MODE.clone(),
+                    HeaderValue::from_static(mode_str),
+                ));
+                headers.push((AUTHORIZATION, auth_val));
+                if let Some(tok_hdr) = &base_creds.session_token_header {
+                    headers.push((H_AMZ_SECURITY_TOKEN.clone(), tok_hdr.clone()));
+                } else if let Some(tok) = &base_creds.session_token {
+                    let val = HeaderValue::from_str(tok).map_err(|e| {
+                        CredsError::Provider(format!(
+                            "invalid session token header for CreateSession: {e}"
+                        ))
+                    })?;
+                    headers.push((H_AMZ_SECURITY_TOKEN.clone(), val));
+                }
+
+                let resp = self
+                    .transport
+                    .send_on_pool(
+                        &self.pool,
+                        self.proxy_intercept.as_ref(),
+                        self.endpoint.scheme,
+                        &self.endpoint.uri_scheme,
+                        &self.endpoint.authority,
+                        &self.endpoint.host,
+                        self.endpoint.port,
+                        &self.endpoint.host_header_value,
+                        Method::GET,
+                        &path_and_query,
+                        &headers,
+                        Bytes::new(),
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        TransportError::ConnectTimeout(m)
+                        | TransportError::Tls(m)
+                        | TransportError::Proxy(m)
+                        | TransportError::Http(m) => {
+                            CredsError::Transient(format!("S3 Express CreateSession failed: {m}"))
+                        }
+                        TransportError::Connect(io_err) => CredsError::Transient(format!(
+                            "S3 Express CreateSession connect failed: {io_err}"
+                        )),
+                        TransportError::DnsNotFound(m)
+                        | TransportError::TlsHostnameMismatch(m)
+                        | TransportError::TlsConfig(m)
+                        | TransportError::ProxyConfig(m)
+                        | TransportError::InvalidRequest(m) => {
+                            CredsError::Provider(format!("S3 Express CreateSession failed: {m}"))
+                        }
+                    })?;
+
+                let status = resp.status.as_u16();
+                if !resp.status.is_success() {
+                    let err = read_service_error(resp).await;
+                    let is_expired = err.code().is_some_and(|code| {
+                        crate::error::ErrorKind::from_s3_code(Some(code))
+                            == crate::error::ErrorKind::ExpiredToken
+                    });
+                    if attempt == 0
+                        && is_expired
+                        && self
+                            .base_credentials
+                            .refresh_after_expiry(&base_creds)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let msg = format!("S3 Express CreateSession failed: {err}");
+                    if status == 429 || status >= 500 {
+                        return Err(CredsError::Transient(msg));
+                    }
+                    return Err(CredsError::Provider(msg));
+                }
+
+                let body = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES)
+                    .await
+                    .map_err(|e| {
+                        CredsError::Transient(format!(
+                            "S3 Express CreateSession body read failed: {e}"
+                        ))
+                    })?;
+                let parsed = parse_create_session_xml(&body).map_err(|e| {
+                    CredsError::Provider(format!("S3 Express CreateSession XML invalid: {e}"))
+                })?;
+                let akid = parsed
+                    .access_key_id
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        CredsError::Provider(
+                            "S3 Express CreateSession response missing AccessKeyId".to_string(),
+                        )
+                    })?;
+                let secret = parsed
+                    .secret_access_key
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CredsError::Provider(
+                            "S3 Express CreateSession response missing SecretAccessKey".to_string(),
+                        )
+                    })?;
+                let session_token =
+                    parsed
+                        .session_token
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            CredsError::Provider(
+                                "S3 Express CreateSession response missing SessionToken"
+                                    .to_string(),
+                            )
+                        })?;
+                let expiry = parsed
+                    .expiration
+                    .as_deref()
+                    .and_then(|s| crate::time_util::parse_rfc3339_system_time(s.trim()).ok());
+                return Ok(Credentials::new(akid, secret, Some(session_token), expiry));
+            }
+            unreachable!("CreateSession returns within 2 attempts")
+        })
+    }
+}
+
 /// Bucket-scoped direct S3 client. Cheaply `Clone` via `Arc`.
 #[derive(Clone, Debug)]
 pub struct S3Client {
@@ -331,6 +566,7 @@ struct S3ClientInner {
     endpoint: BucketEndpoint,
     shared: S3Shared,
     signer: SigV4Signer,
+    express_session: Option<Arc<CredentialsCache>>,
     pool: Arc<OriginPool>,
     proxy_intercept: Option<Intercept>,
 }
@@ -341,6 +577,7 @@ impl std::fmt::Debug for S3ClientInner {
             .field("endpoint", &self.endpoint)
             .field("pool", &self.pool)
             .field("has_proxy", &self.proxy_intercept.is_some())
+            .field("is_s3_express", &self.endpoint.is_s3_express)
             .finish()
     }
 }
@@ -353,6 +590,24 @@ impl S3Client {
         endpoint_url: Option<&str>,
         force_path_style: bool,
     ) -> Result<Self, String> {
+        Self::new_with_session_mode(
+            shared,
+            bucket,
+            region,
+            endpoint_url,
+            force_path_style,
+            ExpressSessionMode::ReadOnly,
+        )
+    }
+
+    pub fn new_with_session_mode(
+        shared: &S3Shared,
+        bucket: &str,
+        region: Option<&str>,
+        endpoint_url: Option<&str>,
+        force_path_style: bool,
+        express_mode: ExpressSessionMode,
+    ) -> Result<Self, String> {
         let eff_region = region
             .filter(|r| !r.is_empty())
             .or(shared.default_region.as_deref())
@@ -364,15 +619,39 @@ impl S3Client {
         let proxy_intercept = shared
             .transport
             .proxy_for_origin(endpoint.scheme, &endpoint.host_header);
+        let (signer, express_session) = if endpoint.is_s3_express && !shared.no_sign_request {
+            let provider = S3ExpressSessionProvider {
+                transport: shared.transport.clone(),
+                pool: Arc::clone(&pool),
+                proxy_intercept: proxy_intercept.clone(),
+                endpoint: endpoint.clone(),
+                base_credentials: Arc::clone(&shared.credentials),
+                mode: express_mode,
+                signer: SigV4Signer::new_for_service("s3express", "x-amz-security-token"),
+            };
+            (
+                SigV4Signer::new_s3_express(),
+                Some(Arc::new(CredentialsCache::new(Some(Arc::new(provider))))),
+            )
+        } else {
+            (SigV4Signer::new(), None)
+        };
         Ok(Self {
             inner: Arc::new(S3ClientInner {
                 endpoint,
                 shared: shared.clone(),
-                signer: SigV4Signer::new(),
+                signer,
+                express_session,
                 pool,
                 proxy_intercept,
             }),
         })
+    }
+
+    /// Whether this client targets an AWS S3 Express One Zone directory bucket.
+    #[inline]
+    pub fn is_s3_express(&self) -> bool {
+        self.inner.endpoint.is_s3_express
     }
 
     /// Execute one `ListObjectsV2` request and stream-parse the response body
@@ -872,6 +1151,37 @@ impl S3Client {
             .expect("canonical query is valid ASCII");
 
         let ep = &self.inner.endpoint;
+        const EMPTY_HDR: (HeaderName, HeaderValue) =
+            (HeaderName::from_static("x"), HeaderValue::from_static(""));
+
+        if self.inner.shared.no_sign_request {
+            let mut headers = [EMPTY_HDR; 10];
+            let mut hlen = 0usize;
+            headers[hlen] = (USER_AGENT, V_USER_AGENT.clone());
+            hlen += 1;
+            push_extra_headers(&mut headers, &mut hlen, extra_headers)?;
+            return self
+                .inner
+                .shared
+                .transport
+                .send_on_pool(
+                    &self.inner.pool,
+                    self.inner.proxy_intercept.as_ref(),
+                    ep.scheme,
+                    &ep.uri_scheme,
+                    &ep.authority,
+                    &ep.host,
+                    ep.port,
+                    &ep.host_header_value,
+                    method,
+                    &path_and_query,
+                    &headers[..hlen],
+                    body,
+                )
+                .await
+                .map_err(map_transport_error);
+        }
+
         let computed_sha;
         let sha_ref = if let Some(sha) = precomputed_sha {
             sha
@@ -882,19 +1192,18 @@ impl S3Client {
             &computed_sha
         };
 
+        let (creds_cache, token_header_name) = match &self.inner.express_session {
+            Some(cache) => (cache, &H_AMZ_S3SESSION_TOKEN),
+            None => (&self.inner.shared.credentials, &H_AMZ_SECURITY_TOKEN),
+        };
+
         for attempt in 0..2 {
             let now = SystemTime::now();
-            let creds = self
-                .inner
-                .shared
-                .credentials
-                .get_at(now)
-                .await
-                .map_err(|e| match e {
-                    CredsError::Missing(m) => S3Error::MissingCredentials(m),
-                    CredsError::Transient(m) => S3Error::CredentialsTransient(m),
-                    CredsError::Provider(m) => S3Error::Credentials(m),
-                })?;
+            let creds = creds_cache.get_at(now).await.map_err(|e| match e {
+                CredsError::Missing(m) => S3Error::MissingCredentials(m),
+                CredsError::Transient(m) => S3Error::CredentialsTransient(m),
+                CredsError::Provider(m) => S3Error::Credentials(m),
+            })?;
 
             let signed = self.inner.signer.sign(
                 method.as_str(),
@@ -908,8 +1217,6 @@ impl S3Client {
                 now,
             );
 
-            const EMPTY_HDR: (HeaderName, HeaderValue) =
-                (HeaderName::from_static("x"), HeaderValue::from_static(""));
             let mut headers = [EMPTY_HDR; 10];
             let mut hlen = 0usize;
             headers[hlen] = (USER_AGENT, V_USER_AGENT.clone());
@@ -935,11 +1242,11 @@ impl S3Client {
             );
             hlen += 1;
             if let Some(tok_hdr) = &creds.session_token_header {
-                headers[hlen] = (H_AMZ_SECURITY_TOKEN.clone(), tok_hdr.clone());
+                headers[hlen] = (token_header_name.clone(), tok_hdr.clone());
                 hlen += 1;
             } else if let Some(tok) = &creds.session_token {
                 headers[hlen] = (
-                    H_AMZ_SECURITY_TOKEN.clone(),
+                    token_header_name.clone(),
                     HeaderValue::from_str(tok).map_err(|e| {
                         S3Error::Credentials(format!(
                             "invalid session token header (check AWS_SESSION_TOKEN for control characters): {e}"
@@ -948,31 +1255,7 @@ impl S3Client {
                 );
                 hlen += 1;
             }
-            for eh in extra_headers {
-                debug_assert!(hlen < headers.len(), "too many request headers");
-                let pair = match eh.name {
-                    "x-amz-checksum-mode" if eh.value == "ENABLED" => {
-                        (H_AMZ_CHECKSUM_MODE.clone(), V_CHECKSUM_ENABLED.clone())
-                    }
-                    "content-type" => (
-                        CONTENT_TYPE,
-                        HeaderValue::from_str(eh.value).map_err(|e| {
-                            S3Error::InvalidRequest(format!("invalid Content-Type: {e}"))
-                        })?,
-                    ),
-                    other => {
-                        let name = HeaderName::from_bytes(other.as_bytes()).map_err(|e| {
-                            S3Error::InvalidRequest(format!("invalid header '{other}': {e}"))
-                        })?;
-                        let val = HeaderValue::from_str(eh.value).map_err(|e| {
-                            S3Error::InvalidRequest(format!("invalid header value: {e}"))
-                        })?;
-                        (name, val)
-                    }
-                };
-                headers[hlen] = pair;
-                hlen += 1;
-            }
+            push_extra_headers(&mut headers, &mut hlen, extra_headers)?;
 
             let resp = self
                 .inner
@@ -1014,13 +1297,7 @@ impl S3Client {
                         .bucket_region()
                         .is_none_or(|r| r.eq_ignore_ascii_case(&ep.region));
                 let refreshed = if explicit_expired {
-                    match self
-                        .inner
-                        .shared
-                        .credentials
-                        .refresh_after_expiry(&creds)
-                        .await
-                    {
+                    match creds_cache.refresh_after_expiry(&creds).await {
                         Ok(r) => r,
                         Err(CredsError::Transient(msg)) => {
                             return Err(S3Error::CredentialsTransient(msg));
@@ -1028,9 +1305,7 @@ impl S3Client {
                         Err(_) => false,
                     }
                 } else if speculative_head {
-                    self.inner
-                        .shared
-                        .credentials
+                    creds_cache
                         .refresh_after_head_rejection(&creds)
                         .await
                         .unwrap_or(false)
@@ -1048,11 +1323,44 @@ impl S3Client {
     }
 }
 
+fn push_extra_headers(
+    headers: &mut [(HeaderName, HeaderValue); 10],
+    hlen: &mut usize,
+    extra_headers: &[ExtraHeader<'_>],
+) -> Result<(), S3Error> {
+    for eh in extra_headers {
+        debug_assert!(*hlen < headers.len(), "too many request headers");
+        let pair = match eh.name {
+            "x-amz-checksum-mode" if eh.value == "ENABLED" => {
+                (H_AMZ_CHECKSUM_MODE.clone(), V_CHECKSUM_ENABLED.clone())
+            }
+            "content-type" => (
+                CONTENT_TYPE,
+                HeaderValue::from_str(eh.value)
+                    .map_err(|e| S3Error::InvalidRequest(format!("invalid Content-Type: {e}")))?,
+            ),
+            other => {
+                let name = HeaderName::from_bytes(other.as_bytes()).map_err(|e| {
+                    S3Error::InvalidRequest(format!("invalid header '{other}': {e}"))
+                })?;
+                let val = HeaderValue::from_str(eh.value)
+                    .map_err(|e| S3Error::InvalidRequest(format!("invalid header value: {e}")))?;
+                (name, val)
+            }
+        };
+        headers[*hlen] = pair;
+        *hlen += 1;
+    }
+    Ok(())
+}
+
 fn map_transport_error(err: TransportError) -> S3Error {
     match err {
         TransportError::ConnectTimeout(m) => S3Error::Timeout(m),
+        TransportError::DnsNotFound(m) => S3Error::DnsNotFound(m),
         TransportError::Connect(e) => S3Error::Connect(e.to_string()),
         TransportError::ProxyConfig(m) => S3Error::ProxyConfig(m),
+        TransportError::TlsHostnameMismatch(m) => S3Error::TlsHostnameMismatch(m),
         TransportError::TlsConfig(m) => S3Error::Tls(m),
         TransportError::InvalidRequest(m) => S3Error::InvalidRequest(m),
         TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
