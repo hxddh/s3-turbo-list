@@ -1097,9 +1097,11 @@ fn classify_transport_error(err: TransportError, label: &str) -> CredsError {
     match err {
         TransportError::InvalidRequest(m)
         | TransportError::ProxyConfig(m)
+        | TransportError::TlsHostnameMismatch(m)
         | TransportError::TlsConfig(m) => CredsError::Provider(format!("{label}: {m}")),
         TransportError::Connect(e) => CredsError::Transient(format!("{label}: {e}")),
-        TransportError::ConnectTimeout(m)
+        TransportError::DnsNotFound(m)
+        | TransportError::ConnectTimeout(m)
         | TransportError::Tls(m)
         | TransportError::Proxy(m)
         | TransportError::Http(m) => CredsError::Transient(format!("{label}: {m}")),

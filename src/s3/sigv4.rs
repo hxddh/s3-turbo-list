@@ -68,11 +68,13 @@ fn amz_timestamps_cached(now: SystemTime) -> ([u8; 8], [u8; 16], HeaderValue) {
 struct DailySigningKey {
     date_stamp: [u8; 8],
     region: String,
+    service: &'static str,
+    session_token_header: &'static str,
     access_key_id: String,
     secret_fingerprint: u64,
     /// Pre-initialized hardware-accelerated HMAC-SHA256 signing key.
     signing_key: HmacKey,
-    /// Pre-formatted `"AWS4-HMAC-SHA256 Credential={akid}/{yyyymmdd}/{region}/s3/aws4_request, SignedHeaders="`.
+    /// Pre-formatted `"AWS4-HMAC-SHA256 Credential={akid}/{yyyymmdd}/{region}/{service}/aws4_request, SignedHeaders="`.
     auth_prefix: String,
 }
 
@@ -81,15 +83,24 @@ impl std::fmt::Debug for DailySigningKey {
         f.debug_struct("DailySigningKey")
             .field("date_stamp", &std::str::from_utf8(&self.date_stamp))
             .field("region", &self.region)
+            .field("service", &self.service)
             .field("access_key_id", &self.access_key_id)
             .finish()
     }
 }
 
 /// Thread-safe SigV4 signer with lock-free cached daily signing key.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SigV4Signer {
     cache: ArcSwapOption<DailySigningKey>,
+    service: &'static str,
+    session_token_header: &'static str,
+}
+
+impl Default for SigV4Signer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Signed headers produced for an S3 HTTP request.
@@ -109,8 +120,22 @@ pub struct ExtraHeader<'a> {
 
 impl SigV4Signer {
     pub fn new() -> Self {
+        Self::new_for_service("s3", "x-amz-security-token")
+    }
+
+    /// SigV4 signer for AWS S3 Express One Zone data-plane requests
+    /// (`service = "s3express"`, session token header `x-amz-s3session-token`).
+    pub fn new_s3_express() -> Self {
+        Self::new_for_service("s3express", "x-amz-s3session-token")
+    }
+
+    /// SigV4 signer for a specific AWS service and session token header name
+    /// (e.g. `("s3express", "x-amz-security-token")` for `CreateSession`).
+    pub fn new_for_service(service: &'static str, session_token_header: &'static str) -> Self {
         Self {
             cache: ArcSwapOption::empty(),
+            service,
+            session_token_header,
         }
     }
 
@@ -191,15 +216,22 @@ impl SigV4Signer {
         creds: &CachedCredentials,
     ) -> Arc<DailySigningKey> {
         let date_str = unsafe { std::str::from_utf8_unchecked(date_stamp) };
-        let key = derive_signing_key(date_stamp, region, &creds.secret_access_key);
+        let key = derive_signing_key_for_service(
+            date_stamp,
+            region,
+            self.service,
+            &creds.secret_access_key,
+        );
         let signing_key = HmacKey::new(HMAC_SHA256, &key);
         let auth_prefix = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}/{}/s3/aws4_request, SignedHeaders=",
-            creds.access_key_id, date_str, region
+            "AWS4-HMAC-SHA256 Credential={}/{}/{}/{}/aws4_request, SignedHeaders=",
+            creds.access_key_id, date_str, region, self.service
         );
         let entry = Arc::new(DailySigningKey {
             date_stamp: *date_stamp,
             region: region.to_string(),
+            service: self.service,
+            session_token_header: self.session_token_header,
             access_key_id: creds.access_key_id.clone(),
             secret_fingerprint: creds.secret_fingerprint,
             signing_key,
@@ -237,7 +269,7 @@ fn sign_with_daily(
     headers[hlen] = ("x-amz-date", amz_date_str);
     hlen += 1;
     if let Some(tok) = creds.session_token.as_deref() {
-        headers[hlen] = ("x-amz-security-token", tok);
+        headers[hlen] = (daily.session_token_header, tok);
         hlen += 1;
     }
     for eh in extra_headers {
@@ -286,7 +318,8 @@ fn sign_with_daily(
     // 2. Compute Signature = HMAC-SHA256(kSigning, StringToSign) via one
     // contiguous stack buffer (avoids 8 separate HMAC update calls).
     let region_bytes = region.as_bytes();
-    let sts_len = 17 + 16 + 1 + 8 + 1 + region_bytes.len() + 17 + 64;
+    let service_bytes = daily.service.as_bytes();
+    let sts_len = 17 + 16 + 1 + 8 + 1 + region_bytes.len() + 1 + service_bytes.len() + 14 + 64;
     let sig_tag = if sts_len <= 256 {
         let mut sts = [0u8; 256];
         let mut p = 0usize;
@@ -300,7 +333,9 @@ fn sign_with_daily(
         push(&date_stamp);
         push(b"/");
         push(region_bytes);
-        push(b"/s3/aws4_request\n");
+        push(b"/");
+        push(service_bytes);
+        push(b"/aws4_request\n");
         push(&canonical_req_hash);
         hmac_sign(&daily.signing_key, &sts[..p])
     } else {
@@ -311,7 +346,9 @@ fn sign_with_daily(
         mac.update(&date_stamp);
         mac.update(b"/");
         mac.update(region_bytes);
-        mac.update(b"/s3/aws4_request\n");
+        mac.update(b"/");
+        mac.update(service_bytes);
+        mac.update(b"/aws4_request\n");
         mac.update(&canonical_req_hash);
         mac.sign()
     };
@@ -388,10 +425,6 @@ pub fn build_path_and_query(canonical_uri: &str, params: &[(&str, &str)]) -> (St
     let query_start = out.len();
     append_canonical_query_into(params, &mut out);
     (out, query_start)
-}
-
-fn derive_signing_key(date_stamp: &[u8; 8], region: &str, secret: &str) -> [u8; 32] {
-    derive_signing_key_for_service(date_stamp, region, "s3", secret)
 }
 
 fn derive_signing_key_for_service(

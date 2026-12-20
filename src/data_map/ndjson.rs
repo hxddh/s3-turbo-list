@@ -46,6 +46,9 @@ impl BlockingWriteSink {
         pool: NdjsonBufPool,
         max_bufs: usize,
         label: &'static str,
+        probe_pipe_early: bool,
+        g_state: core::GlobalState,
+        sink_failed: Arc<std::sync::atomic::AtomicBool>,
         make_writer: F,
     ) -> Self
     where
@@ -56,19 +59,38 @@ impl BlockingWriteSink {
         let handle = tokio::task::spawn_blocking(move || {
             let mut writer = make_writer();
             let mut written = ListStreamingStats::default();
+            let mut non_empty_chunks = 0u64;
             while let Some((buf, stats)) = rx.blocking_recv() {
-                if !buf.is_empty()
-                    && let Err(e) = writer.write_all(&buf)
-                {
-                    recycle_ndjson_buf(&pool, buf, max_bufs);
-                    return (written, Err(e));
+                if !buf.is_empty() {
+                    let res = writer.write_all(&buf).and_then(|()| {
+                        // On stdout streaming (`-o -`), flush the first two frames
+                        // immediately so downstream pipes (e.g. `| head -n 1`)
+                        // receive initial lines and surface `BrokenPipe` right away
+                        // instead of buffering while S3 workers drain the bucket.
+                        if probe_pipe_early && non_empty_chunks < 2 {
+                            writer.flush()
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    if let Err(e) = res {
+                        sink_failed.store(true, std::sync::atomic::Ordering::Release);
+                        g_state.quit();
+                        recycle_ndjson_buf(&pool, buf, max_bufs);
+                        return (written, Err(e));
+                    }
+                    non_empty_chunks += 1;
                 }
                 written.add(&stats);
                 recycle_ndjson_buf(&pool, buf, max_bufs);
             }
             match writer.flush() {
                 Ok(()) => (written, Ok(())),
-                Err(e) => (written, Err(e)),
+                Err(e) => {
+                    sink_failed.store(true, std::sync::atomic::Ordering::Release);
+                    g_state.quit();
+                    (written, Err(e))
+                }
             }
         });
         Self {
@@ -146,9 +168,22 @@ pub async fn data_map_task_list_blocking_writer_with<W, F>(
     W: std::io::Write,
     F: FnOnce() -> W + Send + 'static,
 {
-    run_ndjson_pipeline_with_pool(ctx, move |pool, max_bufs| {
-        BlockingWriteSink::spawn(pool, max_bufs, label, make_writer)
-    })
+    let probe_pipe_early = label == "stdout";
+    run_ndjson_pipeline_with_pool(
+        ctx,
+        probe_pipe_early,
+        move |pool, max_bufs, g_state, sink_failed| {
+            BlockingWriteSink::spawn(
+                pool,
+                max_bufs,
+                label,
+                probe_pipe_early,
+                g_state,
+                sink_failed,
+                make_writer,
+            )
+        },
+    )
     .await;
 }
 
@@ -328,6 +363,8 @@ fn spawn_ndjson_dispatcher(
     worker_txs: Vec<tokio::sync::mpsc::Sender<(u64, Vec<ObjectPage>)>>,
     disp_g: core::GlobalState,
     disp_budget: Arc<tokio::sync::Semaphore>,
+    probe_pipe_early: bool,
+    sink_failed: Arc<std::sync::atomic::AtomicBool>,
 ) -> tokio::task::JoinHandle<u64> {
     tokio::spawn(async move {
         let mut rr = 0usize;
@@ -335,18 +372,37 @@ fn spawn_ndjson_dispatcher(
         let mut overflow: Option<ObjectPage> = None;
 
         loop {
+            if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             let first = match overflow.take() {
                 Some(p) => Some(p),
                 None => rx_in.recv().await,
             };
             let Some(first) = first else { break };
-            let pages = coalesce_ready_pages(first, &mut rx_in, &mut overflow);
+            if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            // On stdout streaming (`-o -`), dispatch the first two pages without
+            // coalescing 4,096 rows so downstream pipes (`| head -n 1`) wake up
+            // and report `BrokenPipe` on the very first page.
+            let pages = if probe_pipe_early && seq < 2 {
+                vec![first]
+            } else {
+                coalesce_ready_pages(first, &mut rx_in, &mut overflow)
+            };
             if !dispatch_ndjson_batch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages).await {
+                break;
+            }
+            if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
             if disp_g.is_quit() || !disp_g.all_list_tasks_is_running() {
                 close_and_drain_start(&mut rx_in);
                 loop {
+                    if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     let first = match overflow.take() {
                         Some(p) => Some(p),
                         None => rx_in.recv().await,
@@ -379,10 +435,13 @@ async fn abort_ndjson_sink<S: NdjsonSink>(g_state: &core::GlobalState, mut sink:
 
 /// `PrefixStats`, while `sink` writes formatted buffers sequentially in exact
 /// arrival order.
-pub(super) async fn run_ndjson_pipeline_with_pool<S, F>(ctx: DataMapContext, make_sink: F)
-where
+pub(super) async fn run_ndjson_pipeline_with_pool<S, F>(
+    ctx: DataMapContext,
+    probe_pipe_early: bool,
+    make_sink: F,
+) where
     S: NdjsonSink,
-    F: FnOnce(NdjsonBufPool, usize) -> S,
+    F: FnOnce(NdjsonBufPool, usize, core::GlobalState, Arc<std::sync::atomic::AtomicBool>) -> S,
 {
     ctx.start();
     info!("Data Map Task — list stdout started");
@@ -393,17 +452,25 @@ where
         .clamp(1, 8);
     let pool_cap = workers * 2 + 4;
     let buf_pool: NdjsonBufPool = Arc::new(std::sync::Mutex::new(Vec::with_capacity(pool_cap)));
-    let mut sink = make_sink(Arc::clone(&buf_pool), pool_cap);
+    let g_state = ctx.g_state.clone();
+    let sink_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut sink = make_sink(
+        Arc::clone(&buf_pool),
+        pool_cap,
+        g_state.clone(),
+        Arc::clone(&sink_failed),
+    );
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<FormattedNdjsonChunk>(workers * 2 + 2);
     let inflight_budget = Arc::new(tokio::sync::Semaphore::new(workers * 2));
     let (worker_txs, worker_handles) = spawn_ndjson_workers(workers, out_tx, &buf_pool);
-    let g_state = ctx.g_state.clone();
     let dispatcher = spawn_ndjson_dispatcher(
         ctx.data_map_channel,
         worker_txs,
         g_state.clone(),
         Arc::clone(&inflight_budget),
+        probe_pipe_early,
+        Arc::clone(&sink_failed),
     );
 
     let mut queued_stats = ListStreamingStats::default();
@@ -414,6 +481,10 @@ where
         std::collections::BTreeMap::new();
 
     'outer: while let Some(chunk) = out_rx.recv().await {
+        if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
+            write_failed = true;
+            break 'outer;
+        }
         reorder.insert(chunk.seq, chunk);
         while let Some(ready) = reorder.remove(&next_seq) {
             next_seq += 1;
@@ -425,6 +496,10 @@ where
                     write_failed = true;
                     break 'outer;
                 }
+            }
+            if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
+                write_failed = true;
+                break 'outer;
             }
             if last_heartbeat.elapsed().as_secs() > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
                 let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
@@ -443,7 +518,8 @@ where
 
     drop(out_rx);
     inflight_budget.close();
-    if write_failed {
+    if write_failed || sink_failed.load(std::sync::atomic::Ordering::Acquire) {
+        write_failed = true;
         g_state.quit();
     }
     let mut worker_error: Option<String> = None;

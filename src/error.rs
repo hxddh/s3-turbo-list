@@ -210,9 +210,9 @@ pub fn is_throttle_response(code: Option<&str>, http_status: Option<u16>) -> boo
 }
 
 /// Message shown when no credential provider in the default AWS chain produced credentials.
-pub const MISSING_CREDENTIALS_MESSAGE: &str = "no AWS credentials found: the SDK tried the \
-     environment (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY), AWS_PROFILE and the shared \
-     config files, web identity, and container / instance metadata";
+pub const MISSING_CREDENTIALS_MESSAGE: &str = "no AWS credentials found: tried environment \
+     (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY), AWS_PROFILE and shared config files, \
+     SSO, web identity, and container / instance metadata (pass --no-sign-request for public buckets)";
 
 // ── FlatRuntimeError ──────────────────────────────────────
 

@@ -309,7 +309,8 @@ pub fn run(cli: &Cli) -> Outcome {
         }
     };
     let dry_run = cli.global.dry_run;
-    let side = match super::job::side_for_check(url.clone(), cli) {
+    let no_sign_request = cli.global.no_sign_request;
+    let mut side = match super::job::side_for_check(url.clone(), cli) {
         Ok(side) => side,
         Err(f) => return fail_invalid_side(result, url.as_ref(), cli, f),
     };
@@ -317,6 +318,13 @@ pub fn run(cli: &Cli) -> Outcome {
         side.region.clone().unwrap_or_else(|| {
             crate::s3::resolve_local_region_blocking().unwrap_or_else(|| "us-east-1".to_string())
         })
+    };
+    let dry_creds_json = || {
+        if no_sign_request {
+            json!({"found": null, "skipped": "no_sign_request"})
+        } else {
+            offline_dry_creds()
+        }
     };
 
     // Validate `--trace` before network I/O and even on `--dry-run`, matching `list` and `diff`.
@@ -327,8 +335,8 @@ pub fn run(cli: &Cli) -> Outcome {
         if url.is_some() {
             result.source = Some(side.describe(Some(&region)));
         }
-        let early_creds = if dry_run {
-            offline_dry_creds()
+        let early_creds = if dry_run || no_sign_request {
+            dry_creds_json()
         } else {
             json!({"found": false})
         };
@@ -339,7 +347,7 @@ pub fn run(cli: &Cli) -> Outcome {
 
     if dry_run {
         let region = env_region();
-        let (_, report) = build_report_skeleton(url.as_ref(), &side, offline_dry_creds(), &region);
+        let (_, report) = build_report_skeleton(url.as_ref(), &side, dry_creds_json(), &region);
         if url.is_some() {
             result.source = Some(side.describe(Some(&region)));
         }
@@ -365,7 +373,11 @@ pub fn run(cli: &Cli) -> Outcome {
             return fail(result, Failure::internal(format!("tokio runtime: {}", e)));
         }
     };
-    let last_creds = std::sync::Mutex::new(json!({"found": false}));
+    let last_creds = std::sync::Mutex::new(if no_sign_request {
+        json!({"found": null, "skipped": "no_sign_request"})
+    } else {
+        json!({"found": false})
+    });
     let last_region = std::sync::Mutex::new(env_region());
     let report = rt.block_on(async {
         let check_fut = async {
@@ -375,9 +387,21 @@ pub fn run(cli: &Cli) -> Outcome {
                 None
             };
             let shared =
-                core::S3TaskContext::load_s3_shared_with_region(&cfg.s3, sdk_region_hint).await;
-            let (credentials, creds_failure) =
-                resolve_check_credentials(&shared, cfg.s3.operation_timeout_secs).await;
+                core::S3TaskContext::try_load_s3_shared(&cfg.s3, sdk_region_hint, no_sign_request)
+                    .await
+                    .map_err(|e| Failure::from_error_kind(crate::error::ErrorKind::TlsError, e))?;
+            let (credentials, creds_failure, can_probe) = if no_sign_request {
+                (
+                    json!({"found": null, "skipped": "no_sign_request"}),
+                    None,
+                    true,
+                )
+            } else {
+                let (c, f) =
+                    resolve_check_credentials(&shared, cfg.s3.operation_timeout_secs).await;
+                let ok = c["found"].as_bool().unwrap_or(false);
+                (c, f, ok)
+            };
             *last_creds.lock().unwrap_or_else(|e| e.into_inner()) = credentials.clone();
             let fallback_region = side.region.clone().unwrap_or_else(|| {
                 shared
@@ -386,18 +410,27 @@ pub fn run(cli: &Cli) -> Outcome {
                     .unwrap_or_else(|| "us-east-1".to_string())
             });
             *last_region.lock().unwrap_or_else(|e| e.into_inner()) = fallback_region.clone();
-            let found = credentials["found"].as_bool().unwrap_or(false);
             let region = match &url {
-                Some(_) if found => {
+                Some(_) if can_probe => {
                     super::run::resolve_region(&shared, &side, cfg.s3.operation_timeout_secs, None)
                         .await
                 }
                 _ => Ok(fallback_region.clone()),
             }?;
             *last_region.lock().unwrap_or_else(|e| e.into_inner()) = region.clone();
+            if url.is_some() && can_probe {
+                super::run::probe_custom_endpoint_path_style(
+                    &shared,
+                    &mut side,
+                    &region,
+                    cfg.s3.operation_timeout_secs,
+                    None,
+                )
+                .await?;
+            }
             let (target_url, mut report) =
                 build_report_skeleton(url.as_ref(), &side, credentials, &region);
-            let mut probe_failure = (!found).then(|| {
+            let mut probe_failure = (!can_probe).then(|| {
                 creds_failure.unwrap_or_else(|| {
                     Failure::from_error_kind(
                         crate::error::ErrorKind::MissingCredentials,
@@ -405,7 +438,7 @@ pub fn run(cli: &Cli) -> Outcome {
                     )
                 })
             });
-            if let (Some(u), true) = (&url, found) {
+            if let (Some(u), true) = (&url, can_probe) {
                 let client = core::build_s3_client(
                     &shared,
                     &u.bucket,

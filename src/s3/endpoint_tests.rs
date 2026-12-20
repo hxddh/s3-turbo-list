@@ -93,3 +93,52 @@ fn custom_endpoint_base_path_normalizes_sigv4_special_chars() {
     // Unreserved characters and slashes remain untouched.
     assert_eq!(normalize_sigv4_base_path("/a-b_c.d~e/1"), "/a-b_c.d~e/1");
 }
+
+#[test]
+fn resolves_s3_express_directory_bucket_endpoints() {
+    assert_eq!(
+        parse_s3_express_az_id("my-bucket--use1-az4--x-s3"),
+        Some("use1-az4")
+    );
+    assert_eq!(
+        parse_s3_express_az_id("prod-data--apne1-az1--x-s3"),
+        Some("apne1-az1")
+    );
+    assert_eq!(parse_s3_express_az_id("regular-bucket"), None);
+    assert_eq!(parse_s3_express_az_id("--use1-az4--x-s3"), None);
+    assert_eq!(parse_s3_express_az_id("my-bucket--invalid--x-s3"), None);
+
+    let us =
+        BucketEndpoint::resolve("my-bucket--use1-az4--x-s3", "us-east-1", None, false).unwrap();
+    assert!(us.is_s3_express);
+    assert!(!us.path_style);
+    assert_eq!(
+        us.host,
+        "my-bucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"
+    );
+    assert_eq!(
+        us.request_url,
+        "https://my-bucket--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/"
+    );
+
+    let cn = BucketEndpoint::resolve("data--cnn1-az1--x-s3", "cn-north-1", None, true).unwrap();
+    assert!(cn.is_s3_express);
+    assert!(!cn.path_style, "AWS S3 Express is always virtual-hosted");
+    assert_eq!(
+        cn.host,
+        "data--cnn1-az1--x-s3.s3express-cnn1-az1.cn-north-1.amazonaws.com.cn"
+    );
+
+    // Custom --endpoint-url is still respected while keeping is_s3_express = true.
+    let custom = BucketEndpoint::resolve(
+        "my-bucket--use1-az4--x-s3",
+        "us-east-1",
+        Some("http://127.0.0.1:9000"),
+        false,
+    )
+    .unwrap();
+    assert!(custom.is_s3_express);
+    assert!(custom.path_style);
+    assert_eq!(custom.host, "127.0.0.1");
+    assert_eq!(custom.base_path, "/my-bucket--use1-az4--x-s3");
+}

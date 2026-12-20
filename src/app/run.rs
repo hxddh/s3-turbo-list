@@ -43,12 +43,20 @@ pub fn plan(job: &Job, result: &mut RunResult) {
         .map(|_| format!("{:?}", job.compare).to_lowercase());
     result.output = Some(job.output_info());
     let (partitioning, reason) = job.partitioning();
+    let planned_request_url = crate::s3::resolve_request_url(
+        Some(&job.source.url.bucket),
+        source_region.unwrap_or("us-east-1"),
+        job.source.endpoint.as_deref(),
+        job.source.path_style,
+    );
     result.plan = Some(serde_json::json!({
         "partitioning": partitioning,
         "partitioning_reason": reason,
         "concurrency": job.concurrency,
         "compare": result.compare.clone(),
         "versions": result.versions,
+        "no_sign_request": job.no_sign_request,
+        "request_url": planned_request_url.as_deref().map(crate::redact::redact_url),
         "max_keys": job.max_keys,
         "resume_ranges": job.resume_from.as_ref().map(|c| c.remaining.len()),
         "first_part": job.first_part,
@@ -327,7 +335,7 @@ pub fn execute(mut job: Job, mut result: RunResult) -> Outcome {
         }
     };
     let signal_state = install_interrupt_handler(&rt, &g_state);
-    let listing = match rt.block_on(run_listing(&job, &cfg, &g_state)) {
+    let listing = match rt.block_on(run_listing(&mut job, &cfg, &g_state)) {
         Ok(listing) => listing,
         Err(f) => {
             rt.shutdown_background();
@@ -428,6 +436,67 @@ pub(super) async fn resolve_region(
     }
 }
 
+/// For a custom non-IP domain `--endpoint-url` where `--path-style` was NOT
+/// explicitly forced, probe virtual-hosted once (`HeadBucket`). Only when that
+/// probe hits an unambiguous virtual-subdomain failure (`DnsNotFound` or
+/// `TlsHostnameMismatch` on `{bucket}.{host}`), verify path-style once against
+/// the base `{host}`. If path-style reaches the S3 HTTP layer (2xx or S3
+/// `Service` response), lock `side.path_style = true` for the session.
+pub(super) async fn probe_custom_endpoint_path_style(
+    shared: &crate::s3::S3Shared,
+    side: &mut SideSpec,
+    region: &str,
+    timeout_secs: u64,
+    g_state: Option<&core::GlobalState>,
+) -> Result<bool, Failure> {
+    if side.path_style || side.endpoint.is_none() {
+        return Ok(side.path_style);
+    }
+    let Some(raw_ep) = side.endpoint.as_deref() else {
+        return Ok(false);
+    };
+    let Ok(ep) = crate::s3::BucketEndpoint::resolve(&side.url.bucket, region, Some(raw_ep), false)
+    else {
+        return Ok(false);
+    };
+    if ep.path_style {
+        // IP literals (127.0.0.1 / [::1]) and dotted bucket names already use path-style.
+        return Ok(false);
+    }
+    let timeout = std::time::Duration::from_secs(timeout_secs.max(1));
+    let vhost_client =
+        core::build_s3_client(shared, &side.url.bucket, Some(region), Some(raw_ep), false);
+    let run_head = |client: crate::s3::S3Client| async move {
+        let fut = tokio::time::timeout(timeout, client.head_bucket());
+        match g_state {
+            Some(g) => tokio::select! {
+                _ = g.quit_signalled() => Err(Failure::interrupted("interrupted by a signal")),
+                res = fut => Ok(res),
+            },
+            None => Ok(fut.await),
+        }
+    };
+    match run_head(vhost_client).await? {
+        Ok(Err(err)) if err.is_virtual_host_fallback_signal() => {
+            let path_client =
+                core::build_s3_client(shared, &side.url.bucket, Some(region), Some(raw_ep), true);
+            match run_head(path_client).await? {
+                Ok(Ok(_)) | Ok(Err(crate::s3::S3Error::Service { .. })) => {
+                    info!(
+                        "Custom endpoint '{}' virtual-hosted probe failed ({}); switching session to path-style addressing",
+                        crate::redact::redact_url(raw_ep),
+                        err
+                    );
+                    side.path_style = true;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
 fn open_trace(job: &Job) -> Result<Option<Arc<dyn trace::S3TraceWriter>>, Failure> {
     trace::trace_writer_for_target(job.trace.as_deref())
         .map(|w| w.map(Arc::from))
@@ -481,12 +550,12 @@ impl Contexts<'_> {
 }
 
 async fn run_listing(
-    job: &Job,
+    job: &mut Job,
     cfg: &EngineConfig,
     g_state: &core::GlobalState,
 ) -> Result<Listing, Failure> {
     // Only pass an explicit `--region` from a side targeting AWS S3 (no custom
-    // `--endpoint-url`) as an SDK STS/SSO fallback hint, so custom-provider
+    // `--endpoint-url`) as an STS/SSO fallback hint, so custom-provider
     // regions like R2 `auto` or BOS `bj` never poison AWS STS endpoints.
     let region_hint = [&job.source]
         .into_iter()
@@ -496,23 +565,41 @@ async fn run_listing(
     let shared = tokio::select! {
         biased;
         _ = g_state.quit_signalled() => return Err(Failure::interrupted("interrupted by a signal")),
-        shared = core::S3TaskContext::load_s3_shared_with_region(&cfg.s3, region_hint) => shared,
+        res = core::S3TaskContext::try_load_s3_shared(&cfg.s3, region_hint, job.no_sign_request) => {
+            res.map_err(|e| Failure::from_error_kind(crate::error::ErrorKind::TlsError, e))?
+        }
     };
     let timeout = cfg.s3.operation_timeout_secs;
-    let (source_region, target_region) = match &job.target {
-        None => (
-            resolve_region(&shared, &job.source, timeout, Some(g_state)).await?,
-            None,
-        ),
+    let (source_region, target_region) = match &mut job.target {
+        None => {
+            let sr = resolve_region(&shared, &job.source, timeout, Some(g_state)).await?;
+            probe_custom_endpoint_path_style(&shared, &mut job.source, &sr, timeout, Some(g_state))
+                .await?;
+            (sr, None)
+        }
         Some(target) => {
             let (s, t) = tokio::join!(
                 resolve_region(&shared, &job.source, timeout, Some(g_state)),
                 resolve_region(&shared, target, timeout, Some(g_state))
             );
-            (s?, Some(t?))
+            let sr = s?;
+            let tr = t?;
+            let (ps, pt) = tokio::join!(
+                probe_custom_endpoint_path_style(
+                    &shared,
+                    &mut job.source,
+                    &sr,
+                    timeout,
+                    Some(g_state)
+                ),
+                probe_custom_endpoint_path_style(&shared, target, &tr, timeout, Some(g_state))
+            );
+            ps?;
+            pt?;
+            (sr, Some(tr))
         }
     };
-    let s3_output = match &job.output {
+    let s3_output = match &mut job.output {
         Output::S3(spec) => Some(open_s3_output(&shared, spec, cfg, g_state).await?),
         _ => None,
     };
@@ -616,18 +703,20 @@ async fn run_listing(
 /// never mixed into another one.
 async fn open_s3_output(
     shared: &crate::s3::S3Shared,
-    spec: &SideSpec,
+    spec: &mut SideSpec,
     cfg: &EngineConfig,
     g_state: &core::GlobalState,
 ) -> Result<Arc<S3Output>, Failure> {
     let timeout = cfg.s3.operation_timeout_secs;
     let region = resolve_region(shared, spec, timeout, Some(g_state)).await?;
-    let client = core::build_s3_client(
+    probe_custom_endpoint_path_style(shared, spec, &region, timeout, Some(g_state)).await?;
+    let client = core::build_s3_client_with_session_mode(
         shared,
         &spec.url.bucket,
         Some(&region),
         spec.endpoint.as_deref(),
         spec.path_style,
+        crate::s3::ExpressSessionMode::ReadWrite,
     );
     let out = S3Output::new_with_retry(
         client,

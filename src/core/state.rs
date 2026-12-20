@@ -361,6 +361,26 @@ pub fn build_s3_client(
         .expect("validated bucket and endpoint")
 }
 
+/// Build a direct S3 client with an explicit S3 Express `CreateSession` permission mode.
+pub fn build_s3_client_with_session_mode(
+    shared: &crate::s3::S3Shared,
+    bucket: &str,
+    region: Option<&str>,
+    endpoint: Option<&str>,
+    force_path_style: bool,
+    session_mode: crate::s3::ExpressSessionMode,
+) -> crate::s3::S3Client {
+    crate::s3::S3Client::new_with_session_mode(
+        shared,
+        bucket,
+        region,
+        endpoint,
+        force_path_style,
+        session_mode,
+    )
+    .expect("validated bucket and endpoint")
+}
+
 // ── S3TaskContext ──────────────────────────────────────────
 
 #[derive(Clone)]
@@ -413,13 +433,15 @@ pub struct TaskContextParams<'a> {
 }
 
 impl S3TaskContext {
-    pub async fn load_s3_shared_with_region(
+    pub async fn try_load_s3_shared(
         s3_config: &S3Config,
         region_hint: Option<&str>,
-    ) -> crate::s3::S3Shared {
-        crate::s3::S3Shared::from_env_with_region(
+        no_sign_request: bool,
+    ) -> Result<crate::s3::S3Shared, String> {
+        crate::s3::S3Shared::try_from_env_with_options(
             std::time::Duration::from_secs(s3_config.connect_timeout_secs),
             region_hint,
+            no_sign_request,
         )
         .await
     }

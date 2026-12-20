@@ -100,6 +100,9 @@ pub struct GlobalOpts {
     /// Path-style addressing (automatic for IP and localhost endpoints)
     #[arg(long, global = true)]
     pub path_style: bool,
+    /// Do not sign requests or load AWS credentials (for public buckets)
+    #[arg(long, global = true)]
+    pub no_sign_request: bool,
     /// Signing region (default: detected from the bucket on AWS, else AWS_REGION, else us-east-1)
     #[arg(long, global = true, value_name = "REGION")]
     pub region: Option<String>,

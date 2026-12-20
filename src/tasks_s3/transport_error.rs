@@ -136,7 +136,7 @@ pub(super) fn handle_s3_error(
             "ConnectionTimeout",
             format!("connection timed out: {cause}"),
         ),
-        S3Error::Connect(cause) => {
+        S3Error::DnsNotFound(cause) | S3Error::Connect(cause) => {
             if kind == ErrorKind::EndpointUnreachable {
                 (
                     "EndpointUnreachable",
@@ -151,7 +151,7 @@ pub(super) fn handle_s3_error(
             }
         }
         S3Error::ProxyConfig(msg) => ("ProxyConfigError", msg),
-        S3Error::Tls(msg) => ("TlsError", msg),
+        S3Error::TlsHostnameMismatch(msg) | S3Error::Tls(msg) => ("TlsError", msg),
         S3Error::InvalidRequest(msg) => ("InvalidRequest", msg),
         S3Error::UnsupportedResponse(msg) => ("UnsupportedResponse", msg),
         S3Error::Credentials(msg) => ("CredentialsProviderError", msg),

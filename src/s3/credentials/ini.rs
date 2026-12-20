@@ -215,3 +215,14 @@ pub fn resolve_profile_region() -> Option<String> {
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
 }
+
+/// Resolve the active profile's `ca_bundle` path from local INI files.
+pub fn resolve_profile_ca_bundle() -> Option<String> {
+    let files = AwsIniFiles::load_default();
+    let profile_name = active_profile_name();
+    files
+        .profile(&profile_name)
+        .and_then(|p| p.get("ca_bundle"))
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+}

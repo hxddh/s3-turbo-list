@@ -24,10 +24,12 @@ Download a release binary and `SHA256SUMS` from
 [GitHub Releases](https://github.com/hxddh/s3-turbo-list/releases)
 ([INSTALL.md](INSTALL.md)), or build from source with `cargo build --release`.
 
-Credentials, region, and endpoint follow the standard AWS chain
-(`AWS_PROFILE`, `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, web identity,
-instance/container roles, `AWS_ENDPOINT_URL_S3`). On AWS S3, the bucket's
-region is detected automatically.
+Credentials, region, CA bundles, and endpoints follow the standard AWS chain
+(`AWS_PROFILE`, `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, SSO, web
+identity, instance/container roles, `AWS_CA_BUNDLE` / profile `ca_bundle`,
+`AWS_ENDPOINT_URL_S3`). On AWS S3, the bucket's region and S3 Express One Zone
+directory buckets (`--<azid>--x-s3`) are detected automatically; pass
+`--no-sign-request` for public buckets.
 
 ## Commands
 
@@ -51,7 +53,8 @@ region is detected automatically.
 | `--resume` | Continue an interrupted or crashed local `-o DIR` run from `_checkpoint.wal`. |
 | `--endpoint-url URL` | Custom S3-compatible endpoint (MinIO, R2, B2, OSS, BOS, …). |
 | `--target-endpoint-url URL` | `diff`: right-side endpoint for cross-provider diffs. |
-| `--path-style` | Force path-style addressing (automatic for IP / `localhost` endpoints). |
+| `--path-style` | Force path-style addressing (automatic for IP / `localhost` endpoints and custom domains without wildcard DNS/TLS). |
+| `--no-sign-request` | Send unsigned requests without loading AWS credentials (for public buckets). |
 | `--region REGION` | Override signing region. |
 | `-c N` | Max concurrent requests per side. Without `-c`, auto-scales from 100 up to 1,024 by RTT and backs off on throttling. |
 | `--dry-run` | Print the execution plan without contacting S3. |

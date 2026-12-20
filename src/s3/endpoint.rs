@@ -36,6 +36,28 @@ pub struct BucketEndpoint {
     pub bucket: String,
     /// Whether path-style addressing is in use.
     pub path_style: bool,
+    /// Whether this bucket is an AWS S3 Express One Zone directory bucket (`--<azid>--x-s3`).
+    pub is_s3_express: bool,
+}
+
+/// Extract the Availability Zone ID from an AWS S3 Express One Zone directory
+/// bucket name (`<base>--<az_id>--x-s3`, e.g. `my-bucket--use1-az4--x-s3`).
+pub fn parse_s3_express_az_id(bucket: &str) -> Option<&str> {
+    let without_suffix = bucket.strip_suffix("--x-s3")?;
+    let (base, az_id) = without_suffix.rsplit_once("--")?;
+    if base.is_empty() || az_id.is_empty() {
+        return None;
+    }
+    if !az_id.contains('-')
+        || !az_id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || az_id.starts_with('-')
+        || az_id.ends_with('-')
+    {
+        return None;
+    }
+    Some(az_id)
 }
 
 /// Validate an S3 signing region name (used in both AWS hostnames and SigV4
@@ -90,16 +112,33 @@ impl BucketEndpoint {
 
     fn resolve_aws(bucket: &str, region: &str, force_path_style: bool) -> Result<Self, String> {
         let dns_suffix = aws_dns_suffix(region);
-        // Virtual-hosted style requires a DNS-compatible bucket name without dots
-        // (dots break the wildcard TLS certificate `*.s3.<region>.amazonaws.com`).
-        let use_path_style = force_path_style || !is_virtual_host_compatible(bucket);
-        let (host, base_path) = if use_path_style {
+        let express_az = parse_s3_express_az_id(bucket);
+        let is_s3_express = express_az.is_some();
+        // S3 Express directory buckets always use virtual-hosted regional AZ endpoints:
+        // `{bucket}.s3express-{az_id}.{region}.{dns_suffix}`.
+        let (use_path_style, host, base_path) = if let Some(az_id) = express_az {
             (
-                format!("s3.{region}.{dns_suffix}"),
-                format!("/{}", encode_path_segment(bucket)),
+                false,
+                format!("{bucket}.s3express-{az_id}.{region}.{dns_suffix}"),
+                String::new(),
             )
         } else {
-            (format!("{bucket}.s3.{region}.{dns_suffix}"), String::new())
+            // Virtual-hosted style requires a DNS-compatible bucket name without dots
+            // (dots break the wildcard TLS certificate `*.s3.<region>.amazonaws.com`).
+            let use_path_style = force_path_style || !is_virtual_host_compatible(bucket);
+            if use_path_style {
+                (
+                    true,
+                    format!("s3.{region}.{dns_suffix}"),
+                    format!("/{}", encode_path_segment(bucket)),
+                )
+            } else {
+                (
+                    false,
+                    format!("{bucket}.s3.{region}.{dns_suffix}"),
+                    String::new(),
+                )
+            }
         };
         let host_header = host.clone();
         let host_header_value = HeaderValue::from_str(&host_header)
@@ -125,6 +164,7 @@ impl BucketEndpoint {
             region: region.to_string(),
             bucket: bucket.to_string(),
             path_style: use_path_style,
+            is_s3_express,
         })
     }
 
@@ -216,6 +256,7 @@ impl BucketEndpoint {
             region: region.to_string(),
             bucket: bucket.to_string(),
             path_style: use_path_style,
+            is_s3_express: parse_s3_express_az_id(bucket).is_some(),
         })
     }
 
@@ -285,7 +326,7 @@ pub fn resolve_request_url(
     }
 }
 
-fn aws_dns_suffix(region: &str) -> &'static str {
+pub(crate) fn aws_dns_suffix(region: &str) -> &'static str {
     if region.starts_with("cn-") {
         "amazonaws.com.cn"
     } else if region.starts_with("us-iso-") {

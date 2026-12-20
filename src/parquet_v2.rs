@@ -87,10 +87,11 @@ pub(crate) struct EncodedColumnChunk {
     pub(crate) meta: ColumnChunkMeta,
 }
 
-/// One pre-encoded row group (column chunks + row count).
+/// One pre-encoded row group (column chunks + row count + verified key order).
 pub(crate) struct EncodedRowGroup {
     pub(crate) num_rows: usize,
     pub(crate) chunks: Vec<EncodedColumnChunk>,
+    pub(crate) sorted_by_key: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -927,14 +928,16 @@ fn encode_all_null_column(
 
 // ── Specialized Column Encoders ────────────────────────────
 
-/// Encode `key` (`BYTE_ARRAY`, `REQUIRED`, `DELTA_BYTE_ARRAY`) across key arenas.
+/// Encode `key` (`BYTE_ARRAY`, `REQUIRED`, `DELTA_BYTE_ARRAY`) across key arenas,
+/// returning `(chunk, sorted_by_key)` where `sorted_by_key` is verified across every
+/// adjacent key pair (`prev <= cur`) at zero extra cost on the sorted fast path.
 fn encode_keys_column<'a, I>(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
     arenas: I,
     total_rows: usize,
     total_key_bytes: usize,
-) -> Result<EncodedColumnChunk, String>
+) -> Result<(EncodedColumnChunk, bool), String>
 where
     I: IntoIterator<Item = (&'a [u8], &'a [i32])>,
 {
@@ -943,6 +946,7 @@ where
     let mut suffixes = Vec::with_capacity(total_key_bytes / 3 + 64);
 
     let mut prev: &[u8] = &[];
+    let mut sorted_asc = true;
     let mut min_key: Option<&[u8]> = None;
     let mut max_key: Option<&[u8]> = None;
 
@@ -967,6 +971,7 @@ where
             // If an input page is ever non-monotonic (`cur < prev`), `prev` is a
             // local maximum and `cur` is a local minimum.
             if cur < prev {
+                sorted_asc = false;
                 if min_key.is_none_or(|m| cur < m) {
                     min_key = Some(cur);
                 }
@@ -1033,27 +1038,30 @@ where
         if let Some((combined, hdr_len)) = compressed {
             let total_compressed_size = combined.len();
             let total_uncompressed_size = hdr_len + uncomp_len;
-            return Ok(EncodedColumnChunk {
-                prefix: combined,
-                body: ChunkBody::Empty,
-                meta: ColumnChunkMeta {
-                    col,
-                    codec: compression.codec,
-                    encodings: vec![Encoding::DeltaByteArray],
-                    encoding_stats: vec![PageEncodingStat {
-                        page_type: PageType::DataPageV2,
-                        encoding: Encoding::DeltaByteArray,
-                        count: 1,
-                    }],
-                    num_values: total_rows as i64,
-                    total_uncompressed_size: total_uncompressed_size as i64,
-                    total_compressed_size: total_compressed_size as i64,
-                    rel_data_page_offset: 0,
-                    rel_dict_page_offset: None,
-                    statistics: Some(stats),
-                    unencoded_byte_array_data_bytes: Some(total_key_bytes as i64),
+            return Ok((
+                EncodedColumnChunk {
+                    prefix: combined,
+                    body: ChunkBody::Empty,
+                    meta: ColumnChunkMeta {
+                        col,
+                        codec: compression.codec,
+                        encodings: vec![Encoding::DeltaByteArray],
+                        encoding_stats: vec![PageEncodingStat {
+                            page_type: PageType::DataPageV2,
+                            encoding: Encoding::DeltaByteArray,
+                            count: 1,
+                        }],
+                        num_values: total_rows as i64,
+                        total_uncompressed_size: total_uncompressed_size as i64,
+                        total_compressed_size: total_compressed_size as i64,
+                        rel_data_page_offset: 0,
+                        rel_dict_page_offset: None,
+                        statistics: Some(stats),
+                        unencoded_byte_array_data_bytes: Some(total_key_bytes as i64),
+                    },
                 },
-            });
+                sorted_asc,
+            ));
         }
     }
 
@@ -1073,6 +1081,7 @@ where
         Some(stats),
         Some(total_key_bytes as i64),
     )
+    .map(|chunk| (chunk, sorted_asc))
 }
 
 /// Encode `size` (`INT64`, `UInt64`, `REQUIRED`, `DELTA_BINARY_PACKED`).
@@ -2588,7 +2597,7 @@ pub(crate) fn encode_list_row_group(
 
     // 0. key — encode & immediately free the largest arena (`key_data` + `key_offsets`).
     check_cancelled(cancelled)?;
-    chunks.push(encode_keys_column(
+    let (key_chunk, sorted_by_key) = encode_keys_column(
         &cols[0],
         compression,
         pages
@@ -2596,7 +2605,8 @@ pub(crate) fn encode_list_row_group(
             .map(|p| (p.key_data.as_slice(), p.key_offsets.as_slice())),
         total_rows,
         total_key_bytes,
-    )?);
+    )?;
+    chunks.push(key_chunk);
     for p in &mut pages {
         p.key_data = Vec::new();
         p.key_offsets = Vec::new();
@@ -2714,6 +2724,7 @@ pub(crate) fn encode_list_row_group(
     Ok(EncodedRowGroup {
         num_rows: total_rows,
         chunks,
+        sorted_by_key,
     })
 }
 
@@ -2734,7 +2745,7 @@ pub(crate) fn encode_diff_row_group(
 
     // 0. key — drop largest buffer first.
     check_cancelled(cancelled)?;
-    chunks.push(encode_keys_column(
+    let (key_chunk, sorted_by_key) = encode_keys_column(
         &cols[0],
         compression,
         batches
@@ -2742,7 +2753,8 @@ pub(crate) fn encode_diff_row_group(
             .map(|b| (b.key_data.as_slice(), b.key_offsets.as_slice())),
         total_rows,
         total_key_bytes,
-    )?);
+    )?;
+    chunks.push(key_chunk);
     for b in &mut batches {
         b.key_data = Vec::new();
         b.key_offsets = Vec::new();
@@ -2891,6 +2903,7 @@ pub(crate) fn encode_diff_row_group(
     Ok(EncodedRowGroup {
         num_rows: total_rows,
         chunks,
+        sorted_by_key,
     })
 }
 

@@ -249,11 +249,8 @@ fn resolve_sts_endpoint(
             } else {
                 region.trim()
             };
-            if eff_region.starts_with("cn-") {
-                format!("https://sts.{eff_region}.amazonaws.com.cn/")
-            } else {
-                format!("https://sts.{eff_region}.amazonaws.com/")
-            }
+            let suffix = crate::s3::endpoint::aws_dns_suffix(eff_region);
+            format!("https://sts.{eff_region}.{suffix}/")
         });
 
     let uri: Uri = raw

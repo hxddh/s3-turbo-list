@@ -188,7 +188,11 @@ pub enum TransportError {
     /// Non-retryable malformed URI / invalid HTTP header request construction error.
     InvalidRequest(String),
     ConnectTimeout(String),
+    /// DNS hostname resolution failed (NXDOMAIN / unresolvable host).
+    DnsNotFound(String),
     Connect(std::io::Error),
+    /// Non-retryable TLS certificate hostname mismatch (`NotValidForName` / `UnrecognisedName`).
+    TlsHostnameMismatch(String),
     /// Non-retryable TLS certificate verification, SNI, or protocol configuration error.
     TlsConfig(String),
     /// Transient TLS I/O closure error during handshake.
@@ -205,7 +209,11 @@ impl std::fmt::Display for TransportError {
         match self {
             TransportError::InvalidRequest(m) => write!(f, "invalid HTTP request: {m}"),
             TransportError::ConnectTimeout(m) => f.write_str(m),
+            TransportError::DnsNotFound(m) => write!(f, "DNS lookup failed: {m}"),
             TransportError::Connect(e) => write!(f, "connection error: {e}"),
+            TransportError::TlsHostnameMismatch(m) => {
+                write!(f, "TLS certificate hostname mismatch: {m}")
+            }
             TransportError::TlsConfig(m) => write!(f, "TLS configuration/certificate error: {m}"),
             TransportError::Tls(m) => write!(f, "TLS error: {m}"),
             TransportError::ProxyConfig(m) => write!(f, "proxy error: {m}"),
@@ -230,6 +238,58 @@ fn load_native_root_store() -> Arc<rustls::RootCertStore> {
         );
     }
     Arc::new(roots)
+}
+
+/// Resolve custom CA bundle path in standard AWS priority order:
+/// `AWS_CA_BUNDLE` env var -> active AWS profile `ca_bundle` -> system roots (`None`).
+fn resolve_ca_bundle_path() -> Option<(String, &'static str)> {
+    if let Ok(raw) = std::env::var("AWS_CA_BUNDLE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.to_string(), "AWS_CA_BUNDLE"));
+        }
+    }
+    crate::s3::credentials::ini::resolve_profile_ca_bundle()
+        .map(|path| (path, "AWS profile ca_bundle"))
+}
+
+/// Load a PEM CA bundle file into a `rustls::RootCertStore`, failing fast if
+/// the file cannot be read, contains invalid PEM, or yields zero valid certs.
+pub(crate) fn load_pem_root_store(
+    path: &str,
+    source: &str,
+) -> Result<Arc<rustls::RootCertStore>, String> {
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject as _;
+
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read {source} file '{path}': {e}"))?;
+    let mut roots = rustls::RootCertStore::empty();
+    let mut added = 0usize;
+    let mut parse_err: Option<String> = None;
+    for item in CertificateDer::pem_slice_iter(&bytes) {
+        match item {
+            Ok(cert) => {
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("invalid X.509 certificate in {source} '{path}': {e}"))?;
+                added += 1;
+            }
+            Err(e) => {
+                parse_err = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    if let Some(err) = parse_err {
+        return Err(format!("failed to parse PEM in {source} '{path}': {err}"));
+    }
+    if added == 0 {
+        return Err(format!(
+            "{source} '{path}' contains no valid PEM certificates"
+        ));
+    }
+    Ok(Arc::new(roots))
 }
 
 fn build_tls_config(
@@ -901,6 +961,25 @@ impl S3Transport {
             ProxyMatcher::from_env(),
             read_env_no_proxy(),
         )
+    }
+
+    /// Construct a transport honoring `AWS_CA_BUNDLE` -> active AWS profile
+    /// `ca_bundle` -> system root certificates, failing fast if an explicitly
+    /// configured CA bundle cannot be read or contains no valid PEM certs.
+    pub fn try_new(connect_timeout: Duration) -> Result<Self, String> {
+        if let Some((path, source)) = resolve_ca_bundle_path() {
+            let roots = load_pem_root_store(&path, source)?;
+            Ok(Self::with_components(
+                connect_timeout,
+                DnsCache::new(DNS_REFRESH_INTERVAL),
+                RotationPolicy::default(),
+                roots,
+                ProxyMatcher::from_env(),
+                read_env_no_proxy(),
+            ))
+        } else {
+            Ok(Self::new(connect_timeout))
+        }
     }
 
     fn with_components(
@@ -1764,7 +1843,7 @@ impl S3Transport {
                 .map_err(|_| {
                     TransportError::ConnectTimeout(format!("DNS lookup for {host} timed out"))
                 })?
-                .map_err(TransportError::Connect)?;
+                .map_err(|e| TransportError::DnsNotFound(format!("{host}: {e}")))?;
 
         if let Some(pool) = sync_pool {
             pool.set_healthy_vips(healthy);

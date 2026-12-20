@@ -181,7 +181,7 @@ impl Failure {
                 ExitCode::Setup,
                 "endpoint.tls_error",
                 Some(
-                    "TLS handshake or certificate verification failed; check --endpoint-url, system CA roots, or SSL_CERT_FILE",
+                    "TLS handshake or certificate verification failed; check --endpoint-url, AWS_CA_BUNDLE / profile ca_bundle, or system CA roots",
                 ),
             ),
             ErrorKind::NotImplemented => (

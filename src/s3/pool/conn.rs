@@ -254,35 +254,47 @@ pub(super) fn should_keep_h1_alive(version: http::Version, headers: &HeaderMap) 
 
 pub(super) fn classify_tls_handshake_error(e: &std::io::Error) -> TransportError {
     use rustls::AlertDescription as Alert;
-    let is_permanent = e
+    let rustls_err = e
         .get_ref()
-        .and_then(|src| src.downcast_ref::<rustls::Error>())
-        .is_some_and(|re| match re {
-            rustls::Error::InvalidCertificate(_)
-            | rustls::Error::InvalidCertRevocationList(_)
-            | rustls::Error::NoCertificatesPresented
-            | rustls::Error::UnsupportedNameType
-            | rustls::Error::InvalidMessage(_)
-            | rustls::Error::InappropriateMessage { .. }
-            | rustls::Error::InappropriateHandshakeMessage { .. }
-            | rustls::Error::PeerIncompatible(_) => true,
-            rustls::Error::AlertReceived(alert) => matches!(
-                alert,
-                Alert::BadCertificate
-                    | Alert::UnsupportedCertificate
-                    | Alert::CertificateRevoked
-                    | Alert::CertificateExpired
-                    | Alert::CertificateUnknown
-                    | Alert::UnknownCA
-                    | Alert::HandshakeFailure
-                    | Alert::ProtocolVersion
-                    | Alert::UnrecognisedName
-                    | Alert::AccessDenied
-                    | Alert::InsufficientSecurity
-                    | Alert::CertificateRequired
-            ),
-            _ => false,
-        });
+        .and_then(|src| src.downcast_ref::<rustls::Error>());
+    if let Some(re) = rustls_err {
+        let is_hostname_mismatch = matches!(
+            re,
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                    | rustls::CertificateError::NotValidForNameContext { .. }
+            ) | rustls::Error::AlertReceived(Alert::UnrecognisedName)
+        );
+        if is_hostname_mismatch {
+            return TransportError::TlsHostnameMismatch(e.to_string());
+        }
+    }
+    let is_permanent = rustls_err.is_some_and(|re| match re {
+        rustls::Error::InvalidCertificate(_)
+        | rustls::Error::InvalidCertRevocationList(_)
+        | rustls::Error::NoCertificatesPresented
+        | rustls::Error::UnsupportedNameType
+        | rustls::Error::InvalidMessage(_)
+        | rustls::Error::InappropriateMessage { .. }
+        | rustls::Error::InappropriateHandshakeMessage { .. }
+        | rustls::Error::PeerIncompatible(_) => true,
+        rustls::Error::AlertReceived(alert) => matches!(
+            alert,
+            Alert::BadCertificate
+                | Alert::UnsupportedCertificate
+                | Alert::CertificateRevoked
+                | Alert::CertificateExpired
+                | Alert::CertificateUnknown
+                | Alert::UnknownCA
+                | Alert::HandshakeFailure
+                | Alert::ProtocolVersion
+                | Alert::UnrecognisedName
+                | Alert::AccessDenied
+                | Alert::InsufficientSecurity
+                | Alert::CertificateRequired
+        ),
+        _ => false,
+    });
     if is_permanent {
         TransportError::TlsConfig(e.to_string())
     } else {

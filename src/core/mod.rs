@@ -53,7 +53,7 @@ pub(crate) use props::{
 pub use state::{
     CompareMode, DataMapContext, DataSummary, DiffCounts, GlobalState, KeySpaceHints, KeySpacePair,
     MonContext, OutputPart, PrefixMetric, RunMetricsSnapshot, S3TaskContext, TaskContextParams,
-    build_s3_client,
+    build_s3_client, build_s3_client_with_session_mode,
 };
 
 // ── Tests ──────────────────────────────────────────────────
