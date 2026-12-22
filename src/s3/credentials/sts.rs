@@ -233,7 +233,7 @@ fn resolve_sts_endpoint(
     region: &str,
     explicit_override: Option<&str>,
 ) -> Result<(Uri, String, String), CredsError> {
-    let raw = explicit_override
+    let raw = match explicit_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -242,16 +242,20 @@ fn resolve_sts_endpoint(
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| {
+        }) {
+        Some(ep) => ep,
+        None => {
+            let use_fips = super::ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;
             let eff_region = if region.trim().is_empty() {
                 "us-east-1"
             } else {
                 region.trim()
             };
             let suffix = crate::s3::endpoint::aws_dns_suffix(eff_region);
-            format!("https://sts.{eff_region}.{suffix}/")
-        });
+            let host_prefix = if use_fips { "sts-fips" } else { "sts" };
+            format!("https://{host_prefix}.{eff_region}.{suffix}/")
+        }
+    };
 
     let uri: Uri = raw
         .parse()

@@ -23,6 +23,24 @@ pub(super) fn is_aws_link_local_host(host: &str) -> bool {
     }
 }
 
+/// Returns `true` for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`, and
+/// IPv4-mapped loopback), used to prevent local container credential endpoints
+/// from leaking `Authorization` tokens through `HTTP_PROXY`.
+#[inline]
+pub(super) fn is_loopback_host(host: &str) -> bool {
+    let bare = strip_ipv6_brackets(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match bare.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
 /// Single proxy-routing decision shared by `S3Transport::proxy_for_origin`,
 /// `S3Transport::send_uri`, and `S3Transport::proxy_display_for_url` (`s3tl check`).
 /// AWS link-local metadata endpoints and `NO_PROXY` matches always bypass proxies.

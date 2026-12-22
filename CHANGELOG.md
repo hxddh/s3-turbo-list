@@ -3,6 +3,29 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.1.1] - 2026-12-22
+
+Correctness, crash-recovery, and AWS credential/endpoint compatibility bugfix release addressing all verified `v4.1.0` P0/P1 audit findings with zero CLI surface changes, zero new runtime crates, and zero hot-path performance regression.
+
+### Fixed (P0)
+- **Multi-Byte UTF-8 Key Slice Panic (`src/flat_cut.rs`)**: Replaced `&str` byte-index slicing in `RunScale::has_coarse_varying_suffix` with `as_bytes()[token_end..]` comparison so multi-byte UTF-8 keys adjacent to ASCII digits (e.g., `19-...` followed by `2日-...`) never panic on non-char boundaries.
+- **`list -o -` Panic Hook Deadlock (`src/app/mod.rs`, `src/data_map/ndjson.rs`)**: Stopped holding `std::io::StdoutLock` across `rx.blocking_recv()` in the NDJSON stdout writer (`PerBatchStdout` locks per batch only) and skipped `stdout().flush()` in `install_panic_hook` when `stdout_is_data` is true, preventing unkillable `SIGTERM`-resistant deadlocks if another task panics during streaming.
+- **Disk-Full (`ExitCode::Output`) WAL Preservation (`src/app/run.rs`)**: When a local `-o DIR` run fails mid-run with an output error (e.g., `ENOSPC`) after already committing durable parts to `_checkpoint.wal`, `finalize_local` now removes unfinished `.tmp` files and preserves the CRC32-verified WAL and committed parts for `--resume` instead of rolling back and deleting hours of progress.
+- **AWS INI Section Inline Comments & Explicit `AWS_PROFILE` Precedence (`src/s3/credentials/ini.rs`, `src/s3/credentials/mod.rs`)**:
+  - Parsed inline `#` / `;` comments after `]` in AWS config/credentials section headers and reset the active section on malformed `[` headers so keys never bleed into `[default]` or a preceding profile.
+  - Restored standard AWS CLI / `aws-config` precedence so an explicitly configured `AWS_PROFILE` takes precedence over ambient EKS `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` environment variables, and fails fast with `auth.credentials_error` if the requested profile does not exist instead of silently falling back to container/IMDS roles.
+
+### Fixed & Hardened (P1)
+- **Long-Running Credential Acquisition Timeout (`src/s3/credentials/mod.rs`, `src/app/check.rs`, `src/app/run.rs`)**: Pre-warmed initial credentials once before listing/checking with a dedicated `max(operation_timeout_secs, 65s)` deadline (canceled immediately on `SIGINT`/`SIGTERM`), preventing MFA or browser-based `credential_process` providers exceeding 10 s from being aborted mid-login or causing multi-minute S3 retry loops.
+- **Sparse & Zero-Diff `SIGKILL` WAL Checkpointing (`src/data_map/diff.rs`, `src/checkpoint.rs`)**: Forwarded equal-key progress markers through `emit_ranges` on local `-o DIR` runs and added periodic synced WAL commits (`WalCommitter::commit_diff_progress_with_totals` for zero-diff stretches; small-part flush + WAL commit when diff rows are buffered) so sparse and zero-diff runs survive hard `SIGKILL` and `--resume` with exact counts.
+- **Profile `endpoint_url` & `[services]` Support (`src/s3/credentials/ini.rs`, `src/app/job.rs`, `src/app/check.rs`)**: Honored profile `endpoint_url` and `[services <name>]` `s3 = endpoint_url = ...` entries in `~/.aws/config` (after explicit flags and `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`) so MinIO/R2/custom-endpoint profiles never route to real AWS S3.
+- **Loopback Proxy Bypass for Container Credentials (`src/s3/pool/proxy.rs`, `src/s3/pool/mod.rs`, `src/s3/credentials/container.rs`)**: Bypassed `HTTP_PROXY` / `HTTPS_PROXY` on loopback (`localhost`, `127.0.0.0/8`, `::1`) and link-local hosts for local container/IMDS credential fetches so `AWS_CONTAINER_AUTHORIZATION_TOKEN` is never forwarded to an HTTP proxy.
+- **AWS FIPS Endpoint Support (`src/s3/credentials/ini.rs`, `src/s3/endpoint.rs`, `src/s3/credentials/sts.rs`)**: Honored `AWS_USE_FIPS_ENDPOINT` and profile `use_fips_endpoint` across S3 (`s3-fips.<region>.<suffix>`) and STS (`sts-fips.<region>.<suffix>`), rejecting invalid boolean values and unsupported FIPS + S3 Express directory bucket combinations upfront.
+- **S3 Express Directory Bucket Retry Safety (`src/tasks_s3/chain.rs`)**: Preserved the current `continuation-token` across transient retries on S3 Express directory buckets without ever sending `start-after` (unsupported on real AWS S3 Express and unsafe on unordered directory buckets).
+
+### Documentation
+- Clarified `-o s3://` multi-object visibility (`prefix/_result.json` with `ok: true` is the authoritative completion marker), disk-full WAL preservation, double-signal immediate exit 130 (no JSON), AWS profile/FIPS/proxy resolution rules, and internal `S3TL_*` test environment overrides across `README.md`, `docs/agent-usage.md`, `docs/providers.md`, and `docs/development.md`.
+
 ## [4.1.0] - 2026-12-20
 
 Product completeness, enterprise private-cloud & multi-cloud compatibility, Unix pipe responsiveness, and Parquet ecosystem zero-sort interoperability — adding only `--no-sign-request` while keeping every other capability automatic and zero-flag.

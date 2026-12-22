@@ -32,8 +32,11 @@ pub(super) async fn flat_list_run_to_complete(
     // A version listing keeps its place inside a key across retries (see
     // `VersionsCursor`); `flat_list` resumes from `start_after` alone.
     let mut versions = VersionsCursor::at(start);
+    let is_s3_express = ctx.s3_client.is_s3_express();
+    let mut express_token: Option<String> = None;
     loop {
         let position = ctx.versions.then(|| versions.position());
+        let prev_express_token = is_s3_express.then(|| express_token.clone());
         let attempt = if ctx.versions {
             versions_list(
                 ctx,
@@ -51,6 +54,7 @@ pub(super) async fn flat_list_run_to_complete(
                 segment_index,
                 prefix,
                 &start_after,
+                &mut express_token,
                 control,
                 retry_attempt,
             )
@@ -91,18 +95,32 @@ pub(super) async fn flat_list_run_to_complete(
                     cur_key > prev_key
                         || (cur_key == prev_key && cur_ver.is_some() && cur_ver != prev_ver)
                 });
-                let advanced = err.next_start() != start_after || versions_advanced;
+                let express_advanced = prev_express_token.is_some_and(|prev| prev != express_token);
+                let advanced = if is_s3_express {
+                    express_advanced
+                } else {
+                    err.next_start() != start_after || versions_advanced
+                };
                 let next_retry_attempt = if advanced {
                     0
                 } else {
                     retry_attempt.saturating_add(1)
                 };
-                let can_retry =
-                    err.continue_on_error() || err.kind() == ErrorKind::PaginationBroken;
+                // S3 Express directory buckets do not support `start-after`:
+                // retry transient errors in-place with the preserved
+                // `continuation-token`, and never fall back to `start-after` on
+                // `PaginationBroken`.
+                let can_retry = if is_s3_express {
+                    err.continue_on_error()
+                } else {
+                    err.continue_on_error() || err.kind() == ErrorKind::PaginationBroken
+                };
                 if can_retry && next_retry_attempt < ctx.max_attempts {
-                    start_after = err.next_start_owned();
-                    if versions.next_start != start_after {
-                        versions = VersionsCursor::at(&start_after);
+                    if !is_s3_express {
+                        start_after = err.next_start_owned();
+                        if versions.next_start != start_after {
+                            versions = VersionsCursor::at(&start_after);
+                        }
                     }
                     retry_attempt = next_retry_attempt;
                     // Space consecutive failures. Re-issuing immediately is
@@ -258,11 +276,13 @@ async fn flat_list(
     segment_index: usize,
     prefix: &str,
     start_after: &str,
+    express_token: &mut Option<String>,
     control: &SegmentControl,
     retry_attempt: u32,
 ) -> Result<(), FlatRuntimeError> {
     let req_prefix = control.scoped_prefix().unwrap_or(prefix);
-    let start_after_opt = (!start_after.is_empty()).then_some(start_after);
+    let is_s3_express = ctx.s3_client.is_s3_express();
+    let start_after_opt = (!is_s3_express && !start_after.is_empty()).then_some(start_after);
     let delimiter_opt = ctx
         .delimiter
         .as_deref()
@@ -273,7 +293,11 @@ async fn flat_list(
         ctx.s3_bucket_name, req_prefix, start_after
     );
 
-    let mut page_token: Option<String> = None;
+    let mut page_token: Option<String> = if is_s3_express {
+        express_token.clone()
+    } else {
+        None
+    };
     let mut next_start = start_after.to_string();
     // The tokens followed since the chain last moved past a key: a token
     // handed back again over pages that list nothing is a cycle (A, B, A,
@@ -346,8 +370,7 @@ async fn flat_list(
         let (until, end_exclusive) = control.current_end_spec();
         let batch = page.objects;
         let prefixes = page.common_prefixes;
-        let allow_unordered =
-            ctx.s3_client.is_s3_express() && until.is_none() && start_after.is_empty();
+        let allow_unordered = is_s3_express && until.is_none() && start_after.is_empty();
         let shaped = shape_page(
             batch,
             prefixes,
@@ -394,6 +417,9 @@ async fn flat_list(
             &mut cycle_tokens,
         )? {
             Some(tok) => {
+                if is_s3_express {
+                    *express_token = Some(tok.clone());
+                }
                 page_token = Some(tok);
                 continue;
             }

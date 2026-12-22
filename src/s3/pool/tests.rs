@@ -111,6 +111,24 @@ impl S3TransportTestExt for S3Transport {
     }
 }
 
+impl S3Transport {
+    pub(crate) fn new_with_proxy_for_test(
+        connect_timeout: Duration,
+        http_proxy: &str,
+        no_proxy: &str,
+    ) -> Self {
+        let proxy = ProxyMatcher::builder().http(http_proxy.to_string()).build();
+        S3Transport::with_components(
+            connect_timeout,
+            DnsCache::new(DNS_REFRESH_INTERVAL),
+            RotationPolicy::default(),
+            load_native_root_store(),
+            proxy,
+            no_proxy.to_string(),
+        )
+    }
+}
+
 #[test]
 fn strip_ipv6_brackets_normalizes_proxy_literal_for_rustls() {
     assert_eq!(strip_ipv6_brackets("[::1]"), "::1");

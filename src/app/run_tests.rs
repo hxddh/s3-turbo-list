@@ -541,7 +541,7 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
         assert_result_invariants(&res, false, false);
     }
     {
-        let mut ops = FaultyCommitOps::new(vec![], vec![new_file_1]);
+        let mut ops = FaultyCommitOps::new(vec![], vec![new_file_1.clone()]);
         let access_denied = Failure::from_error_kind(
             crate::error::ErrorKind::AccessDenied,
             "cannot HeadObject bucket",
@@ -551,5 +551,49 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
         assert_eq!(res.error.as_ref().unwrap().code, "auth.access_denied");
         // Even with refused_heads > 0 and checkpoint kept, auth.access_denied must suppress warning.
         assert_result_invariants(&res, true, false);
+    }
+
+    // 5) ExitCode::Output (e.g. ENOSPC disk full) on a fresh run with a surviving
+    //    mid-run WAL must preserve the synced WAL and committed parts for `--resume`
+    //    instead of calling `rollback_wal` and wiping hours of progress.
+    {
+        let mut ops = FaultyCommitOps::new(vec![prior_file.clone()], vec![]);
+        ops.surviving_cp = Some(make_cp(&["part-00000.parquet"], mid_wal_totals, 2));
+        ops.rollback_outcome = RollbackOutcome::Reverted;
+        let (res, write_on_emit) = run_case(
+            false,
+            6,
+            Some(Failure::output("No space left on device (os error 28)")),
+            &mut ops,
+        );
+        assert!(!res.ok);
+        assert_eq!(res.exit_code, ExitCode::Output.code());
+        assert!(
+            !write_on_emit,
+            "must not attempt to write _result.json into a full/failing output dir"
+        );
+        assert!(
+            !ops.dir_cleaned,
+            "must not wipe output directory when a surviving WAL exists"
+        );
+        assert!(ops.unpublished.is_empty());
+        assert_eq!(res.stats.as_ref().unwrap().objects, mid_wal_totals.objects);
+        assert_result_invariants(&res, true, true);
+    }
+    // Without any surviving WAL (failed before first commit), ExitCode::Output still cleans up.
+    {
+        let mut ops = FaultyCommitOps::new(vec![], vec![]);
+        ops.surviving_cp = None;
+        ops.rollback_outcome = RollbackOutcome::Reverted;
+        let (res, write_on_emit) = run_case(
+            false,
+            7,
+            Some(Failure::output("No space left on device (os error 28)")),
+            &mut ops,
+        );
+        assert!(!res.ok);
+        assert!(!write_on_emit);
+        assert!(ops.dir_cleaned);
+        assert_result_invariants(&res, false, false);
     }
 }

@@ -210,7 +210,9 @@ fn resolve_endpoint(explicit: Option<&str>) -> Result<Option<String>, Failure> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let raw = match explicit {
         Some(e) => Some(e.to_string()),
-        None => env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL")),
+        None => env("AWS_ENDPOINT_URL_S3")
+            .or_else(|| env("AWS_ENDPOINT_URL"))
+            .or_else(crate::s3::credentials::ini::resolve_profile_endpoint_url),
     };
     let Some(e) = raw else {
         return Ok(None);

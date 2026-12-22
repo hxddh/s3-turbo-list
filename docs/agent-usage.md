@@ -22,8 +22,8 @@ Machine-readable specification for scripts, CI jobs, and agents.
 | 2 | usage | `usage.*` | Fix CLI arguments or output path. |
 | 3 | setup | `auth.*`, `config.*`, `endpoint.*`, `compat.*` | Fix credentials, bucket, region, or endpoint. |
 | 4 | retryable | `net.*` | Retry later (`--resume` when `resume.checkpoint` is set). |
-| 5 | output | `output.*` | Fix destination (disk space, permissions, closed pipe). |
-| 130 | interrupted | `interrupted` | For `-o DIR`, rerun with `--resume`. |
+| 5 | output | `output.*` | Fix destination (disk space, permissions, closed pipe); rerun with `--resume` when `resume.checkpoint` is set. |
+| 130 | interrupted | `interrupted` | For `-o DIR`, rerun with `--resume`. A second `SIGINT`/`SIGTERM` exits immediately with code 130 without emitting JSON. |
 
 `error.retryable` is `true` only for exit codes 4 and 130.
 
@@ -110,9 +110,11 @@ Local `-o DIR` datasets contain:
 | `._s3tl.lock` | Advisory exclusive lockfile held while a run writes to `DIR` and removed on exit. |
 
 - Long runs rotate parts incrementally and append synced WAL commits (with
-  cumulative totals), so even `SIGKILL` or OOM preserves durable progress for
-  `--resume`. Sparse-diff runs also emit periodic equal-key progress markers so
-  interrupted low-diff runs keep resumable checkpoints.
+  cumulative totals), so `SIGKILL`, OOM, or mid-run output errors (such as disk
+  full / `ENOSPC`) preserve durable committed parts and `_checkpoint.wal` for
+  `--resume`. Sparse-diff and zero-diff runs also flush periodic synced WAL
+  progress commits as equal keys advance so hard `SIGKILL` keeps resumable
+  checkpoints.
 - Recovery validates every frame's CRC32 from raw bytes, verifies all
   referenced parts exist on disk, stops cleanly before any torn or corrupt tail,
   and deletes unaccounted parts and `.tmp` files.
@@ -128,9 +130,13 @@ Local `-o DIR` datasets contain:
 
 Streams 16 MiB multipart parts directly to S3 with no local disk spooling,
 rotating to a new `part-NNNNN.parquet` object every 10M rows so large datasets
-never hit S3's 10,000-part per-object limit. All parts and `prefix/_result.json`
-are committed only on full success; any error or interrupt drains in-flight part
-uploads, aborts uploads, and rolls back. Not resumable.
+never hit S3's 10,000-part per-object limit. On full success, `s3tl` finalizes
+the multipart part objects and then uploads `prefix/_result.json` (`ok: true`)
+last. Because S3 has no cross-object transactions, parts become visible as they
+complete; **downstream consumers should treat `prefix/_result.json` with
+`ok: true` as the authoritative dataset completion marker.** Any error or
+interrupt drains in-flight part uploads, aborts unfinished multipart uploads,
+and best-effort deletes already-completed parts. Not resumable.
 
 ## Recipes
 

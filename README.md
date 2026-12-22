@@ -44,7 +44,7 @@ directory buckets (`--<azid>--x-s3`) are detected automatically; pass
 | Option | Meaning |
 |---|---|
 | `-o DIR` | Write a Parquet dataset to `DIR` (must be absent or empty unless `--resume`). |
-| `-o s3://bucket/prefix/` | Stream a Parquet dataset directly to S3 (prefix must be empty; atomic commit). |
+| `-o s3://bucket/prefix/` | Stream a Parquet dataset directly to S3 (prefix must be empty; `_result.json` marks completion). |
 | `-o -` | `list` only: stream NDJSON rows to stdout (result JSON goes to stderr). |
 | *(no `-o`)* | Statistics only (`objects`, `bytes`, `top_prefixes`, or `diff` counts). |
 | `--delimiter /` | `list`: single-level listing with folder rows. |
@@ -102,15 +102,19 @@ duckdb.sql("SELECT count(*), sum(size) FROM 'out/part-*.parquet'")
   (plus `version_id`, `is_latest`, `is_delete_marker` with `--versions`).
 - **S3 output (`-o s3://bucket/prefix/`)**: streams 16 MiB multipart parts
   directly to S3, rotating across `part-NNNNN.parquet` every 10M rows to stay
-  well below S3's 10,000-part limit; commits all parts and `_result.json`
-  atomically on success, or aborts and cleans up on error/interrupt (not resumable).
+  well below S3's 10,000-part limit; parts are finalized on full success before
+  uploading `_result.json` as the completion marker (S3 has no cross-object
+  transactions, so readers should treat `_result.json` with `ok: true` as
+  authoritative), and any error/interrupt aborts and cleans up (not resumable).
 
 ## Interrupt and Resume
 
 Local `-o DIR` runs (`list` and `diff`) rotate Parquet parts incrementally and
 append CRC32-framed commits to `DIR/_checkpoint.wal`. On `Ctrl-C`, `SIGTERM`,
-hard `SIGKILL`, or mid-run network/setup failure, rerun the same command with
-`--resume`:
+hard `SIGKILL`, or mid-run network/setup/output failure (including disk full),
+already-committed parts and `_checkpoint.wal` are preserved — rerun the same
+command with `--resume` (a second `SIGINT`/`SIGTERM` exits immediately with
+code 130 without emitting JSON):
 
 ```bash
 s3tl list s3://my-bucket/ -o out/            # stopped: exit 130
