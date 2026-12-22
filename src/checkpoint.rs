@@ -1262,6 +1262,35 @@ impl WalCommitter {
         self.publish_renamed_and_append_locked(part_index, &mut state, remaining, totals)
     }
 
+    /// Append a synced WAL progress commit for a sparse/zero-diff run that has
+    /// advanced through equal keys with no new Parquet part to publish.
+    pub fn commit_diff_progress_with_totals(
+        &self,
+        resume_after: &str,
+        run_totals: WalTotals,
+    ) -> Result<(), String> {
+        let mut state = self.lock_state();
+        let remaining = vec![ResumeRange {
+            start_after: resume_after.to_string(),
+            end: None,
+            prefix: None,
+            end_exclusive: false,
+        }];
+        let totals = self.base_totals.saturating_add(run_totals);
+        let next_seq = state.seq.saturating_add(1);
+        let parts = state.committed_parts.clone();
+        self.append_commit_locked(&mut state, next_seq, &parts, &remaining, totals)
+            .map_err(|(e, _)| {
+                format!(
+                    "cannot append WAL commit {}: {}",
+                    Checkpoint::path(&self.dir).display(),
+                    e
+                )
+            })?;
+        state.seq = next_seq;
+        Ok(())
+    }
+
     /// Append a commit frame to `_checkpoint.wal`.
     ///
     /// On error returns `(io_error, wal_clean)`: `wal_clean == true` guarantees

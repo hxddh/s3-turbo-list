@@ -496,7 +496,12 @@ fn install_panic_hook() {
             use std::io::Write as _;
             let outcome = build_panic_outcome(ctx.command, ctx.stdout_is_data, info.to_string());
             let code = emit(outcome);
-            let _ = std::io::stdout().flush();
+            // When `-o -` streams rows on stdout, `emit` wrote the contract
+            // JSON to stderr; flushing stdout here risks deadlocking against
+            // a live NDJSON writer holding stdout's lock.
+            if !ctx.stdout_is_data {
+                let _ = std::io::stdout().flush();
+            }
             let _ = std::io::stderr().flush();
             std::process::exit(code);
         }

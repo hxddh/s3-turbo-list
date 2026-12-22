@@ -111,9 +111,15 @@ impl BucketEndpoint {
     }
 
     fn resolve_aws(bucket: &str, region: &str, force_path_style: bool) -> Result<Self, String> {
+        let use_fips = crate::s3::credentials::ini::resolve_use_fips_endpoint()?;
         let dns_suffix = aws_dns_suffix(region);
         let express_az = parse_s3_express_az_id(bucket);
         let is_s3_express = express_az.is_some();
+        if use_fips && is_s3_express {
+            return Err(format!(
+                "bucket '{bucket}' is an S3 Express directory bucket, which does not support FIPS endpoints (AWS_USE_FIPS_ENDPOINT / use_fips_endpoint)"
+            ));
+        }
         // S3 Express directory buckets always use virtual-hosted regional AZ endpoints:
         // `{bucket}.s3express-{az_id}.{region}.{dns_suffix}`.
         let (use_path_style, host, base_path) = if let Some(az_id) = express_az {
@@ -123,19 +129,20 @@ impl BucketEndpoint {
                 String::new(),
             )
         } else {
+            let service_host = if use_fips { "s3-fips" } else { "s3" };
             // Virtual-hosted style requires a DNS-compatible bucket name without dots
             // (dots break the wildcard TLS certificate `*.s3.<region>.amazonaws.com`).
             let use_path_style = force_path_style || !is_virtual_host_compatible(bucket);
             if use_path_style {
                 (
                     true,
-                    format!("s3.{region}.{dns_suffix}"),
+                    format!("{service_host}.{region}.{dns_suffix}"),
                     format!("/{}", encode_path_segment(bucket)),
                 )
             } else {
                 (
                     false,
-                    format!("{bucket}.s3.{region}.{dns_suffix}"),
+                    format!("{bucket}.{service_host}.{region}.{dns_suffix}"),
                     String::new(),
                 )
             }
@@ -321,8 +328,10 @@ pub fn resolve_request_url(
         } else {
             region
         };
+        let use_fips = crate::s3::credentials::ini::resolve_use_fips_endpoint().ok()?;
+        let service_host = if use_fips { "s3-fips" } else { "s3" };
         let suffix = aws_dns_suffix(region);
-        Some(format!("https://s3.{region}.{suffix}/"))
+        Some(format!("https://{service_host}.{region}.{suffix}/"))
     }
 }
 

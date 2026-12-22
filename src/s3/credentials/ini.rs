@@ -17,6 +17,9 @@ pub struct AwsIniFiles {
     pub profiles: HashMap<String, ProfileMap>,
     /// `[sso-session NAME]` blocks from `~/.aws/config`.
     pub sso_sessions: HashMap<String, ProfileMap>,
+    /// `[services NAME]` blocks from `~/.aws/config`, keyed by services section
+    /// name -> service identifier (e.g. `"s3"`) -> key-value map.
+    pub services: HashMap<String, HashMap<String, ProfileMap>>,
 }
 
 impl AwsIniFiles {
@@ -49,10 +52,12 @@ impl AwsIniFiles {
             None,
             Profile(String),
             SsoSession(String),
+            Services(String),
         }
 
         let mut current = Section::None;
         let mut in_nested_block = false;
+        let mut current_service_id: Option<String> = None;
 
         for raw_line in text.lines() {
             // Strip optional UTF-8 BOM on the very first line.
@@ -62,10 +67,24 @@ impl AwsIniFiles {
                 continue;
             }
 
-            // Section header `[...]`
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            // Section header `[...]` (with optional trailing `#` / `;` inline comment).
+            // Any line starting with `[` starts a new section boundary: if malformed,
+            // reset `current = Section::None` so subsequent keys NEVER bleed into the
+            // previous profile.
+            if let Some(after_open) = trimmed.strip_prefix('[') {
                 in_nested_block = false;
-                let header = trimmed[1..trimmed.len() - 1].trim();
+                current_service_id = None;
+                let Some((raw_header, trailing)) = after_open.split_once(']') else {
+                    current = Section::None;
+                    continue;
+                };
+                let trailing = trailing.trim();
+                if !trailing.is_empty() && !trailing.starts_with('#') && !trailing.starts_with(';')
+                {
+                    current = Section::None;
+                    continue;
+                }
+                let header = raw_header.trim();
                 if is_config {
                     if let Some(rest) = strip_keyword_prefix(header, "profile") {
                         let name = rest.trim();
@@ -81,10 +100,17 @@ impl AwsIniFiles {
                         } else {
                             Section::SsoSession(name.to_string())
                         };
+                    } else if let Some(rest) = strip_keyword_prefix(header, "services") {
+                        let name = rest.trim();
+                        current = if name.is_empty() {
+                            Section::None
+                        } else {
+                            Section::Services(name.to_string())
+                        };
                     } else if header == "default" {
                         current = Section::Profile("default".to_string());
                     } else {
-                        // Ignore `[services ...]`, `[preview]`, etc.
+                        // Ignore `[preview]`, etc.
                         current = Section::None;
                     }
                 } else {
@@ -98,13 +124,25 @@ impl AwsIniFiles {
             }
 
             // Indented sub-property lines belong to a parent nested property
-            // (e.g. `s3 = \n  addressing_style = path`) and must not overwrite
-            // top-level keys of the profile.
+            // (e.g. `s3 = \n  endpoint_url = ...` inside `[services NAME]`,
+            // or `s3 = \n  addressing_style = path` inside a profile).
             if line.starts_with(' ') || line.starts_with('\t') {
-                if in_nested_block {
-                    continue;
+                if in_nested_block
+                    && let Section::Services(ref svc_section) = current
+                    && let Some(ref svc_id) = current_service_id
+                    && let Some((raw_key, raw_val)) = trimmed.split_once('=')
+                {
+                    let key = raw_key.trim().to_ascii_lowercase();
+                    let val = raw_val.trim();
+                    if !key.is_empty() {
+                        self.services
+                            .entry(svc_section.clone())
+                            .or_default()
+                            .entry(svc_id.clone())
+                            .or_default()
+                            .insert(key, val.to_string());
+                    }
                 }
-                // Indented line outside a nested block: ignore safely.
                 continue;
             }
 
@@ -119,12 +157,14 @@ impl AwsIniFiles {
             if val.is_empty() {
                 // `s3 =` starts a nested sub-property block.
                 in_nested_block = true;
+                current_service_id = Some(key);
                 continue;
             }
             in_nested_block = false;
+            current_service_id = None;
 
             match &current {
-                Section::None => {}
+                Section::None | Section::Services(_) => {}
                 Section::Profile(name) => {
                     self.profiles
                         .entry(name.clone())
@@ -150,6 +190,30 @@ impl AwsIniFiles {
     pub fn sso_session(&self, name: &str) -> Option<&ProfileMap> {
         self.sso_sessions.get(name)
     }
+
+    /// Look up an S3-specific (or profile-global) `endpoint_url` for `profile_name`
+    /// following AWS SDK precedence: `[services NAME]` `s3.endpoint_url` -> profile `endpoint_url`.
+    pub fn profile_s3_endpoint_url(&self, profile_name: &str) -> Option<String> {
+        let profile = self.profile(profile_name)?;
+        if let Some(svc_section) = profile
+            .get("services")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            && let Some(ep) = self
+                .services
+                .get(svc_section)
+                .and_then(|svcs| svcs.get("s3"))
+                .and_then(|s3| s3.get("endpoint_url"))
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+        {
+            return Some(ep.to_string());
+        }
+        profile
+            .get("endpoint_url")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
 }
 
 fn strip_keyword_prefix<'a>(header: &'a str, keyword: &str) -> Option<&'a str> {
@@ -161,17 +225,23 @@ fn strip_keyword_prefix<'a>(header: &'a str, keyword: &str) -> Option<&'a str> {
     }
 }
 
-/// Active AWS profile name (`AWS_PROFILE` -> `AWS_DEFAULT_PROFILE` -> `"default"`).
-pub fn active_profile_name() -> String {
+/// Explicitly requested AWS profile name from `AWS_PROFILE` / `AWS_DEFAULT_PROFILE`,
+/// or `None` when using the implicit `"default"` profile.
+pub fn explicit_profile_name() -> Option<String> {
     for var in ["AWS_PROFILE", "AWS_DEFAULT_PROFILE"] {
         if let Ok(val) = std::env::var(var) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                return Some(trimmed.to_string());
             }
         }
     }
-    "default".to_string()
+    None
+}
+
+/// Active AWS profile name (`AWS_PROFILE` -> `AWS_DEFAULT_PROFILE` -> `"default"`).
+pub fn active_profile_name() -> String {
+    explicit_profile_name().unwrap_or_else(|| "default".to_string())
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -225,4 +295,47 @@ pub fn resolve_profile_ca_bundle() -> Option<String> {
         .and_then(|p| p.get("ca_bundle"))
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
+}
+
+/// Resolve the active profile's S3 `endpoint_url` (`[services]` `s3.endpoint_url`,
+/// else profile-level `endpoint_url`) from local INI files.
+pub fn resolve_profile_endpoint_url() -> Option<String> {
+    let files = AwsIniFiles::load_default();
+    let profile_name = active_profile_name();
+    files.profile_s3_endpoint_url(&profile_name)
+}
+
+/// Resolve whether FIPS AWS endpoints are enabled (`AWS_USE_FIPS_ENDPOINT` env var ->
+/// active profile `use_fips_endpoint` -> `false`). Rejects invalid boolean values
+/// explicitly instead of silently ignoring FIPS configuration.
+pub fn resolve_use_fips_endpoint() -> Result<bool, String> {
+    if let Ok(raw) = std::env::var("AWS_USE_FIPS_ENDPOINT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return parse_aws_bool(trimmed, "AWS_USE_FIPS_ENDPOINT");
+        }
+    }
+    let files = AwsIniFiles::load_default();
+    let profile_name = active_profile_name();
+    if let Some(raw) = files
+        .profile(&profile_name)
+        .and_then(|p| p.get("use_fips_endpoint"))
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        return parse_aws_bool(raw, "profile use_fips_endpoint");
+    }
+    Ok(false)
+}
+
+fn parse_aws_bool(raw: &str, source: &str) -> Result<bool, String> {
+    if raw.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if raw.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(format!(
+            "invalid boolean value '{raw}' for {source} (expected 'true' or 'false')"
+        ))
+    }
 }

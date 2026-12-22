@@ -150,10 +150,30 @@ impl NdjsonSink for BlockingWriteSink {
     }
 }
 
+/// Thin `std::io::Write` wrapper that acquires `StdoutLock` only for the
+/// duration of each batched `write_all`/`flush` rather than holding the global
+/// stdout mutex while parked in `blocking_recv()`.
+struct PerBatchStdout;
+
+impl std::io::Write for PerBatchStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::io::stdout().lock().write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        std::io::stdout().lock().write_all(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().lock().flush()
+    }
+}
+
 /// Stream a list run as NDJSON rows on stdout via a dedicated blocking
-/// `StdoutLock` thread (avoids `tokio::io::stdout()` double buffering).
+/// writer thread (avoids `tokio::io::stdout()` double buffering while never
+/// holding the global stdout mutex across idle channel waits).
 pub async fn data_map_task_list_stdout(ctx: DataMapContext) {
-    data_map_task_list_blocking_writer_with(ctx, "stdout", || std::io::stdout().lock()).await;
+    data_map_task_list_blocking_writer_with(ctx, "stdout", || PerBatchStdout).await;
 }
 
 /// Stream a list run as NDJSON rows into any synchronous `std::io::Write`

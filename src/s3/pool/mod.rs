@@ -1020,14 +1020,38 @@ impl S3Transport {
     }
 
     /// Send an arbitrary HTTP/HTTPS request to `uri` through this transport's
-    /// shared TLS, DNS, proxy, and connection pools (used by the `aws-config`
-    /// credential HTTP adapter for IMDS/ECS/STS/SSO).
+    /// shared TLS, DNS, proxy, and connection pools (used by STS/SSO).
     pub async fn send_uri(
         &self,
         method: Method,
         uri: Uri,
         headers: &[(HeaderName, HeaderValue)],
         body: Bytes,
+    ) -> Result<RawResponse, TransportError> {
+        self.send_uri_inner(method, uri, headers, body, false).await
+    }
+
+    /// Like [`Self::send_uri`], but bypasses `HTTP_PROXY`/`HTTPS_PROXY` for
+    /// loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) in addition to AWS
+    /// link-local addresses, preventing local container/IMDS credential requests
+    /// from leaking `Authorization` tokens to an external proxy.
+    pub async fn send_uri_bypass_local_proxy(
+        &self,
+        method: Method,
+        uri: Uri,
+        headers: &[(HeaderName, HeaderValue)],
+        body: Bytes,
+    ) -> Result<RawResponse, TransportError> {
+        self.send_uri_inner(method, uri, headers, body, true).await
+    }
+
+    async fn send_uri_inner(
+        &self,
+        method: Method,
+        uri: Uri,
+        headers: &[(HeaderName, HeaderValue)],
+        body: Bytes,
+        bypass_loopback_proxy: bool,
     ) -> Result<RawResponse, TransportError> {
         let scheme: &'static str = match uri.scheme_str() {
             Some(s) if s.eq_ignore_ascii_case("https") => "https",
@@ -1089,7 +1113,11 @@ impl S3Transport {
             .cloned()
             .unwrap_or_else(|| PathAndQuery::from_static("/"));
         let pool = self.origin_pool(scheme, host, port);
-        let proxy_intercept = self.proxy_for_origin(scheme, &default_host_header);
+        let proxy_intercept = if bypass_loopback_proxy && proxy::is_loopback_host(host) {
+            None
+        } else {
+            self.proxy_for_origin(scheme, &default_host_header)
+        };
         self.send_on_pool(
             &pool,
             proxy_intercept.as_ref(),

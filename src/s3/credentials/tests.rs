@@ -1072,3 +1072,164 @@ async fn sso_oidc_expires_in_overflow_returns_provider_error_without_panic() {
         "expected out-of-range expiresIn provider error, got {err:?}"
     );
 }
+
+#[test]
+fn ini_section_inline_comments_malformed_headers_and_services_endpoint_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config");
+    let creds = dir.path().join("credentials");
+    std::fs::write(
+        &cfg,
+        "\
+[default]
+region = us-east-1
+endpoint_url = https://default.example.com
+
+[profile prod] # production profile
+region = eu-west-1
+services = r2-services
+
+[profile staging] ; semicolon comment
+region = ap-northeast-1
+endpoint_url = https://staging-minio.internal:9000
+
+[profile malformed-unclosed
+region = us-gov-west-1
+
+[services r2-services] # service overrides
+s3 =
+  endpoint_url = https://account.r2.cloudflarestorage.com
+",
+    )
+    .unwrap();
+    std::fs::write(
+        &creds,
+        "\
+[default]
+aws_access_key_id = AKIA_DEFAULT
+aws_secret_access_key = secret-default
+
+[prod] # inline comment must NOT bleed prod keys into [default]
+aws_access_key_id = AKIA_PROD
+aws_secret_access_key = secret-prod
+
+[broken-header trailing-junk
+aws_access_key_id = AKIA_BROKEN
+aws_secret_access_key = secret-broken
+",
+    )
+    .unwrap();
+
+    let files = ini::AwsIniFiles::load_from_paths(Some(&cfg), Some(&creds));
+    assert_eq!(
+        files.profile("default").unwrap().get("region").unwrap(),
+        "us-east-1"
+    );
+    assert_eq!(
+        files
+            .profile("default")
+            .unwrap()
+            .get("aws_access_key_id")
+            .unwrap(),
+        "AKIA_DEFAULT"
+    );
+    assert_eq!(
+        files.profile("prod").unwrap().get("region").unwrap(),
+        "eu-west-1"
+    );
+    assert_eq!(
+        files
+            .profile("prod")
+            .unwrap()
+            .get("aws_access_key_id")
+            .unwrap(),
+        "AKIA_PROD"
+    );
+    assert_eq!(
+        files.profile("staging").unwrap().get("region").unwrap(),
+        "ap-northeast-1"
+    );
+    assert!(files.profile("malformed-unclosed").is_none());
+    assert!(files.profile("broken-header").is_none());
+
+    // Endpoint precedence: [services] s3.endpoint_url > profile endpoint_url.
+    assert_eq!(
+        files.profile_s3_endpoint_url("prod").as_deref(),
+        Some("https://account.r2.cloudflarestorage.com")
+    );
+    assert_eq!(
+        files.profile_s3_endpoint_url("staging").as_deref(),
+        Some("https://staging-minio.internal:9000")
+    );
+    assert_eq!(
+        files.profile_s3_endpoint_url("default").as_deref(),
+        Some("https://default.example.com")
+    );
+}
+
+#[tokio::test]
+async fn container_credentials_on_localhost_bypass_http_proxy() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Start a local container credentials server on 127.0.0.1.
+    let cred_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cred_port = cred_listener.local_addr().unwrap().port();
+    let cred_task = tokio::spawn(async move {
+        let (mut sock, _) = cred_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: bearer super-secret-pod-token"),
+            "expected container auth token directly on localhost: {req}"
+        );
+        let body = r#"{"AccessKeyId":"ASIA_LOCAL","SecretAccessKey":"secret-local","Token":"tok-local","Expiration":"2099-01-01T00:00:00Z"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    // 2. Start a trap HTTP proxy that MUST receive zero requests.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = proxy_listener.accept().await {
+            proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    // Build an S3Transport explicitly configured with HTTP_PROXY pointing to the trap proxy.
+    let transport = S3Transport::new_with_proxy_for_test(
+        Duration::from_secs(2),
+        &format!("http://127.0.0.1:{proxy_port}"),
+        "",
+    );
+    let provider = container::ContainerCredentialsProvider::from_uri(
+        transport,
+        &format!("http://localhost:{cred_port}/creds"),
+        Some("Bearer super-secret-pod-token".to_string()),
+        None,
+    )
+    .unwrap();
+
+    let creds = provider.provide_credentials().await.unwrap();
+    assert_eq!(creds.access_key_id, "ASIA_LOCAL");
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "localhost container credentials must NEVER traverse HTTP_PROXY"
+    );
+
+    cred_task.await.unwrap();
+    proxy_task.abort();
+}

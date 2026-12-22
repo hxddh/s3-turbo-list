@@ -86,6 +86,7 @@ fn fail_invalid_side(
                         .ok()
                         .filter(|v| !v.trim().is_empty())
                 })
+                .or_else(crate::s3::credentials::ini::resolve_profile_endpoint_url)
         })
         .as_deref()
         .map(crate::redact::redact_url);
@@ -397,8 +398,11 @@ pub fn run(cli: &Cli) -> Outcome {
                     true,
                 )
             } else {
-                let (c, f) =
-                    resolve_check_credentials(&shared, cfg.s3.operation_timeout_secs).await;
+                let cred_timeout = cfg
+                    .s3
+                    .operation_timeout_secs
+                    .max(crate::s3::credentials::CREDENTIAL_RESOLVE_TIMEOUT_SECS);
+                let (c, f) = resolve_check_credentials(&shared, cred_timeout).await;
                 let ok = c["found"].as_bool().unwrap_or(false);
                 (c, f, ok)
             };

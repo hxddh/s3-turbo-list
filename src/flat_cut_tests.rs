@@ -886,3 +886,16 @@ async fn test_bounded_calendar_gap_find_flat_cuts_avoids_high_key_storm() {
         "bounded calendar-gap range burned {total} probes (expected <= 10)"
     );
 }
+
+#[test]
+fn run_scale_coarse_varying_suffix_handles_multibyte_utf8_without_panic() {
+    // Regression: `19-0000` vs `2日-0000` produces `scope=""`, `width=2`, `lo=19`, `hi=20`.
+    // Byte offset 2 lands inside `'日'` (bytes 1..4 of `"2日-0000"`). Comparing raw bytes
+    // must succeed without panicking on a non-UTF-8 char boundary.
+    let scale = super::RunScale::new("19-0000", "2日-0000", "").expect("numeric RunScale");
+    assert!(scale.has_coarse_varying_suffix("19-0000", "2日-0000"));
+
+    // Also verify 4-byte emoji UTF-8 after a shorter high numeric run.
+    let scale2 = super::RunScale::new("199-a", "2🚀-b", "").expect("numeric RunScale");
+    assert!(scale2.has_coarse_varying_suffix("199-a", "2🚀-b"));
+}

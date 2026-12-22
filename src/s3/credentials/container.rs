@@ -5,7 +5,7 @@
 
 use super::{
     Credentials, CredentialsProvider, CredsError, CredsFuture, MAX_AUTH_RESPONSE_BYTES,
-    fetch_auth_http, parse_json_credentials,
+    fetch_auth_http_local, parse_json_credentials,
 };
 use crate::s3::pool::S3Transport;
 use bytes::Bytes;
@@ -129,7 +129,7 @@ impl CredentialsProvider for ContainerCredentialsProvider {
             if let Some(auth) = self.resolve_auth_header()? {
                 headers.push(auth);
             }
-            let (status, body) = fetch_auth_http(
+            let (status, body) = fetch_auth_http_local(
                 &self.transport,
                 Method::GET,
                 self.uri.clone(),
@@ -287,7 +287,7 @@ impl ImdsV2Provider {
             .map_err(|_| CredsError::Provider("invalid IMDS endpoint URL".to_string()))?;
         let ttl_val = HeaderValue::from_str(&IMDS_TOKEN_TTL_SECS.to_string()).expect("ASCII ttl");
         let headers = [(H_IMDS_TTL.clone(), ttl_val)];
-        let (status, body) = fetch_auth_http(
+        let (status, body) = fetch_auth_http_local(
             &self.transport,
             Method::PUT,
             uri,
@@ -333,7 +333,7 @@ impl ImdsV2Provider {
         )
         .parse()
         .map_err(|_| CredsError::Provider("invalid IMDS role URI".to_string()))?;
-        let (status, body) = fetch_auth_http(
+        let (status, body) = fetch_auth_http_local(
             &self.transport,
             Method::GET,
             list_uri,
@@ -384,7 +384,7 @@ impl ImdsV2Provider {
         .parse()
         .map_err(|_| CredsError::Provider("invalid IMDS role credentials URI".to_string()))?;
 
-        let (status, body) = fetch_auth_http(
+        let (status, body) = fetch_auth_http_local(
             &self.transport,
             Method::GET,
             creds_uri,

@@ -35,6 +35,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+/// Dedicated timeout budget for initial credential resolution (e.g. interactive
+/// MFA / browser-login `credential_process`, whose own default timeout is 60s),
+/// decoupled from the 10s per-page S3 request timeout.
+pub const CREDENTIAL_RESOLVE_TIMEOUT_SECS: u64 = 65;
+
 /// Refresh temporary credentials this far ahead of their `expiry` timestamp
 /// so concurrent listing pages never hit a synchronous expiry cliff.
 const REFRESH_MARGIN: Duration = Duration::from_secs(120);
@@ -704,23 +709,34 @@ impl DefaultChainProvider {
             return Ok(Some(env_provider));
         }
 
-        // 2. Web Identity Token from environment (EKS IRSA / OIDC).
-        if let Some(wi_provider) = env_web_identity_provider(&self.transport, &self.region)? {
-            return Ok(Some(wi_provider));
-        }
-
-        // 3. Shared AWS config / credentials files (~/.aws/config & ~/.aws/credentials).
+        // 2. Shared AWS config / credentials files (~/.aws/config & ~/.aws/credentials).
+        // Matches AWS CLI / `aws-config` precedence so an explicitly configured
+        // profile (e.g. `AWS_PROFILE=other` inside an EKS pod) is never shadowed
+        // by ambient IRSA `AWS_WEB_IDENTITY_TOKEN_FILE`, and a typo'd explicit
+        // `AWS_PROFILE` fails fast instead of silently falling back to container
+        // or EC2 instance roles.
         let files = ini::AwsIniFiles::load_default();
-        let profile_name = ini::active_profile_name();
+        let explicit_profile = ini::explicit_profile_name();
+        let profile_name = explicit_profile.as_deref().unwrap_or("default");
+        if explicit_profile.is_some() && files.profile(profile_name).is_none() {
+            return Err(CredsError::Provider(format!(
+                "AWS profile '{profile_name}' was not found in AWS config/credentials files"
+            )));
+        }
         if let Some(profile_provider) = build_profile_provider(
             &files,
-            &profile_name,
+            profile_name,
             &self.transport,
             &self.region,
             &mut HashSet::new(),
             0,
         )? {
             return Ok(Some(profile_provider));
+        }
+
+        // 3. Web Identity Token from environment (EKS IRSA / OIDC).
+        if let Some(wi_provider) = env_web_identity_provider(&self.transport, &self.region)? {
+            return Ok(Some(wi_provider));
         }
 
         // 4. Container credentials (ECS / EKS Pod Identity).
@@ -1076,9 +1092,76 @@ pub(super) async fn fetch_auth_http(
     max_bytes: usize,
     label: &str,
 ) -> Result<(u16, Bytes), CredsError> {
+    fetch_auth_http_inner(
+        transport,
+        method,
+        uri,
+        headers,
+        body,
+        connect_timeout,
+        read_timeout,
+        max_bytes,
+        label,
+        false,
+    )
+    .await
+}
+
+/// Like [`fetch_auth_http`], but bypasses `HTTP_PROXY`/`HTTPS_PROXY` for
+/// loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) as well as AWS link-local
+/// hosts so local container/IMDS credential tokens never traverse a proxy.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fetch_auth_http_local(
+    transport: &S3Transport,
+    method: Method,
+    uri: Uri,
+    headers: &[(HeaderName, HeaderValue)],
+    body: Bytes,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(u16, Bytes), CredsError> {
+    fetch_auth_http_inner(
+        transport,
+        method,
+        uri,
+        headers,
+        body,
+        connect_timeout,
+        read_timeout,
+        max_bytes,
+        label,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_auth_http_inner(
+    transport: &S3Transport,
+    method: Method,
+    uri: Uri,
+    headers: &[(HeaderName, HeaderValue)],
+    body: Bytes,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    max_bytes: usize,
+    label: &str,
+    bypass_local_proxy: bool,
+) -> Result<(u16, Bytes), CredsError> {
     let scoped = transport.with_connect_timeout(connect_timeout);
     let header_budget = connect_timeout.saturating_add(read_timeout);
-    let raw = tokio::time::timeout(header_budget, scoped.send_uri(method, uri, headers, body))
+    let req_fut = async {
+        if bypass_local_proxy {
+            scoped
+                .send_uri_bypass_local_proxy(method, uri, headers, body)
+                .await
+        } else {
+            scoped.send_uri(method, uri, headers, body).await
+        }
+    };
+    let raw = tokio::time::timeout(header_budget, req_fut)
         .await
         .map_err(|_| CredsError::Transient(format!("{label} request timed out")))?
         .map_err(|e| classify_transport_error(e, label))?;

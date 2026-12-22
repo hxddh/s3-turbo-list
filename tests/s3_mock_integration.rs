@@ -12256,3 +12256,573 @@ fn local_mock_https_ca_bundle_and_smart_path_style_fallback() {
     let _ = handle.join();
     let _ = proxy_handle.join();
 }
+
+#[test]
+fn local_mock_credentials_precedence_profile_endpoint_fips_and_missing_profile() {
+    let seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_auth_srv = Arc::clone(&seen_auth);
+    let server = MockS3Server::start(move |request, _| {
+        if let Some(auth) = request.headers.get("authorization") {
+            seen_auth_srv.lock().unwrap().push(auth.clone());
+        }
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["ok.dat"], &[], false, None))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aws-config");
+    let creds = dir.path().join("aws-credentials");
+    let fake_token = dir.path().join("eks-token");
+    std::fs::write(&fake_token, "fake-oidc-jwt").unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "\
+[default]
+region = us-east-1
+endpoint_url = {}
+
+[profile r2] # inline comment on section header
+region = us-west-2
+services = r2-svc
+
+[profile fips-prof]
+region = us-gov-west-1
+use_fips_endpoint = true
+
+[services r2-svc]
+s3 =
+  endpoint_url = {}
+",
+            server.endpoint(),
+            server.endpoint()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &creds,
+        "\
+[default]
+aws_access_key_id = AKIA_DEFAULT_USER
+aws_secret_access_key = secret-default
+
+[r2] # inline comment must not overwrite default
+aws_access_key_id = AKIA_R2_PROFILE
+aws_secret_access_key = secret-r2
+",
+    )
+    .unwrap();
+
+    // Helper: clean hermetic command without injected AWS_ACCESS_KEY_ID/SECRET so
+    // profile, WebIdentity, and endpoint_url resolution are exercised directly.
+    let clean_cmd = |extra: &[(&str, &str)]| {
+        let mut cmd = common::hermetic_command(dir.path());
+        cmd.current_dir(dir.path())
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env_remove("AWS_REGION")
+            .env_remove("AWS_DEFAULT_REGION")
+            .env_remove("AWS_ROLE_ARN")
+            .env_remove("AWS_WEB_IDENTITY_TOKEN_FILE")
+            .env_remove("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+            .env_remove("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_CONFIG_FILE", &cfg)
+            .env("AWS_SHARED_CREDENTIALS_FILE", &creds)
+            .envs(FAST_ENV.iter().copied())
+            .envs(extra.iter().copied());
+        cmd
+    };
+
+    // 1. P0-4a + P1-3: default profile uses AKIA_DEFAULT_USER and profile `endpoint_url`
+    //    (NO `--endpoint-url` flag needed; inline comment on `[r2]` did NOT hijack `[default]`).
+    let out = clean_cmd(&[])
+        .args(["list", "s3://mock-bucket/", "--no-auto-hints"])
+        .output()
+        .unwrap();
+    let res = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(res["stats"]["objects"], 1);
+    assert_eq!(res["source"]["endpoint_url"], server.endpoint());
+    assert!(
+        seen_auth
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.contains("Credential=AKIA_DEFAULT_USER/")),
+        "expected default profile key, got {:?}",
+        seen_auth.lock().unwrap()
+    );
+
+    // 2. P0-4b + P1-3: Explicit `AWS_PROFILE=r2` takes precedence over ambient EKS IRSA
+    //    (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN`) AND honors `[services r2-svc] s3.endpoint_url`.
+    seen_auth.lock().unwrap().clear();
+    let out = clean_cmd(&[
+        ("AWS_PROFILE", "r2"),
+        ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/eks-pod"),
+        ("AWS_WEB_IDENTITY_TOKEN_FILE", fake_token.to_str().unwrap()),
+    ])
+    .args(["list", "s3://mock-bucket/", "--no-auto-hints"])
+    .output()
+    .unwrap();
+    let res = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(res["stats"]["objects"], 1);
+    assert_eq!(res["source"]["endpoint_url"], server.endpoint());
+    assert!(
+        seen_auth
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.contains("Credential=AKIA_R2_PROFILE/")),
+        "explicit AWS_PROFILE=r2 must beat EKS WebIdentity: {:?}",
+        seen_auth.lock().unwrap()
+    );
+
+    // 3. P1-5b: Typo'd explicit `AWS_PROFILE=prod-typo` fails fast with credentials_provider
+    //    error instead of silently falling back to WebIdentity / container / IMDS roles.
+    let out = clean_cmd(&[
+        ("AWS_PROFILE", "prod-typo"),
+        ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/eks-pod"),
+        ("AWS_WEB_IDENTITY_TOKEN_FILE", fake_token.to_str().unwrap()),
+    ])
+    .args([
+        "check",
+        "s3://mock-bucket/",
+        "--endpoint-url",
+        &server.endpoint(),
+    ])
+    .output()
+    .unwrap();
+    let fres = failed_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        3,
+        "auth.credentials_error",
+    );
+    assert!(
+        fres["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("prod-typo"),
+        "expected missing profile name in error: {fres}"
+    );
+
+    // 4. P1-5a: FIPS endpoints via `AWS_USE_FIPS_ENDPOINT=true` and profile `use_fips_endpoint`,
+    //    plus upfront rejection of invalid boolean and FIPS + S3 Express.
+    let out = clean_cmd(&[("AWS_PROFILE", "fips-prof")])
+        .args(["list", "s3://gov-bucket/", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let dry: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        dry["plan"]["request_url"],
+        "https://gov-bucket.s3-fips.us-gov-west-1.amazonaws.com/"
+    );
+
+    let out = clean_cmd(&[("AWS_USE_FIPS_ENDPOINT", "true")])
+        .args([
+            "check",
+            "s3://my-bucket/",
+            "--region",
+            "us-east-1",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let cdry: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // default profile sets endpoint_url, so test without profile config file for AWS FIPS:
+    assert!(cdry["check"]["request_url"].is_string());
+
+    let mut aws_fips_cmd = common::hermetic_command(dir.path());
+    aws_fips_cmd
+        .current_dir(dir.path())
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_USE_FIPS_ENDPOINT", "true")
+        .args([
+            "list",
+            "s3://my-bucket/",
+            "--region",
+            "us-east-1",
+            "--dry-run",
+        ]);
+    let out = aws_fips_cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let fips_dry: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        fips_dry["plan"]["request_url"],
+        "https://my-bucket.s3-fips.us-east-1.amazonaws.com/"
+    );
+
+    // Invalid boolean value fails fast with exit 2.
+    let mut bad_fips = common::hermetic_command(dir.path());
+    bad_fips
+        .current_dir(dir.path())
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_USE_FIPS_ENDPOINT", "maybe")
+        .args([
+            "list",
+            "s3://my-bucket/",
+            "--region",
+            "us-east-1",
+            "--dry-run",
+        ]);
+    let out = bad_fips.output().unwrap();
+    failed_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        2,
+        "usage.invalid_endpoint",
+    );
+
+    // FIPS + S3 Express directory bucket fails fast with exit 2.
+    let mut express_fips = common::hermetic_command(dir.path());
+    express_fips
+        .current_dir(dir.path())
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_USE_FIPS_ENDPOINT", "true")
+        .args([
+            "list",
+            "s3://my-data--use1-az4--x-s3/",
+            "--region",
+            "us-east-1",
+            "--dry-run",
+        ]);
+    let out = express_fips.output().unwrap();
+    failed_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        2,
+        "usage.invalid_endpoint",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_mock_slow_credential_process_exceeding_s3_timeout_succeeds_in_list_and_check() {
+    // Regression for P1-1: `S3TL_TIMEOUT_SECS=1` sets the per-page S3 timeout to 1s,
+    // while `credential_process` takes 2s (simulating MFA / browser SSO login > 10s).
+    // Both `check` and `list` must wait for credential resolution on its dedicated
+    // budget instead of aborting at 1s and spinning retries.
+    let server = MockS3Server::start(|_request, _| {
+        MockResponse::ok_xml(list_bucket_xml(
+            "",
+            1000,
+            &["slow-cred.dat"],
+            &[],
+            false,
+            None,
+        ))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aws-config");
+    std::fs::write(
+        &cfg,
+        "[default]\nregion = us-east-1\ncredential_process = sh -c 'sleep 2; printf \"%s\" \"{\\\"Version\\\":1,\\\"AccessKeyId\\\":\\\"AKIA_SLOW_PROC\\\",\\\"SecretAccessKey\\\":\\\"secret-slow\\\"}\"'\n",
+    )
+    .unwrap();
+
+    let run_with_slow_cred = |args: &[&str]| {
+        let mut cmd = common::hermetic_command(dir.path());
+        cmd.current_dir(dir.path())
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_CONFIG_FILE", &cfg)
+            .env("S3TL_TIMEOUT_SECS", "1")
+            .env("S3TL_MAX_ATTEMPTS", "2")
+            .env("S3TL_BACKOFF_SECS", "0")
+            .args(args);
+        cmd.output().unwrap()
+    };
+
+    let ep = server.endpoint();
+    let out = run_with_slow_cred(&["check", "s3://mock-bucket/", "--endpoint-url", &ep]);
+    let cres = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(cres["check"]["credentials"]["found"], true);
+
+    let out = run_with_slow_cred(&[
+        "list",
+        "s3://mock-bucket/",
+        "--endpoint-url",
+        &ep,
+        "--no-auto-hints",
+    ]);
+    let lres = ok_result(
+        out.status.code().unwrap_or(-1),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(lres["stats"]["objects"], 1);
+    assert_eq!(lres["stats"]["timeouts"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_mock_sparse_diff_sigkill_preserves_wal_and_resumes_exact() {
+    // Regression for P1-2: a sparse diff (5,000 equal keys + 2 differing keys across
+    // 6 pages) with `S3TL_WAL_PART_ROWS=100` must durably flush WAL progress during
+    // equal-key traversal so `SIGKILL` leaves a valid `_checkpoint.wal` and `--resume`
+    // finishes with exact diff keys and cumulative counts.
+    let mut left_keys = Vec::with_capacity(5002);
+    let mut right_keys = Vec::with_capacity(5002);
+    left_keys.push("k-00000-left-only".to_string());
+    for i in 1..=5000 {
+        let k = format!("k-{i:05}");
+        left_keys.push(k.clone());
+        right_keys.push(k);
+    }
+    right_keys.push("k-99999-right-only".to_string());
+    left_keys.sort();
+    right_keys.sort();
+
+    let gate = Arc::new(AtomicBool::new(true));
+    let gate_srv = Arc::clone(&gate);
+    let lk = Arc::new(left_keys);
+    let rk = Arc::new(right_keys);
+    let server = MockS3Server::start(move |request, _| {
+        let is_left = request.path.starts_with("/left");
+        let keys = if is_left { &lk } else { &rk };
+        let after = query(&request, "continuation-token")
+            .or_else(|| query(&request, "start-after"))
+            .unwrap_or("");
+        if gate_srv.load(Ordering::Acquire) && after >= "k-04500" {
+            for _ in 0..200 {
+                if !gate_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let max: usize = query(&request, "max-keys")
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(1000);
+        let rest: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| *k > after)
+            .take(max + 1)
+            .collect();
+        let truncated = rest.len() > max;
+        let page = &rest[..rest.len().min(max)];
+        let next = page.last().copied().filter(|_| truncated);
+        MockResponse::ok_xml(list_bucket_xml_stable(page, &[], truncated, next))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("diff-out");
+    let mut child = mock_command(dir.path(), &[("S3TL_WAL_PART_ROWS", "100")])
+        .args([
+            "diff",
+            "s3://left/",
+            "s3://right/",
+            "--endpoint-url",
+            &server.endpoint(),
+            "--no-auto-hints",
+            "-o",
+            out.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for `_checkpoint.wal` to appear durably during equal-key traversal.
+    let wal_path = checkpoint_path(&out);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if wal_path.exists() && std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        wal_path.exists(),
+        "sparse diff must persist _checkpoint.wal before SIGKILL"
+    );
+
+    // Send hard SIGKILL, release gate, and verify `--resume` completes cleanly.
+    let _ = child.kill();
+    let _ = child.wait();
+    gate.store(false, Ordering::Release);
+
+    let resume_args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "--no-auto-hints",
+            "-o",
+            out.to_str().unwrap(),
+            "--resume",
+        ],
+    );
+    let (code, stdout, stderr) =
+        run_cli_with_env(&resume_args, dir.path(), &[("S3TL_WAL_PART_ROWS", "100")]);
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["resume"]["resumed"], true);
+    assert_eq!(res["diff"]["left_only"], 1);
+    assert_eq!(res["diff"]["right_only"], 1);
+    assert_eq!(res["diff"]["changed"], 0);
+    assert_eq!(res["diff"]["equal"], 5000);
+    let mut keys = dataset_keys(&out);
+    keys.sort();
+    assert_eq!(keys, vec!["k-00000-left-only", "k-99999-right-only"]);
+
+    // Also test a pure zero-diff run (0 differing rows, 5,000 identical keys)
+    // to verify zero-part WAL progress commits survive SIGKILL + --resume.
+    gate.store(true, Ordering::Release);
+    let out_zero = dir.path().join("zero-diff-out");
+    let mut child_zero = mock_command(dir.path(), &[("S3TL_WAL_PART_ROWS", "100")])
+        .args([
+            "diff",
+            "s3://right/",
+            "s3://right/",
+            "--endpoint-url",
+            &server.endpoint(),
+            "--no-auto-hints",
+            "-o",
+            out_zero.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wal_zero = checkpoint_path(&out_zero);
+    let deadline_zero = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline_zero {
+        if wal_zero.exists() && std::fs::metadata(&wal_zero).is_ok_and(|m| m.len() > 0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        wal_zero.exists(),
+        "zero-diff must persist _checkpoint.wal before SIGKILL"
+    );
+    let _ = child_zero.kill();
+    let _ = child_zero.wait();
+    gate.store(false, Ordering::Release);
+
+    let resume_zero = cli(
+        &server,
+        "diff",
+        &[
+            "s3://right/",
+            "s3://right/",
+            "--no-auto-hints",
+            "-o",
+            out_zero.to_str().unwrap(),
+            "--resume",
+        ],
+    );
+    let (code, stdout, stderr) =
+        run_cli_with_env(&resume_zero, dir.path(), &[("S3TL_WAL_PART_ROWS", "100")]);
+    let res_zero = ok_result(code, &stdout, &stderr);
+    assert_eq!(res_zero["resume"]["resumed"], true);
+    assert_eq!(res_zero["diff"]["left_only"], 0);
+    assert_eq!(res_zero["diff"]["right_only"], 0);
+    assert_eq!(res_zero["diff"]["changed"], 0);
+    assert_eq!(res_zero["diff"]["equal"], 5001);
+}
+
+#[test]
+fn local_mock_s3_express_transient_error_retries_with_continuation_token_never_start_after() {
+    // Regression for P1-6: when page 2 of an unordered S3 Express directory bucket
+    // hits a transient 503, `s3tl` must retry using `continuation-token=p2` and NEVER
+    // fall back to `start-after` (which drops unordered keys on filtering endpoints
+    // and is unsupported on real AWS S3 Express).
+    let page2_failed_once = Arc::new(AtomicBool::new(false));
+    let page2_flag = Arc::clone(&page2_failed_once);
+    let saw_start_after = Arc::new(AtomicBool::new(false));
+    let saw_sa_srv = Arc::clone(&saw_start_after);
+
+    let server = MockS3Server::start(move |request, _| {
+        if request.method == "GET" && request.query.contains_key("session") {
+            let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CreateSessionResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Credentials>
+    <AccessKeyId>ASIAEXPRESSTOKEN</AccessKeyId>
+    <SecretAccessKey>express-secret-key</SecretAccessKey>
+    <SessionToken>express-session-tok-retry</SessionToken>
+    <Expiration>2099-01-01T00:00:00Z</Expiration>
+  </Credentials>
+</CreateSessionResult>"#;
+            return MockResponse::ok_xml(xml.to_string());
+        }
+        if let Some(sa) = query(&request, "start-after") {
+            saw_sa_srv.store(true, Ordering::SeqCst);
+            // Simulate an endpoint that filters lexicographically by start-after:
+            // keys < `sa` would silently vanish if `start-after` were ever sent!
+            let all = ["z/1.dat", "m/2.dat", "a/3.dat", "b/4.dat", "c/5.dat"];
+            let filtered: Vec<&str> = all.into_iter().filter(|k| *k > sa).collect();
+            return MockResponse::ok_xml(list_bucket_xml("", 1000, &filtered, &[], false, None));
+        }
+        match query(&request, "continuation-token") {
+            None => MockResponse::ok_xml(list_bucket_xml(
+                "",
+                1000,
+                &["z/1.dat", "m/2.dat"],
+                &[],
+                true,
+                Some("express-tok-2"),
+            )),
+            Some("express-tok-2") => {
+                if !page2_flag.swap(true, Ordering::SeqCst) {
+                    return MockResponse::error(503, "SlowDown", "transient hiccup on page 2");
+                }
+                MockResponse::ok_xml(list_bucket_xml(
+                    "",
+                    1000,
+                    &["a/3.dat", "b/4.dat", "c/5.dat"],
+                    &[],
+                    false,
+                    None,
+                ))
+            }
+            Some(other) => MockResponse::error(400, "InvalidToken", other),
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("express-retry-out");
+    let args = cli(
+        &server,
+        "list",
+        &["s3://my-data--use1-az4--x-s3/", "-o", out.to_str().unwrap()],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert!(
+        page2_failed_once.load(Ordering::SeqCst),
+        "test must exercise page-2 transient 503 retry"
+    );
+    assert!(
+        !saw_start_after.load(Ordering::SeqCst),
+        "S3 Express retry must NEVER send start-after"
+    );
+    assert_eq!(res["stats"]["objects"], 5);
+    let mut keys = dataset_keys(&out);
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec!["a/3.dat", "b/4.dat", "c/5.dat", "m/2.dat", "z/1.dat"]
+    );
+}

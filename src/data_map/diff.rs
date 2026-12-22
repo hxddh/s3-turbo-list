@@ -1331,6 +1331,11 @@ fn open_diff_parquet(
     )
 }
 
+/// Maximum equal-key stride between durable WAL checkpoints on sparse/zero-diff
+/// local `-o DIR` runs (clamped down to `rotate_rows` when `S3TL_WAL_PART_ROWS`
+/// is smaller, e.g. in crash-recovery tests).
+const SPARSE_DIFF_WAL_EQUAL_STEP: usize = 100_000;
+
 pub(super) struct DiffWalRotator<'a> {
     writer: &'a mut Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
     wal: Option<Arc<crate::checkpoint::WalCommitter>>,
@@ -1340,6 +1345,7 @@ pub(super) struct DiffWalRotator<'a> {
     current_part: &'a mut usize,
     committed_parts: &'a mut Vec<core::OutputPart>,
     last_wal_after: String,
+    last_wal_equal: usize,
 }
 
 pub(super) enum DiffParquetOut<'a, W: crate::utils::AsyncByteSink> {
@@ -1367,6 +1373,16 @@ impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
             .is_some_and(|p| p.total_rows() >= r.rotate_rows)
     }
 
+    #[inline]
+    fn needs_sparse_wal_checkpoint(&self, covered_equal: usize) -> bool {
+        let Self::Rotating(r) = self else {
+            return false;
+        };
+        r.wal.is_some()
+            && covered_equal.saturating_sub(r.last_wal_equal)
+                >= r.rotate_rows.clamp(1, SPARSE_DIFF_WAL_EQUAL_STEP)
+    }
+
     async fn write_diff_batch(&mut self, batch: DiffColumnBatch) -> Result<(), String> {
         match self {
             Self::None => Ok(()),
@@ -1381,7 +1397,9 @@ impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
     async fn maybe_rotate(
         &mut self,
         after: &str,
+        covered_equal: usize,
         run_totals: crate::checkpoint::WalTotals,
+        force_sparse: bool,
     ) -> Result<(), String> {
         let Self::Rotating(r) = self else {
             return Ok(());
@@ -1389,10 +1407,25 @@ impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
         let Some(rows) = r.writer.as_ref().map(|p| p.total_rows()) else {
             return Ok(());
         };
-        if rows < r.rotate_rows {
+        if !force_sparse && rows < r.rotate_rows {
             return Ok(());
         }
         if r.wal.is_some() && after <= r.last_wal_after.as_str() {
+            return Ok(());
+        }
+        if rows == 0 {
+            if let Some(wal) = &r.wal {
+                let wal = Arc::clone(wal);
+                let after_owned = after.to_string();
+                tokio::task::spawn_blocking(move || {
+                    wal.commit_diff_progress_with_totals(&after_owned, run_totals)
+                })
+                .await
+                .map_err(|e| format!("WAL commit task failed: {}", e))??;
+                r.last_wal_after.clear();
+                r.last_wal_after.push_str(after);
+                r.last_wal_equal = covered_equal;
+            }
             return Ok(());
         }
         let finished_part = *r.current_part;
@@ -1412,6 +1445,7 @@ impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
             .map_err(|e| format!("WAL commit task failed: {}", e))??;
             r.last_wal_after.clear();
             r.last_wal_after.push_str(after);
+            r.last_wal_equal = covered_equal;
             r.wal.as_ref().unwrap().alloc_part_index()
         } else {
             finished_part + 1
@@ -1561,6 +1595,28 @@ pub(super) async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
             if n == 0 {
                 if let Some(progress) = &progress {
                     progress.finished_batch();
+                    let (after, covered_equal) = progress.resume_snapshot();
+                    if parquet.needs_sparse_wal_checkpoint(covered_equal) {
+                        let equal = covered_equal + verified_equal;
+                        let run_totals = crate::checkpoint::WalTotals {
+                            objects: written.plus + written.minus + written.astrisk + equal,
+                            folders: 0,
+                            bytes: prefix_stats.total_bytes.saturating_add(prefix_run.bytes),
+                            left_only: written.plus,
+                            right_only: written.minus,
+                            changed: written.astrisk,
+                            equal,
+                            verified_equal,
+                            unverified,
+                        };
+                        if let Err(e) = parquet
+                            .maybe_rotate(&after, covered_equal, run_totals, true)
+                            .await
+                        {
+                            write_error = Some(e);
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
@@ -1595,11 +1651,13 @@ pub(super) async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
             if let Some(progress) = &progress {
                 progress.finished_batch();
             }
-            if parquet.needs_rotate() {
-                let (after, covered_equal) = progress
-                    .as_ref()
-                    .map(|p| p.resume_snapshot())
-                    .unwrap_or_default();
+            let (after, covered_equal) = progress
+                .as_ref()
+                .map(|p| p.resume_snapshot())
+                .unwrap_or_default();
+            let needs_rotate = parquet.needs_rotate();
+            let needs_sparse = !needs_rotate && parquet.needs_sparse_wal_checkpoint(covered_equal);
+            if needs_rotate || needs_sparse {
                 let equal = covered_equal + verified_equal;
                 let run_totals = crate::checkpoint::WalTotals {
                     objects: written.plus + written.minus + written.astrisk + equal,
@@ -1612,7 +1670,10 @@ pub(super) async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
                     verified_equal,
                     unverified,
                 };
-                if let Err(e) = parquet.maybe_rotate(&after, run_totals).await {
+                if let Err(e) = parquet
+                    .maybe_rotate(&after, covered_equal, run_totals, needs_sparse)
+                    .await
+                {
                     write_error = Some(e);
                     break;
                 }
@@ -1796,6 +1857,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
             current_part: &mut current_part,
             committed_parts: &mut committed_parts,
             last_wal_after: prog_ref.started_after.clone(),
+            last_wal_equal: 0,
         })
     } else if is_s3_sink && let Some(sink_ref) = &sink {
         DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(DiffWalRotator {
@@ -1807,6 +1869,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
             current_part: &mut current_part,
             committed_parts: &mut committed_parts,
             last_wal_after: String::new(),
+            last_wal_equal: 0,
         })
     } else {
         match parquet.as_mut() {
@@ -2228,7 +2291,11 @@ async fn emit_ranges(
         batch: DiffWriteBatch,
     ) -> Result<(), String> {
         if let Some(progress) = progress {
-            progress.sending(batch.last_key().map(str::to_string), batch.equal_count);
+            let key = batch
+                .last_key()
+                .map(str::to_string)
+                .or_else(|| batch.progress_key.clone());
+            progress.sending(key, batch.equal_count);
         }
         RowOut::send(tx, batch).await
     }
@@ -2285,7 +2352,16 @@ async fn emit_ranges(
             if let (Some(progress), Some(next)) = (progress, current)
                 && let Some(start) = progress.range_start(next)
             {
-                progress.moved_to_with_equal(start, false, trailing);
+                if trailing > 0 {
+                    send(
+                        &mut writer_tx,
+                        Some(progress),
+                        DiffColumnBatch::progress_marker_with_equal(start, trailing),
+                    )
+                    .await?;
+                } else {
+                    progress.moved_to_with_equal(start, false, 0);
+                }
             }
             continue;
         };
@@ -2311,9 +2387,9 @@ async fn emit_ranges(
         // `row_group_size` without copying, so re-chunking here only wasted CPU/RAM.
         if !batch.is_empty() {
             send(&mut writer_tx, progress, batch).await?;
-        } else if let Some(key) = batch.progress_key {
+        } else if batch.progress_key.is_some() {
             if let Some(progress) = progress {
-                progress.moved_to_with_equal(key, false, batch.equal_count);
+                send(&mut writer_tx, Some(progress), batch).await?;
             }
         } else if batch.equal_count > 0 {
             range_trailing_equal += batch.equal_count;

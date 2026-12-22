@@ -569,6 +569,48 @@ async fn run_listing(
             res.map_err(|e| Failure::from_error_kind(crate::error::ErrorKind::TlsError, e))?
         }
     };
+    if !job.no_sign_request {
+        // Resolve initial credentials once with a dedicated budget covering
+        // interactive MFA/SSO `credential_process` (60s) instead of letting
+        // the 10s per-page S3 watchdog abort it and spin through retry backoff.
+        let cred_timeout = std::time::Duration::from_secs(
+            cfg.s3
+                .operation_timeout_secs
+                .max(crate::s3::credentials::CREDENTIAL_RESOLVE_TIMEOUT_SECS),
+        );
+        let warmed = tokio::select! {
+            biased;
+            _ = g_state.quit_signalled() => return Err(Failure::interrupted("interrupted by a signal")),
+            res = tokio::time::timeout(cred_timeout, shared.credentials.get()) => res,
+        };
+        match warmed {
+            Ok(Ok(_)) => {}
+            Ok(Err(crate::s3::credentials::CredsError::Missing(_))) => {
+                return Err(Failure::from_error_kind(
+                    crate::error::ErrorKind::MissingCredentials,
+                    crate::error::MISSING_CREDENTIALS_MESSAGE,
+                ));
+            }
+            Ok(Err(crate::s3::credentials::CredsError::Provider(m))) => {
+                return Err(Failure::from_error_kind(
+                    crate::error::ErrorKind::CredentialsProvider,
+                    format!("credential provider failed: {m}"),
+                ));
+            }
+            Ok(Err(crate::s3::credentials::CredsError::Transient(m))) => {
+                return Err(Failure::from_error_kind(
+                    crate::error::ErrorKind::CredentialsTransient,
+                    format!("credential provider failed transiently: {m}"),
+                ));
+            }
+            Err(_) => {
+                return Err(Failure::from_error_kind(
+                    crate::error::ErrorKind::ClientConnectionTimeout,
+                    "timed out resolving credentials",
+                ));
+            }
+        }
+    }
     let timeout = cfg.s3.operation_timeout_secs;
     let (source_region, target_region) = match &mut job.target {
         None => {
@@ -1743,6 +1785,29 @@ struct LocalFinalizeContext<'a> {
     progress: Option<ResumeProgress>,
 }
 
+fn preserve_surviving_wal_or_rollback(
+    ops: &mut impl LocalCommitOps,
+    dir: &Path,
+    identity: &crate::checkpoint::CheckpointIdentity,
+    resumed: bool,
+    temp_parts: &[core::OutputPart],
+    failure: Failure,
+) -> LocalCommitState {
+    ops.close_wal_handle();
+    ops.remove_temp_parts(dir, temp_parts);
+    if let Some(surviving) = ops.load_checkpoint(dir, identity) {
+        LocalCommitState::Resumable {
+            checkpoint: Box::new(surviving),
+            files_source: ResumableFilesSource::SurvivingWal,
+            write_result_on_emit: false,
+            failure,
+        }
+    } else {
+        let rb = rollback_local(ops, dir, identity, resumed, &[], temp_parts, false);
+        state_from_rollback(rb, failure, true)
+    }
+}
+
 /// Execute the local `-o DIR` commit / checkpoint / rollback state machine and
 /// return `(final_result, write_result_on_emit)`.
 fn finalize_local(
@@ -1766,34 +1831,38 @@ fn finalize_local(
     };
 
     let state = if !keep {
-        let rb = rollback_local(
-            ops,
-            ctx.dir,
-            &ctx.identity,
-            ctx.resumed,
-            &[],
-            ctx.parts,
-            false,
-        );
-        state_from_rollback(
-            rb,
-            initial_failure.expect("keep is always true when initial_failure is None"),
-            true,
-        )
+        let failure = initial_failure.expect("keep is always true when initial_failure is None");
+        if failure.exit == ExitCode::Output {
+            preserve_surviving_wal_or_rollback(
+                ops,
+                ctx.dir,
+                &ctx.identity,
+                ctx.resumed,
+                ctx.parts,
+                failure,
+            )
+        } else {
+            let rb = rollback_local(
+                ops,
+                ctx.dir,
+                &ctx.identity,
+                ctx.resumed,
+                &[],
+                ctx.parts,
+                false,
+            );
+            state_from_rollback(rb, failure, true)
+        }
     } else {
         match ops.commit_parts(ctx.dir, ctx.parts, initial_failure.is_none()) {
-            Err(e) => {
-                let rb = rollback_local(
-                    ops,
-                    ctx.dir,
-                    &ctx.identity,
-                    ctx.resumed,
-                    &[],
-                    ctx.parts,
-                    false,
-                );
-                state_from_rollback(rb, Failure::output(e), true)
-            }
+            Err(e) => preserve_surviving_wal_or_rollback(
+                ops,
+                ctx.dir,
+                &ctx.identity,
+                ctx.resumed,
+                ctx.parts,
+                Failure::output(e),
+            ),
             Ok(published) => match initial_failure {
                 None => {
                     let committed_state = LocalCommitState::Committed {

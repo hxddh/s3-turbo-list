@@ -1292,7 +1292,7 @@ impl RunScale {
         self.hi.saturating_sub(self.lo) <= 4
             && first.len() > token_end
             && last.len() > token_end
-            && first[token_end..] != last[token_end..]
+            && first.as_bytes()[token_end..] != last.as_bytes()[token_end..]
     }
 
     /// Infer a [`RunScale`] from a full sorted page of sample keys/prefixes

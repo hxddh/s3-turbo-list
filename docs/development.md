@@ -56,3 +56,16 @@ export AWS_ACCESS_KEY_ID=x AWS_SECRET_ACCESS_KEY=y AWS_EC2_METADATA_DISABLED=tru
 s3tl list s3://skew -o /tmp/out --endpoint-url http://127.0.0.1:19000 | jq .stats
 s3tl diff s3://skew s3://skew-mod --endpoint-url http://127.0.0.1:19000 | jq .diff
 ```
+
+## Test Environment Overrides
+
+The integration test suite uses these internal environment overrides for
+deterministic local runs (not part of the public CLI surface):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `S3TL_MAX_ATTEMPTS` | `10` | Per-request retry attempts (clamped `1..=20`). |
+| `S3TL_BACKOFF_SECS` | `1` | Initial retry backoff base in seconds (clamped `0..=60`). |
+| `S3TL_TIMEOUT_SECS` | `5` (op `10`) | Per-request read/operation timeout in seconds (clamped `1..=300`). |
+| `S3TL_UPLOAD_PART_BYTES` | `16 MiB` | Multipart part size for `-o s3://` (clamped `5 MiB..=64 MiB`). |
+| `S3TL_WAL_PART_ROWS` | `10,000,000` | Rows per rotated Parquet part and WAL commit interval on `-o DIR`. |
