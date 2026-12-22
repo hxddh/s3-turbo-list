@@ -212,7 +212,7 @@ pub async fn data_map_task_list_blocking_writer_with<W, F>(
 /// cluster in time, avoiding calendar math and division per row.
 pub(super) struct DatePrefixCache {
     day: i64,
-    sec: u64,
+    sec: i64,
     prefix: [u8; 21],
 }
 
@@ -220,7 +220,7 @@ impl Default for DatePrefixCache {
     fn default() -> Self {
         Self {
             day: i64::MIN,
-            sec: u64::MAX,
+            sec: i64::MIN,
             prefix: *b"\"1970-01-01T00:00:00.",
         }
     }
@@ -624,8 +624,8 @@ pub(super) async fn run_ndjson_pipeline_with_pool<S, F>(
     g_state.data_map_task_complete();
 }
 
-pub(super) async fn ingest_list_streaming_batch<W: crate::utils::AsyncByteSink>(
-    parquet: &mut crate::utils::AsyncParquetOutput<W>,
+pub(super) async fn ingest_list_streaming_batch<W: crate::parquet_output::AsyncByteSink>(
+    parquet: &mut crate::parquet_output::AsyncParquetOutput<W>,
     prefix_stats: &mut PrefixStats,
     folder: &mut PrefixRunFolder,
     stats: &mut ListStreamingStats,
@@ -707,7 +707,7 @@ pub(super) fn format_list_stdout_batch(
             out.extend_from_slice(b",\"size\":");
             out.extend_from_slice(ints.format(size).as_bytes());
             out.extend_from_slice(b",\"last_modified\":");
-            push_rfc3339_millis_quoted_cached(out, lms[i] as u64, date_cache);
+            push_rfc3339_millis_quoted_cached(out, lms[i], date_cache);
             out.extend_from_slice(b",\"etag\":");
             push_md5_etag_quoted(out, batch.etag_md5_at(i), parts[i] as u32, &mut ints);
             out.extend_from_slice(b",\"storage_class\":");
@@ -831,13 +831,14 @@ pub(super) fn render_text_row_at(
     out.extend_from_slice(ints.format(batch.size(idx)).as_bytes());
     out.extend_from_slice(b",\"last_modified\":");
     let lm = if batch.is_summary() {
-        0
+        core::LAST_MODIFIED_NULL
     } else {
-        batch.last_modified_millis(idx).max(0) as u64
+        batch.last_modified_millis(idx)
     };
-    match lm {
-        0 => out.extend_from_slice(b"null"),
-        ms => push_rfc3339_millis_quoted_cached(out, ms, date_cache),
+    if lm == core::LAST_MODIFIED_NULL {
+        out.extend_from_slice(b"null");
+    } else {
+        push_rfc3339_millis_quoted_cached(out, lm, date_cache);
     }
     out.extend_from_slice(b",\"etag\":");
     if batch.is_summary() || batch.is_common_prefix_at(idx) {
@@ -892,9 +893,9 @@ pub(super) fn render_text_row_at(
 }
 
 #[inline]
-fn update_date_prefix_cache(secs: u64, cache: &mut DatePrefixCache) {
-    let days = (secs / 86_400) as i64;
-    let rem = (secs % 86_400) as usize;
+fn update_date_prefix_cache(secs: i64, cache: &mut DatePrefixCache) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as usize;
     if days != cache.day {
         let z = days + 719_468;
         let era = z.div_euclid(146_097);
@@ -941,14 +942,14 @@ fn update_date_prefix_cache(secs: u64, cache: &mut DatePrefixCache) {
 #[inline]
 pub(super) fn push_rfc3339_millis_quoted_cached(
     out: &mut Vec<u8>,
-    ms: u64,
+    ms: i64,
     cache: &mut DatePrefixCache,
 ) {
-    let secs = ms / 1000;
+    let secs = ms.div_euclid(1000);
     if secs != cache.sec {
         update_date_prefix_cache(secs, cache);
     }
-    let frac = (ms % 1000) as usize;
+    let frac = ms.rem_euclid(1000) as usize;
     let lo2 = (frac % 100) * 2;
     out.extend_from_slice(&cache.prefix);
     out.extend_from_slice(&[

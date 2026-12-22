@@ -24,12 +24,12 @@ pub(crate) fn checksum_algorithm_bit(name: &str) -> u8 {
     }
 }
 
-/// Milliseconds since the epoch as stored in `last_modified`. Timestamps
-/// before 1970 (Go-based stores send the zero time `0001-01-01T00:00:00Z`)
-/// clamp to 0 ("unknown") instead of wrapping around.
-pub(crate) fn epoch_millis_u64(ms: i64) -> u64 {
-    ms.max(0) as u64
-}
+/// Sentinel value in `ObjectPage::last_modified` / `DiffColumnBatch::*_last_modified`
+/// representing a missing (`NULL`) timestamp. All real RFC 3339 timestamps —
+/// including Unix epoch `0` (`1970-01-01T00:00:00Z`) and pre-1970 negative
+/// timestamps (e.g. `1969-12-31T23:59:59Z` or Go's `0001-01-01T00:00:00Z`) —
+/// are preserved losslessly as signed milliseconds since Unix epoch.
+pub(crate) const LAST_MODIFIED_NULL: i64 = i64::MIN;
 
 // ── Storage classes ────────────────────────────────────────
 

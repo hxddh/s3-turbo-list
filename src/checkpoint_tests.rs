@@ -17,6 +17,7 @@ impl WalCommitterTestExt for WalCommitter {
         self.publish_list_part_and_commit_with_totals(
             part_index,
             seg_max_keys,
+            &std::collections::HashMap::new(),
             WalTotals::default(),
         )
     }

@@ -9,8 +9,8 @@ checksum, and place it on your `PATH`, or build from source with
 
 | Platform | Binary |
 |---|---|
-| Linux x86_64 | `s3tl-<version>-linux-x86_64` |
-| Linux ARM64 / aarch64 | `s3tl-<version>-linux-aarch64` |
+| Linux x86_64 (static musl, zero glibc dependency) | `s3tl-<version>-linux-x86_64` |
+| Linux ARM64 / aarch64 (static musl, zero glibc dependency) | `s3tl-<version>-linux-aarch64` |
 | macOS Apple Silicon | `s3tl-<version>-macos-aarch64` |
 | macOS Intel | `s3tl-<version>-macos-x86_64` |
 

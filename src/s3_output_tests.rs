@@ -450,7 +450,7 @@ mod whitebox_s3_mock {
             let notify = Arc::new(tokio::sync::Notify::new());
             out.set_quit_signal(Arc::clone(&quit), Arc::clone(&notify));
 
-            use crate::utils::AsyncByteSink;
+            use crate::parquet_output::AsyncByteSink;
             let sink = crate::s3_output::PartSink::S3(Arc::clone(&out));
             let mut writer = sink.open(0).await.unwrap();
             let quit_trigger = Arc::clone(&quit);
@@ -741,7 +741,7 @@ mod whitebox_s3_mock {
                 2,
                 0,
             );
-            use crate::utils::AsyncByteSink;
+            use crate::parquet_output::AsyncByteSink;
             let sink = crate::s3_output::PartSink::S3(Arc::clone(&out));
             let mut writer = sink.open(0).await.unwrap();
             writer

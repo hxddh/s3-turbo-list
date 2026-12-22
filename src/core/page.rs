@@ -1,6 +1,6 @@
 //! Columnar `ObjectPage` (full-SoA layout) and sparse string/row arenas.
 
-use super::props::{KNOWN_STORAGE_CLASSES, storage_class_name};
+use super::props::{KNOWN_STORAGE_CLASSES, LAST_MODIFIED_NULL, storage_class_name};
 use super::state::CompareMode;
 
 // ── SparseStringArena ──────────────────────────────────────
@@ -181,11 +181,14 @@ pub(crate) const PAGE_HINT_SUMMARY: u8 = 0b0001_0000;
 pub(crate) const PAGE_HINT_SORTED: u8 = 0b0010_0000;
 /// Set when any row has an extra/custom storage class (`> KNOWN_STORAGE_CLASSES.len()`).
 pub(crate) const PAGE_HINT_EXTRA_SC: u8 = 0b0100_0000;
+/// Marks the final page emitted by an unordered S3 Express directory segment
+/// so `ListStreamState` and `WalCommitter` can retire directories atomically.
+pub(crate) const PAGE_HINT_SEG_FINAL: u8 = 0b1000_0000;
 
 #[inline]
 fn row_page_hints(last_modified: i64, has_md5: bool, storage_class: u8, row_flags: u8) -> u8 {
     let mut h = 0u8;
-    if last_modified <= 0 {
+    if last_modified == LAST_MODIFIED_NULL {
         h |= PAGE_HINT_ZERO_LM;
     }
     if (row_flags & ROW_FLAG_COMMON_PREFIX != 0) || !has_md5 {
@@ -214,7 +217,7 @@ pub struct ObjectPage {
     /// Length is always `len() + 1`, starting with `0` (Arrow `OffsetBuffer<i32>` layout).
     pub(crate) key_offsets: Vec<i32>,
     pub(crate) sizes: Vec<u64>,
-    /// Milliseconds since Unix epoch (`0` = absent / null).
+    /// Signed milliseconds since Unix epoch (`LAST_MODIFIED_NULL` = absent / null).
     pub(crate) last_modified: Vec<i64>,
     /// Contiguous `16 * len()` bytes (`[0; 16]` = absent or non-MD5, unless row is in `zero_md5_rows`).
     pub(crate) etag_md5: Vec<u8>,
@@ -470,12 +473,11 @@ impl ObjectPage {
             ([0u8; 16], 0)
         };
         let idx = self.sizes.len();
-        let lm = last_modified.max(0);
         self.key_data.extend_from_slice(key.as_bytes());
         self.key_offsets
             .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
         self.sizes.push(size);
-        self.last_modified.push(lm);
+        self.last_modified.push(last_modified);
         self.etag_md5.extend_from_slice(&etag_md5);
         self.etag_parts.push(etag_parts);
         self.storage_class.push(storage_class);
@@ -485,7 +487,8 @@ impl ObjectPage {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        self.page_hints = (self.page_hints | row_page_hints(lm, has_md5, storage_class, row_flags))
+        self.page_hints = (self.page_hints
+            | row_page_hints(last_modified, has_md5, storage_class, row_flags))
             & !PAGE_HINT_SORTED;
         if let Some(other) = etag_other {
             self.etag_other
@@ -514,7 +517,7 @@ impl ObjectPage {
         self.push_columns_with_md5(
             prefix,
             0,
-            0,
+            LAST_MODIFIED_NULL,
             [0; 16],
             0,
             false,
@@ -570,11 +573,10 @@ impl ObjectPage {
             ([0u8; 16], 0)
         };
         let idx = self.sizes.len();
-        let lm = last_modified.max(0);
         self.key_offsets
             .push(i32::try_from(self.key_data.len()).expect("page key arena fits i32"));
         self.sizes.push(size);
-        self.last_modified.push(lm);
+        self.last_modified.push(last_modified);
         self.etag_md5.extend_from_slice(&etag_md5);
         self.etag_parts.push(etag_parts);
         self.storage_class.push(storage_class);
@@ -584,7 +586,8 @@ impl ObjectPage {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        self.page_hints = (self.page_hints | row_page_hints(lm, has_md5, storage_class, row_flags))
+        self.page_hints = (self.page_hints
+            | row_page_hints(last_modified, has_md5, storage_class, row_flags))
             & !PAGE_HINT_SORTED;
         if let Some(other) = etag_other {
             self.etag_other
@@ -654,7 +657,7 @@ impl ObjectPage {
             self.push_columns_with_md5(
                 src.key(idx),
                 src.sizes[idx],
-                0,
+                LAST_MODIFIED_NULL,
                 [0; 16],
                 0,
                 false,

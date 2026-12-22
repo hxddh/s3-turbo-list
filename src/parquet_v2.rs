@@ -26,15 +26,14 @@ use crate::core::{
     DIFF_HINT_LEFT_ABSENT, DIFF_HINT_LEFT_NULL_ETAG, DIFF_HINT_LEFT_ZERO_LM,
     DIFF_HINT_RIGHT_ABSENT, DIFF_HINT_RIGHT_NULL_ETAG, DIFF_HINT_RIGHT_ZERO_LM,
     DIFF_STATUS_LEFT_ONLY, DIFF_STATUS_RIGHT_ONLY, DiffColumnBatch, KNOWN_STORAGE_CLASSES,
-    OTHER_STORAGE_CLASS, ObjectPage, PAGE_HINT_NON_STANDARD_SC, PAGE_HINT_NULL_ETAG,
-    PAGE_HINT_ZERO_LM, PAGE_HINT_ZERO_SC, ROW_FLAG_COMMON_PREFIX, ROW_FLAG_DELETE_MARKER,
-    ROW_FLAG_LATEST, SparseStringArena, extra_storage_classes_snapshot,
+    LAST_MODIFIED_NULL, OTHER_STORAGE_CLASS, ObjectPage, PAGE_HINT_NON_STANDARD_SC,
+    PAGE_HINT_NULL_ETAG, PAGE_HINT_ZERO_LM, PAGE_HINT_ZERO_SC, ROW_FLAG_COMMON_PREFIX,
+    ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, SparseStringArena, extra_storage_classes_snapshot,
 };
 use crate::parquet_thrift::{
-    ColumnChunkMeta, ColumnSpec, ColumnStats, CompressionCodec, Encoding, PageEncodingStat,
+    ColumnChunkMeta, ColumnSpec, ColumnStats, CompressionCodec, Encoding, Layout, PageEncodingStat,
     PageType, columns_for, write_data_page_v2_header, write_dictionary_page_header,
 };
-use crate::utils::Layout;
 
 /// Payload body for an [`EncodedColumnChunk`]: either empty (compressed
 /// payload lives in `prefix`), a single `Bytes` buffer, or zero-copy moved
@@ -1125,7 +1124,7 @@ where
 }
 
 /// Encode optional `last_modified` (`INT64`, `Timestamp(MILLIS, UTC)`, `DELTA_BINARY_PACKED`)
-/// for `List` / `ListVersions` pages (0 means NULL).
+/// for `List` / `ListVersions` pages (`LAST_MODIFIED_NULL` means NULL).
 fn encode_list_last_modified(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
@@ -1159,7 +1158,7 @@ fn encode_list_last_modified(
         let mut non_nulls = 0usize;
         for p in pages {
             for &ms in &p.last_modified {
-                if ms != 0 {
+                if ms != LAST_MODIFIED_NULL {
                     non_nulls += 1;
                 }
             }
@@ -1174,7 +1173,7 @@ fn encode_list_last_modified(
         let mut max_v = i64::MIN;
         for p in pages {
             for &ms in &p.last_modified {
-                if ms != 0 {
+                if ms != LAST_MODIFIED_NULL {
                     def.put(1);
                     if ms < min_v {
                         min_v = ms;
@@ -2290,7 +2289,7 @@ fn encode_diff_side_lm(
             &b.right_last_modified
         };
         for (&st, &ms) in b.status.iter().zip(lms.iter()) {
-            if st != absent_status && ms != 0 {
+            if st != absent_status && ms != LAST_MODIFIED_NULL {
                 non_null += 1;
             }
         }
@@ -2310,7 +2309,7 @@ fn encode_diff_side_lm(
             &b.right_last_modified
         };
         for (&st, &ms) in b.status.iter().zip(lms.iter()) {
-            if st != absent_status && ms != 0 {
+            if st != absent_status && ms != LAST_MODIFIED_NULL {
                 def.put(1);
                 if ms < min_v {
                     min_v = ms;

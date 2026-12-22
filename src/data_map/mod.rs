@@ -66,13 +66,13 @@ pub fn tmp_part_path(dir: &Path, index: usize) -> PathBuf {
 fn open_list_parquet(
     writer: crate::s3_output::PartWriter,
     output_config: &OutputConfig,
-) -> crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter> {
-    crate::utils::AsyncParquetOutput::with_settings(
+) -> crate::parquet_output::AsyncParquetOutput<crate::s3_output::PartWriter> {
+    crate::parquet_output::AsyncParquetOutput::with_settings(
         writer,
         if output_config.versions {
-            crate::utils::Layout::ListVersions
+            crate::parquet_output::Layout::ListVersions
         } else {
-            crate::utils::Layout::List
+            crate::parquet_output::Layout::List
         },
         output_config.row_group_size,
         &output_config.compression,
@@ -80,15 +80,19 @@ fn open_list_parquet(
     )
 }
 
+const EXPRESS_DIR_BUFFER_MAX_PAGES: usize = 16;
+const EXPRESS_DIR_BUFFER_MAX_BYTES: usize = 32 * 1024 * 1024;
+
 /// Stream a list run into sequential Parquet parts of `sink`, encoding row
 /// groups across all CPU cores inside `AsyncParquetOutput` and optionally
 struct ListStreamState {
     sink: PartSink,
     output_config: OutputConfig,
     wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+    is_express_wal: bool,
     is_s3_sink: bool,
     s3_rotate_rows: usize,
-    parquet: Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
+    parquet: Option<crate::parquet_output::AsyncParquetOutput<crate::s3_output::PartWriter>>,
     current_index: usize,
     part_path: String,
     parts: Vec<core::OutputPart>,
@@ -97,7 +101,15 @@ struct ListStreamState {
     prefix_stats: PrefixStats,
     prefix_folder: PrefixRunFolder,
     seg_max_keys: HashMap<u32, String>,
+    seg_pages: HashMap<u32, usize>,
     seg_cursor_scratch: String,
+    /// Per-directory page buffer for multi-page S3 Express directories under
+    /// WAL so ordinary multi-page directories flush atomically on `PAGE_HINT_SEG_FINAL`.
+    express_dir_buffers: HashMap<u32, Vec<ObjectPage>>,
+    express_buffered_bytes: usize,
+    /// Giant Express directories whose intermediate pages spilled into the open
+    /// Parquet part before `PAGE_HINT_SEG_FINAL`; defers WAL rotation until clear.
+    express_partial_segs: std::collections::HashSet<u32>,
 }
 
 impl ListStreamState {
@@ -105,8 +117,13 @@ impl ListStreamState {
         let Some(wal_ref) = self.wal.as_ref() else {
             return true;
         };
+        if !self.express_partial_segs.is_empty() {
+            return true;
+        }
         let open_rows = self.parquet.as_ref().map_or(0, |p| p.total_rows());
-        if open_rows < wal_ref.rotate_rows() || self.seg_max_keys.is_empty() {
+        if open_rows < wal_ref.rotate_rows()
+            || (self.seg_max_keys.is_empty() && self.seg_pages.is_empty())
+        {
             return true;
         }
         let closing = self.parquet.take().expect("open parquet writer");
@@ -118,6 +135,7 @@ impl ListStreamState {
         }
         let wal_clone = Arc::clone(wal_ref);
         let flushed_cursors = std::mem::take(&mut self.seg_max_keys);
+        let flushed_pages = std::mem::take(&mut self.seg_pages);
         let finished_idx = self.current_index;
         let run_totals = crate::checkpoint::WalTotals {
             objects: self.stats.non_folder_objects,
@@ -132,6 +150,7 @@ impl ListStreamState {
             wal_clone.publish_list_part_and_commit_with_totals(
                 finished_idx,
                 &flushed_cursors,
+                &flushed_pages,
                 run_totals,
             )
         })
@@ -192,16 +211,10 @@ impl ListStreamState {
         }
     }
 
-    async fn process_batch(&mut self, batch: ObjectPage, g_state: &core::GlobalState) -> bool {
-        let seg_id_for_wal = if self.wal.is_some() {
-            batch.last_key().map(|k| {
-                self.seg_cursor_scratch.clear();
-                self.seg_cursor_scratch.push_str(k);
-                batch.segment_id
-            })
-        } else {
-            None
-        };
+    async fn write_one_page(&mut self, batch: ObjectPage, g_state: &core::GlobalState) -> bool {
+        if batch.is_empty() {
+            return true;
+        }
         let res = ingest_list_streaming_batch(
             self.parquet.as_mut().expect("open parquet writer"),
             &mut self.prefix_stats,
@@ -217,6 +230,88 @@ impl ListStreamState {
                 g_state.note_output_error(format!("{}: {}", self.part_path, e));
                 g_state.inc_output_error();
             }
+            return false;
+        }
+        true
+    }
+
+    async fn process_batch(&mut self, batch: ObjectPage, g_state: &core::GlobalState) -> bool {
+        if self.is_express_wal {
+            let seg_id = batch.segment_id;
+            let is_final = (batch.page_hints & core::PAGE_HINT_SEG_FINAL) != 0;
+            if is_final {
+                let mut pages_written = 0usize;
+                if let Some(buffered) = self.express_dir_buffers.remove(&seg_id) {
+                    for p in buffered {
+                        self.express_buffered_bytes = self
+                            .express_buffered_bytes
+                            .saturating_sub(p.approx_heap_bytes());
+                        if !self.write_one_page(p, g_state).await {
+                            return false;
+                        }
+                        pages_written += 1;
+                    }
+                }
+                if !self.write_one_page(batch, g_state).await {
+                    return false;
+                }
+                pages_written += 1;
+                *self.seg_pages.entry(seg_id).or_insert(0) += pages_written;
+                self.express_partial_segs.remove(&seg_id);
+                return self.rotate_wal_part(g_state).await;
+            }
+            let batch_bytes = batch.approx_heap_bytes();
+            let can_buffer = !self.express_partial_segs.contains(&seg_id)
+                && self
+                    .express_dir_buffers
+                    .get(&seg_id)
+                    .is_none_or(|v| v.len() < EXPRESS_DIR_BUFFER_MAX_PAGES)
+                && self.express_buffered_bytes.saturating_add(batch_bytes)
+                    <= EXPRESS_DIR_BUFFER_MAX_BYTES;
+            if can_buffer {
+                self.express_buffered_bytes += batch_bytes;
+                self.express_dir_buffers
+                    .entry(seg_id)
+                    .or_default()
+                    .push(batch);
+                return true;
+            }
+            // Giant multi-page Express directory: spill into the open part and
+            // taint it so WAL rotation defers until `PAGE_HINT_SEG_FINAL`.
+            self.express_partial_segs.insert(seg_id);
+            let mut pages_written = 0usize;
+            if let Some(buffered) = self.express_dir_buffers.remove(&seg_id) {
+                for p in buffered {
+                    self.express_buffered_bytes = self
+                        .express_buffered_bytes
+                        .saturating_sub(p.approx_heap_bytes());
+                    if !self.write_one_page(p, g_state).await {
+                        return false;
+                    }
+                    pages_written += 1;
+                }
+            }
+            if !self.write_one_page(batch, g_state).await {
+                return false;
+            }
+            pages_written += 1;
+            *self.seg_pages.entry(seg_id).or_insert(0) += pages_written;
+            return true;
+        }
+
+        if batch.is_empty() {
+            return true;
+        }
+        let seg_id_for_wal = if self.wal.is_some() {
+            batch.last_key().map(|k| {
+                self.seg_cursor_scratch.clear();
+                self.seg_cursor_scratch.push_str(k);
+                batch.segment_id
+            })
+        } else {
+            None
+        };
+        if !self.write_one_page(batch, g_state).await {
             return false;
         }
         if let Some(seg_id) = seg_id_for_wal {
@@ -241,11 +336,18 @@ impl ListStreamState {
     }
 
     async fn finalize_open_part(&mut self, g_state: &core::GlobalState, output_ok: &mut bool) {
+        if self.is_express_wal {
+            // Incomplete buffered Express directories were never written to Parquet;
+            // drop them cleanly so `--resume` re-lists them from scratch with 0 dupes.
+            self.express_dir_buffers.clear();
+            self.express_buffered_bytes = 0;
+        }
         let Some(closing) = self.parquet.take() else {
             return;
         };
         let skip_s3_close_on_quit = self.is_s3_sink && g_state.is_quit();
-        if *output_ok && !skip_s3_close_on_quit {
+        let express_tainted_on_stop = self.is_express_wal && !self.express_partial_segs.is_empty();
+        if *output_ok && !skip_s3_close_on_quit && !express_tainted_on_stop {
             let final_rows = closing.total_rows();
             if let Err(e) = closing.close().await {
                 self.sink.discard(self.current_index).await;
@@ -255,6 +357,11 @@ impl ListStreamState {
                     g_state.inc_output_error();
                 }
             } else {
+                if self.is_express_wal
+                    && let Some(wal) = &self.wal
+                {
+                    wal.record_final_express_pages(&self.seg_pages);
+                }
                 self.parts.push(core::OutputPart {
                     index: self.current_index,
                     rows: final_rows,
@@ -262,7 +369,13 @@ impl ListStreamState {
                 self.total_parquet_rows += final_rows;
             }
         } else {
-            *output_ok = false;
+            if express_tainted_on_stop {
+                if let Some(wal) = &self.wal {
+                    wal.mark_final_express_part_tainted();
+                }
+            } else {
+                *output_ok = false;
+            }
             drop(closing);
             self.sink.discard(self.current_index).await;
         }
@@ -305,10 +418,12 @@ pub async fn data_map_task_list_streaming_with_wal(
         }
     };
     let is_s3_sink = matches!(sink, PartSink::S3(_));
+    let is_express_wal = wal.as_ref().is_some_and(|w| w.is_express_dir_tree());
     let mut state = ListStreamState {
         sink,
         output_config,
         wal,
+        is_express_wal,
         is_s3_sink,
         s3_rotate_rows: crate::s3_output::s3_part_rows_from_env(),
         parquet,
@@ -320,7 +435,11 @@ pub async fn data_map_task_list_streaming_with_wal(
         prefix_stats: PrefixStats::default(),
         prefix_folder: PrefixRunFolder::default(),
         seg_max_keys: HashMap::new(),
+        seg_pages: HashMap::new(),
         seg_cursor_scratch: String::new(),
+        express_dir_buffers: HashMap::new(),
+        express_buffered_bytes: 0,
+        express_partial_segs: std::collections::HashSet::new(),
     };
     let mut output_ok = true;
 

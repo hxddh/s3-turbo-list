@@ -41,20 +41,21 @@ pub use diff_batch::{
 };
 pub use page::{ObjectPage, SparseStringArena};
 pub(crate) use page::{
-    PAGE_HINT_EXTRA_SC, PAGE_HINT_NON_STANDARD_SC, PAGE_HINT_NULL_ETAG, PAGE_HINT_SORTED,
-    PAGE_HINT_SUMMARY, PAGE_HINT_ZERO_LM, PAGE_HINT_ZERO_SC, ROW_FLAG_COMMON_PREFIX,
-    ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST,
+    PAGE_HINT_EXTRA_SC, PAGE_HINT_NON_STANDARD_SC, PAGE_HINT_NULL_ETAG, PAGE_HINT_SEG_FINAL,
+    PAGE_HINT_SORTED, PAGE_HINT_SUMMARY, PAGE_HINT_ZERO_LM, PAGE_HINT_ZERO_SC,
+    ROW_FLAG_COMMON_PREFIX, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST,
 };
 pub use props::storage_class_code;
 pub(crate) use props::{
-    KNOWN_STORAGE_CLASS_JSON, KNOWN_STORAGE_CLASSES, OTHER_STORAGE_CLASS, checksum_algorithm_bit,
-    epoch_millis_u64, extra_storage_classes_snapshot, parse_etag, parse_etag_inner,
+    KNOWN_STORAGE_CLASS_JSON, KNOWN_STORAGE_CLASSES, LAST_MODIFIED_NULL, OTHER_STORAGE_CLASS,
+    checksum_algorithm_bit, extra_storage_classes_snapshot, parse_etag, parse_etag_inner,
 };
 pub use state::{
     CompareMode, DataMapContext, DataSummary, DiffCounts, GlobalState, KeySpaceHints, KeySpacePair,
-    MonContext, OutputPart, PrefixMetric, RunMetricsSnapshot, S3TaskContext, TaskContextParams,
-    build_s3_client, build_s3_client_with_session_mode,
+    MonContext, OutputPart, PrefixMetric, ResumeProgress, ResumeRange, RunMetricsSnapshot,
+    S3TaskContext, TaskContextParams, build_s3_client, build_s3_client_with_session_mode,
 };
+pub(crate) use state::{RangeSideTracker, SideByteBudget};
 
 // ── Tests ──────────────────────────────────────────────────
 

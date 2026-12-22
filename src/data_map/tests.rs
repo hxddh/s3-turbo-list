@@ -31,7 +31,10 @@ fn text_rows_match_serde_renderings_byte_for_byte() {
     }
     for key in AWKWARD_KEYS {
         for (size, ms, class) in [
-            (0, 0i64, ""),
+            (0, crate::core::LAST_MODIFIED_NULL, ""),
+            (1, -62_135_596_800_000i64, ""),
+            (2, -1i64, "STANDARD"),
+            (3, 0i64, "STANDARD"),
             (1, 1_767_225_600_123i64, "STANDARD"),
             (u64::MAX, 253_402_300_799_999i64, "GLACIER"),
         ] {
@@ -61,7 +64,7 @@ fn text_rows_match_serde_renderings_byte_for_byte() {
             let mut want = serde_json::to_vec(&Row {
                 key,
                 size,
-                last_modified: (ms != 0).then(|| format_ms(ms)),
+                last_modified: (ms != crate::core::LAST_MODIFIED_NULL).then(|| format_ms(ms)),
                 etag: Some("ab".repeat(16)),
                 storage_class: (!class.is_empty()).then_some(class),
             })
@@ -78,18 +81,24 @@ fn text_rows_match_serde_renderings_byte_for_byte() {
 
 #[test]
 fn rfc3339_formatting_matches_calendar_roundtrip() {
-    let mut ms: u64 = 0;
     let mut cache = DatePrefixCache::default();
+    // Explicit edge cases: year 0001, 1969-12-31T23:59:59.999Z, Unix epoch 0.
+    for ms in [-62_135_596_800_000i64, -86_400_001, -1, 0, 1] {
+        let mut out = Vec::new();
+        push_rfc3339_millis_quoted_cached(&mut out, ms, &mut cache);
+        let formatted = String::from_utf8(out).unwrap();
+        let trimmed = formatted.trim_matches('"');
+        assert_eq!(trimmed.len(), 24, "{trimmed}");
+        assert_eq!(crate::time_util::parse_rfc3339_millis(trimmed).unwrap(), ms);
+    }
+    let mut ms: i64 = -2_208_988_800_000; // 1900-01-01T00:00:00Z through 2100-01-01
     while ms < 4_102_444_800_000 {
         let mut out = Vec::new();
         push_rfc3339_millis_quoted_cached(&mut out, ms, &mut cache);
         let formatted = String::from_utf8(out).unwrap();
         let trimmed = formatted.trim_matches('"');
         assert_eq!(trimmed.len(), 24, "{trimmed}");
-        assert_eq!(
-            crate::time_util::parse_rfc3339_millis(trimmed).unwrap(),
-            ms as i64
-        );
+        assert_eq!(crate::time_util::parse_rfc3339_millis(trimmed).unwrap(), ms);
         ms += 86_399_997; // walks every day boundary and leap year
     }
 }
@@ -214,6 +223,7 @@ async fn all_verified_equal_batch_still_advances_diff_progress() {
         true,
         CompareMode::Checksum,
         &mut out,
+        None,
         &|| false,
         &|_| {},
     )
@@ -392,8 +402,8 @@ async fn merge_diff_streams_size_mode_identical_keys_fast_path() {
             false
         }
     }
-    let mut l_stream = DiffSideStream::of_range(l_rx, "left");
-    let mut r_stream = DiffSideStream::of_range(r_rx, "right");
+    let mut l_stream = DiffSideStream::of_range(l_rx, "left", None);
+    let mut r_stream = DiffSideStream::of_range(r_rx, "right", None);
     let mut out = Collect(Vec::new());
     let mut sink = DiffRowSink::for_range(CompareMode::Size);
     let aborted = || false;
@@ -577,8 +587,8 @@ async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_an
             }
         }
 
-        let mut l_stream = DiffSideStream::of_range(l_rx, "left");
-        let mut r_stream = DiffSideStream::of_range(r_rx, "right");
+        let mut l_stream = DiffSideStream::of_range(l_rx, "left", None);
+        let mut r_stream = DiffSideStream::of_range(r_rx, "right", None);
         let mut out = CollectMap(BTreeMap::new());
         let mut sink = DiffRowSink::for_range(mode);
         let aborted = || false;

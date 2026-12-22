@@ -164,10 +164,12 @@ concurrently and hands cuts to running and queued segments as they arrive.
   output) parallelizes formatting across cores with 4 MiB upfront-reserved
   buffer pooling, bounded 4,000-row chunk coalescing, and a dedicated direct
   `BlockingWriteSink` writer thread (eliminating double-buffered async copies).
-- **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally, a 256-slot
-  L1-resident open-addressed hash table + 1-slot MRU cache + indexed binary
-  min-heap for `PrefixStats` (zero per-row heap allocation, O(1) victim lookup,
-  O(log 256) eviction with in-place string reuse on sparse-leaf buckets),
-  incremental WAL part rotation every 2M rows
+- **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally (retaining
+  lock-free thread-local slab reuse for `ObjectPage` buffers), a 64 MiB shared
+  diff side-channel byte budget with an unconditional merge-head green lane, a
+  256-slot L1-resident open-addressed hash table + 1-slot MRU cache + indexed
+  binary min-heap for `PrefixStats` (zero per-row heap allocation, O(1) victim
+  lookup, O(log 256) eviction with in-place string reuse on sparse-leaf
+  buckets), incremental WAL part rotation every 2M rows
   (`S3TL_WAL_PART_ROWS`), and S3 output part rotation every 10M rows
   (`S3TL_S3_PART_ROWS`).

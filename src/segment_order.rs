@@ -55,6 +55,8 @@ struct Inner<T> {
     waiting_keys: HashMap<usize, String>,
     /// The merge is gone: nothing waits for a page any more.
     closed: bool,
+    /// Optional shared diff side-channel byte budget notified when head moves.
+    side_budget: Option<Arc<crate::core::SideByteBudget>>,
 }
 
 /// Segments right after the one the merge reads that share the whole page
@@ -92,6 +94,7 @@ impl<T> Default for Inner<T> {
             waiters: BTreeMap::new(),
             waiting_keys: HashMap::new(),
             closed: false,
+            side_budget: None,
         }
     }
 }
@@ -413,6 +416,16 @@ impl<T> SegmentOrder<T> {
             || (self.byte_budget > 0 && inner.bytes >= self.byte_budget / 2)
     }
 
+    /// Attach a shared diff side-channel byte budget so advancing `merge_head`
+    /// immediately promotes the new head range to the green lane.
+    pub fn attach_side_budget(&self, budget: Arc<crate::core::SideByteBudget>) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(head) = inner.reached.or(inner.first) {
+            budget.set_head(head);
+        }
+        inner.side_budget = Some(budget);
+    }
+
     /// The receiver of `id` (once).
     pub fn take_receiver(&self, id: usize) -> Option<UnboundedReceiver<T>> {
         let mut inner = self.inner.lock().unwrap();
@@ -427,6 +440,9 @@ impl<T> SegmentOrder<T> {
             inner.waiting_keys.remove(&prev);
         }
         inner.near_dirty = true;
+        if let Some(budget) = &inner.side_budget {
+            budget.set_head(id);
+        }
         // The merge moved: wake its new head segment if under head reserve,
         // and wake segments that may have come near it.
         if inner.under_head_limit(self.budget, self.byte_budget)

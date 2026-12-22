@@ -762,6 +762,9 @@ impl Window {
 
     /// Lock-free fast-path slot acquisition (zero mutex on steady state).
     pub fn try_acquire(&self, kind: Kind) -> Option<Permit<'_>> {
+        if kind == Kind::Probe && self.page_waiters.load(Ordering::Acquire) > 0 {
+            return None;
+        }
         if kind == Kind::Head && self.has_head_ceiling.load(Ordering::Acquire) {
             self.maybe_open_head_ceiling();
         }

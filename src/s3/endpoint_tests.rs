@@ -142,3 +142,43 @@ fn resolves_s3_express_directory_bucket_endpoints() {
     assert_eq!(custom.host, "127.0.0.1");
     assert_eq!(custom.base_path, "/my-bucket--use1-az4--x-s3");
 }
+
+#[test]
+fn resolves_aws_dualstack_and_fips_combinations_with_partition_guards() {
+    let ds = BucketEndpoint::resolve_aws_with_flags("my-bucket", "us-west-2", false, false, true)
+        .unwrap();
+    assert_eq!(ds.host, "my-bucket.s3.dualstack.us-west-2.amazonaws.com");
+
+    let fips_ds =
+        BucketEndpoint::resolve_aws_with_flags("my-bucket", "us-gov-west-1", false, true, true)
+            .unwrap();
+    assert_eq!(
+        fips_ds.host,
+        "my-bucket.s3-fips.dualstack.us-gov-west-1.amazonaws.com"
+    );
+
+    let cn_ds =
+        BucketEndpoint::resolve_aws_with_flags("my-bucket", "cn-north-1", true, false, true)
+            .unwrap();
+    assert_eq!(cn_ds.host, "s3.dualstack.cn-north-1.amazonaws.com.cn");
+
+    // China partition has no S3 FIPS endpoints.
+    let cn_fips =
+        BucketEndpoint::resolve_aws_with_flags("my-bucket", "cn-north-1", false, true, false);
+    assert!(cn_fips.is_err());
+
+    // ISO partitions do not support dualstack.
+    let iso_ds =
+        BucketEndpoint::resolve_aws_with_flags("my-bucket", "us-iso-east-1", false, false, true);
+    assert!(iso_ds.is_err());
+
+    // S3 Express does not support dualstack.
+    let express_ds = BucketEndpoint::resolve_aws_with_flags(
+        "my-bucket--use1-az4--x-s3",
+        "us-east-1",
+        false,
+        false,
+        true,
+    );
+    assert!(express_ds.is_err());
+}

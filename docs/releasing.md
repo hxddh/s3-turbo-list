@@ -59,8 +59,12 @@ gh workflow run release-tag.yml --repo hxddh/s3-turbo-list -f tag="v${VERSION}"
 ```
 
 `release-assets.yml` validates the source, builds all four platform binaries
-(Linux x86_64/aarch64, macOS arm64/x86_64), publishes the GitHub Release with
-notes from `CHANGELOG.md`, and generates `SHA256SUMS`.
+(static `musl` Linux `x86_64` / `aarch64` with `mimalloc` and zero `GLIBC`
+dependency, plus macOS `arm64` / `x86_64`), enforces ELF static-linking and
+`< 10 MB` size gates, publishes the GitHub Release with notes from
+`CHANGELOG.md`, and generates `SHA256SUMS`. Manual `workflow_dispatch` runs of
+`release-tag.yml` verify that the target commit's `CI` workflow succeeded before
+tagging.
 
 ## Post-Release Verification
 

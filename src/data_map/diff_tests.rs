@@ -212,8 +212,8 @@ mod verify_tests {
             drop(ltx);
             drop(rtx);
 
-            let mut left = DiffSideStream::of_range(lrx, "left");
-            let mut right = DiffSideStream::of_range(rrx, "right");
+            let mut left = DiffSideStream::of_range(lrx, "left", None);
+            let mut right = DiffSideStream::of_range(rrx, "right", None);
             let mut sink = DiffRowSink::for_range(crate::core::CompareMode::Etag);
             let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<DiffWriteBatch>(64);
             let mut out_tx_mut = out_tx;
@@ -363,8 +363,8 @@ mod verify_tests {
             }
             drop(rtx);
 
-            let mut left = DiffSideStream::of_range(lrx, "left");
-            let mut right = DiffSideStream::of_range(rrx, "right");
+            let mut left = DiffSideStream::of_range(lrx, "left", None);
+            let mut right = DiffSideStream::of_range(rrx, "right", None);
             let mut sink = DiffRowSink::for_range(crate::core::CompareMode::Etag);
             let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<DiffWriteBatch>(64);
             let mut out_tx_mut = out_tx;

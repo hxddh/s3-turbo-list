@@ -653,7 +653,7 @@ where
             || (depth == 0
                 && !root_page_truncated
                 && root_page_keys == 0
-                && boundaries.len() >= 512)
+                && boundaries.len() >= (target_boundaries / 2).max(16))
             || (depth + 1 >= STARTUP_DISCOVERY_MAX_DEPTH
                 && frontier.len() > STARTUP_DISCOVERY_NARROW_WIDTH)
             || depth + 1 >= STARTUP_DISCOVERY_NARROW_MAX_DEPTH;

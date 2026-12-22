@@ -100,12 +100,16 @@ jobs:
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi
 
-      - name: Verify main CI passed for target commit (schedule backstop)
-        if: env.SKIP != '1' && github.event_name == 'schedule'
+      - name: Verify main CI passed for target commit
+        if: env.SKIP != '1' && github.event_name != 'workflow_run'
         run: |
           PASSED="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${TARGET}&event=push&status=completed" \
             --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
           if [ "${PASSED:-0}" -lt 1 ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "::error::Main CI has not passed for ${TARGET} yet — wait for CI to finish before tagging"
+              exit 1
+            fi
             echo "Main CI has not passed for ${TARGET} yet — skipping scheduled tag"
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi

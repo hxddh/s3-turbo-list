@@ -122,24 +122,24 @@ impl Job {
         side
     }
 
-    /// Whether the run uses startup discovery, and why not if it does not.
-    pub fn partitioning(&self) -> (&'static str, Option<&'static str>) {
+    /// Strongly-typed startup partitioning mode for this job.
+    pub fn partitioning(&self) -> Partitioning {
         if self.resume_from.is_some() {
-            ("checkpoint", None)
+            Partitioning::Checkpoint
         } else if !self.delimiter.is_empty() {
-            (
-                "single_segment",
-                Some("a --delimiter listing is one ListObjectsV2 chain"),
-            )
-        } else if crate::s3::parse_s3_express_az_id(&self.source.url.bucket).is_some() {
-            (
-                "single_segment",
-                Some("S3 Express directory buckets do not support start-after range splitting"),
-            )
+            Partitioning::SingleSegment("a --delimiter listing is one ListObjectsV2 chain")
         } else if self.no_auto_hints {
-            ("single_segment", Some("--no-auto-hints"))
+            Partitioning::SingleSegment("--no-auto-hints")
+        } else if crate::s3::parse_s3_express_az_id(&self.source.url.bucket).is_some() {
+            if self.source.url.prefix.is_empty() || self.source.url.prefix.ends_with('/') {
+                Partitioning::DirectoryTree
+            } else {
+                Partitioning::SingleSegment(
+                    "S3 Express directory buckets do not support start-after range splitting",
+                )
+            }
         } else {
-            ("startup_discovery", None)
+            Partitioning::StartupDiscovery
         }
     }
 
@@ -174,6 +174,33 @@ impl Job {
     }
 }
 
+/// Strongly-typed startup partitioning strategy for a listing job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Partitioning {
+    Checkpoint,
+    SingleSegment(&'static str),
+    DirectoryTree,
+    StartupDiscovery,
+}
+
+impl Partitioning {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Checkpoint => "checkpoint",
+            Self::SingleSegment(_) => "single_segment",
+            Self::DirectoryTree => "directory_tree",
+            Self::StartupDiscovery => "startup_discovery",
+        }
+    }
+
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::SingleSegment(reason) => Some(reason),
+            Self::Checkpoint | Self::DirectoryTree | Self::StartupDiscovery => None,
+        }
+    }
+}
+
 fn identity_of(
     side: &SideSpec,
     delimiter: &str,
@@ -203,16 +230,23 @@ pub fn s3_output_url(url: &S3Url) -> String {
     }
 }
 
-/// The endpoint a side lists against: the explicit value, else the SDK's
-/// standard environment variables (resolved here, so results, traces and
-/// checkpoints name the endpoint actually used).
-fn resolve_endpoint(explicit: Option<&str>) -> Result<Option<String>, Failure> {
+/// Default S3 endpoint URL from standard AWS environment variables and the
+/// active AWS config profile (`AWS_ENDPOINT_URL_S3` -> `AWS_ENDPOINT_URL` ->
+/// profile `endpoint_url` / `[services]` `s3.endpoint_url`).
+pub(super) fn default_endpoint_url_from_env() -> Option<String> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    env("AWS_ENDPOINT_URL_S3")
+        .or_else(|| env("AWS_ENDPOINT_URL"))
+        .or_else(crate::s3::credentials::ini::resolve_profile_endpoint_url)
+}
+
+/// The endpoint a side lists against: the explicit value, else the standard
+/// AWS environment/profile resolution chain (resolved here, so results, traces
+/// and checkpoints name the endpoint actually used).
+fn resolve_endpoint(explicit: Option<&str>) -> Result<Option<String>, Failure> {
     let raw = match explicit {
         Some(e) => Some(e.to_string()),
-        None => env("AWS_ENDPOINT_URL_S3")
-            .or_else(|| env("AWS_ENDPOINT_URL"))
-            .or_else(crate::s3::credentials::ini::resolve_profile_endpoint_url),
+        None => default_endpoint_url_from_env(),
     };
     let Some(e) = raw else {
         return Ok(None);
@@ -307,13 +341,19 @@ fn validate_side_endpoint(
         })
 }
 
+fn profile_wants_path_style() -> bool {
+    crate::s3::credentials::ini::resolve_profile_s3_addressing_style().as_deref() == Some("path")
+}
+
 fn side(url: &str, endpoint: Option<&str>, cli: &Cli) -> Result<SideSpec, Failure> {
     let url = S3Url::parse(url).map_err(|m| {
         Failure::usage("usage.invalid_url", m).hint("pass s3://BUCKET or s3://BUCKET/PREFIX/")
     })?;
     let endpoint = resolve_endpoint(endpoint)?;
     let (region, eff_region) = resolve_and_validate_region(cli.global.region.as_deref())?;
-    let requested_path_style = cli.global.path_style || needs_path_style(endpoint.as_deref());
+    let requested_path_style = cli.global.path_style
+        || needs_path_style(endpoint.as_deref())
+        || profile_wants_path_style();
     let path_style = validate_side_endpoint(
         &url.bucket,
         &eff_region,
@@ -332,7 +372,9 @@ fn side(url: &str, endpoint: Option<&str>, cli: &Cli) -> Result<SideSpec, Failur
 pub fn side_for_check(url: Option<S3Url>, cli: &Cli) -> Result<SideSpec, Failure> {
     let endpoint = resolve_endpoint(cli.global.endpoint_url.as_deref())?;
     let (region, eff_region) = resolve_and_validate_region(cli.global.region.as_deref())?;
-    let requested_path_style = cli.global.path_style || needs_path_style(endpoint.as_deref());
+    let requested_path_style = cli.global.path_style
+        || needs_path_style(endpoint.as_deref())
+        || profile_wants_path_style();
     let bucket_for_check = url.as_ref().map_or("validate", |u| u.bucket.as_str());
     let path_style = validate_side_endpoint(
         bucket_for_check,
@@ -380,7 +422,7 @@ pub fn committed_parts(dir: &Path) -> Vec<FileInfo> {
 
 /// Row count from a Parquet footer (0 when unreadable).
 fn parquet_rows(path: &Path) -> usize {
-    crate::utils::read_parquet_num_rows(path)
+    crate::parquet_output::read_parquet_num_rows(path)
 }
 
 fn next_part_index(dir: &Path) -> usize {

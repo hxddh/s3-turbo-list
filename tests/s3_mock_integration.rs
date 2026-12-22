@@ -11717,7 +11717,7 @@ fn local_mock_s3_express_directory_bucket_session_unordered_list_parquet_and_gua
     assert_eq!(code, 0, "stderr={stderr}");
     let dry: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(dry["status"], "planned");
-    assert_eq!(dry["plan"]["partitioning"], "single_segment");
+    assert_eq!(dry["plan"]["partitioning"], "directory_tree");
     assert_eq!(
         dry["plan"]["request_url"],
         format!("https://{express_bucket}.s3express-use1-az4.us-east-1.amazonaws.com/")
@@ -12824,5 +12824,290 @@ fn local_mock_s3_express_transient_error_retries_with_continuation_token_never_s
     assert_eq!(
         keys,
         vec!["a/3.dat", "b/4.dat", "c/5.dat", "m/2.dat", "z/1.dat"]
+    );
+}
+
+#[test]
+fn s3_express_directory_tree_concurrent_listing_and_crash_safe_resume() {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::atomic::AtomicBool;
+
+    let express_bucket = "lake--use1-az4--x-s3";
+    // Build a realistic unordered S3 Express directory tree:
+    // - 3 direct files at bucket root
+    // - 20 top-level dirs `dir-00/`..`dir-19/`, each with 5 pages × 4 unordered keys
+    // - 4 nested subdirs under `dir-00/sub-00/`..`dir-00/sub-03/` (2 pages × 3 keys each)
+    let mut expected_keys: Vec<String> = vec![
+        "root-z.txt".to_string(),
+        "root-a.txt".to_string(),
+        "root-m.txt".to_string(),
+    ];
+    // Map prefix -> (pages of direct keys, child common prefixes)
+    let mut tree: BTreeMap<String, (Vec<Vec<String>>, Vec<String>)> = BTreeMap::new();
+    let top_dirs: Vec<String> = (0..20).map(|d| format!("dir-{d:02}/")).collect();
+    tree.insert(
+        String::new(),
+        (vec![expected_keys.clone()], top_dirs.clone()),
+    );
+
+    for (d, dir_prefix) in top_dirs.iter().enumerate() {
+        let mut pages = Vec::new();
+        for p in 0..5 {
+            // Deliberately non-lexicographical order within and across pages.
+            let mut page_keys = Vec::new();
+            for i in [3usize, 1, 2, 0] {
+                let k = format!("{dir_prefix}p{:02}-item-{:02}.dat", 4 - p, i);
+                expected_keys.push(k.clone());
+                page_keys.push(k);
+            }
+            pages.push(page_keys);
+        }
+        let subdirs = if d == 0 {
+            (0..4).map(|s| format!("{dir_prefix}sub-{s:02}/")).collect()
+        } else {
+            Vec::new()
+        };
+        tree.insert(dir_prefix.clone(), (pages, subdirs));
+    }
+    for s in 0..4 {
+        let sub_prefix = format!("dir-00/sub-{s:02}/");
+        let mut pages = Vec::new();
+        for p in 0..2 {
+            let mut page_keys = Vec::new();
+            for i in [2usize, 0, 1] {
+                let k = format!("{sub_prefix}n{p}-{i}.bin");
+                expected_keys.push(k.clone());
+                page_keys.push(k);
+            }
+            pages.push(page_keys);
+        }
+        tree.insert(sub_prefix, (pages, Vec::new()));
+    }
+    expected_keys.sort();
+    let total_expected = expected_keys.len();
+
+    let tree = Arc::new(tree);
+    let fail_dir_10 = Arc::new(AtomicBool::new(true));
+    let fail_dir_10_srv = Arc::clone(&fail_dir_10);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_srv = Arc::clone(&in_flight);
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight_srv = Arc::clone(&max_in_flight);
+
+    let server = MockS3Server::start(move |request, _attempt| {
+        if request.query.contains_key("session") {
+            return MockResponse::ok_xml(
+                r#"<CreateSessionResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Credentials>
+    <AccessKeyId>ASIAEXPRESSTREE0001</AccessKeyId>
+    <SecretAccessKey>express-secret</SecretAccessKey>
+    <SessionToken>express-tree-tok</SessionToken>
+    <Expiration>2099-01-01T00:00:00Z</Expiration>
+  </Credentials>
+</CreateSessionResult>"#
+                    .to_string(),
+            );
+        }
+        assert!(
+            !request.query.contains_key("start-after"),
+            "S3 Express directory tree must NEVER send start-after: {:?}",
+            request.query
+        );
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        let prefix = request.query.get("prefix").cloned().unwrap_or_default();
+        let delim = request.query.get("delimiter").cloned().unwrap_or_default();
+        let cur = in_flight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+        max_in_flight_srv.fetch_max(cur, Ordering::SeqCst);
+        // Tiny delay so concurrent directory workers overlap measurably.
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        in_flight_srv.fetch_sub(1, Ordering::SeqCst);
+
+        if delim.is_empty() {
+            // Flat `--no-auto-hints` single-chain mode: fail permanently on page 2.
+            let tok = request.query.get("continuation-token").map(String::as_str);
+            return match tok {
+                None => MockResponse::ok_xml(list_bucket_xml(
+                    &prefix,
+                    1000,
+                    &["dir-00/a", "dir-01/b"],
+                    &[],
+                    true,
+                    Some("flat-p2"),
+                )),
+                Some(_) => MockResponse::error(500, "InternalError", "injected flat Express fault"),
+            };
+        }
+
+        let page_idx: usize = request
+            .query
+            .get("continuation-token")
+            .and_then(|t| t.strip_prefix("pg-"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+
+        // Inject a persistent failure on `dir-10/` page 2 during run 1 to test
+        // mid-directory partial-page rollback and crash-safe `--resume`.
+        if prefix == "dir-10/" && page_idx == 2 && fail_dir_10_srv.load(Ordering::SeqCst) {
+            return MockResponse::error(500, "InternalError", "injected dir-10 page 2 fault");
+        }
+
+        let (pages, subdirs) = tree
+            .get(&prefix)
+            .cloned()
+            .unwrap_or_else(|| (vec![Vec::new()], Vec::new()));
+        let keys = pages.get(page_idx).cloned().unwrap_or_default();
+        let has_more = page_idx + 1 < pages.len();
+        let next_tok = has_more.then(|| format!("pg-{}", page_idx + 1));
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let cp_refs: Vec<&str> = if page_idx == 0 {
+            subdirs.iter().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+        MockResponse::ok_xml(list_bucket_xml(
+            &prefix,
+            1000,
+            &key_refs,
+            &cp_refs,
+            has_more,
+            next_tok.as_deref(),
+        ))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Run 1: fails on `dir-10/` page 2 while sibling directories complete in parallel.
+    let out_dir = dir.path().join("express-resume");
+    let run1_args = cli(
+        &server,
+        "list",
+        &[
+            &format!("s3://{express_bucket}/"),
+            "-c",
+            "16",
+            "-o",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    let (code1, stdout1, stderr1) = run_cli_with_env(
+        &run1_args,
+        dir.path(),
+        &[
+            ("S3TL_MAX_ATTEMPTS", "1"),
+            ("S3TL_INITIAL_BACKOFF_SECS", "0"),
+        ],
+    );
+    let r1 = failed_result(code1, &stdout1, &stderr1, 4, "net.unavailable");
+    assert!(
+        max_in_flight.load(Ordering::SeqCst) >= 4,
+        "S3 Express directory-tree must execute subdirectories concurrently, observed max_in_flight={}",
+        max_in_flight.load(Ordering::SeqCst)
+    );
+    assert!(
+        r1["resume"]["checkpoint"].is_string(),
+        "partial Express directory-tree run must leave a resumable checkpoint: {r1}"
+    );
+    assert!(
+        r1["resume"]["remaining_ranges"].as_u64().unwrap_or(0) >= 1,
+        "checkpoint must record remaining Express directories: {r1}"
+    );
+
+    // 2. Run 2: clear the fault and `--resume` to completion.
+    fail_dir_10.store(false, Ordering::SeqCst);
+    let mut run2_args = run1_args.clone();
+    run2_args.push("--resume".to_string());
+    let (code2, stdout2, stderr2) = run_cli(&run2_args, dir.path());
+    let r2 = ok_result(code2, &stdout2, &stderr2);
+    assert_eq!(r2["resume"]["resumed"], true);
+    assert_eq!(
+        r2["stats"]["objects"].as_u64().unwrap() as usize,
+        total_expected
+    );
+
+    let mut actual_keys = dataset_keys(&out_dir);
+    let unique: HashSet<&String> = actual_keys.iter().collect();
+    assert_eq!(
+        unique.len(),
+        actual_keys.len(),
+        "resumed S3 Express dataset must contain ZERO duplicate keys"
+    );
+    actual_keys.sort();
+    assert_eq!(
+        actual_keys, expected_keys,
+        "resumed S3 Express dataset must be 100% set-identical to full directory tree"
+    );
+
+    // 3. Single-chain `--no-auto-hints` S3 Express failure must NOT leave a dead-end WAL.
+    let flat_dir = dir.path().join("express-flat-no-wal");
+    let flat_args = cli(
+        &server,
+        "list",
+        &[
+            &format!("s3://{express_bucket}/"),
+            "--no-auto-hints",
+            "-o",
+            flat_dir.to_str().unwrap(),
+        ],
+    );
+    let (code3, stdout3, stderr3) = run_cli_with_env(
+        &flat_args,
+        dir.path(),
+        &[
+            ("S3TL_MAX_ATTEMPTS", "1"),
+            ("S3TL_INITIAL_BACKOFF_SECS", "0"),
+        ],
+    );
+    let r3 = failed_result(code3, &stdout3, &stderr3, 4, "net.unavailable");
+    assert!(
+        r3["resume"]["checkpoint"].is_null(),
+        "non-resumable single-chain S3 Express failure must not leave a dead-end checkpoint: {r3}"
+    );
+    assert!(
+        !flat_dir.join("_checkpoint.wal").exists(),
+        "_checkpoint.wal must not exist for single-chain S3 Express failure"
+    );
+}
+
+#[test]
+fn list_v2_embedded_http_200_error_xml_retries_and_recovers() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    let server = MockS3Server::start(move |request, _attempt| {
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            return MockResponse::ok_xml(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+  <Code>SlowDown</Code>
+  <Message>Please reduce your request rate.</Message>
+  <RequestId>REQ-EMBEDDED-200</RequestId>
+</Error>"#
+                    .to_string(),
+            );
+        }
+        MockResponse::ok_xml(list_bucket_xml(
+            "",
+            1000,
+            &["a/one.txt", "b/two.txt"],
+            &[],
+            false,
+            None,
+        ))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&server, "list", &["s3://bucket/", "--no-auto-hints"]);
+    let (code, stdout, stderr) =
+        run_cli_with_env(&args, dir.path(), &[("S3TL_INITIAL_BACKOFF_SECS", "0")]);
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 2);
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "HTTP 200 <Error><Code>SlowDown</Code></Error> must trigger retry"
     );
 }

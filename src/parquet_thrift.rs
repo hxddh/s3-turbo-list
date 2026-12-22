@@ -4,7 +4,23 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::utils::{DIFF_SCHEMA, LIST_SCHEMA, LIST_VERSIONS_SCHEMA, Layout, SCHEMA_METADATA_KEY};
+/// Parquet key-value metadata key naming the schema of a file.
+pub(crate) const SCHEMA_METADATA_KEY: &str = "s3tl.schema";
+pub(crate) const LIST_SCHEMA: &str = "s3tl.list/2";
+pub(crate) const DIFF_SCHEMA: &str = "s3tl.diff/2";
+pub(crate) const LIST_VERSIONS_SCHEMA: &str = "s3tl.list-versions/2";
+
+/// Which of the output schemas a writer produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// `key, size, last_modified, etag_md5, etag_parts, etag_other, storage_class`.
+    List,
+    /// The list columns plus `version_id, is_latest, is_delete_marker` (`list --versions`).
+    ListVersions,
+    /// `key, status, left_{size,last_modified,etag_md5,etag_parts,etag_other},
+    /// right_{size,last_modified,etag_md5,etag_parts,etag_other}`.
+    Diff,
+}
 
 pub(crate) const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 

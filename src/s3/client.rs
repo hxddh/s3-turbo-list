@@ -211,14 +211,39 @@ impl S3Error {
         matches!(self, S3Error::MissingCredentials(_))
     }
 
-    /// Whether this error is an unambiguous virtual-hosted subdomain failure
-    /// (`{bucket}.{host}` NXDOMAIN or TLS certificate hostname mismatch) where
-    /// probing path-style on the base custom endpoint is safe and justified.
-    pub fn is_virtual_host_fallback_signal(&self) -> bool {
+    /// Whether a `Service` response carries a structured S3 error `<Code>` or
+    /// recognized object-storage response header (`x-amz-*`, `x-oss-request-id`,
+    /// `x-bce-request-id`, `x-obs-request-id`, `x-cos-request-id`).
+    pub fn is_s3_protocol_response(&self) -> bool {
         matches!(
             self,
-            S3Error::DnsNotFound(_) | S3Error::TlsHostnameMismatch(_)
+            S3Error::Service {
+                code,
+                request_id,
+                request_id_2,
+                bucket_region,
+                ..
+            } if code.is_some()
+                || request_id.is_some()
+                || request_id_2.is_some()
+                || bucket_region.is_some()
         )
+    }
+
+    /// Whether this error is an unambiguous virtual-hosted subdomain failure
+    /// (`{bucket}.{host}` NXDOMAIN, TLS certificate hostname mismatch, or a
+    /// non-S3 reverse proxy / Ingress HTTP 400/404/421/502/503 rejection with
+    /// no S3 error code or storage headers) where probing path-style once on
+    /// the base custom endpoint is safe and justified.
+    pub fn is_virtual_host_fallback_signal(&self) -> bool {
+        match self {
+            S3Error::DnsNotFound(_) | S3Error::TlsHostnameMismatch(_) => true,
+            S3Error::Service {
+                status: 400 | 404 | 421 | 502 | 503,
+                ..
+            } => !self.is_s3_protocol_response(),
+            _ => false,
+        }
     }
 
     /// Single canonical classification of an [`S3Error`] into [`crate::error::ErrorKind`].
@@ -468,6 +493,7 @@ impl CredentialsProvider for S3ExpressSessionProvider {
                     .await
                     .map_err(|e| match e {
                         TransportError::ConnectTimeout(m)
+                        | TransportError::DnsTransient(m)
                         | TransportError::Tls(m)
                         | TransportError::Proxy(m)
                         | TransportError::Http(m) => {
@@ -705,10 +731,11 @@ impl S3Client {
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
+        let resp_headers = resp.headers;
         let (request_id, request_id_2) = if req.want_trace_headers {
             (
-                header_str(&resp.headers, "x-amz-request-id"),
-                header_str(&resp.headers, "x-amz-id-2"),
+                header_str(&resp_headers, "x-amz-request-id"),
+                header_str(&resp_headers, "x-amz-id-2"),
             )
         } else {
             (None, None)
@@ -717,6 +744,9 @@ impl S3Client {
         let mut parser = ListV2StreamParser::new(req.summary_only, req.max_keys);
         stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
         let page = parser.finish().map_err(map_xml_parse_error)?;
+        if let Some(err) = page.embedded_error {
+            return Err(embedded_xml_error_to_s3_error(err, &resp_headers));
+        }
         Ok(ListObjectsV2Response {
             page,
             status,
@@ -775,10 +805,11 @@ impl S3Client {
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
+        let resp_headers = resp.headers;
         let (request_id, request_id_2) = if req.want_trace_headers {
             (
-                header_str(&resp.headers, "x-amz-request-id"),
-                header_str(&resp.headers, "x-amz-id-2"),
+                header_str(&resp_headers, "x-amz-request-id"),
+                header_str(&resp_headers, "x-amz-id-2"),
             )
         } else {
             (None, None)
@@ -787,6 +818,9 @@ impl S3Client {
         let mut parser = ListVersionsStreamParser::new(req.max_keys);
         stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
         let page = parser.finish().map_err(map_xml_parse_error)?;
+        if let Some(err) = page.embedded_error {
+            return Err(embedded_xml_error_to_s3_error(err, &resp_headers));
+        }
         Ok(ListVersionsResponse {
             page,
             status,
@@ -1358,6 +1392,7 @@ fn map_transport_error(err: TransportError) -> S3Error {
     match err {
         TransportError::ConnectTimeout(m) => S3Error::Timeout(m),
         TransportError::DnsNotFound(m) => S3Error::DnsNotFound(m),
+        TransportError::DnsTransient(m) => S3Error::Transport(m),
         TransportError::Connect(e) => S3Error::Connect(e.to_string()),
         TransportError::ProxyConfig(m) => S3Error::ProxyConfig(m),
         TransportError::TlsHostnameMismatch(m) => S3Error::TlsHostnameMismatch(m),
@@ -1366,6 +1401,42 @@ fn map_transport_error(err: TransportError) -> S3Error {
         TransportError::Tls(m) | TransportError::Proxy(m) | TransportError::Http(m) => {
             S3Error::Transport(m)
         }
+    }
+}
+
+/// Convert an HTTP 200 `<Error>` XML payload returned by `ListObjectsV2` /
+/// `ListObjectVersions` (some gateways/proxies emit HTTP 200 with an S3
+/// `<Error>` body on late backend faults or throttles) into an `S3Error::Service`.
+fn embedded_xml_error_to_s3_error(err: crate::s3::xml::S3ErrorXml, headers: &HeaderMap) -> S3Error {
+    let request_id = vendor_request_id(headers);
+    let request_id_2 = header_str(headers, "x-amz-id-2");
+    let bucket_region = header_str(headers, "x-amz-bucket-region");
+    let code = err.code.or_else(|| Some("InternalError".to_string()));
+    let kind = crate::error::ErrorKind::from_s3_code(code.as_deref());
+    let status = match kind {
+        crate::error::ErrorKind::NoSuchBucket => 404,
+        crate::error::ErrorKind::AccessDenied
+        | crate::error::ErrorKind::ExpiredToken
+        | crate::error::ErrorKind::SignatureDoesNotMatch
+        | crate::error::ErrorKind::InvalidAccessKey => 403,
+        crate::error::ErrorKind::PermanentRedirect => 301,
+        crate::error::ErrorKind::BadRequest
+        | crate::error::ErrorKind::AuthHeaderMalformed
+        | crate::error::ErrorKind::ClockSkew => 400,
+        crate::error::ErrorKind::NotImplemented => 501,
+        crate::error::ErrorKind::TooManyRequests => 429,
+        crate::error::ErrorKind::SlowDown | crate::error::ErrorKind::ServiceUnavailable => 503,
+        _ if kind.is_setup_error() => 400,
+        _ => 500,
+    };
+    S3Error::Service {
+        status,
+        code,
+        message: err.message,
+        request_id: err.request_id.or(request_id),
+        request_id_2: err.host_id.or(request_id_2),
+        bucket_region,
+        body_excerpt: None,
     }
 }
 
@@ -1448,7 +1519,7 @@ async fn drain_empty_body(mut body: PooledBody) {
 
 async fn read_service_error(resp: RawResponse) -> S3Error {
     let status = resp.status.as_u16();
-    let req_id_hdr = header_str(&resp.headers, "x-amz-request-id");
+    let req_id_hdr = vendor_request_id(&resp.headers);
     let req_id_2_hdr = header_str(&resp.headers, "x-amz-id-2");
     let bucket_region = header_str(&resp.headers, "x-amz-bucket-region");
     let bytes = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES)
@@ -1469,6 +1540,22 @@ async fn read_service_error(resp: RawResponse) -> S3Error {
         bucket_region,
         body_excerpt,
     }
+}
+
+#[inline]
+fn vendor_request_id(headers: &HeaderMap) -> Option<String> {
+    for name in [
+        "x-amz-request-id",
+        "x-oss-request-id",
+        "x-bce-request-id",
+        "x-obs-request-id",
+        "x-cos-request-id",
+    ] {
+        if let Some(v) = header_str(headers, name) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 #[inline]

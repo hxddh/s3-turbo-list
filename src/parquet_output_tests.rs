@@ -52,11 +52,11 @@ async fn test_append_preserves_page_hints_custom_storage_class_delete_markers_an
         Some("v1"),
     );
 
-    // Row 1: DeleteMarker with missing storage_class, missing ETag, and 0 last_modified.
+    // Row 1: DeleteMarker with missing storage_class, missing ETag, and NULL last_modified.
     src.push_columns_with_md5(
         "k/deleted",
         0,
-        0,
+        crate::core::LAST_MODIFIED_NULL,
         [0u8; 16],
         0,
         false,
@@ -86,7 +86,10 @@ async fn test_append_preserves_page_hints_custom_storage_class_delete_markers_an
         .unwrap()
         .as_primitive::<TimestampMillisecondType>();
     assert!(!lm.is_null(0));
-    assert!(lm.is_null(1), "DeleteMarker with 0 timestamp must be NULL");
+    assert!(
+        lm.is_null(1),
+        "DeleteMarker with LAST_MODIFIED_NULL must be NULL"
+    );
 
     let md5 = batch
         .column_by_name("etag_md5")

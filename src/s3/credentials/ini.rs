@@ -20,6 +20,9 @@ pub struct AwsIniFiles {
     /// `[services NAME]` blocks from `~/.aws/config`, keyed by services section
     /// name -> service identifier (e.g. `"s3"`) -> key-value map.
     pub services: HashMap<String, HashMap<String, ProfileMap>>,
+    /// Nested sub-property blocks inside `[profile NAME]` (e.g. `s3 =\n addressing_style = path`),
+    /// keyed by profile name -> block name (e.g. `"s3"`) -> key-value map.
+    pub profile_nested: HashMap<String, HashMap<String, ProfileMap>>,
 }
 
 impl AwsIniFiles {
@@ -125,22 +128,34 @@ impl AwsIniFiles {
 
             // Indented sub-property lines belong to a parent nested property
             // (e.g. `s3 = \n  endpoint_url = ...` inside `[services NAME]`,
-            // or `s3 = \n  addressing_style = path` inside a profile).
+            // or `s3 = \n  addressing_style = path` inside `[profile NAME]`).
             if line.starts_with(' ') || line.starts_with('\t') {
                 if in_nested_block
-                    && let Section::Services(ref svc_section) = current
                     && let Some(ref svc_id) = current_service_id
                     && let Some((raw_key, raw_val)) = trimmed.split_once('=')
                 {
                     let key = raw_key.trim().to_ascii_lowercase();
                     let val = raw_val.trim();
                     if !key.is_empty() {
-                        self.services
-                            .entry(svc_section.clone())
-                            .or_default()
-                            .entry(svc_id.clone())
-                            .or_default()
-                            .insert(key, val.to_string());
+                        match &current {
+                            Section::Services(svc_section) => {
+                                self.services
+                                    .entry(svc_section.clone())
+                                    .or_default()
+                                    .entry(svc_id.clone())
+                                    .or_default()
+                                    .insert(key, val.to_string());
+                            }
+                            Section::Profile(prof_name) => {
+                                self.profile_nested
+                                    .entry(prof_name.clone())
+                                    .or_default()
+                                    .entry(svc_id.clone())
+                                    .or_default()
+                                    .insert(key, val.to_string());
+                            }
+                            Section::None | Section::SsoSession(_) => {}
+                        }
                     }
                 }
                 continue;
@@ -189,6 +204,16 @@ impl AwsIniFiles {
     /// Look up an `[sso-session NAME]` section by name.
     pub fn sso_session(&self, name: &str) -> Option<&ProfileMap> {
         self.sso_sessions.get(name)
+    }
+
+    /// Look up `[profile NAME]` nested `s3 = \n addressing_style = ...`.
+    pub fn profile_s3_addressing_style(&self, profile_name: &str) -> Option<String> {
+        self.profile_nested
+            .get(profile_name)
+            .and_then(|m| m.get("s3"))
+            .and_then(|s3| s3.get("addressing_style"))
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
     }
 
     /// Look up an S3-specific (or profile-global) `endpoint_url` for `profile_name`
@@ -324,6 +349,35 @@ pub fn resolve_use_fips_endpoint() -> Result<bool, String> {
         .filter(|v| !v.is_empty())
     {
         return parse_aws_bool(raw, "profile use_fips_endpoint");
+    }
+    Ok(false)
+}
+
+/// Resolve the active profile's nested `s3.addressing_style` (`"path"`, `"virtual"`, `"auto"`).
+pub fn resolve_profile_s3_addressing_style() -> Option<String> {
+    let files = AwsIniFiles::load_default();
+    let profile_name = active_profile_name();
+    files.profile_s3_addressing_style(&profile_name)
+}
+
+/// Resolve whether dualstack (IPv4 + IPv6) AWS endpoints are enabled
+/// (`AWS_USE_DUALSTACK_ENDPOINT` env var -> active profile `use_dualstack_endpoint` -> `false`).
+pub fn resolve_use_dualstack_endpoint() -> Result<bool, String> {
+    if let Ok(raw) = std::env::var("AWS_USE_DUALSTACK_ENDPOINT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return parse_aws_bool(trimmed, "AWS_USE_DUALSTACK_ENDPOINT");
+        }
+    }
+    let files = AwsIniFiles::load_default();
+    let profile_name = active_profile_name();
+    if let Some(raw) = files
+        .profile(&profile_name)
+        .and_then(|p| p.get("use_dualstack_endpoint"))
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        return parse_aws_bool(raw, "profile use_dualstack_endpoint");
     }
     Ok(false)
 }

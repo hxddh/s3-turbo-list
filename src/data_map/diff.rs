@@ -24,15 +24,17 @@ const DIFF_SINK_MAX_KEY_BYTES: usize = 2 * 1024 * 1024;
 pub(super) struct DiffSideStream {
     rx: tokio::sync::mpsc::Receiver<ObjectPage>,
     buf: ObjectPage,
+    buf_bytes: usize,
     cursor: usize,
     /// Next already-validated batch peeked when `cursor` reaches the final row
     /// of `buf`, ensuring cross-batch duplicate keys consistently keep the
     /// latest entry without holding extra pages during normal iteration.
-    staged: Option<ObjectPage>,
+    staged: Option<(ObjectPage, usize)>,
     closed: bool,
     last_key: Option<String>,
     name: &'static str,
     pub(super) received_objects: usize,
+    side_budget: Option<core::RangeSideTracker>,
 }
 
 impl DiffSideStream {
@@ -40,16 +42,26 @@ impl DiffSideStream {
     pub(super) fn of_range(
         rx: tokio::sync::mpsc::Receiver<ObjectPage>,
         name: &'static str,
+        side_budget: Option<core::RangeSideTracker>,
     ) -> Self {
         Self {
             rx,
             buf: ObjectPage::new(),
+            buf_bytes: 0,
             cursor: 0,
             staged: None,
             closed: false,
             last_key: None,
             name,
             received_objects: 0,
+            side_budget,
+        }
+    }
+
+    #[inline]
+    fn release_budget(&self, bytes: usize) {
+        if let Some(tracker) = &self.side_budget {
+            tracker.release(bytes);
         }
     }
 
@@ -78,18 +90,24 @@ impl DiffSideStream {
     }
 
     /// Receive and validate/deduplicate the next non-empty batch against
-    /// `self.last_key`. Returns `(batch, replaced_previous_tail)` where
-    /// `replaced_previous_tail == true` means `batch.key(0)` repeated the
+    /// `self.last_key`. Returns `(batch, approx_bytes, replaced_previous_tail)`
+    /// where `replaced_previous_tail == true` means `batch.key(0)` repeated the
     /// previous batch's final key (so the caller should drop that older final
     /// row and keep the newer one in `batch`).
-    async fn recv_validated_batch(&mut self) -> Result<Option<(ObjectPage, bool)>, String> {
+    async fn recv_validated_batch(&mut self) -> Result<Option<(ObjectPage, usize, bool)>, String> {
         loop {
             let Some(mut batch) = self.recv_next().await else {
                 self.closed = true;
                 return Ok(None);
             };
+            let approx_bytes = if self.side_budget.is_some() {
+                batch.approx_heap_bytes()
+            } else {
+                0
+            };
             self.received_objects += batch.len();
             if batch.is_empty() {
+                self.release_budget(approx_bytes);
                 continue;
             }
             let boundary_ok = self
@@ -108,7 +126,7 @@ impl DiffSideStream {
                     }
                     None => self.last_key = Some(tail.to_string()),
                 }
-                return Ok(Some((batch, false)));
+                return Ok(Some((batch, approx_bytes, false)));
             }
             let n = batch.len();
             let mut keep = vec![true; n];
@@ -118,10 +136,12 @@ impl DiffSideStream {
                 let key = batch.key(i);
                 match self.last_key.as_mut() {
                     Some(prev) if key < prev.as_str() => {
-                        return Err(format!(
+                        let msg = format!(
                             "{} listing returned keys {} ('{}' after '{}')",
                             self.name, DIFF_ORDER_VIOLATION, key, prev
-                        ));
+                        );
+                        self.release_budget(approx_bytes);
+                        return Err(msg);
                     }
                     Some(prev) if key == prev.as_str() => {
                         log::warn!(
@@ -153,9 +173,10 @@ impl DiffSideStream {
             }
             batch.retain_indices(|i| keep[i]);
             if batch.is_empty() {
+                self.release_budget(approx_bytes);
                 continue;
             }
-            return Ok(Some((batch, replaced_prev_tail)));
+            return Ok(Some((batch, approx_bytes, replaced_prev_tail)));
         }
     }
 
@@ -169,40 +190,66 @@ impl DiffSideStream {
                 return Ok(true);
             }
             if !self.has_buffered() {
-                if let Some(next) = self.staged.take() {
+                if let Some((next, next_bytes)) = self.staged.take() {
                     self.buf = next;
+                    let old_bytes = std::mem::replace(&mut self.buf_bytes, next_bytes);
+                    self.release_budget(old_bytes);
                     self.cursor = 0;
                     continue;
                 }
                 if self.closed {
+                    if self.buf_bytes > 0 {
+                        self.buf = ObjectPage::new();
+                        let old_bytes = std::mem::take(&mut self.buf_bytes);
+                        self.release_budget(old_bytes);
+                    }
                     return Ok(false);
                 }
                 match self.recv_validated_batch().await? {
-                    Some((batch, _)) => {
+                    Some((batch, batch_bytes, _)) => {
                         self.buf = batch;
+                        let old_bytes = std::mem::replace(&mut self.buf_bytes, batch_bytes);
+                        self.release_budget(old_bytes);
                         self.cursor = 0;
                         continue;
                     }
-                    None => return Ok(false),
+                    None => {
+                        if self.buf_bytes > 0 {
+                            self.buf = ObjectPage::new();
+                            let old_bytes = std::mem::take(&mut self.buf_bytes);
+                            self.release_budget(old_bytes);
+                        }
+                        return Ok(false);
+                    }
                 }
             }
             // Positioned on the single last row of `self.buf` with `staged == None`
             // and `!self.closed`: peek the next batch to see if it repeats this key.
             debug_assert_eq!(self.cursor + 1, self.buf.len());
             match self.recv_validated_batch().await? {
-                Some((next, true)) => {
+                Some((next, next_bytes, true)) => {
                     // The next batch starts with the exact same key as `buf`'s
                     // last row: drop the stale last row and keep the newer one.
                     self.buf = next;
+                    let old_bytes = std::mem::replace(&mut self.buf_bytes, next_bytes);
+                    self.release_budget(old_bytes);
                     self.cursor = 0;
                 }
-                Some((next, false)) => {
-                    self.staged = Some(next);
+                Some((next, next_bytes, false)) => {
+                    self.staged = Some((next, next_bytes));
                     return Ok(true);
                 }
                 None => return Ok(true),
             }
         }
+    }
+}
+
+impl Drop for DiffSideStream {
+    fn drop(&mut self) {
+        let b1 = std::mem::take(&mut self.buf_bytes);
+        let b2 = self.staged.take().map_or(0, |(_, bytes)| bytes);
+        self.release_budget(b1.saturating_add(b2));
     }
 }
 
@@ -1321,10 +1368,10 @@ impl VerifyingBatch {
 fn open_diff_parquet(
     writer: crate::s3_output::PartWriter,
     output_config: &OutputConfig,
-) -> crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter> {
-    crate::utils::AsyncParquetOutput::with_settings(
+) -> crate::parquet_output::AsyncParquetOutput<crate::s3_output::PartWriter> {
+    crate::parquet_output::AsyncParquetOutput::with_settings(
         writer,
-        crate::utils::Layout::Diff,
+        crate::parquet_output::Layout::Diff,
         output_config.row_group_size,
         &output_config.compression,
         output_config.compression_level,
@@ -1337,7 +1384,7 @@ fn open_diff_parquet(
 const SPARSE_DIFF_WAL_EQUAL_STEP: usize = 100_000;
 
 pub(super) struct DiffWalRotator<'a> {
-    writer: &'a mut Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
+    writer: &'a mut Option<crate::parquet_output::AsyncParquetOutput<crate::s3_output::PartWriter>>,
     wal: Option<Arc<crate::checkpoint::WalCommitter>>,
     rotate_rows: usize,
     sink: PartSink,
@@ -1348,13 +1395,13 @@ pub(super) struct DiffWalRotator<'a> {
     last_wal_equal: usize,
 }
 
-pub(super) enum DiffParquetOut<'a, W: crate::utils::AsyncByteSink> {
+pub(super) enum DiffParquetOut<'a, W: crate::parquet_output::AsyncByteSink> {
     None,
-    Borrowed(&'a mut crate::utils::AsyncParquetOutput<W>),
+    Borrowed(&'a mut crate::parquet_output::AsyncParquetOutput<W>),
     Rotating(DiffWalRotator<'a>),
 }
 
-impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
+impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
     fn is_some(&self) -> bool {
         match self {
             Self::None => false,
@@ -1464,7 +1511,7 @@ impl<W: crate::utils::AsyncByteSink> DiffParquetOut<'_, W> {
 /// The stages after the merge: checksum verification (`--compare
 /// checksum`), statistics and Parquet writes, in the order `producer` sent
 /// its batches to `writer_rx`; `producer` answers with what was classified.
-pub(super) async fn run_diff_pipeline<W: crate::utils::AsyncByteSink>(
+pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
     writer_rx: tokio::sync::mpsc::Receiver<DiffWriteBatch>,
     merge_task: tokio::task::JoinHandle<Result<DiffTally, String>>,
     mut parquet: DiffParquetOut<'_, W>,
@@ -1750,7 +1797,7 @@ fn diff_data_summary(
 async fn finalize_stopped_diff(
     g_state: &core::GlobalState,
     sink: &Option<PartSink>,
-    parquet: Option<crate::utils::AsyncParquetOutput<crate::s3_output::PartWriter>>,
+    parquet: Option<crate::parquet_output::AsyncParquetOutput<crate::s3_output::PartWriter>>,
     current_part: usize,
     mut committed_parts: Vec<core::OutputPart>,
     committed_rows: usize,
@@ -2242,11 +2289,12 @@ pub async fn merge_range(
     same_prefix: bool,
     compare: core::CompareMode,
     out: &mut RangeOut,
+    side_budget: Option<core::RangeSideTracker>,
     aborted: &(dyn Fn() -> bool + Send + Sync),
     failed: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<DiffTally, String> {
-    let mut left = DiffSideStream::of_range(left, "left");
-    let mut right = DiffSideStream::of_range(right, "right");
+    let mut left = DiffSideStream::of_range(left, "left", side_budget.clone());
+    let mut right = DiffSideStream::of_range(right, "right", side_budget);
     let mut sink = DiffRowSink::for_range(compare);
     let merged = match merge_diff_streams(
         &mut left,
