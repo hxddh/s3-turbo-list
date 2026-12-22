@@ -27,9 +27,27 @@ pub(crate) fn checksum_algorithm_bit(name: &str) -> u8 {
 /// Sentinel value in `ObjectPage::last_modified` / `DiffColumnBatch::*_last_modified`
 /// representing a missing (`NULL`) timestamp. All real RFC 3339 timestamps —
 /// including Unix epoch `0` (`1970-01-01T00:00:00Z`) and pre-1970 negative
-/// timestamps (e.g. `1969-12-31T23:59:59Z` or Go's `0001-01-01T00:00:00Z`) —
-/// are preserved losslessly as signed milliseconds since Unix epoch.
+/// timestamps (e.g. `1969-12-31T23:59:59Z`, `1900-01-01T00:00:00Z`) — are
+/// preserved losslessly as signed milliseconds since Unix epoch. Go/MinIO's
+/// zero `time.Time{}` sentinel (`0001-01-01T00:00:00Z`, `GO_ZERO_TIME_MILLIS`)
+/// is normalized to `LAST_MODIFIED_NULL` at XML ingress so Spark 3+ and pandas
+/// do not reject unset Go timestamps.
 pub(crate) const LAST_MODIFIED_NULL: i64 = i64::MIN;
+
+/// Milliseconds since Unix epoch for Go's zero `time.Time{}` (`0001-01-01T00:00:00Z`).
+pub(crate) const GO_ZERO_TIME_MILLIS: i64 = -62_135_596_800_000;
+
+/// Normalize an S3 `<LastModified>` epoch-millisecond timestamp, mapping Go's
+/// unset zero-time sentinel (`0001-01-01T00:00:00Z`) to [`LAST_MODIFIED_NULL`]
+/// while keeping every other pre-1970, epoch-0, and post-1970 timestamp intact.
+#[inline]
+pub(crate) const fn normalize_last_modified(ms: i64) -> i64 {
+    if ms == GO_ZERO_TIME_MILLIS {
+        LAST_MODIFIED_NULL
+    } else {
+        ms
+    }
+}
 
 // ── Storage classes ────────────────────────────────────────
 

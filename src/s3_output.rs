@@ -250,6 +250,75 @@ pub fn s3_part_rows_from_env() -> usize {
         .unwrap_or(DEFAULT_S3_ROTATE_ROWS)
 }
 
+/// Outcome of rolling back committed S3 output objects via `DeleteObject`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnpublishReport {
+    pub attempted: usize,
+    pub failed: Vec<String>,
+    pub timed_out: bool,
+    pub unconfirmed: usize,
+}
+
+impl UnpublishReport {
+    pub fn is_clean(&self) -> bool {
+        self.failed.is_empty() && !self.timed_out && self.unconfirmed == 0
+    }
+
+    pub fn remaining_count(&self) -> usize {
+        self.failed.len().saturating_add(self.unconfirmed)
+    }
+
+    /// Format a clear, honest operator warning when rollback left objects behind.
+    pub fn warning_message(&self, root_url: &str) -> Option<String> {
+        if self.is_clean() {
+            return None;
+        }
+        let rem = self.remaining_count();
+        if self.timed_out {
+            Some(format!(
+                "S3 rollback timed out while removing {} object(s) under {} ({} confirmed failed, {} unconfirmed); clean up leftover objects before rerunning",
+                self.attempted,
+                root_url,
+                self.failed.len(),
+                self.unconfirmed,
+            ))
+        } else {
+            Some(format!(
+                "S3 rollback failed to remove {} of {} object(s) under {} ({}); check s3:DeleteObject permissions and clean up leftover objects before rerunning",
+                rem,
+                self.attempted,
+                root_url,
+                self.failed
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ))
+        }
+    }
+}
+
+/// Failure during S3 dataset part commit along with honest rollback status.
+#[derive(Debug, Clone)]
+pub struct S3CommitError {
+    pub message: String,
+    pub unpublish: UnpublishReport,
+}
+
+/// Typed failure writing `_result.json` with conditional `If-None-Match: *`.
+#[derive(Debug, Clone)]
+pub enum PutResultError {
+    /// Another writer already created `_result.json` (`412`/`409` on a clean
+    /// conditional PUT). Never mask via `result_exists()` and never delete it.
+    Conflict(String),
+    /// Write failed after a timeout, transport drop, or retry where the server
+    /// may have stored our `_result.json`.
+    Ambiguous(String),
+    /// Clean non-ambiguous rejection (e.g. `403 AccessDenied`, `400`).
+    Failed(String),
+}
+
 struct ActiveUploadGuard {
     count: Arc<AtomicUsize>,
     done: Arc<Notify>,
@@ -976,42 +1045,82 @@ impl S3Output {
         self.abort_uploads(uploads).await;
     }
 
-    async fn delete(&self, key: &str) {
+    async fn delete(&self, key: &str) -> Result<(), String> {
         let res = self
             .retry_cleanup_call(self.timeout, || self.client.delete_object(key))
             .await;
-        if res.is_err() {
-            log::warn!("could not remove {}", self.url(key));
+        match res {
+            Ok(())
+            | Err(OutputCallError::S3 {
+                err: S3Error::Service { status: 404, .. },
+                ..
+            }) => Ok(()),
+            Err(_) => {
+                let url = self.url(key);
+                log::warn!("could not remove {}", url);
+                Err(url)
+            }
         }
     }
 
     /// Remove committed objects again (a later commit step failed), concurrently,
     /// within a bounded deadline so rollback against an unreachable endpoint never hangs.
-    pub async fn unpublish(&self, objects: &[CommittedObject]) {
+    pub async fn unpublish(&self, objects: &[CommittedObject]) -> UnpublishReport {
         const UNPUBLISH_DEADLINE: Duration = Duration::from_secs(15);
         if objects.is_empty() {
-            return;
+            return UnpublishReport::default();
         }
         let prefix = format!("s3://{}/", self.bucket);
-        let keys: Vec<&str> = objects
+        let keys: Vec<(String, String)> = objects
             .iter()
-            .map(|o| o.url.strip_prefix(&prefix).unwrap_or(&o.url))
+            .map(|o| {
+                (
+                    o.url.strip_prefix(&prefix).unwrap_or(&o.url).to_string(),
+                    o.url.clone(),
+                )
+            })
             .collect();
+        let attempted = keys.len();
+        let failed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let succeeded = Arc::new(AtomicUsize::new(0));
         let work = futures_util::stream::iter(keys).for_each_concurrent(
             CONTROL_CONCURRENCY,
-            |key| async move {
-                self.delete(key).await;
+            |(key, url)| {
+                let failed = Arc::clone(&failed);
+                let succeeded = Arc::clone(&succeeded);
+                async move {
+                    match self.delete(&key).await {
+                        Ok(()) => {
+                            succeeded.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            failed.lock().unwrap().push(url);
+                        }
+                    }
+                }
             },
         );
-        if tokio::time::timeout(UNPUBLISH_DEADLINE, work)
+        let timed_out = tokio::time::timeout(UNPUBLISH_DEADLINE, work)
             .await
-            .is_err()
-        {
+            .is_err();
+        if timed_out {
             log::warn!(
                 "unpublishing {} rolled-back object(s) timed out after {}s",
                 objects.len(),
                 UNPUBLISH_DEADLINE.as_secs()
             );
+        }
+        let mut failed_urls = std::mem::take(&mut *failed.lock().unwrap());
+        failed_urls.sort();
+        failed_urls.dedup();
+        let remaining_unattempted = attempted
+            .saturating_sub(succeeded.load(Ordering::Relaxed))
+            .saturating_sub(failed_urls.len());
+        UnpublishReport {
+            attempted,
+            failed: failed_urls,
+            timed_out,
+            unconfirmed: remaining_unattempted,
         }
     }
 
@@ -1019,7 +1128,10 @@ impl S3Output {
     /// 1-RTT `PutObject`; multipart parts call `CompleteMultipartUpload`. Empty
     /// parts (and any orphaned uploads) are dropped/aborted unless the dataset
     /// would otherwise have no file.
-    pub async fn commit(&self, parts: &[OutputPart]) -> Result<Vec<CommittedObject>, String> {
+    pub async fn commit(
+        &self,
+        parts: &[OutputPart],
+    ) -> Result<Vec<CommittedObject>, S3CommitError> {
         let total: usize = parts.iter().map(|p| p.rows).sum();
         let mut uploads = std::mem::take(&mut *self.uploads.lock().unwrap());
         self.small_buffered_bytes.store(0, Ordering::Release);
@@ -1043,7 +1155,10 @@ impl S3Output {
         if let Some(e) = missing {
             to_abort.extend(to_complete.into_iter().map(|(_, _, u)| u));
             self.abort_uploads(to_abort).await;
-            return Err(e);
+            return Err(S3CommitError {
+                message: e,
+                unpublish: UnpublishReport::default(),
+            });
         }
 
         enum CommitOutcome {
@@ -1266,8 +1381,11 @@ impl S3Output {
                     bytes: 0,
                 });
             }
-            self.unpublish(&rollback).await;
-            return Err(e);
+            let unpublish = self.unpublish(&rollback).await;
+            return Err(S3CommitError {
+                message: e,
+                unpublish,
+            });
         }
 
         published.sort_by_key(|(order, _)| *order);
@@ -1287,29 +1405,91 @@ impl S3Output {
         }
     }
 
-    /// Remove `_result.json` (best effort).
-    pub async fn remove_result(&self) {
-        self.delete(&self.result_key()).await;
+    /// Remove `_result.json`, returning `Err(url)` if deletion failed.
+    pub async fn remove_result(&self) -> Result<(), String> {
+        self.delete(&self.result_key()).await
     }
 
-    /// Write `_result.json` (the last object of a committed dataset).
-    pub async fn put_result(&self, body: Vec<u8>) -> Result<(), String> {
+    /// Write `_result.json` (the last object of a committed dataset) using
+    /// conditional `If-None-Match: *` so concurrent writers targeting the same
+    /// prefix cannot silently overwrite each other. Automatically degrades to
+    /// an unconditional `PutObject` only when the endpoint returns `501
+    /// NotImplemented` and `_result.json` does not already exist.
+    pub async fn put_result(&self, body: Vec<u8>) -> Result<(), PutResultError> {
         let key = self.result_key();
+        let url = self.url(&key);
         let body = Bytes::from(body);
         let sha = S3Client::compute_payload_sha256(&body).await;
-        self.retry_call(self.timeout, || {
-            self.client
-                .put_object_with_sha256(&key, "application/json", body.clone(), &sha)
-        })
-        .await
-        .map_err(|e| match e {
-            OutputCallError::Interrupted { .. } => {
-                format!("writing {} interrupted", self.url(&key))
+        let res = self
+            .retry_call(self.timeout, || {
+                self.client.put_object_if_none_match_with_sha256(
+                    &key,
+                    "application/json",
+                    body.clone(),
+                    &sha,
+                )
+            })
+            .await;
+        match res {
+            Ok(()) => Ok(()),
+            Err(OutputCallError::S3 {
+                err: S3Error::Service { status: 501, .. },
+                ever_ambiguous: false,
+                ..
+            }) => {
+                // Legacy S3-compatible store without conditional PUT support:
+                // verify `_result.json` is absent before falling back.
+                if self.result_exists().await == Some(true) {
+                    return Err(PutResultError::Conflict(format!(
+                        "concurrent write conflict: {} already exists",
+                        url
+                    )));
+                }
+                self.retry_call(self.timeout, || {
+                    self.client
+                        .put_object_with_sha256(&key, "application/json", body.clone(), &sha)
+                })
+                .await
+                .map_err(|e| classify_put_result_error(&url, e))
             }
-            OutputCallError::TimedOut => format!("writing {} timed out", self.url(&key)),
-            OutputCallError::S3 { err, .. } => format!("cannot write {}: {}", self.url(&key), err),
-        })?;
-        Ok(())
+            Err(OutputCallError::S3 {
+                err: S3Error::Service {
+                    status: 412 | 409, ..
+                },
+                ever_ambiguous: false,
+                ..
+            }) => Err(PutResultError::Conflict(format!(
+                "concurrent write conflict: {} already exists",
+                url
+            ))),
+            Err(e) => Err(classify_put_result_error(&url, e)),
+        }
+    }
+}
+
+fn classify_put_result_error(url: &str, err: OutputCallError) -> PutResultError {
+    match err {
+        OutputCallError::Interrupted { attempted: true } => {
+            PutResultError::Ambiguous(format!("writing {} interrupted", url))
+        }
+        OutputCallError::Interrupted { attempted: false } => {
+            PutResultError::Failed(format!("writing {} interrupted", url))
+        }
+        OutputCallError::TimedOut => {
+            PutResultError::Ambiguous(format!("writing {} timed out", url))
+        }
+        OutputCallError::S3 {
+            err,
+            ever_ambiguous,
+            ..
+        } => {
+            let msg = format!("cannot write {}: {}", url, err);
+            if ever_ambiguous {
+                PutResultError::Ambiguous(msg)
+            } else {
+                PutResultError::Failed(msg)
+            }
+        }
     }
 }
 

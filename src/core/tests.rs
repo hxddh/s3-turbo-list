@@ -780,3 +780,64 @@ async fn side_byte_budget_bounds_non_head_and_grants_merge_head_green_lane() {
     drop(g2);
     assert_eq!(budget.used_bytes.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn object_page_pool_recycles_standard_buffers_and_drops_oversized() {
+    let mut page = ObjectPage::acquire_pooled(1000, 72_000);
+    page.segment_id = 42;
+    page.push_columns_with_md5(
+        "dir/a.txt",
+        123,
+        1_700_000_000_000,
+        [0x11; 16],
+        0,
+        true,
+        1,
+        0,
+        None,
+        None,
+    );
+    let compact = page.compact_copy();
+    assert_eq!(compact.len(), 1);
+    assert_eq!(compact.key(0), "dir/a.txt");
+    assert_eq!(compact.segment_id, 42);
+    assert!(
+        compact.approx_allocated_bytes() < 4096,
+        "compact_copy must shrink over-allocated sparse page, got {} bytes",
+        compact.approx_allocated_bytes()
+    );
+    page.recycle();
+
+    let reused = ObjectPage::acquire_pooled(1000, 72_000);
+    assert!(reused.is_empty());
+    assert_eq!(reused.segment_id, 0, "recycled page must reset segment_id");
+    assert!(reused.approx_allocated_bytes() >= 72_000);
+    reused.recycle();
+
+    // Oversized pages (>256 KiB key capacity) must be dropped rather than pooled.
+    let huge = ObjectPage::with_capacity(1000, 512 * 1024);
+    huge.recycle();
+    let fresh = ObjectPage::acquire_pooled(1000, 72_000);
+    assert!(
+        fresh.key_data.capacity() <= 256 * 1024,
+        "oversized page must not enter recycle pool (got key cap {})",
+        fresh.key_data.capacity()
+    );
+    fresh.recycle();
+}
+
+#[test]
+fn go_zero_time_normalizes_to_last_modified_null_while_real_pre_epoch_preserved() {
+    let go_zero = -62_135_596_800_000i64;
+    assert_eq!(normalize_last_modified(go_zero), LAST_MODIFIED_NULL);
+    assert_eq!(normalize_last_modified(0), 0);
+    assert_eq!(normalize_last_modified(-1), -1);
+    assert_eq!(
+        normalize_last_modified(-2_208_988_800_000),
+        -2_208_988_800_000
+    );
+    assert_eq!(
+        normalize_last_modified(1_700_000_000_000),
+        1_700_000_000_000
+    );
+}

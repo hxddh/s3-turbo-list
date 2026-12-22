@@ -314,25 +314,30 @@ impl SsoCredentialsProvider {
         client_secret: &str,
         refresh_token: &str,
     ) -> Result<OidcTokenResponse, CredsError> {
-        let base = match self
+        let explicit = self
             .config
             .oidc_endpoint_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL_SSO_OIDC")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            }) {
+            .map(str::to_string);
+        let configured = if explicit.is_some()
+            || ini::resolve_ignore_configured_endpoint_urls().map_err(CredsError::Provider)?
+        {
+            None
+        } else {
+            std::env::var("AWS_ENDPOINT_URL_SSO_OIDC")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("AWS_ENDPOINT_URL")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        };
+        let base = match explicit.or(configured) {
             Some(ep) => ep,
             None => {
                 let use_fips = ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;
@@ -385,25 +390,30 @@ impl SsoCredentialsProvider {
         &self,
         access_token: &str,
     ) -> Result<Credentials, CredsError> {
-        let base = match self
+        let explicit = self
             .config
             .portal_endpoint_override
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL_SSO")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            }) {
+            .map(str::to_string);
+        let configured = if explicit.is_some()
+            || ini::resolve_ignore_configured_endpoint_urls().map_err(CredsError::Provider)?
+        {
+            None
+        } else {
+            std::env::var("AWS_ENDPOINT_URL_SSO")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    std::env::var("AWS_ENDPOINT_URL")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        };
+        let base = match explicit.or(configured) {
             Some(ep) => ep,
             None => {
                 let use_fips = ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;

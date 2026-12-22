@@ -2,6 +2,20 @@
 
 use super::props::{KNOWN_STORAGE_CLASSES, LAST_MODIFIED_NULL, storage_class_name};
 use super::state::CompareMode;
+use std::sync::Mutex;
+
+/// Maximum resident full-column `ObjectPage` instances held in the recycle pool
+/// (~7.2 MiB upper bound at 112 KiB/page).
+const PAGE_POOL_MAX_FULL: usize = 64;
+/// Maximum resident summary-only `ObjectPage` instances held in the recycle pool.
+const PAGE_POOL_MAX_SUMMARY: usize = 64;
+/// Maximum `key_data.capacity()` eligible for pooling; oversized pages drop directly.
+const PAGE_POOL_MAX_KEY_CAP: usize = 256 * 1024;
+/// Maximum row capacity eligible for pooling.
+const PAGE_POOL_MAX_ROWS_CAP: usize = 2048;
+
+static FULL_PAGE_POOL: Mutex<Vec<ObjectPage>> = Mutex::new(Vec::new());
+static SUMMARY_PAGE_POOL: Mutex<Vec<ObjectPage>> = Mutex::new(Vec::new());
 
 // ── SparseStringArena ──────────────────────────────────────
 
@@ -341,6 +355,150 @@ impl ObjectPage {
             + self.row_flags.len()
             + self.etag_other.as_ref().map_or(0, |a| a.approx_bytes())
             + self.version_id.as_ref().map_or(0, |a| a.approx_bytes())
+    }
+
+    /// Approximate allocated heap capacity across all column buffers and sparse
+    /// arenas. Used by Parquet buffering backpressure so sparse pre-allocated
+    /// pages never under-report real RSS footprint.
+    #[inline]
+    pub fn approx_allocated_bytes(&self) -> usize {
+        self.key_data.capacity()
+            + self.key_offsets.capacity() * 4
+            + self.sizes.capacity() * 8
+            + self.last_modified.capacity() * 8
+            + self.etag_md5.capacity()
+            + self.etag_parts.capacity() * 2
+            + self.storage_class.capacity()
+            + self.row_flags.capacity()
+            + self
+                .etag_other
+                .as_ref()
+                .map_or(0, |a| a.data.capacity() + a.entries.capacity() * 12)
+            + self
+                .version_id
+                .as_ref()
+                .map_or(0, |a| a.data.capacity() + a.entries.capacity() * 12)
+    }
+
+    /// Acquire a full-column `ObjectPage` from the bounded recycle pool (never
+    /// blocking on lock contention), falling back to a fresh allocation.
+    pub fn acquire_pooled(rows: usize, key_bytes: usize) -> Self {
+        if let Ok(mut pool) = FULL_PAGE_POOL.try_lock()
+            && let Some(mut page) = pool.pop()
+        {
+            drop(pool);
+            page.reserve_full(rows, key_bytes);
+            return page;
+        }
+        Self::with_capacity(rows, key_bytes)
+    }
+
+    /// Acquire a summary-only `ObjectPage` from the bounded recycle pool (never
+    /// blocking on lock contention), falling back to a fresh allocation.
+    pub fn acquire_summary_pooled(rows: usize, key_bytes: usize) -> Self {
+        if let Ok(mut pool) = SUMMARY_PAGE_POOL.try_lock()
+            && let Some(mut page) = pool.pop()
+        {
+            drop(pool);
+            page.reserve_summary(rows, key_bytes);
+            return page;
+        }
+        Self::with_summary_capacity(rows, key_bytes)
+    }
+
+    /// Clone all rows into a tightly-sized `ObjectPage` so an over-allocated
+    /// sparse page (e.g. a 1-row page in a 133 KiB pre-allocated XML buffer)
+    /// can be stored compactly while returning the large buffer to the pool.
+    pub fn compact_copy(&self) -> Self {
+        let mut out = if self.is_summary() {
+            Self::with_summary_capacity(self.len(), self.key_data.len())
+        } else {
+            Self::with_capacity(self.len(), self.key_data.len())
+        };
+        out.key_data.extend_from_slice(&self.key_data);
+        out.key_offsets.clear();
+        out.key_offsets.extend_from_slice(&self.key_offsets);
+        out.sizes.extend_from_slice(&self.sizes);
+        out.last_modified.extend_from_slice(&self.last_modified);
+        out.etag_md5.extend_from_slice(&self.etag_md5);
+        out.etag_parts.extend_from_slice(&self.etag_parts);
+        out.storage_class.extend_from_slice(&self.storage_class);
+        out.row_flags.extend_from_slice(&self.row_flags);
+        out.etag_other = self.etag_other.clone();
+        out.version_id = self.version_id.clone();
+        out.zero_md5_rows = self.zero_md5_rows.clone();
+        out.versioned = self.versioned;
+        out.page_hints = self.page_hints;
+        out.segment_id = self.segment_id;
+        out
+    }
+
+    /// Return a consumed `ObjectPage` to the bounded recycle pool if its
+    /// capacities are within standard bounds; oversized or tiny pages are
+    /// dropped immediately to keep RSS bounded.
+    pub fn recycle(mut self) {
+        let rows_cap = self.sizes.capacity();
+        if !(64..=PAGE_POOL_MAX_ROWS_CAP).contains(&rows_cap)
+            || self.key_data.capacity() > PAGE_POOL_MAX_KEY_CAP
+            || self.etag_md5.capacity() > PAGE_POOL_MAX_ROWS_CAP * 16
+        {
+            return;
+        }
+        let is_summary = self.is_summary();
+        self.clear();
+        let (pool_ref, max_len) = if is_summary {
+            (&SUMMARY_PAGE_POOL, PAGE_POOL_MAX_SUMMARY)
+        } else {
+            (&FULL_PAGE_POOL, PAGE_POOL_MAX_FULL)
+        };
+        if let Ok(mut pool) = pool_ref.try_lock()
+            && pool.len() < max_len
+        {
+            pool.push(self);
+        }
+    }
+
+    fn reserve_full(&mut self, rows: usize, key_bytes: usize) {
+        if self.key_data.capacity() < key_bytes {
+            self.key_data.reserve(key_bytes);
+        }
+        if self.key_offsets.capacity() < rows.saturating_add(1) {
+            self.key_offsets.reserve(rows);
+        }
+        if self.sizes.capacity() < rows {
+            self.sizes.reserve(rows);
+        }
+        if self.last_modified.capacity() < rows {
+            self.last_modified.reserve(rows);
+        }
+        let md5_cap = rows.saturating_mul(16);
+        if self.etag_md5.capacity() < md5_cap {
+            self.etag_md5.reserve(md5_cap);
+        }
+        if self.etag_parts.capacity() < rows {
+            self.etag_parts.reserve(rows);
+        }
+        if self.storage_class.capacity() < rows {
+            self.storage_class.reserve(rows);
+        }
+        if self.row_flags.capacity() < rows {
+            self.row_flags.reserve(rows);
+        }
+    }
+
+    fn reserve_summary(&mut self, rows: usize, key_bytes: usize) {
+        if self.key_data.capacity() < key_bytes {
+            self.key_data.reserve(key_bytes);
+        }
+        if self.key_offsets.capacity() < rows.saturating_add(1) {
+            self.key_offsets.reserve(rows);
+        }
+        if self.sizes.capacity() < rows {
+            self.sizes.reserve(rows);
+        }
+        if self.row_flags.capacity() < rows {
+            self.row_flags.reserve(rows);
+        }
     }
 
     #[inline]
@@ -769,6 +927,7 @@ impl ObjectPage {
         self.zero_md5_rows = None;
         self.versioned = false;
         self.page_hints &= PAGE_HINT_SUMMARY;
+        self.segment_id = 0;
     }
 
     pub fn append(&mut self, other: &mut ObjectPage) {

@@ -275,6 +275,7 @@ async fn timed_s3_call_sets_trace_retryable_and_fatal_accurately() {
                 request_id_2: None,
                 bucket_region: None,
                 body_excerpt: None,
+                has_s3_headers: true,
             })
         },
         "t1",

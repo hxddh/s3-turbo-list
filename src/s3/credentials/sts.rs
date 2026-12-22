@@ -233,22 +233,27 @@ fn resolve_sts_endpoint(
     region: &str,
     explicit_override: Option<&str>,
 ) -> Result<(Uri, String, String), CredsError> {
-    let raw = match explicit_override
+    let explicit = explicit_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var("AWS_ENDPOINT_URL_STS")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            std::env::var("AWS_ENDPOINT_URL")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        }) {
+        .map(str::to_string);
+    let configured = if explicit.is_some()
+        || super::ini::resolve_ignore_configured_endpoint_urls().map_err(CredsError::Provider)?
+    {
+        None
+    } else {
+        std::env::var("AWS_ENDPOINT_URL_STS")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("AWS_ENDPOINT_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    };
+    let raw = match explicit.or(configured) {
         Some(ep) => ep,
         None => {
             let use_fips = super::ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;

@@ -289,7 +289,10 @@ pub fn execute(mut job: Job, mut result: RunResult) -> Outcome {
                 Err(f) => return fail(job, result, f),
             };
             match super::job::dir_has_non_lock_entries(&dir) {
-                Ok(false) => job.dir_lock = Some(lock),
+                Ok(false) => {
+                    super::job::remove_stale_temp_parts(&dir);
+                    job.dir_lock = Some(lock);
+                }
                 Ok(true) => {
                     lock.release_and_remove();
                     let has_checkpoint = Checkpoint::path(&dir).exists();
@@ -496,9 +499,16 @@ pub(super) async fn probe_custom_endpoint_path_style(
                     Ok(true)
                 }
                 Ok(Err(path_err))
-                    if path_err.is_s3_protocol_response()
-                        || (vhost_dns_or_tls
-                            && matches!(path_err, crate::s3::S3Error::Service { .. })) =>
+                    if (vhost_dns_or_tls
+                        && matches!(path_err, crate::s3::S3Error::Service { .. }))
+                        || (path_err.is_s3_protocol_response()
+                            && matches!(
+                                path_err,
+                                crate::s3::S3Error::Service {
+                                    status: 403 | 301 | 307,
+                                    ..
+                                }
+                            )) =>
                 {
                     info!(
                         "Custom endpoint '{}' virtual-hosted probe failed ({}); switching session to path-style addressing",
@@ -690,8 +700,12 @@ async fn run_listing(
                 .resume_from
                 .as_ref()
                 .map_or_else(crate::checkpoint::WalTotals::default, |cp| cp.totals);
+            let base_prefix_stats = job
+                .resume_from
+                .as_ref()
+                .map_or_else(Vec::new, |cp| cp.prefix_stats.clone());
             let is_express = crate::s3::parse_s3_express_az_id(&job.source.url.bucket).is_some();
-            let express_dir_tree = is_express_dir_tree(job);
+            let express_dir_tree = job.uses_express_dir_tree();
             if is_express && !express_dir_tree {
                 // Single-chain S3 Express listings cannot resume mid-stream
                 // (no `start-after` support): never write an unresumable WAL.
@@ -707,6 +721,7 @@ async fn run_listing(
                         crate::checkpoint::wal_part_rows_from_env(),
                     )
                     .with_base_totals(base_totals)
+                    .with_base_prefix_stats(base_prefix_stats)
                     .with_express_dir_tree(express_dir_tree),
                 ))
             }
@@ -821,18 +836,11 @@ async fn open_s3_output(
 /// hands its boundaries to the reactor as cuts (`LateBoundaries`). Waiting
 /// for discovery first cost 6 to 17 round trips before the first object —
 /// about half the run for a bucket of a million keys.
-fn is_express_dir_tree(job: &Job) -> bool {
-    job.mode == RunMode::List
-        && crate::s3::parse_s3_express_az_id(&job.source.url.bucket).is_some()
-        && job.delimiter.is_empty()
-        && !job.no_auto_hints
-        && (job.source.url.prefix.is_empty() || job.source.url.prefix.ends_with('/'))
-}
-
 fn list_partition(
     contexts: &Contexts<'_>,
     region: &str,
     window: &Arc<crate::window::Window>,
+    head_progress: Option<Arc<core::HeadProgress>>,
 ) -> (core::KeySpaceHints, Option<tasks_s3::LateBoundaries>) {
     let job = contexts.job;
     if let Some(cp) = &job.resume_from {
@@ -881,6 +889,7 @@ fn list_partition(
             flat,
             versions,
             true,
+            head_progress.as_deref(),
         )
         .await
         .unwrap_or_default();
@@ -928,7 +937,8 @@ async fn spawn_list(
 ) -> (ResumeSlot, Vec<Arc<crate::window::Window>>) {
     let job = contexts.job;
     let window = open_window(job, contexts.trace.clone());
-    let (hints, late) = list_partition(contexts, region, &window);
+    let head_progress = Arc::new(core::HeadProgress::default());
+    let (hints, late) = list_partition(contexts, region, &window, Some(Arc::clone(&head_progress)));
     let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(contexts.cfg.channel.capacity);
     let mut task_ctx = contexts.side(
         &job.source,
@@ -937,7 +947,8 @@ async fn spawn_list(
         core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
         &window,
     );
-    task_ctx.express_dir_tree = is_express_dir_tree(job);
+    task_ctx.express_dir_tree = job.uses_express_dir_tree();
+    task_ctx.head_progress = Some(head_progress);
     let resume_slot = task_ctx.resume_progress.clone();
     let prefix = job.source.url.prefix.clone();
     let concurrency = concurrency_ceiling(job);
@@ -1232,6 +1243,9 @@ fn cleanup_failed_output(job: &mut Job, parts: &[core::OutputPart]) {
         return;
     };
     remove_temp_parts(&dir, parts);
+    if !Checkpoint::path(&dir).exists() {
+        super::job::remove_stale_temp_parts(&dir);
+    }
     if job.creates_dir {
         if let Some(lock) = job.dir_lock.take() {
             lock.release_and_remove();
@@ -1304,6 +1318,7 @@ trait LocalCommitOps {
         remaining: Vec<crate::checkpoint::ResumeRange>,
         seq: u64,
         totals: crate::checkpoint::WalTotals,
+        prefix_stats: Vec<crate::core::PrefixSketchEntry>,
     ) -> Result<Checkpoint, String>;
     fn remove_checkpoint(
         &mut self,
@@ -1370,11 +1385,13 @@ impl LocalCommitOps for RealLocalCommitOps<'_> {
         remaining: Vec<crate::checkpoint::ResumeRange>,
         seq: u64,
         totals: crate::checkpoint::WalTotals,
+        prefix_stats: Vec<crate::core::PrefixSketchEntry>,
     ) -> Result<Checkpoint, String> {
         let cp = Checkpoint::new(identity, remaining)
             .with_parts_of(dir)
             .with_seq(seq)
-            .with_totals(totals);
+            .with_totals(totals)
+            .with_prefix_stats(prefix_stats);
         cp.save(dir)?;
         Ok(cp)
     }
@@ -1534,6 +1551,7 @@ struct RunProjectionInput<'a> {
     resumed: bool,
     prior_totals: crate::checkpoint::WalTotals,
     run_totals: crate::checkpoint::WalTotals,
+    prior_prefix_stats: &'a [crate::core::PrefixSketchEntry],
     rows_written: usize,
     first_part: usize,
     has_diff_data: bool,
@@ -1550,6 +1568,7 @@ enum DatasetProjection<'a> {
     Plain {
         output_kept: bool,
         s3_objects: Option<&'a [CommittedObject]>,
+        warnings: Vec<String>,
         failure: Option<Failure>,
     },
     Local {
@@ -1571,14 +1590,16 @@ fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<
         output_files,
         output_rows,
         reported_totals,
+        reported_top_prefixes,
         checkpoint_left,
         emit_diff_from_wal,
-        extra_warning,
+        extra_warnings,
         failure,
     ) = match projection {
         DatasetProjection::Plain {
             output_kept,
             s3_objects,
+            warnings,
             failure,
         } => {
             let files = if let Some(objects) = s3_objects {
@@ -1599,9 +1620,10 @@ fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<
                 files,
                 rows,
                 cumulative_totals,
+                input.top_prefixes.to_vec(),
                 None,
                 false,
-                None,
+                warnings,
                 failure,
             )
         }
@@ -1613,9 +1635,10 @@ fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<
                     files,
                     input.rows_written,
                     cumulative_totals,
+                    input.top_prefixes.to_vec(),
                     None,
                     false,
-                    extra_warning.clone(),
+                    extra_warning.clone().into_iter().collect(),
                     None,
                 ),
                 LocalCommitState::Resumable {
@@ -1634,51 +1657,71 @@ fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<
                             files,
                             input.rows_written,
                             cumulative_totals,
+                            input.top_prefixes.to_vec(),
                             cp_left,
                             false,
-                            None,
+                            Vec::new(),
                             Some(failure.clone()),
                         ),
                         ResumableFilesSource::SurvivingWal => {
                             let (filtered, rows) =
                                 filter_surviving_wal_files(files, checkpoint, input.first_part);
+                            let top = crate::data_map::top_prefixes_from_snapshot(
+                                &checkpoint.prefix_stats,
+                                10,
+                            );
                             (
                                 true,
                                 filtered,
                                 rows,
                                 checkpoint.totals,
+                                top,
                                 cp_left,
                                 true,
-                                None,
+                                Vec::new(),
                                 Some(failure.clone()),
                             )
                         }
-                        ResumableFilesSource::RevertedToPrior => (
-                            false,
-                            files,
-                            0,
-                            checkpoint.totals,
-                            cp_left,
-                            false,
-                            None,
-                            Some(failure.clone()),
-                        ),
+                        ResumableFilesSource::RevertedToPrior => {
+                            let top = crate::data_map::top_prefixes_from_snapshot(
+                                &checkpoint.prefix_stats,
+                                10,
+                            );
+                            (
+                                false,
+                                files,
+                                0,
+                                checkpoint.totals,
+                                top,
+                                cp_left,
+                                false,
+                                Vec::new(),
+                                Some(failure.clone()),
+                            )
+                        }
                     }
                 }
                 LocalCommitState::Discarded { failure } => {
-                    let totals = if input.resumed {
-                        input.prior_totals
+                    let (totals, top) = if input.resumed {
+                        (
+                            input.prior_totals,
+                            crate::data_map::top_prefixes_from_snapshot(
+                                input.prior_prefix_stats,
+                                10,
+                            ),
+                        )
                     } else {
-                        cumulative_totals
+                        (cumulative_totals, input.top_prefixes.to_vec())
                     };
                     (
                         false,
                         files,
                         0,
                         totals,
+                        top,
                         None,
                         false,
-                        None,
+                        Vec::new(),
                         Some(failure.clone()),
                     )
                 }
@@ -1698,7 +1741,7 @@ fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<
         elapsed_secs: input.elapsed_secs,
         throttled: input.throttled,
         timeouts: input.timeouts,
-        top_prefixes: input.top_prefixes.to_vec(),
+        top_prefixes: reported_top_prefixes,
         requests: input.window.list_requests,
         probes: input.window.probes,
         hedged: input.window.hedged,
@@ -1719,9 +1762,7 @@ fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<
         unverified: reported_totals.unverified,
     });
 
-    if let Some(warning) = extra_warning {
-        result.warnings.push(warning);
-    }
+    result.warnings.extend(extra_warnings);
 
     if input.refused_heads > 0
         && output_kept
@@ -1827,6 +1868,7 @@ struct LocalFinalizeContext<'a> {
     resumed: bool,
     prior_seq: Option<u64>,
     cumulative_totals: crate::checkpoint::WalTotals,
+    cumulative_prefix_stats: &'a [crate::core::PrefixSketchEntry],
     objects_plus_folders: usize,
     parts: &'a [core::OutputPart],
     progress: Option<ResumeProgress>,
@@ -2036,6 +2078,7 @@ fn finalize_local(
                                 progress.remaining,
                                 next_seq,
                                 ctx.cumulative_totals,
+                                ctx.cumulative_prefix_stats.to_vec(),
                             )
                         }
                         None => Err("no resume progress was recorded".to_string()),
@@ -2174,6 +2217,10 @@ fn finish(
         .resume_from
         .as_ref()
         .map_or_else(crate::checkpoint::WalTotals::default, |cp| cp.totals);
+    let prior_prefix_stats = job
+        .resume_from
+        .as_ref()
+        .map_or_else(Vec::new, |cp| cp.prefix_stats.clone());
     let run_totals = crate::checkpoint::WalTotals {
         objects: data.objects,
         folders: data.folders,
@@ -2186,6 +2233,13 @@ fn finish(
         unverified: data.diff.as_ref().map_or(0, |d| d.unverified),
     };
     let cumulative_totals = prior_totals.saturating_add(run_totals);
+    let cumulative_prefix_stats =
+        crate::data_map::merge_prefix_snapshots(&prior_prefix_stats, &data.prefix_sketch);
+    let merged_top_prefixes = if prior_prefix_stats.is_empty() {
+        data.top_prefixes.clone()
+    } else {
+        crate::data_map::top_prefixes_from_snapshot(&cumulative_prefix_stats, 10)
+    };
     let window = crate::window::aggregate_stats(&listing.windows);
     let refused_heads = listing.refused_heads.as_ref().map_or(0, |n| {
         crate::checksum::refused_head_count(n.load(Ordering::Acquire))
@@ -2201,13 +2255,14 @@ fn finish(
         resumed: job.resume_from.is_some(),
         prior_totals,
         run_totals,
+        prior_prefix_stats: &prior_prefix_stats,
         rows_written: data.rows_written,
         first_part: job.first_part,
         has_diff_data: data.diff.is_some(),
         elapsed_secs: (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
         throttled: metrics.throttled_responses + window.probes_throttled as usize,
         timeouts: metrics.s3_client_timeouts + metrics.stream_timeouts,
-        top_prefixes: &data.top_prefixes,
+        top_prefixes: &merged_top_prefixes,
         window: &window,
         segments_started: g_state.segments_started(),
         refused_heads,
@@ -2247,6 +2302,7 @@ fn finish(
                 resumed: job.resume_from.is_some(),
                 prior_seq,
                 cumulative_totals,
+                cumulative_prefix_stats: &cumulative_prefix_stats,
                 objects_plus_folders: data.objects + data.folders,
                 parts: &data.parts,
                 progress,
@@ -2257,58 +2313,189 @@ fn finish(
         (final_result, write_on_emit.then(|| dir.to_path_buf()))
     } else if let Some(out) = &listing.s3_output {
         if initial_failure.is_none() {
-            out.enter_commit();
-            match rt.block_on(out.commit(&data.parts)) {
-                Ok(objects) => {
-                    let committed = project_result(
-                        &proj_input,
-                        DatasetProjection::Plain {
-                            output_kept: true,
-                            s3_objects: Some(&objects),
-                            failure: None,
-                        },
-                    );
-                    // `_result.json` is the last object of a committed S3 dataset;
-                    // without it the dataset is taken back.
-                    let body = format!("{}\n", committed.to_json()).into_bytes();
-                    let stored = match rt.block_on(out.put_result(body)) {
-                        Ok(()) => Ok(()),
-                        Err(e) => match rt.block_on(out.result_exists()) {
-                            Some(true) => Ok(()),
-                            _ => Err(e),
-                        },
-                    };
-                    match stored {
-                        Ok(()) => (committed, None),
-                        Err(e) => {
-                            rt.block_on(out.remove_result());
-                            rt.block_on(out.unpublish(&objects));
-                            let reverted = project_result(
-                                &proj_input,
-                                DatasetProjection::Plain {
-                                    output_kept: false,
-                                    s3_objects: None,
-                                    failure: Some(Failure::output(format!(
-                                        "{}; the committed parts were removed",
-                                        e
-                                    ))),
-                                },
-                            );
-                            (reverted, None)
-                        }
-                    }
-                }
-                Err(e) => (
+            // Re-check emptiness right before committing parts to catch concurrent
+            // writers that started against the same empty S3 prefix.
+            let precommit_conflict = match rt.block_on(out.is_empty()) {
+                Ok(false) => Some(
+                    Failure::usage(
+                        "usage.output_not_empty",
+                        format!(
+                            "S3 output prefix '{}' is no longer empty (another writer wrote to it before commit)",
+                            out.root_url()
+                        ),
+                    )
+                    .hint("use a fresh S3 prefix for each run"),
+                ),
+                _ => None,
+            };
+            if let Some(conflict) = precommit_conflict {
+                signal_state.can_force_exit.store(false, Ordering::Release);
+                rt.block_on(out.abort_all());
+                signal_state.can_force_exit.store(true, Ordering::Release);
+                (
                     project_result(
                         &proj_input,
                         DatasetProjection::Plain {
                             output_kept: false,
                             s3_objects: None,
-                            failure: Some(Failure::output(e)),
+                            warnings: Vec::new(),
+                            failure: Some(conflict),
                         },
                     ),
                     None,
-                ),
+                )
+            } else {
+                out.enter_commit();
+                match rt.block_on(out.commit(&data.parts)) {
+                    Ok(objects) => {
+                        let committed = project_result(
+                            &proj_input,
+                            DatasetProjection::Plain {
+                                output_kept: true,
+                                s3_objects: Some(&objects),
+                                warnings: Vec::new(),
+                                failure: None,
+                            },
+                        );
+                        // `_result.json` is the last object of a committed S3 dataset;
+                        // written conditionally with `If-None-Match: *` so concurrent
+                        // writers cannot silently overwrite each other.
+                        let body = format!("{}\n", committed.to_json()).into_bytes();
+                        match rt.block_on(out.put_result(body)) {
+                            Ok(()) => (committed, None),
+                            Err(crate::s3_output::PutResultError::Ambiguous(e)) => {
+                                if rt.block_on(out.result_exists()) == Some(true) {
+                                    (committed, None)
+                                } else {
+                                    let rm_res = rt.block_on(out.remove_result());
+                                    let unpub = rt.block_on(out.unpublish(&objects));
+                                    let mut warnings = Vec::new();
+                                    if let Err(url) = &rm_res {
+                                        warnings.push(format!(
+                                            "S3 rollback failed to remove {}; clean up leftover objects before rerunning",
+                                            url
+                                        ));
+                                    }
+                                    if let Some(w) = unpub.warning_message(&out.root_url()) {
+                                        warnings.push(w);
+                                    }
+                                    let clean = rm_res.is_ok() && unpub.is_clean();
+                                    let failure = if clean {
+                                        Failure::output(format!(
+                                            "{}; the committed parts were removed",
+                                            e
+                                        ))
+                                    } else {
+                                        Failure::output(format!(
+                                            "{}; rollback could not confirm removal of all committed objects under {}",
+                                            e,
+                                            out.root_url()
+                                        ))
+                                        .hint("check s3:DeleteObject permissions and clean up leftover objects before rerunning")
+                                    };
+                                    (
+                                        project_result(
+                                            &proj_input,
+                                            DatasetProjection::Plain {
+                                                output_kept: false,
+                                                s3_objects: None,
+                                                warnings,
+                                                failure: Some(failure),
+                                            },
+                                        ),
+                                        None,
+                                    )
+                                }
+                            }
+                            Err(crate::s3_output::PutResultError::Conflict(e)) => {
+                                // Do NOT delete `_result.json` (owned by the winning
+                                // concurrent run); report the conflict honestly.
+                                let warnings = vec![format!(
+                                    "another concurrent writer created {}_result.json; committed objects under {} were not deleted to avoid corrupting the other run",
+                                    out.root_url(),
+                                    out.root_url()
+                                )];
+                                (
+                                    project_result(
+                                        &proj_input,
+                                        DatasetProjection::Plain {
+                                            output_kept: false,
+                                            s3_objects: None,
+                                            warnings,
+                                            failure: Some(
+                                                Failure::usage("usage.output_not_empty", e)
+                                                    .hint("use a fresh S3 prefix for each run"),
+                                            ),
+                                        },
+                                    ),
+                                    None,
+                                )
+                            }
+                            Err(crate::s3_output::PutResultError::Failed(e)) => {
+                                let unpub = rt.block_on(out.unpublish(&objects));
+                                let mut warnings = Vec::new();
+                                if let Some(w) = unpub.warning_message(&out.root_url()) {
+                                    warnings.push(w);
+                                }
+                                let failure = if unpub.is_clean() {
+                                    Failure::output(format!(
+                                        "{}; the committed parts were removed",
+                                        e
+                                    ))
+                                } else {
+                                    Failure::output(format!(
+                                        "{}; rollback could not remove {} committed object(s) under {}",
+                                        e,
+                                        unpub.remaining_count(),
+                                        out.root_url()
+                                    ))
+                                    .hint("check s3:DeleteObject permissions and clean up leftover objects before rerunning")
+                                };
+                                (
+                                    project_result(
+                                        &proj_input,
+                                        DatasetProjection::Plain {
+                                            output_kept: false,
+                                            s3_objects: None,
+                                            warnings,
+                                            failure: Some(failure),
+                                        },
+                                    ),
+                                    None,
+                                )
+                            }
+                        }
+                    }
+                    Err(commit_err) => {
+                        let mut warnings = Vec::new();
+                        if let Some(w) = commit_err.unpublish.warning_message(&out.root_url()) {
+                            warnings.push(w);
+                        }
+                        let failure = if commit_err.unpublish.is_clean() {
+                            Failure::output(commit_err.message)
+                        } else {
+                            Failure::output(format!(
+                                "{}; rollback could not remove {} object(s) under {}",
+                                commit_err.message,
+                                commit_err.unpublish.remaining_count(),
+                                out.root_url()
+                            ))
+                            .hint("check s3:DeleteObject permissions and clean up leftover objects before rerunning")
+                        };
+                        (
+                            project_result(
+                                &proj_input,
+                                DatasetProjection::Plain {
+                                    output_kept: false,
+                                    s3_objects: None,
+                                    warnings,
+                                    failure: Some(failure),
+                                },
+                            ),
+                            None,
+                        )
+                    }
+                }
             }
         } else {
             // `abort_all()` is strictly bounded (15 s); temporarily disarm
@@ -2323,6 +2510,7 @@ fn finish(
                     DatasetProjection::Plain {
                         output_kept: false,
                         s3_objects: None,
+                        warnings: Vec::new(),
                         failure: initial_failure,
                     },
                 ),
@@ -2336,6 +2524,7 @@ fn finish(
                 DatasetProjection::Plain {
                     output_kept: true,
                     s3_objects: None,
+                    warnings: Vec::new(),
                     failure: initial_failure,
                 },
             ),

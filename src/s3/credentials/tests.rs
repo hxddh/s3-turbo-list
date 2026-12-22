@@ -1386,3 +1386,118 @@ async fn sso_expired_registration_fails_cleanly_and_fallback_registration_cache_
     assert_eq!(creds.access_key_id, "ASIAFALLBACK");
     assert_eq!(oidc_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn credential_process_drains_large_stderr_without_epipe_and_keeps_piped() {
+    // Verifies IV.4 and invariant II.1: a credential_process writing >200 KiB
+    // to stderr must succeed without SIGPIPE/EPIPE and must NOT inherit parent
+    // stderr (which carries machine-readable JSON in `-o -` mode).
+    let cmd = "sh -c 'head -c 204800 /dev/zero | tr \"\\0\" \"x\" >&2; printf \"%s\" \"{\\\"Version\\\":1,\\\"AccessKeyId\\\":\\\"AKIALARGESTDERR\\\",\\\"SecretAccessKey\\\":\\\"secret-val\\\"}\"'";
+    let provider = process::CredentialProcessProvider::new(cmd.to_string());
+    let creds = provider
+        .provide_credentials()
+        .await
+        .expect("200 KiB stderr must drain cleanly without EPIPE");
+    assert_eq!(creds.access_key_id, "AKIALARGESTDERR");
+    assert_eq!(creds.secret_access_key, "secret-val");
+}
+
+#[tokio::test]
+async fn profile_static_keys_override_sso_and_mfa_login_session_fail_clearly() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config");
+    let creds_path = dir.path().join("credentials");
+    std::fs::write(
+        &cfg_path,
+        r#"[profile both]
+aws_access_key_id = AKIASTATICWIN
+aws_secret_access_key = static-secret
+sso_start_url = https://corp.awsapps.com/start
+sso_region = us-east-1
+sso_account_id = 123456789012
+sso_role_name = ReadOnly
+
+[profile with-mfa]
+role_arn = arn:aws:iam::123456789012:role/Admin
+source_profile = src
+mfa_serial = arn:aws:iam::123456789012:mfa/alice
+
+[profile src]
+aws_access_key_id = AKIASRC
+aws_secret_access_key = src-secret
+
+[profile with-login]
+login_session = arn:aws:iam::123456789012:user/alice
+"#,
+    )
+    .unwrap();
+    std::fs::write(&creds_path, "").unwrap();
+    let files = ini::AwsIniFiles::load_from_paths(Some(&cfg_path), Some(&creds_path));
+    let transport = S3Transport::new(Duration::from_secs(2));
+
+    // Invariant II.2: static keys take precedence over `sso_*` in the same profile.
+    let static_prov = build_profile_provider(
+        &files,
+        "both",
+        &transport,
+        "us-east-1",
+        &mut std::collections::HashSet::new(),
+        0,
+    )
+    .expect("both profile must build")
+    .expect("both profile must resolve static provider");
+    let creds = static_prov.provide_credentials().await.unwrap();
+    assert_eq!(creds.access_key_id, "AKIASTATICWIN");
+
+    // IV.9: `mfa_serial` returns an actionable CredsError::Provider diagnostic.
+    let mfa_err = match build_profile_provider(
+        &files,
+        "with-mfa",
+        &transport,
+        "us-east-1",
+        &mut std::collections::HashSet::new(),
+        0,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("mfa_serial must return actionable Provider error"),
+    };
+    let mfa_msg = format!("{mfa_err}");
+    assert!(
+        mfa_msg.contains("mfa_serial") && mfa_msg.contains("credential_process"),
+        "unexpected mfa_serial error: {mfa_msg}"
+    );
+
+    // IV.9: `login_session` returns an actionable CredsError::Provider diagnostic.
+    let login_err = match build_profile_provider(
+        &files,
+        "with-login",
+        &transport,
+        "us-east-1",
+        &mut std::collections::HashSet::new(),
+        0,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("login_session must return actionable Provider error"),
+    };
+    let login_msg = format!("{login_err}");
+    assert!(
+        login_msg.contains("login_session") && login_msg.contains("credential_process"),
+        "unexpected login_session error: {login_msg}"
+    );
+}
+
+#[test]
+fn sts_and_sso_default_endpoints_route_eusc_to_amazonaws_eu() {
+    assert_eq!(
+        crate::s3::endpoint::aws_dns_suffix("eusc-de-east-1"),
+        "amazonaws.eu"
+    );
+    assert_eq!(
+        sso::default_oidc_endpoint("eusc-de-east-1", false),
+        "https://oidc.eusc-de-east-1.amazonaws.eu"
+    );
+    assert_eq!(
+        sso::default_portal_endpoint("eusc-de-east-1", false),
+        "https://portal.sso.eusc-de-east-1.amazonaws.eu"
+    );
+}

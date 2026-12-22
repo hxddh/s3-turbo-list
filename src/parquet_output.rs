@@ -132,10 +132,12 @@ pub struct AsyncParquetOutput<W: AsyncByteSink> {
     layout: Layout,
     writer: Box<ParallelRowGroups<W>>,
     total_rows: usize,
+    total_key_bytes: usize,
     row_group_size: usize,
     pending_list: Vec<ObjectPage>,
     pending_list_rows: usize,
     pending_list_key_bytes: usize,
+    pending_list_alloc_bytes: usize,
     pending_diff: Vec<DiffColumnBatch>,
     pending_diff_rows: usize,
     pending_diff_key_bytes: usize,
@@ -169,6 +171,9 @@ const MAX_IN_FLIGHT_INPUT_BYTES: usize = 256 * 1024 * 1024;
 /// Flush pending pages/batches early once accumulated key bytes reach 32 MiB so
 /// 1 KiB-key buckets never buffer 128 MiB before reaching `row_group_size`.
 const MAX_PENDING_KEY_BYTES: usize = 32 * 1024 * 1024;
+/// Flush pending list pages early if actual allocated `Vec` capacity crosses
+/// 48 MiB (secondary RSS safety rail alongside sparse-page coalescing).
+const MAX_PENDING_ALLOC_BYTES: usize = 48 * 1024 * 1024;
 
 impl<W: AsyncByteSink> Drop for ParallelRowGroups<W> {
     fn drop(&mut self) {
@@ -367,10 +372,12 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
             layout,
             writer,
             total_rows: 0,
+            total_key_bytes: 0,
             row_group_size: rg_rows,
             pending_list: Vec::new(),
             pending_list_rows: 0,
             pending_list_key_bytes: 0,
+            pending_list_alloc_bytes: 0,
             pending_diff: Vec::new(),
             pending_diff_rows: 0,
             pending_diff_key_bytes: 0,
@@ -381,38 +388,80 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
         self.total_rows + self.pending_list_rows + self.pending_diff_rows
     }
 
-    /// Enqueue a full columnar `ObjectPage` with zero per-row copies on the
-    /// async thread; once `row_group_size` rows or `MAX_PENDING_KEY_BYTES`
-    /// accumulate, offloads native Parquet v2 encoding to `spawn_blocking`.
+    pub fn total_key_bytes(&self) -> usize {
+        self.total_key_bytes + self.pending_list_key_bytes + self.pending_diff_key_bytes
+    }
+
+    /// Enqueue a full columnar `ObjectPage` with zero per-row copies on full
+    /// pages; sparse/small pages (`< 512` rows) are coalesced into the active
+    /// accumulator page and recycled immediately so tens of thousands of tiny
+    /// directory pages stay RSS-bounded.
     pub async fn write_list_page(&mut self, mut page: ObjectPage) -> Result<usize, String> {
+        const LIST_COALESCE_THRESHOLD: usize = 512;
+        const LIST_COALESCE_MAX_ROWS: usize = 1024;
+        const LIST_COALESCE_MAX_KEY_BYTES: usize = 256 * 1024;
         if page.is_summary() {
             return Err("cannot write summary-only ObjectPage to Parquet".to_string());
         }
         let count = page.len();
         if count == 0 {
+            page.recycle();
             return Ok(0);
         }
         while !page.is_empty() {
             let room = self.row_group_size.saturating_sub(self.pending_list_rows);
-            if page.len() <= room {
-                self.pending_list_rows += page.len();
-                self.pending_list_key_bytes += page.key_bytes_len();
-                self.pending_list.push(page);
-                if self.pending_list_rows >= self.row_group_size
-                    || self.pending_list_key_bytes >= MAX_PENDING_KEY_BYTES
+            let mut chunk = if page.len() <= room {
+                std::mem::take(&mut page)
+            } else {
+                let tail = page.split_off(room);
+                std::mem::replace(&mut page, tail)
+            };
+            if !chunk.is_empty() {
+                let chunk_rows = chunk.len();
+                let chunk_key_bytes = chunk.key_bytes_len();
+                self.pending_list_rows += chunk_rows;
+                self.pending_list_key_bytes += chunk_key_bytes;
+                if chunk_rows < LIST_COALESCE_THRESHOLD
+                    && let Some(last) = self.pending_list.last_mut()
+                    && last.segment_id == chunk.segment_id
+                    && last.versioned == chunk.versioned
+                    && last.len().saturating_add(chunk_rows) <= LIST_COALESCE_MAX_ROWS
+                    && last.key_bytes_len().saturating_add(chunk_key_bytes)
+                        <= LIST_COALESCE_MAX_KEY_BYTES
+                    && last
+                        .last_key()
+                        .zip(chunk.first_key())
+                        .is_some_and(|(a, b)| a <= b)
                 {
-                    self.flush_list().await?;
+                    let old_alloc = last.approx_allocated_bytes();
+                    last.append(&mut chunk);
+                    let new_alloc = last.approx_allocated_bytes();
+                    self.pending_list_alloc_bytes = self
+                        .pending_list_alloc_bytes
+                        .saturating_sub(old_alloc)
+                        .saturating_add(new_alloc);
+                    chunk.recycle();
+                } else {
+                    if chunk_rows < LIST_COALESCE_THRESHOLD
+                        && chunk.approx_allocated_bytes()
+                            > chunk.approx_heap_bytes().saturating_mul(4).max(8192)
+                    {
+                        let compact = chunk.compact_copy();
+                        chunk.recycle();
+                        chunk = compact;
+                    }
+                    self.pending_list_alloc_bytes = self
+                        .pending_list_alloc_bytes
+                        .saturating_add(chunk.approx_allocated_bytes());
+                    self.pending_list.push(chunk);
                 }
-                break;
             }
-            let tail = page.split_off(room);
-            if !page.is_empty() {
-                self.pending_list_rows += page.len();
-                self.pending_list_key_bytes += page.key_bytes_len();
-                self.pending_list.push(page);
+            if self.pending_list_rows >= self.row_group_size
+                || self.pending_list_key_bytes >= MAX_PENDING_KEY_BYTES
+                || self.pending_list_alloc_bytes >= MAX_PENDING_ALLOC_BYTES
+            {
+                self.flush_list().await?;
             }
-            self.flush_list().await?;
-            page = tail;
         }
         Ok(count)
     }
@@ -460,12 +509,14 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
         }
         let pages = std::mem::take(&mut self.pending_list);
         let rows = std::mem::replace(&mut self.pending_list_rows, 0);
-        self.pending_list_key_bytes = 0;
-        let approx_bytes: usize = pages.iter().map(ObjectPage::approx_heap_bytes).sum();
+        let key_bytes = std::mem::replace(&mut self.pending_list_key_bytes, 0);
+        self.pending_list_alloc_bytes = 0;
+        let approx_bytes: usize = pages.iter().map(ObjectPage::approx_allocated_bytes).sum();
         self.writer
             .encode_list_pages(pages, self.layout, approx_bytes)
             .await?;
         self.total_rows += rows;
+        self.total_key_bytes += key_bytes;
         Ok(())
     }
 
@@ -475,12 +526,13 @@ impl<W: AsyncByteSink> AsyncParquetOutput<W> {
         }
         let batches = std::mem::take(&mut self.pending_diff);
         let rows = std::mem::replace(&mut self.pending_diff_rows, 0);
-        self.pending_diff_key_bytes = 0;
+        let key_bytes = std::mem::replace(&mut self.pending_diff_key_bytes, 0);
         let approx_bytes: usize = batches.iter().map(DiffColumnBatch::approx_heap_bytes).sum();
         self.writer
             .encode_diff_batches(batches, approx_bytes)
             .await?;
         self.total_rows += rows;
+        self.total_key_bytes += key_bytes;
         Ok(())
     }
 

@@ -517,3 +517,45 @@ fn multi_delimiter_query_fragment_credential_shift_is_redacted() {
         "legitimate @ in gateway path must still parse"
     );
 }
+
+#[test]
+fn redact_error_body_sanitizes_headers_xml_urls_tokens_and_boundary_secrets() {
+    let raw = concat!(
+        "<Error><Code>AccessDenied</Code>",
+        "<AWSAccessKeyId>AKIAIOSFODNN7EXAMPLE</AWSAccessKeyId>",
+        "<SessionToken>FwoGZXIvYXdzEBYaDSECRETTOKEN12345</SessionToken>",
+        "<Message>Authorization: AWS4-HMAC-SHA256 Credential=ASIA1234567890ABCDEF/20261222/us-east-1/s3/aws4_request, Signature=abcdef0123456789\n",
+        "x-amz-security-token: SecTokHeaderValue999\n",
+        "x-amz-s3session-token: ExpressTokValue888\n",
+        "upstream https://alice:SuperSecretPw@minio.internal:9000/bucket?X-Amz-Security-Token=QueryTok777&X-Amz-Signature=SigHex666",
+        "</Message></Error>"
+    );
+    let redacted = super::redact_error_body(raw, 512);
+    for leaked in [
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIA1234567890ABCDEF",
+        "FwoGZXIvYXdzEBYaDSECRETTOKEN12345",
+        "abcdef0123456789",
+        "SecTokHeaderValue999",
+        "ExpressTokValue888",
+        "SuperSecretPw",
+        "QueryTok777",
+        "SigHex666",
+    ] {
+        assert!(
+            !redacted.contains(leaked),
+            "redact_error_body leaked '{leaked}': {redacted}"
+        );
+    }
+    assert!(redacted.contains("AccessDenied"));
+
+    // Secret straddling byte 512 must be redacted BEFORE truncation.
+    let pad = "a".repeat(500);
+    let boundary_raw = format!("{pad} AKIAIOSFODNN7EXAMPLE tail");
+    let boundary_out = super::redact_error_body(&boundary_raw, 512);
+    assert!(boundary_out.len() <= 512);
+    assert!(
+        !boundary_out.contains("AKIAIOSFODNN"),
+        "partial AKIA prefix leaked across 512B boundary: {boundary_out}"
+    );
+}

@@ -89,3 +89,71 @@ async fn blocking_writer_formats_rows_and_propagates_flush_errors() {
         "unexpected error label: {err}"
     );
 }
+
+#[test]
+fn ndjson_formats_negative_zero_and_positive_timestamps_and_nulls_go_zero_time() {
+    let mut page = core::ObjectPage::with_capacity(6, 128);
+    page.push_columns_with_md5("neg", 1, -1, [0; 16], 0, false, 1, 0, None, None);
+    page.push_columns_with_md5("neg2", 1, -500, [0; 16], 0, false, 1, 0, None, None);
+    page.push_columns_with_md5("epoch", 2, 0, [0; 16], 0, false, 1, 0, None, None);
+    page.push_columns_with_md5(
+        "pos1",
+        3,
+        1_700_000_000_123,
+        [0; 16],
+        0,
+        false,
+        1,
+        0,
+        None,
+        None,
+    );
+    page.push_columns_with_md5(
+        "pos2",
+        4,
+        1_700_000_000_987,
+        [0; 16],
+        0,
+        false,
+        1,
+        0,
+        None,
+        None,
+    );
+    page.push_columns_with_md5(
+        "null_ts",
+        5,
+        core::LAST_MODIFIED_NULL,
+        [0; 16],
+        0,
+        false,
+        1,
+        0,
+        None,
+        None,
+    );
+    let mut buf = Vec::new();
+    let mut cache = DatePrefixCache::default();
+    let mut prefix_stats = PrefixStats::default();
+    let mut folder = PrefixRunFolder::default();
+    let mut stats = ListStreamingStats::default();
+    assert!(format_list_stdout_batch(
+        &mut prefix_stats,
+        &mut folder,
+        &mut stats,
+        &mut buf,
+        &mut cache,
+        page,
+    ));
+    let text = String::from_utf8(buf).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["last_modified"], "1969-12-31T23:59:59.999Z");
+    assert_eq!(lines[1]["last_modified"], "1969-12-31T23:59:59.500Z");
+    assert_eq!(lines[2]["last_modified"], "1970-01-01T00:00:00.000Z");
+    assert_eq!(lines[3]["last_modified"], "2023-11-14T22:13:20.123Z");
+    assert_eq!(lines[4]["last_modified"], "2023-11-14T22:13:20.987Z");
+    assert!(lines[5]["last_modified"].is_null());
+}

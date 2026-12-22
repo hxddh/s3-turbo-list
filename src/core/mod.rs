@@ -48,14 +48,15 @@ pub(crate) use page::{
 pub use props::storage_class_code;
 pub(crate) use props::{
     KNOWN_STORAGE_CLASS_JSON, KNOWN_STORAGE_CLASSES, LAST_MODIFIED_NULL, OTHER_STORAGE_CLASS,
-    checksum_algorithm_bit, extra_storage_classes_snapshot, parse_etag, parse_etag_inner,
+    checksum_algorithm_bit, extra_storage_classes_snapshot, normalize_last_modified, parse_etag,
+    parse_etag_inner,
 };
 pub use state::{
     CompareMode, DataMapContext, DataSummary, DiffCounts, GlobalState, KeySpaceHints, KeySpacePair,
     MonContext, OutputPart, PrefixMetric, ResumeProgress, ResumeRange, RunMetricsSnapshot,
     S3TaskContext, TaskContextParams, build_s3_client, build_s3_client_with_session_mode,
 };
-pub(crate) use state::{RangeSideTracker, SideByteBudget};
+pub(crate) use state::{HeadProgress, PrefixSketchEntry, RangeSideTracker, SideByteBudget};
 
 // ── Tests ──────────────────────────────────────────────────
 

@@ -1756,7 +1756,7 @@ fn parse_timestamp_millis(s: &str, cache: &mut DateCache) -> Result<i64, String>
     }
     // Fallback for pre-1970, timezone offsets (`+00:00`), or leap second (`:60`).
     if let Ok(ms) = crate::time_util::parse_rfc3339_millis(s) {
-        return Ok(ms);
+        return Ok(crate::core::normalize_last_modified(ms));
     }
     Err(format!("invalid LastModified timestamp '{s}'"))
 }
@@ -2048,9 +2048,9 @@ impl ListV2Sink {
     fn new(summary_only: bool, cap: usize) -> Self {
         let key_bytes = adaptive_key_bytes(cap);
         let objects = if summary_only {
-            ObjectPage::with_summary_capacity(cap, key_bytes)
+            ObjectPage::acquire_summary_pooled(cap, key_bytes)
         } else {
-            ObjectPage::with_capacity(cap, key_bytes)
+            ObjectPage::acquire_pooled(cap, key_bytes)
         };
         Self {
             summary_only,
@@ -2469,7 +2469,7 @@ impl Default for ActiveVersion {
             has_key: false,
             size: 0,
             last_modified: LAST_MODIFIED_NULL,
-            raw_ms: 0,
+            raw_ms: LAST_MODIFIED_NULL,
             etag_md5: [0u8; 16],
             etag_parts: 0,
             etag_has_md5: false,
@@ -2487,7 +2487,7 @@ impl ActiveVersion {
         self.has_key = false;
         self.size = 0;
         self.last_modified = LAST_MODIFIED_NULL;
-        self.raw_ms = 0;
+        self.raw_ms = LAST_MODIFIED_NULL;
         self.etag_md5 = [0u8; 16];
         self.etag_parts = 0;
         self.etag_has_md5 = false;
@@ -2523,7 +2523,7 @@ struct ListVersionsSink {
 
 impl ListVersionsSink {
     fn new(cap: usize) -> Self {
-        let mut versions = ObjectPage::with_capacity(cap, cap * 48);
+        let mut versions = ObjectPage::acquire_pooled(cap, cap * 48);
         versions.versioned = true;
         let mut markers = ObjectPage::with_capacity(cap / 8, cap * 6);
         markers.versioned = true;

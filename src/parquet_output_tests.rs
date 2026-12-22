@@ -376,3 +376,94 @@ async fn write_list_page_rejects_summary_page() {
         .expect_err("summary-only page must be rejected before Parquet encoding");
     assert!(err.contains("summary"), "unexpected error: {err}");
 }
+
+#[tokio::test]
+async fn parquet_footer_created_by_includes_package_version() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let mut page = crate::core::ObjectPage::with_capacity(2, 32);
+    page.push_columns_with_md5(
+        "a",
+        1,
+        1_700_000_000_000,
+        [0; 16],
+        0,
+        false,
+        1,
+        0,
+        None,
+        None,
+    );
+    let mut buf = Vec::new();
+    let mut out = default_parquet_out(&mut buf, super::Layout::List);
+    out.write_list_page(page).await.unwrap();
+    out.close().await.unwrap();
+
+    let reader = SerializedFileReader::new(bytes::Bytes::from(buf)).unwrap();
+    assert_eq!(
+        reader.metadata().file_metadata().created_by(),
+        Some(concat!("s3tl version ", env!("CARGO_PKG_VERSION")))
+    );
+}
+
+#[tokio::test]
+async fn sparse_single_row_pages_compact_and_stay_sorted_under_low_memory() {
+    use arrow::array::{Array, AsArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let mut buf = Vec::new();
+    let mut out = default_parquet_out(&mut buf, super::Layout::List);
+    // Feed 5,000 pre-allocated 1,000-row XML buffers each holding 1 row from
+    // distinct segments in reverse order: compaction must keep pending
+    // allocation tiny while preserving per-page key sorting.
+    let n = 5_000usize;
+    for rev in 0..n {
+        let i = n - 1 - rev;
+        let mut page = crate::core::ObjectPage::acquire_pooled(1000, 72_000);
+        page.segment_id = i as u32;
+        page.push_columns_with_md5(
+            &format!("dir-{i:05}/file.dat"),
+            10,
+            1_700_000_000_000,
+            [0x22; 16],
+            0,
+            true,
+            1,
+            0,
+            None,
+            None,
+        );
+        out.write_list_page(page).await.unwrap();
+    }
+    assert!(
+        out.pending_list_alloc_bytes < 8 * 1024 * 1024,
+        "compacted 5,000 sparse pages must stay well below 8 MiB, got {} bytes",
+        out.pending_list_alloc_bytes
+    );
+    out.close().await.unwrap();
+
+    let raw = bytes::Bytes::from(buf);
+    let sr = SerializedFileReader::new(raw.clone()).unwrap();
+    assert!(
+        sr.metadata().row_group(0).sorting_columns().is_some(),
+        "compacted cross-segment sparse pages must retain sorted RowGroup metadata"
+    );
+    let reader = ParquetRecordBatchReaderBuilder::try_new(raw)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut keys = Vec::with_capacity(n);
+    for b in reader {
+        let b = b.unwrap();
+        let col = b.column_by_name("key").unwrap().as_string::<i32>();
+        for idx in 0..col.len() {
+            keys.push(col.value(idx).to_string());
+        }
+    }
+    assert_eq!(keys.len(), n);
+    assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "keys must be strictly sorted"
+    );
+}

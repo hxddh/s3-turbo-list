@@ -13111,3 +13111,607 @@ fn list_v2_embedded_http_200_error_xml_retries_and_recovers() {
         "HTTP 200 <Error><Code>SlowDown</Code></Error> must trigger retry"
     );
 }
+
+fn mock_express_session_xml(token: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<CreateSessionResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Credentials>
+    <AccessKeyId>ASIAEXPRESSTEST</AccessKeyId>
+    <SecretAccessKey>express-secret</SecretAccessKey>
+    <SessionToken>{token}</SessionToken>
+    <Expiration>2099-01-01T00:00:00Z</Expiration>
+  </Credentials>
+</CreateSessionResult>"#
+    )
+}
+
+#[test]
+fn local_mock_express_sparse_dir_forest_falls_back_to_flat_with_few_requests() {
+    let keys: Vec<String> = (0..5_000usize)
+        .map(|i| format!("d{i:05}/file.dat"))
+        .collect();
+    let expected = sorted(keys.clone());
+    let keys_srv = expected.clone();
+    let list_reqs = Arc::new(AtomicUsize::new(0));
+    let list_reqs_srv = Arc::clone(&list_reqs);
+
+    let server = MockS3Server::start(move |request, _| {
+        if request.method == "GET" && request.query.contains_key("session") {
+            return MockResponse::ok_xml(mock_express_session_xml("tok-sparse"));
+        }
+        list_reqs_srv.fetch_add(1, Ordering::SeqCst);
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("express-sparse");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://sparse--use1-az4--x-s3/",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "32",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 5_000);
+    assert_eq!(res["output"]["rows"], 5_000);
+    let got = sorted(dataset_keys(&out));
+    assert_eq!(got, expected);
+    let reqs = list_reqs.load(Ordering::SeqCst);
+    assert!(
+        reqs <= 25,
+        "5,000 single-object Express dirs must fall back to flat stream in <= 25 requests, got {reqs}"
+    );
+}
+
+#[test]
+fn local_mock_express_dense_dirs_stay_concurrent_with_exact_keys() {
+    let mut keys = Vec::with_capacity(20 * 2_500);
+    for d in 0..20usize {
+        for k in 0..2_500usize {
+            keys.push(format!("dir-{d:02}/obj-{k:04}.dat"));
+        }
+    }
+    let expected = sorted(keys);
+    let keys_srv = expected.clone();
+    let list_reqs = Arc::new(AtomicUsize::new(0));
+    let list_reqs_srv = Arc::clone(&list_reqs);
+
+    let server = MockS3Server::start(move |request, _| {
+        if request.method == "GET" && request.query.contains_key("session") {
+            return MockResponse::ok_xml(mock_express_session_xml("tok-dense"));
+        }
+        list_reqs_srv.fetch_add(1, Ordering::SeqCst);
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("express-dense");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://dense--use1-az4--x-s3/",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "20",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 50_000);
+    assert_eq!(res["output"]["rows"], 50_000);
+    let got = sorted(dataset_keys(&out));
+    assert_eq!(got, expected);
+    // 1 root + 20 dirs * 3 pages = 61 requests (zero wasted probe requests).
+    let reqs = list_reqs.load(Ordering::SeqCst);
+    assert_eq!(
+        reqs, 61,
+        "dense 20-dir x 2,500-obj Express tree must reuse all probe pages (exact 61 requests), got {reqs}"
+    );
+}
+
+#[test]
+fn local_mock_express_zero_byte_dir_marker_emitted_once_and_non_child_cp_no_cycle() {
+    let server = MockS3Server::start(move |request, _| {
+        if request.method == "GET" && request.query.contains_key("session") {
+            return MockResponse::ok_xml(mock_express_session_xml("tok-marker"));
+        }
+        let prefix = query(&request, "prefix").unwrap_or("");
+        match prefix {
+            "" => MockResponse::ok_xml(list_bucket_xml(
+                "",
+                1000,
+                &["root.txt", "sub/"], // non-standard: 0-byte marker in BOTH Contents and CommonPrefixes
+                &["sub/", "other/"],
+                false,
+                None,
+            )),
+            "sub/" => MockResponse::ok_xml(list_bucket_xml(
+                "sub/",
+                1000,
+                &["sub/", "sub/file.txt"],
+                &["other/", "sub/"], // rogue sibling + self echo must NOT cycle!
+                false,
+                None,
+            )),
+            "other/" => MockResponse::ok_xml(list_bucket_xml(
+                "other/",
+                1000,
+                &["other/item.txt"],
+                &["sub/"], // rogue reverse cycle back to sub/ must be ignored!
+                false,
+                None,
+            )),
+            _ => MockResponse::ok_xml(list_bucket_xml(prefix, 1000, &[], &[], false, None)),
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("express-markers");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://markers--use1-az4--x-s3/",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "4",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    let got = sorted(dataset_keys(&out));
+    assert_eq!(
+        got,
+        vec!["other/item.txt", "root.txt", "sub/", "sub/file.txt"],
+        "0-byte directory marker `sub/` must appear exactly once and rogue cycles must terminate"
+    );
+    assert_eq!(res["stats"]["objects"], 4);
+    assert_eq!(res["output"]["rows"], 4);
+}
+
+#[test]
+fn local_mock_express_tainted_spill_resume_exact_stats_and_cumulative_top_prefixes() {
+    // 2 Express directories:
+    // - `z_small/` has 100 objects (2 pages at max-keys=50) -> popped FIRST (LIFO)
+    //   at `-c 1`, finishes & commits WAL part 0.
+    // - `a_big/` has 1,000 objects (20 pages at max-keys=50 > 16-page buffer -> spills
+    //   into open part 1 and taints it), fails on page 19 in run 1, succeeds in run 2!
+    let mut keys = Vec::new();
+    for i in 0..1_000usize {
+        keys.push(format!("a_big/obj-{i:04}"));
+    }
+    for i in 0..100usize {
+        keys.push(format!("z_small/obj-{i:04}"));
+    }
+    let expected = sorted(keys);
+    let keys_srv = expected.clone();
+    let fail_big_after = Arc::new(AtomicUsize::new(18));
+    let big_pages = Arc::new(AtomicUsize::new(0));
+    let big_pages_srv = Arc::clone(&big_pages);
+    let fail_after_srv = Arc::clone(&fail_big_after);
+
+    let server = MockS3Server::start(move |request, _| {
+        if request.method == "GET" && request.query.contains_key("session") {
+            return MockResponse::ok_xml(mock_express_session_xml("tok-spill"));
+        }
+        let prefix = query(&request, "prefix").unwrap_or("");
+        if prefix == "a_big/" {
+            let n = big_pages_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            if n > fail_after_srv.load(Ordering::SeqCst) {
+                return MockResponse::error(500, "InternalError", "injected mid-spill failure");
+            }
+        }
+        MockResponse::ok_xml(emulated_list(&keys_srv, &request.query))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("express-spill");
+    let env = [
+        ("S3TL_WAL_PART_ROWS", "50"),
+        ("S3TL_MAX_ATTEMPTS", "1"),
+        ("S3TL_INITIAL_BACKOFF_SECS", "0"),
+    ];
+    let args1 = cli(
+        &server,
+        "list",
+        &[
+            "s3://spill--use1-az4--x-s3/",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "1",
+            "--max-keys",
+            "50",
+        ],
+    );
+    let (code1, stdout1, stderr1) = run_cli_with_env(&args1, dir.path(), &env);
+    assert_ne!(
+        code1, 0,
+        "run 1 must fail during spilled dir a_big/: {stdout1}"
+    );
+    let r1: Value = serde_json::from_str(&stdout1)
+        .unwrap_or_else(|e| panic!("invalid json: {e}\nstdout={stdout1}\nstderr={stderr1}"));
+    assert!(
+        r1["resume"]["checkpoint"].is_string(),
+        "run 1 must keep checkpoint for committed part z_small/: {r1}"
+    );
+    // Run 1 stats must reflect ONLY the durably committed `z_small/` (100 objects),
+    // NOT the discarded tainted `a_big/` spill!
+    assert_eq!(
+        r1["stats"]["objects"], 100,
+        "discarded tainted open part must NOT inflate run-1 stats.objects: {r1}"
+    );
+    assert_eq!(r1["output"]["rows"], 100);
+
+    // Run 2: heal `a_big/` and resume.
+    fail_big_after.store(usize::MAX, Ordering::SeqCst);
+    let args2 = cli(
+        &server,
+        "list",
+        &[
+            "s3://spill--use1-az4--x-s3/",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "2",
+            "--max-keys",
+            "50",
+            "--resume",
+        ],
+    );
+    let (code2, stdout2, stderr2) = run_cli_with_env(&args2, dir.path(), &env);
+    let r2 = ok_result(code2, &stdout2, &stderr2);
+    assert_eq!(r2["stats"]["objects"], 1_100);
+    assert_eq!(
+        r2["output"]["rows"], 1_000,
+        "output.rows remains per-run rows written on --resume: {r2}"
+    );
+    let got = sorted(dataset_keys(&out));
+    assert_eq!(got, expected);
+    // Cumulative `top_prefixes` after `--resume` must include BOTH `a_big/` (1,000) and `z_small/` (100).
+    let top = r2["stats"]["top_prefixes"].as_array().unwrap();
+    assert!(
+        top.iter()
+            .any(|p| p["prefix"] == "z_small/" && p["objects"] == 100),
+        "resumed top_prefixes must retain run-1 prefix z_small/: {top:?}"
+    );
+    assert!(
+        top.iter()
+            .any(|p| p["prefix"] == "a_big/" && p["objects"] == 1_000),
+        "resumed top_prefixes must include run-2 prefix a_big/: {top:?}"
+    );
+}
+
+#[test]
+fn local_mock_head_bucket_vendor_404_keeps_virtual_hosted_while_ingress_404_requires_s3_fallback() {
+    // Vendor S3 headers (`cf-ray` / `server: cloudflare`) on 404 report
+    // `config.no_such_bucket` cleanly without misclassifying as non-S3 Ingress.
+    let r2_server = MockS3Server::start(move |request, _| {
+        if request.method == "HEAD" {
+            return MockResponse {
+                status: 404,
+                reason: "Not Found",
+                headers: vec![
+                    ("cf-ray".to_string(), "8abc123-SJC".to_string()),
+                    ("server".to_string(), "cloudflare".to_string()),
+                ],
+                body: String::new(),
+                drop_connection: false,
+            };
+        }
+        MockResponse::error(404, "NoSuchBucket", "bucket missing")
+            .with_header("cf-ray", "8abc123-SJC")
+            .with_header("server", "cloudflare")
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&r2_server, "list", &["s3://missing-r2/"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = failed_result(code, &stdout, &stderr, 3, "config.no_such_bucket");
+    assert_eq!(res["ok"], false);
+}
+
+#[test]
+fn local_mock_s3_output_if_none_match_conflict_and_rollback_403_warning() {
+    // 1. If-None-Match: * returns 412 PreconditionFailed on `_result.json`:
+    //    run must fail non-zero and MUST NOT delete the winning `_result.json`.
+    let deleted_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let del_srv = Arc::clone(&deleted_keys);
+    let server1 = MockS3Server::start(move |request, _| {
+        if request.path.starts_with("/out-bucket") {
+            match request.method.as_str() {
+                "GET" => {
+                    return MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None));
+                }
+                "PUT" => {
+                    if request.path.ends_with("/_result.json")
+                        && request.headers.get("if-none-match").map(String::as_str) == Some("*")
+                    {
+                        return MockResponse::error(
+                            412,
+                            "PreconditionFailed",
+                            "At least one of the pre-conditions you specified did not hold",
+                        );
+                    }
+                    return MockResponse::empty_ok().with_header("ETag", "\"etag-1\"");
+                }
+                "DELETE" => {
+                    del_srv.lock().unwrap().push(request.path.clone());
+                    return MockResponse::empty_ok();
+                }
+                _ => return MockResponse::empty_ok(),
+            }
+        }
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["a.txt"], &[], false, None))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args1 = cli(
+        &server1,
+        "list",
+        &[
+            "s3://src-bucket/",
+            "-o",
+            "s3://out-bucket/run1/",
+            "--no-auto-hints",
+        ],
+    );
+    let (code1, stdout1, stderr1) = run_cli(&args1, dir.path());
+    assert_ne!(
+        code1, 0,
+        "412 conflict on _result.json must fail: {stdout1}"
+    );
+    let r1: Value = serde_json::from_str(&stdout1)
+        .unwrap_or_else(|e| panic!("invalid json: {e}\nstdout={stdout1}\nstderr={stderr1}"));
+    assert_eq!(r1["ok"], false);
+    assert!(
+        !deleted_keys
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with("/_result.json")),
+        "412 conflict must NEVER delete the winning writer's _result.json: {:?}",
+        deleted_keys.lock().unwrap()
+    );
+
+    // 2. Rollback DeleteObject returns 403 AccessDenied: error message must NOT
+    //    falsely claim objects were removed, and `warnings` must record leftovers.
+    let server2 = MockS3Server::start(move |request, _| {
+        if request.path.starts_with("/out-bucket") {
+            match request.method.as_str() {
+                "GET" => {
+                    return MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None));
+                }
+                "PUT" => {
+                    if request.path.ends_with("/_result.json") {
+                        return MockResponse::error(
+                            403,
+                            "AccessDenied",
+                            "cannot write _result.json",
+                        );
+                    }
+                    return MockResponse::empty_ok().with_header("ETag", "\"etag-2\"");
+                }
+                "HEAD" => {
+                    return MockResponse::error(404, "NotFound", "not found");
+                }
+                "DELETE" => {
+                    return MockResponse::error(403, "AccessDenied", "no delete permission");
+                }
+                _ => return MockResponse::empty_ok(),
+            }
+        }
+        MockResponse::ok_xml(list_bucket_xml("", 1000, &["a.txt"], &[], false, None))
+    });
+
+    let args2 = cli(
+        &server2,
+        "list",
+        &[
+            "s3://src-bucket/",
+            "-o",
+            "s3://out-bucket/run2/",
+            "--no-auto-hints",
+        ],
+    );
+    let (code2, stdout2, _stderr2) = run_cli(&args2, dir.path());
+    assert_ne!(code2, 0);
+    let r2: Value = serde_json::from_str(&stdout2).unwrap();
+    let msg = r2["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        !msg.contains("committed parts were removed"),
+        "403 delete failure must not claim objects were removed: {msg}"
+    );
+    assert!(
+        msg.contains("rollback could not remove"),
+        "error message must report unremoved objects: {msg}"
+    );
+    let warnings = r2["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap_or("")
+            .contains("S3 rollback failed to remove")),
+        "warnings must surface unremoved S3 rollback objects: {warnings:?}"
+    );
+}
+
+#[test]
+fn local_mock_sparse_diff_does_not_fragment_parquet_parts() {
+    // 150,000 identical keys + 10 differing keys with default WAL rotation:
+    // sparse diff WAL checkpoints must NOT fragment 10 diff rows across multiple
+    // tiny Parquet part files.
+    let mut left = Vec::with_capacity(150_010);
+    let mut right = Vec::with_capacity(150_000);
+    for i in 0..150_000usize {
+        let k = format!("k/{i:06}.dat");
+        left.push(k.clone());
+        right.push(k);
+    }
+    for i in 0..10usize {
+        left.push(format!("k/{:06}-only.dat", i * 15_000));
+    }
+    let left_srv = sorted(left);
+    let right_srv = sorted(right);
+
+    let server = MockS3Server::start(move |request, _| {
+        let keys = if request.path.starts_with("/left") {
+            &left_srv
+        } else {
+            &right_srv
+        };
+        let after = request
+            .query
+            .get("continuation-token")
+            .or_else(|| request.query.get("start-after"))
+            .map(String::as_str)
+            .unwrap_or("");
+        let start = if after.is_empty() {
+            0
+        } else {
+            keys.partition_point(|k| k.as_str() <= after)
+        };
+        let max_keys: usize = request
+            .query
+            .get("max-keys")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000);
+        let end = (start + max_keys).min(keys.len());
+        let page: Vec<&str> = keys[start..end].iter().map(String::as_str).collect();
+        let truncated = end < keys.len();
+        let next = truncated.then(|| page.last().copied().unwrap());
+        MockResponse::ok_xml(list_bucket_xml_stable(&page, &[], truncated, next))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("sparse-diff");
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "-o",
+            out.to_str().unwrap(),
+            "-c",
+            "8",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["diff"]["left_only"], 10);
+    assert_eq!(res["diff"]["equal"], 150_000);
+    assert_eq!(res["output"]["rows"], 10);
+    assert_eq!(
+        res["output"]["files"].as_array().unwrap().len(),
+        1,
+        "sparse diff with 10 rows across 150k equal keys must emit 1 compact Parquet part, got: {}",
+        res["output"]["files"]
+    );
+}
+
+#[test]
+fn local_mock_fresh_dir_self_heals_orphan_tmp_and_unlocked_lock_but_rejects_committed() {
+    let server = MockS3Server::start(move |request, _| {
+        MockResponse::ok_xml(emulated_list(
+            &["a.txt".to_string(), "b.txt".to_string()],
+            &request.query,
+        ))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("self-heal");
+    std::fs::create_dir_all(&out).unwrap();
+    let tmp_part = out.join(".part-00000.parquet.tmp");
+    let tmp_wal = out.join("._checkpoint.wal.tmp");
+    let stale_lock = out.join("._s3tl.lock");
+    std::fs::write(&tmp_part, b"stale").unwrap();
+    std::fs::write(&tmp_wal, b"stale").unwrap();
+    std::fs::write(&stale_lock, b"").unwrap();
+
+    // 1. `--dry-run` must accept the directory AND must NOT delete the stale tmp files.
+    let dry_args = cli(
+        &server,
+        "list",
+        &["s3://b/", "-o", out.to_str().unwrap(), "--dry-run"],
+    );
+    let (code_d, stdout_d, stderr_d) = run_cli(&dry_args, dir.path());
+    assert_eq!(code_d, 0, "dry-run must accept orphan-tmp dir: {stderr_d}");
+    let rd: Value = serde_json::from_str(&stdout_d).unwrap();
+    assert_eq!(rd["status"], "planned");
+    assert!(tmp_part.exists(), "--dry-run must not mutate filesystem");
+
+    // 2. Real run cleans orphan `.tmp` files and succeeds cleanly.
+    let run_args = cli(
+        &server,
+        "list",
+        &["s3://b/", "-o", out.to_str().unwrap(), "--no-auto-hints"],
+    );
+    let (code, stdout, stderr) = run_cli(&run_args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["stats"]["objects"], 2);
+    assert!(!tmp_part.exists());
+    assert!(!tmp_wal.exists());
+
+    // 3. Committed `part-00000.parquet` without `--resume` must still fail `usage.output_not_empty`.
+    let (code2, stdout2, stderr2) = run_cli(&run_args, dir.path());
+    let _ = failed_result(code2, &stdout2, &stderr2, 2, "usage.output_not_empty");
+}
+
+#[test]
+fn local_mock_ignore_configured_endpoint_urls_ignores_env_and_profile_but_honors_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let aws_cfg = dir.path().join("aws_config");
+    std::fs::write(
+        &aws_cfg,
+        "[default]\nendpoint_url = http://127.0.0.1:19999\nregion = us-east-1\n",
+    )
+    .unwrap();
+    let base_env = [
+        ("AWS_CONFIG_FILE", aws_cfg.to_str().unwrap()),
+        ("AWS_ENDPOINT_URL", "http://127.0.0.1:19998"),
+        ("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true"),
+        ("AWS_ACCESS_KEY_ID", "test"),
+        ("AWS_SECRET_ACCESS_KEY", "test"),
+        ("AWS_REGION", "us-east-1"),
+    ];
+
+    // 1. Without CLI `--endpoint-url`, both env and profile endpoint_url are ignored
+    //    (verified offline via `--dry-run`).
+    let args_no_cli = vec![
+        "list".to_string(),
+        "s3://example-bucket/".to_string(),
+        "--dry-run".to_string(),
+    ];
+    let (code1, stdout1, stderr1) = run_cli_with_env(&args_no_cli, dir.path(), &base_env);
+    assert_eq!(code1, 0, "stderr={stderr1}");
+    let r1: Value = serde_json::from_str(&stdout1).unwrap();
+    assert!(
+        r1["source"]["endpoint_url"].is_null(),
+        "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true must ignore env & profile endpoint_url: {r1}"
+    );
+
+    // 2. Explicit CLI `--endpoint-url` is STILL honored even when
+    //    AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true.
+    let args_with_cli = vec![
+        "list".to_string(),
+        "s3://example-bucket/".to_string(),
+        "--endpoint-url".to_string(),
+        "http://127.0.0.1:19997".to_string(),
+        "--dry-run".to_string(),
+    ];
+    let (code2, stdout2, stderr2) = run_cli_with_env(&args_with_cli, dir.path(), &base_env);
+    assert_eq!(code2, 0, "stderr={stderr2}");
+    let r2: Value = serde_json::from_str(&stdout2).unwrap();
+    assert_eq!(r2["source"]["endpoint_url"], "http://127.0.0.1:19997");
+}

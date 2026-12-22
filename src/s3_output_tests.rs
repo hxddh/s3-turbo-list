@@ -34,6 +34,7 @@ fn canonical_classification_gates_output_retry_and_pre_send_multipart() {
         request_id_2: None,
         bucket_region: None,
         body_excerpt: None,
+        has_s3_headers: true,
     };
     let req_timeout = S3Error::Service {
         status: 400,
@@ -43,6 +44,7 @@ fn canonical_classification_gates_output_retry_and_pre_send_multipart() {
         request_id_2: None,
         bucket_region: None,
         body_excerpt: None,
+        has_s3_headers: true,
     };
     let r2_522 = S3Error::Service {
         status: 522,
@@ -52,6 +54,7 @@ fn canonical_classification_gates_output_retry_and_pre_send_multipart() {
         request_id_2: None,
         bucket_region: None,
         body_excerpt: None,
+        has_s3_headers: false,
     };
     let internal_500 = S3Error::Service {
         status: 500,
@@ -61,6 +64,7 @@ fn canonical_classification_gates_output_retry_and_pre_send_multipart() {
         request_id_2: None,
         bucket_region: None,
         body_excerpt: None,
+        has_s3_headers: true,
     };
 
     // Before endpoint answers, Connect fails fast as EndpointUnreachable (not retried 10x).
@@ -754,7 +758,10 @@ mod whitebox_s3_mock {
                 .commit(&[crate::core::OutputPart { index: 0, rows: 1 }])
                 .await
                 .expect_err("commit should fail after attempt 1 drop + attempt 2 503");
-            assert!(err.contains("cannot commit"), "unexpected error: {err}");
+            assert!(
+                err.message.contains("cannot commit"),
+                "unexpected error: {err:?}"
+            );
             assert_eq!(put_calls.load(Ordering::SeqCst), 2);
             assert!(
                 deleted.load(Ordering::SeqCst),

@@ -201,8 +201,19 @@ impl JsonlTraceWriter {
     }
 }
 
+fn sanitize_event_for_trace(mut event: S3CompatEvent) -> S3CompatEvent {
+    if let Some(body) = event.truncated_raw_body.as_deref() {
+        event.truncated_raw_body = Some(crate::redact::redact_error_body(body, 512));
+    }
+    if let Some(msg) = event.s3_error_message.as_deref() {
+        event.s3_error_message = Some(crate::redact::redact_error_body(msg, msg.len().max(512)));
+    }
+    event
+}
+
 impl S3TraceWriter for JsonlTraceWriter {
     fn write_event(&self, event: S3CompatEvent) {
+        let event = sanitize_event_for_trace(event);
         let Ok(mut buf) = serde_json::to_vec(&event) else {
             return;
         };
@@ -248,6 +259,7 @@ pub struct StderrTraceWriter;
 impl S3TraceWriter for StderrTraceWriter {
     fn write_event(&self, event: S3CompatEvent) {
         use std::io::Write;
+        let event = sanitize_event_for_trace(event);
         if let Ok(json) = serde_json::to_string(&event) {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "{}", json);

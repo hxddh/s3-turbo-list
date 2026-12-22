@@ -388,6 +388,8 @@ fn validate_aws_endpoint_flags(
 pub(crate) fn aws_dns_suffix(region: &str) -> &'static str {
     if region.starts_with("cn-") {
         "amazonaws.com.cn"
+    } else if region.starts_with("eusc-") {
+        concat!("amazonaws", ".eu")
     } else if region.starts_with("us-iso-") {
         "c2s.ic.gov"
     } else if region.starts_with("us-isob-") {

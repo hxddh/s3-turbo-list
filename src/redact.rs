@@ -405,6 +405,229 @@ pub fn redact_url(url: &str) -> String {
     format!("{scheme}://<redacted>")
 }
 
+/// Sanitize a diagnostic HTTP error body before persisting to `--trace` or logs,
+/// redacting reflected authorization/session headers, sensitive XML elements,
+/// query tokens, embedded URLs, and AWS access key IDs, then truncating cleanly
+/// to at most `max_bytes` on a UTF-8 character boundary.
+pub(crate) fn redact_error_body(raw: &str, max_bytes: usize) -> String {
+    if raw.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let s = redact_xml_sensitive_tags(raw);
+    let s = redact_header_lines(&s);
+    let s = redact_embedded_urls(&s);
+    let s = redact_sensitive_kv(&s);
+    let mut s = redact_aws_key_ids(&s);
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || from + nb.len() > hb.len() {
+        return None;
+    }
+    let first = nb[0];
+    let mut i = from;
+    while i + nb.len() <= hb.len() {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i..i + nb.len()]
+                .iter()
+                .zip(nb)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn redact_xml_sensitive_tags(input: &str) -> String {
+    const TAGS: &[&str] = &[
+        "awsaccesskeyid",
+        "secretaccesskey",
+        "sessiontoken",
+        "securitytoken",
+        "signatureprovided",
+    ];
+    let mut cur = input.to_string();
+    for &tag in TAGS {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let mut out = String::with_capacity(cur.len());
+        let mut pos = 0;
+        while let Some(start) = find_ascii_ci(&cur, &open, pos) {
+            let val_start = start + open.len();
+            out.push_str(&cur[pos..val_start]);
+            out.push_str("<redacted>");
+            if let Some(end) = find_ascii_ci(&cur, &close, val_start) {
+                pos = end;
+            } else {
+                pos = cur.len();
+                break;
+            }
+        }
+        if pos == 0 {
+            continue;
+        }
+        out.push_str(&cur[pos..]);
+        cur = out;
+    }
+    cur
+}
+
+fn redact_header_lines(input: &str) -> String {
+    const HEADERS: &[&str] = &[
+        "authorization:",
+        "proxy-authorization:",
+        "x-amz-security-token:",
+        "x-amz-s3session-token:",
+        "x-amz-sso_bearer_token:",
+        "cookie:",
+        "set-cookie:",
+    ];
+    let mut cur = input.to_string();
+    for &hdr in HEADERS {
+        let mut out = String::with_capacity(cur.len());
+        let mut pos = 0;
+        while let Some(start) = find_ascii_ci(&cur, hdr, pos) {
+            // Require header name to start at beginning or after a delimiter so
+            // unrelated prose words don't match accidentally.
+            let prev_ok = start == 0
+                || matches!(
+                    cur.as_bytes()[start - 1],
+                    b'\n' | b'\r' | b' ' | b'\t' | b'>' | b'"' | b'\'' | b'{' | b','
+                );
+            if !prev_ok {
+                out.push_str(&cur[pos..start + hdr.len()]);
+                pos = start + hdr.len();
+                continue;
+            }
+            let val_start = start + hdr.len();
+            out.push_str(&cur[pos..val_start]);
+            let mut end = val_start;
+            let bytes = cur.as_bytes();
+            while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n' | b'<') {
+                end += 1;
+            }
+            if val_start < end && bytes[val_start] == b' ' {
+                out.push(' ');
+            }
+            out.push_str("<redacted>");
+            pos = end;
+        }
+        if pos == 0 {
+            continue;
+        }
+        out.push_str(&cur[pos..]);
+        cur = out;
+    }
+    cur
+}
+
+fn redact_embedded_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+    while pos < input.len() {
+        let next = ["https://", "http://", "s3://"]
+            .into_iter()
+            .filter_map(|scheme| find_ascii_ci(input, scheme, pos))
+            .min();
+        let Some(start) = next else {
+            out.push_str(&input[pos..]);
+            return out;
+        };
+        out.push_str(&input[pos..start]);
+        let bytes = input.as_bytes();
+        let mut end = start;
+        while end < bytes.len()
+            && !bytes[end].is_ascii_whitespace()
+            && !matches!(bytes[end], b'"' | b'\'' | b'<' | b'>' | b')' | b']')
+        {
+            end += 1;
+        }
+        let token = &input[start..end];
+        if token.contains('@') || token.contains('?') || token.contains('#') {
+            out.push_str(&redact_url(token));
+        } else {
+            out.push_str(token);
+        }
+        pos = end;
+    }
+    out
+}
+
+fn redact_sensitive_kv(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "x-amz-security-token=",
+        "x-amz-s3session-token=",
+        "x-amz-signature=",
+        "x-amz-credential=",
+        "aws_secret_access_key=",
+        "aws_session_token=",
+    ];
+    let mut cur = input.to_string();
+    for &key in KEYS {
+        let mut out = String::with_capacity(cur.len());
+        let mut pos = 0;
+        while let Some(start) = find_ascii_ci(&cur, key, pos) {
+            let val_start = start + key.len();
+            out.push_str(&cur[pos..val_start]);
+            let bytes = cur.as_bytes();
+            let mut end = val_start;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'&' | b'<' | b'>' | b'"' | b'\'')
+            {
+                end += 1;
+            }
+            out.push_str("<redacted>");
+            pos = end;
+        }
+        if pos == 0 {
+            continue;
+        }
+        out.push_str(&cur[pos..]);
+        cur = out;
+    }
+    cur
+}
+
+fn redact_aws_key_ids(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 20 <= bytes.len()
+            && (&bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA")
+            && bytes[i + 4..i + 20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && (i + 20 == bytes.len() || !bytes[i + 20].is_ascii_alphanumeric())
+        {
+            out.push_str("<redacted>");
+            i += 20;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "redact_tests.rs"]
 mod tests;

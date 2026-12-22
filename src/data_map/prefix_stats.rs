@@ -382,6 +382,56 @@ impl PrefixStats {
         }
     }
 
+    pub(super) fn snapshot(&self) -> Vec<core::PrefixSketchEntry> {
+        self.prefixes
+            .iter()
+            .zip(&self.slots)
+            .map(|(prefix, slot)| core::PrefixSketchEntry {
+                prefix: prefix.clone(),
+                est_objects: slot.agg.est_objects,
+                objects: slot.agg.objects,
+                bytes: slot.agg.bytes,
+            })
+            .collect()
+    }
+
+    pub(super) fn from_snapshot(entries: &[core::PrefixSketchEntry]) -> Self {
+        let mut stats = Self::default();
+        if entries.is_empty() {
+            return stats;
+        }
+        let mut items: Vec<(String, PrefixAggregate)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.prefix.clone(),
+                    PrefixAggregate {
+                        est_objects: e.est_objects.max(e.objects),
+                        objects: e.objects,
+                        bytes: e.bytes,
+                    },
+                )
+            })
+            .collect();
+        if items.len() > PREFIX_SKETCH_CAPACITY {
+            let cmp = |a: &(String, PrefixAggregate), b: &(String, PrefixAggregate)| {
+                b.1.est_objects
+                    .cmp(&a.1.est_objects)
+                    .then_with(|| b.1.objects.cmp(&a.1.objects))
+                    .then_with(|| b.1.bytes.cmp(&a.1.bytes))
+                    .then_with(|| a.0.cmp(&b.0))
+            };
+            items.select_nth_unstable_by(PREFIX_SKETCH_CAPACITY, cmp);
+            items.truncate(PREFIX_SKETCH_CAPACITY);
+        }
+        stats.total_objects = items.iter().map(|(_, a)| a.objects).sum();
+        stats.total_bytes = items
+            .iter()
+            .fold(0u64, |acc, (_, a)| acc.saturating_add(a.bytes));
+        stats.rebuild_from_entries(items);
+        stats
+    }
+
     pub(super) fn top_prefixes(&self, limit: usize) -> Vec<core::PrefixMetric> {
         let mut entries: Vec<(&str, usize, u64)> = self
             .prefixes
@@ -409,6 +459,33 @@ impl PrefixStats {
             })
             .collect()
     }
+}
+
+/// Merge two persisted `PrefixStats` snapshots via Space-Saving parallel merge.
+pub(crate) fn merge_prefix_snapshots(
+    a: &[core::PrefixSketchEntry],
+    b: &[core::PrefixSketchEntry],
+) -> Vec<core::PrefixSketchEntry> {
+    if a.is_empty() {
+        return b.to_vec();
+    }
+    if b.is_empty() {
+        return a.to_vec();
+    }
+    let mut left = PrefixStats::from_snapshot(a);
+    left.merge(PrefixStats::from_snapshot(b));
+    left.snapshot()
+}
+
+/// Rank top-`limit` prefixes from a persisted `PrefixStats` snapshot.
+pub(crate) fn top_prefixes_from_snapshot(
+    entries: &[core::PrefixSketchEntry],
+    limit: usize,
+) -> Vec<core::PrefixMetric> {
+    if entries.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    PrefixStats::from_snapshot(entries).top_prefixes(limit)
 }
 
 /// Prefix accounting that coalesces runs of equal prefixes. Listing batches

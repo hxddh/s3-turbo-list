@@ -64,6 +64,7 @@ fn virtual_host_fallback_signal_strictly_matches_subdomain_dns_and_tls_name_mism
             request_id_2: None,
             bucket_region: None,
             body_excerpt: None,
+            has_s3_headers: true,
         },
         S3Error::Service {
             status: 404,
@@ -73,6 +74,7 @@ fn virtual_host_fallback_signal_strictly_matches_subdomain_dns_and_tls_name_mism
             request_id_2: None,
             bucket_region: None,
             body_excerpt: None,
+            has_s3_headers: true,
         },
         S3Error::Tls("unknown issuer".into()),
         S3Error::Timeout("connect timed out".into()),
@@ -96,6 +98,7 @@ fn virtual_host_fallback_handles_non_s3_ingress_responses_without_masking_s3_err
             request_id_2: None,
             bucket_region: None,
             body_excerpt: Some("<html>nginx</html>".into()),
+            has_s3_headers: false,
         };
         assert!(!ingress.is_s3_protocol_response());
         assert!(
@@ -103,7 +106,9 @@ fn virtual_host_fallback_handles_non_s3_ingress_responses_without_masking_s3_err
             "non-S3 ingress HTTP {status} should trigger path-style fallback probe"
         );
     }
-    // Same status codes carrying any S3 protocol header (e.g. x-amz-request-id) must NOT fall back.
+    // Same status codes carrying any S3 protocol header (e.g. x-amz-request-id,
+    // Cloudflare R2 cf-ray / server: cloudflare, Backblaze B2 x-bz-*, MinIO x-minio-*,
+    // Ceph x-rgw-*) must NOT fall back.
     for status in [400u16, 404, 421, 502, 503] {
         let real_s3 = S3Error::Service {
             status,
@@ -113,11 +118,55 @@ fn virtual_host_fallback_handles_non_s3_ingress_responses_without_masking_s3_err
             request_id_2: None,
             bucket_region: None,
             body_excerpt: None,
+            has_s3_headers: false,
         };
         assert!(real_s3.is_s3_protocol_response());
         assert!(
             !real_s3.is_virtual_host_fallback_signal(),
             "S3 response HTTP {status} with request_id must not trigger fallback"
         );
+        let r2_or_b2 = S3Error::Service {
+            status,
+            code: None,
+            message: None,
+            request_id: None,
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: None,
+            has_s3_headers: true,
+        };
+        assert!(r2_or_b2.is_s3_protocol_response());
+        assert!(
+            !r2_or_b2.is_virtual_host_fallback_signal(),
+            "S3 response HTTP {status} with provider S3 headers must not trigger fallback"
+        );
     }
+
+    // Verify header recognizer directly for R2, B2, MinIO, Ceph RGW vs plain NGINX.
+    for (hdr, val) in [
+        ("cf-ray", "8abc123456-LAX"),
+        ("server", "cloudflare"),
+        ("server", "MinIO"),
+        ("server", "AmazonS3"),
+        ("x-bz-request-id", "bz-123"),
+        ("x-bz-content-sha1", "none"),
+        ("x-minio-deployment-id", "abc"),
+        ("x-rgw-object-type", "Normal"),
+        ("x-amz-error-code", "NoSuchBucket"),
+        ("content-type", "application/xml"),
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::HeaderName::from_bytes(hdr.as_bytes()).unwrap(),
+            http::HeaderValue::from_str(val).unwrap(),
+        );
+        assert!(
+            headers_indicate_s3_storage(&h),
+            "expected ({hdr}: {val}) to be recognized as S3 storage"
+        );
+    }
+    let mut nginx = HeaderMap::new();
+    nginx.insert("server", http::HeaderValue::from_static("nginx/1.25.3"));
+    nginx.insert("content-type", http::HeaderValue::from_static("text/html"));
+    assert!(!headers_indicate_s3_storage(&nginx));
 }
