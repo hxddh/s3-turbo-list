@@ -98,7 +98,7 @@ fn test_a_finished_segment_accepts_no_cut() {
     let control = SegmentControl::new_child(Some("b/x/".to_string())).starting_at("a/1");
     control.record_page("a/9");
     control.mark_finished();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     // A probe answering late proposes a cut still above the cursor.
     assert_eq!(
         control.accept_split_now_into(0, vec!["b/".to_string()], &tx),
@@ -123,7 +123,7 @@ fn test_apply_cuts_now_succeeds_during_inflight_runtime_probe() {
 
     // When the in-flight runtime probe later finishes with a stale cut past
     // the newly shrunk end ("b/"), accept_split_now_into cleanly discards it.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     assert_eq!(
         control.accept_split_now_into(0, vec!["f/".to_string()], &tx),
         0
@@ -162,7 +162,7 @@ fn test_multi_way_split_yields_contiguous_children_last_first() {
     let control = SegmentControl::new(Some("z".to_string()));
     control.record_page("b");
     control.splitting.store(true, Ordering::Relaxed);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     // Unordered, with one cut behind the cursor and one past the end.
     let accepted = control.accept_split_now_into(
         0,
@@ -208,7 +208,7 @@ fn test_cuts_before_a_segment_start_are_dropped_before_its_first_page() {
     // its start would re-list its parent's range.
     let control = SegmentControl::new_child(Some("z".into())).starting_at("m");
     control.splitting.store(true, Ordering::Relaxed);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     let accepted = control.accept_split_now_into(0, vec!["b".into(), "f".into(), "p".into()], &tx);
     assert_eq!(accepted, 1);
     let starts: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
@@ -222,7 +222,7 @@ fn test_cuts_before_a_segment_start_are_dropped_before_its_first_page() {
 fn test_outside_cuts_wait_for_the_page_being_shaped() {
     let control = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
     control.splitting.store(true, Ordering::Relaxed);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     let shaping = control.shaping();
     let accepter = {
         let control = Arc::clone(&control);
@@ -248,7 +248,7 @@ fn test_a_probe_split_is_queued_before_its_segment_can_finish() {
     for _ in 0..20_000 {
         let control = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
         control.splitting.store(true, Ordering::Relaxed);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
         let probe = {
             let control = Arc::clone(&control);
             std::thread::spawn(move || control.accept_split_now_into(0, vec!["m".into()], &tx))
@@ -275,7 +275,7 @@ fn test_discovery_apply_cuts_and_runtime_split_preserve_segment_order() {
     // MUST yield strictly ascending key order with zero inversions!
     let parent = Arc::new(SegmentControl::new(Some("z".into())).starting_at("a"));
     parent.record_page("b");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
 
     // Runtime split fires first on [a, z) -> cuts at "m", shrinking parent to [a, m).
     parent.splitting.store(true, Ordering::Relaxed);
@@ -399,7 +399,7 @@ fn test_segment_control_accepts_valid_split() {
     let control = SegmentControl::new(Some("small/".to_string()));
     control.record_page("big/a/05");
     control.splitting.store(true, Ordering::Relaxed);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
 
     assert_eq!(
         control.accept_split_now_into(0, vec!["big/b/".to_string()], &tx),
@@ -418,7 +418,7 @@ fn test_segment_control_rejects_stale_split() {
     let control = SegmentControl::new(None);
     control.record_page("big/c/99");
     control.splitting.store(true, Ordering::Relaxed);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
 
     assert_eq!(
         control.accept_split_now_into(0, vec!["big/b/".to_string()], &tx),
@@ -434,7 +434,7 @@ fn test_segment_control_rejects_out_of_range_split() {
     // The proposed cut is at or beyond the current end boundary.
     let control = SegmentControl::new(Some("d/".to_string()));
     control.record_page("a/1");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     assert_eq!(
         control.accept_split_now_into(0, vec!["d/".to_string()], &tx),
         0
@@ -525,7 +525,7 @@ fn test_right_side_diff_split_respects_left_final_cursor() {
         Some(("right/m0000".to_string(), Some("right/z".to_string())))
     );
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     // Cuts at or below left's final cursor (`right/c0000`, `right/m0000`)
     // must be rejected so left keys stay matched in the parent range.
     let accepted = left.accept_right_split_now_into(
@@ -569,7 +569,7 @@ fn test_right_heavy_discovery_cuts_delegate_after_left_finishes() {
     left.record_page("left/c0000");
     left.mark_finished();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     // Discovery hands over cuts in left key space after left already finished:
     // must delegate to right twin instead of dropping the cuts.
     let accepted = left.apply_cuts_now_into(
@@ -603,7 +603,7 @@ fn test_right_heavy_discovery_cuts_delegate_after_left_finishes() {
 fn test_exact_leaf_prefix_scoping_sets_exclusive_end_and_scoped_children() {
     let parent = SegmentControl::new(None).starting_at("");
     parent.record_page("p000/obj-001");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     let accepted = parent.apply_cuts_now_into(
         0,
         &[
@@ -657,7 +657,7 @@ fn test_left_side_diff_split_succeeds_after_right_side_finishes() {
     // Cuts at or below right's final cursor (`left/b0000`, `left/c0000`)
     // are rejected; cuts strictly past it (`left/m0000`, `left/t0000`) are
     // accepted even though `right` already finished.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     let accepted = left.accept_split_now_into(
         0,
         vec![
@@ -793,7 +793,7 @@ fn test_diff_head_blocking_concentrates_split_budget_on_merge_head_at_page_one()
 
 #[test]
 fn test_asymmetric_right_split_without_left_finished() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     let right = Arc::new(SegmentControl::new(Some("r/z".to_string())).starting_at("r/a000"));
     for i in 0..SPLIT_MIN_PAGES {
         right.record_page(&format!("r/a{i:03}"));
@@ -828,7 +828,7 @@ fn test_asymmetric_right_split_without_left_finished() {
 
 #[test]
 fn test_runtime_split_blocks_repeat_halving_until_page_progress() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     // Segment has completed SPLIT_MIN_PAGES pages and is now stalled waiting
     // on a slow in-flight page response (cursor & pages stay frozen).
     let control =

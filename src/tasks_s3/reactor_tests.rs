@@ -234,7 +234,8 @@ async fn late_boundaries_merged_keeps_same_side_round_two_and_drops_cross_side_s
 
 #[test]
 fn hand_over_splits_pending_children_in_descending_order() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) =
+        crate::tasks_s3::split::split_channel(crate::tasks_s3::split::SPLIT_QUEUE_SOFT_CAP);
     let controls = std::collections::HashMap::new();
     let mut pending = vec![(
         7usize,

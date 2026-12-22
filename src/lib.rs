@@ -28,6 +28,7 @@ mod error;
 mod flat_cut;
 mod hedge;
 mod mon;
+mod parquet_output;
 mod parquet_thrift;
 mod parquet_v2;
 mod probe;

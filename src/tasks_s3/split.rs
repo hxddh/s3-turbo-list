@@ -60,7 +60,94 @@ pub(super) struct SplitRange {
     pub(super) from_discovery: bool,
 }
 
-pub(super) type SplitSender = tokio::sync::mpsc::UnboundedSender<SplitRange>;
+/// Soft queue watermark above which new speculative runtime split probes pause
+/// until the reactor drains pending split children. Actual `send` stays
+/// synchronous and lossless so cuts accepted under `SegmentControl::shaping`
+/// can never deadlock or drop keys.
+pub(super) const SPLIT_QUEUE_SOFT_CAP: usize = 1024;
+
+struct SplitQueueInner {
+    queue: std::sync::Mutex<std::collections::VecDeque<SplitRange>>,
+    notify: tokio::sync::Notify,
+    senders: std::sync::atomic::AtomicUsize,
+    soft_cap: usize,
+}
+
+pub(super) struct SplitSender {
+    shared: Arc<SplitQueueInner>,
+}
+
+impl Clone for SplitSender {
+    fn clone(&self) -> Self {
+        self.shared.senders.fetch_add(1, Ordering::Relaxed);
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl Drop for SplitSender {
+    fn drop(&mut self) {
+        if self.shared.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shared.notify.notify_waiters();
+        }
+    }
+}
+
+impl SplitSender {
+    pub(super) fn send(&self, range: SplitRange) -> Result<(), SplitRange> {
+        self.shared.queue.lock().unwrap().push_back(range);
+        self.shared.notify.notify_one();
+        Ok(())
+    }
+
+    pub(super) fn is_congested(&self) -> bool {
+        self.shared.queue.lock().unwrap().len() >= self.shared.soft_cap
+    }
+}
+
+pub(super) struct SplitReceiver {
+    shared: Arc<SplitQueueInner>,
+}
+
+impl SplitReceiver {
+    pub(super) fn try_recv(&mut self) -> Result<SplitRange, ()> {
+        self.shared.queue.lock().unwrap().pop_front().ok_or(())
+    }
+
+    pub(super) async fn recv(&mut self) -> Option<SplitRange> {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut q = self.shared.queue.lock().unwrap();
+                if let Some(item) = q.pop_front() {
+                    return Some(item);
+                }
+                if self.shared.senders.load(Ordering::Acquire) == 0 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(super) fn split_channel(soft_cap: usize) -> (SplitSender, SplitReceiver) {
+    let shared = Arc::new(SplitQueueInner {
+        queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        notify: tokio::sync::Notify::new(),
+        senders: std::sync::atomic::AtomicUsize::new(1),
+        soft_cap: soft_cap.max(1),
+    });
+    (
+        SplitSender {
+            shared: Arc::clone(&shared),
+        },
+        SplitReceiver { shared },
+    )
+}
 
 /// The same relative key on the two sides of a diff: each side lists under
 /// its own prefix, and a range of the diff is the same keys after either.
@@ -265,6 +352,20 @@ impl SegmentControl {
             SPLIT_MIN_PAGES
         };
         Self::with_min_pages(end, min_pages)
+    }
+
+    /// Lower the initial LAN watermark (`SPLIT_MIN_PAGES = 4`) to the WAN
+    /// watermark (`2`) once the first page measures `>= 50 ms` RTT (segments
+    /// spawned at `t = 0` start before any latency sample exists).
+    pub(super) fn adapt_wan_min_pages(&self, latency_ms: Option<f64>) {
+        if latency_ms.is_some_and(|ms| ms >= 50.0) {
+            let _ = self.next_probe_page.compare_exchange(
+                SPLIT_MIN_PAGES,
+                2,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
     }
 
     /// Attach an exact leaf prefix scope (inherited by runtime-split children).
@@ -589,7 +690,8 @@ impl SegmentControl {
             return true;
         }
         if pages >= 1
-            && is_head_blocking
+            && (is_head_blocking
+                || (deep_tail && self.last_runtime_split_page.load(Ordering::Acquire) == 0))
             && next <= SPLIT_MIN_PAGES
             && self.probe_failures.load(Ordering::Relaxed) == 0
         {
@@ -1169,14 +1271,7 @@ async fn cut_flat_run(
                 return SplitProbe::TooShort;
             }
             let k = k.min(children - 1);
-            // Overflow-safe positions in thousandths of a page span, evenly over the range.
-            let span = (spans * 1000.0).min(u128::MAX as f64) as u128;
-            let candidates: Vec<String> = (1..=k as u128)
-                .filter_map(|j| {
-                    let pos = crate::flat_cut::mul_div_u128(span, j, k as u128 + 1)?;
-                    scale.at_fraction(pos, 1000)
-                })
-                .collect();
+            let candidates = scale.even_cuts(0.0, spans, k);
             let found = futures_util::future::join_all(
                 candidates
                     .into_iter()
@@ -1248,11 +1343,9 @@ fn local_cuts_with_min_span(
         return Some(Vec::new());
     }
     let k = k.min(children - 1);
-    let mut cuts: Vec<String> = (1..=k)
-        .filter_map(|j| {
-            let at = from + (to - from) * j as f64 / (k + 1) as f64;
-            scale.at_fraction((at * 1000.0) as u128, 1000)
-        })
+    let mut cuts: Vec<String> = scale
+        .even_cuts(from, to, k)
+        .into_iter()
         .filter(|c| c.as_str() > cursor && c.as_str() < end)
         .collect();
     cuts.sort();
@@ -1488,6 +1581,9 @@ pub(super) fn maybe_start_split_probes(
     split_tx: &SplitSender,
     probes: &mut tokio::task::JoinSet<()>,
 ) {
+    if split_tx.is_congested() {
+        return;
+    }
     let free = unreserved_slots(controls, idle_capacity);
     let targets = select_split_targets_with_budget(controls, free, policy, eligible);
     if targets.is_empty() {
@@ -1570,17 +1666,38 @@ pub(super) fn maybe_start_split_probes(
         };
         let split_tx = split_tx.clone();
         let deep_tail = policy.deep_tail;
+        let flat_leaf_run = control.latest_sample().and_then(|(first, last, keys)| {
+            if keys < 2
+                || !first.starts_with(&listing_prefix)
+                || !last.starts_with(&listing_prefix)
+                || first[listing_prefix.len()..].contains('/')
+                || last[listing_prefix.len()..].contains('/')
+            {
+                return None;
+            }
+            crate::flat_cut::RunScale::new(&first, &last, &listing_prefix)?;
+            Some(FlatRun {
+                prefix: listing_prefix.clone(),
+                first_key: first,
+                last_key: last,
+                keys,
+            })
+        });
         probes.spawn(async move {
-            let found = probe_split_candidate(
-                &probe_ctx,
-                &listing_prefix,
-                &cursor,
-                end.as_deref(),
-                &flat_high,
-                share,
-                deep_tail,
-            )
-            .await;
+            let found = if let Some(run) = flat_leaf_run {
+                cut_flat_run(&probe_ctx, run, &cursor, end.as_deref(), share, deep_tail).await
+            } else {
+                probe_split_candidate(
+                    &probe_ctx,
+                    &listing_prefix,
+                    &cursor,
+                    end.as_deref(),
+                    &flat_high,
+                    share,
+                    deep_tail,
+                )
+                .await
+            };
             match found {
                 SplitProbe::Cut(_) if probe_ctx.is_quit() => {
                     // The run is stopping: its resume ranges are being taken.
@@ -1641,6 +1758,9 @@ pub(super) fn maybe_start_right_split_probes(
     split_tx: &SplitSender,
     probes: &mut tokio::task::JoinSet<()>,
 ) {
+    if split_tx.is_congested() {
+        return;
+    }
     let free = unreserved_slots(controls, idle_capacity);
     if free == 0 {
         return;

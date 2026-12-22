@@ -123,8 +123,9 @@ Local `-o DIR` datasets contain:
 - Resuming an already-complete dataset with matching parameters replays
   `_result.json` (exit 0).
 - Parquet file key-value metadata records `s3tl.schema` = `s3tl.list/2`,
-  `s3tl.list-versions/2`, or `s3tl.diff/2`. `last_modified` values at or before
-  `1970-01-01T00:00:00Z` are written as `NULL`.
+  `s3tl.list-versions/2`, or `s3tl.diff/2`. Pre-1970 `last_modified` timestamps
+  and `1970-01-01T00:00:00Z` are preserved losslessly as signed milliseconds;
+  only absent timestamps are written as `NULL`.
 
 ## S3 Output (`-o s3://bucket/prefix/`)
 

@@ -6,8 +6,9 @@
 
 use super::chain::flat_list_run_to_complete;
 use super::split::{
-    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SegmentControl, SplitProbePolicy, SplitRange,
-    SplitSender, SplitWake, maybe_start_right_split_probes, maybe_start_split_probes,
+    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SPLIT_QUEUE_SOFT_CAP, SegmentControl,
+    SplitProbePolicy, SplitRange, SplitReceiver, SplitSender, SplitWake,
+    maybe_start_right_split_probes, maybe_start_split_probes, split_channel,
 };
 use super::{JoinFailure, classify_join_failure};
 use crate::core;
@@ -18,13 +19,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SegmentOutcome {
     index: usize,
     completed: bool,
     /// An original hint segment (counted in the heartbeat's done/remaining),
     /// not a runtime-split child.
     from_hints: bool,
+    /// Exact number of batches sent to `data_map_channel` by this segment.
+    pages_sent: usize,
+    /// Disjoint child subdirectories discovered in S3 Express directory-tree mode.
+    subdirs: Vec<String>,
 }
 
 // ── Public entry point ─────────────────────────────────────
@@ -48,18 +53,38 @@ impl DiscoveryBatch {
     }
 }
 
+/// Number of buffered early discovery rounds before intermediate waves drop
+/// (safe because `LateBoundaries::done` always carries the complete final set).
+const EARLY_BOUNDARIES_CAP: usize = 64;
+
+/// Shared byte budget capping buffered diff side-channel pages across ranges.
+const DIFF_SIDE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
 /// Startup boundaries still being discovered while the listing runs. Each
 /// round of discovery hands what it found so far to `early` (the root
 /// probe's CommonPrefixes arrive a round trip in, long before the flat runs
 /// under them are cut); `done` resolves to all of them. Every batch becomes
 /// cuts of the running segments as it arrives.
 pub struct LateBoundaries {
-    early: tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
+    early: tokio::sync::mpsc::Receiver<Vec<String>>,
     done: std::pin::Pin<Box<dyn std::future::Future<Output = DiscoveryBatch> + Send>>,
 }
 
-/// Where a discovery hands its batches (see `LateBoundaries`).
-pub type EarlyBoundaries = tokio::sync::mpsc::UnboundedSender<Vec<String>>;
+/// Bounded early-boundary channel handed to startup discovery (`LateBoundaries`).
+/// Intermediate early waves drop cleanly if the channel is full because `done`
+/// always delivers the complete boundary set.
+#[derive(Clone)]
+pub struct EarlyBoundaries(tokio::sync::mpsc::Sender<Vec<String>>);
+
+impl EarlyBoundaries {
+    pub fn send(&self, bounds: Vec<String>) -> Result<(), Vec<String>> {
+        match self.0.try_send(bounds) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(v)) => Err(v),
+        }
+    }
+}
 
 /// What a running discovery produced next.
 enum Discovered {
@@ -89,10 +114,10 @@ impl LateBoundaries {
         F: FnOnce(EarlyBoundaries) -> Fut,
         Fut: std::future::Future<Output = DiscoveryBatch> + Send + 'static,
     {
-        let (tx, early) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, early) = tokio::sync::mpsc::channel(EARLY_BOUNDARIES_CAP);
         Self {
             early,
-            done: Box::pin(discovery(tx)),
+            done: Box::pin(discovery(EarlyBoundaries(tx))),
         }
     }
 }
@@ -160,6 +185,8 @@ struct Pairs {
     tally: Arc<Mutex<crate::data_map::DiffTally>>,
     /// Where each range starts, for a resume (`DiffProgress`).
     progress: Option<Arc<crate::data_map::DiffProgress>>,
+    /// Shared byte budget capping buffered pages across concurrent diff sides.
+    side_budget: Arc<core::SideByteBudget>,
 }
 
 /// List a diff range by range: each range of the key space is listed on
@@ -178,6 +205,9 @@ pub async fn diff_ranges_task(
     merge_head: Option<tokio::sync::watch::Receiver<usize>>,
     late: Option<LateBoundaries>,
 ) {
+    let side_budget = Arc::new(core::SideByteBudget::new(DIFF_SIDE_BYTE_BUDGET));
+    let order = right.ranges.order;
+    order.attach_side_budget(Arc::clone(&side_budget));
     let pairs = Pairs {
         keys: KeyMap::new(left_prefix, &right.prefix),
         strip: (left_prefix.len(), right.prefix.len()),
@@ -186,9 +216,9 @@ pub async fn diff_ranges_task(
         compare: right.compare,
         tally: right.ranges.tally,
         progress: right.ranges.progress,
+        side_budget,
     };
     pairs.right.start();
-    let order = right.ranges.order;
     flat_reactor_task(
         ctx,
         left_prefix,
@@ -333,10 +363,7 @@ impl<'a> ReactorState<'a> {
         }
     }
 
-    fn drain_split_rx(
-        &mut self,
-        split_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SplitRange>,
-    ) -> bool {
+    fn drain_split_rx(&mut self, split_rx: &mut SplitReceiver) -> bool {
         let mut drained = Vec::new();
         while let Ok(range) = split_rx.try_recv() {
             self.split_count += 1;
@@ -475,13 +502,15 @@ impl<'a> ReactorState<'a> {
             }
 
             self.set.spawn(async move {
-                let completed =
+                let res =
                     flat_list_run_to_complete(&task_ctx, index, &start_prefix, &start, &control)
                         .await;
                 SegmentOutcome {
                     index,
-                    completed,
+                    completed: res.completed,
                     from_hints,
+                    pages_sent: res.pages_sent,
+                    subdirs: res.subdirs,
                 }
             });
         }
@@ -634,7 +663,7 @@ impl<'a> ReactorState<'a> {
     fn handle_segment_join(
         &mut self,
         joined: Option<Result<SegmentOutcome, tokio::task::JoinError>>,
-        split_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SplitRange>,
+        split_rx: &mut SplitReceiver,
         late_active: bool,
         head_id: Option<usize>,
     ) {
@@ -652,7 +681,34 @@ impl<'a> ReactorState<'a> {
                     }
                 } else {
                     self.starts.remove(&outcome.index);
-                    if let Some(wal) = &self.wal {
+                    if self.ctx.express_dir_tree {
+                        let mut wal_children = Vec::with_capacity(outcome.subdirs.len());
+                        for child_prefix in outcome.subdirs {
+                            let child_idx = self.next_child_index;
+                            self.next_child_index += 1;
+                            if self.wal.is_some() {
+                                wal_children.push((child_idx, child_prefix.clone()));
+                            }
+                            self.pending_children.push((
+                                child_idx,
+                                SplitRange {
+                                    parent: outcome.index,
+                                    start: String::new(),
+                                    end: None,
+                                    scoped_prefix: Some(child_prefix),
+                                    end_exclusive: false,
+                                    from_discovery: false,
+                                },
+                            ));
+                        }
+                        if let Some(wal) = &self.wal {
+                            wal.register_express_subdirs_and_finish(
+                                outcome.index,
+                                &wal_children,
+                                outcome.pages_sent,
+                            );
+                        }
+                    } else if let Some(wal) = &self.wal {
                         let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
                         wal.finish_list_segment(outcome.index, sent);
                     }
@@ -689,7 +745,7 @@ impl<'a> ReactorState<'a> {
     fn handle_discovery_event(
         &mut self,
         event: Discovered,
-        split_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SplitRange>,
+        split_rx: &mut SplitReceiver,
         head_id: Option<usize>,
     ) -> bool {
         let mut finished_discovery = false;
@@ -733,11 +789,7 @@ impl<'a> ReactorState<'a> {
         finished_discovery
     }
 
-    fn handle_split_batch(
-        &mut self,
-        first: SplitRange,
-        split_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SplitRange>,
-    ) {
+    fn handle_split_batch(&mut self, first: SplitRange, split_rx: &mut SplitReceiver) {
         let mut batch = vec![first];
         while let Ok(more) = split_rx.try_recv() {
             batch.push(more);
@@ -753,21 +805,24 @@ impl<'a> ReactorState<'a> {
         self.link_children_batch(batch);
     }
 
-    async fn abort_and_finalize(
-        mut self,
-        completed_normally: bool,
-        split_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SplitRange>,
-    ) {
+    async fn abort_and_finalize(mut self, completed_normally: bool, split_rx: &mut SplitReceiver) {
         if !completed_normally && self.ctx.is_quit() {
             self.set.abort_all();
             let mut finished_on_abort: Vec<(usize, Option<String>)> = Vec::new();
+            let mut express_finished_on_abort: Vec<(usize, usize, Vec<String>)> = Vec::new();
             while let Some(joined) = self.set.join_next().await {
                 if let Ok(outcome) = joined
                     && outcome.completed
                 {
                     let control = self.controls.remove(&outcome.index);
                     self.starts.remove(&outcome.index);
-                    if self.wal.is_some() {
+                    if self.ctx.express_dir_tree {
+                        express_finished_on_abort.push((
+                            outcome.index,
+                            outcome.pages_sent,
+                            outcome.subdirs,
+                        ));
+                    } else if self.wal.is_some() {
                         let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
                         finished_on_abort.push((outcome.index, sent));
                     }
@@ -781,7 +836,36 @@ impl<'a> ReactorState<'a> {
             if !self.in_key_order {
                 self.link_children_batch(abort_children);
             }
-            if let Some(wal) = &self.wal {
+            if self.ctx.express_dir_tree {
+                for (parent_index, pages_sent, subdirs) in express_finished_on_abort {
+                    let mut wal_children = Vec::with_capacity(subdirs.len());
+                    for child_prefix in subdirs {
+                        let child_idx = self.next_child_index;
+                        self.next_child_index += 1;
+                        if self.wal.is_some() {
+                            wal_children.push((child_idx, child_prefix.clone()));
+                        }
+                        self.pending_children.push((
+                            child_idx,
+                            SplitRange {
+                                parent: parent_index,
+                                start: String::new(),
+                                end: None,
+                                scoped_prefix: Some(child_prefix),
+                                end_exclusive: false,
+                                from_discovery: false,
+                            },
+                        ));
+                    }
+                    if let Some(wal) = &self.wal {
+                        wal.register_express_subdirs_and_finish(
+                            parent_index,
+                            &wal_children,
+                            pages_sent,
+                        );
+                    }
+                }
+            } else if let Some(wal) = &self.wal {
                 for (index, sent) in finished_on_abort {
                     wal.finish_list_segment(index, sent);
                 }
@@ -804,12 +888,18 @@ impl<'a> ReactorState<'a> {
             parent: pair.index,
             from_discovery: false,
         }));
-        *self.ctx.resume_progress.lock().unwrap() = Some(resume_progress(
-            &self.controls,
-            &self.starts,
-            unstarted,
-            &mut self.hints,
-        ));
+        let non_resumable_express =
+            self.ctx.s3_client.is_s3_express() && !self.ctx.express_dir_tree;
+        if non_resumable_express && !completed_normally {
+            *self.ctx.resume_progress.lock().unwrap() = None;
+        } else {
+            *self.ctx.resume_progress.lock().unwrap() = Some(resume_progress(
+                &self.controls,
+                &self.starts,
+                unstarted,
+                &mut self.hints,
+            ));
+        }
         info!("Flat List S3 Task — {} — quit", self.ctx.s3_bucket_name);
     }
 }
@@ -863,7 +953,7 @@ async fn flat_reactor_task(
     } else {
         max_spawned
     };
-    let (split_tx, mut split_rx) = tokio::sync::mpsc::unbounded_channel::<SplitRange>();
+    let (split_tx, mut split_rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     let next_child_index = hints.index_end();
     let mut state = ReactorState {
         ctx,
@@ -1117,11 +1207,14 @@ async fn run_range(
         twin,
         out,
     } = task;
+    let (side_tracker, _side_guard) = pairs.side_budget.tracker(index);
     let (left_tx, left_rx) = tokio::sync::mpsc::channel(DIFF_RANGE_SIDE_CAP);
     let (right_tx, right_rx) = tokio::sync::mpsc::channel(DIFF_RANGE_SIDE_CAP);
     left_ctx.data_map_channel = left_tx;
+    left_ctx.side_budget = Some(side_tracker.clone());
     let mut right_ctx = pairs.right.clone();
     right_ctx.data_map_channel = right_tx;
+    right_ctx.side_budget = Some(side_tracker.clone());
     let g_state = left_ctx.g_state.clone();
     let waiting = {
         let control = Arc::clone(&control);
@@ -1133,11 +1226,15 @@ async fn run_range(
     let same_prefix = left_prefix == pairs.right_prefix;
     let left = async {
         let ctx = left_ctx;
-        flat_list_run_to_complete(&ctx, index, &left_prefix, &start, &control).await
+        flat_list_run_to_complete(&ctx, index, &left_prefix, &start, &control)
+            .await
+            .completed
     };
     let right = async {
         let ctx = right_ctx;
-        flat_list_run_to_complete(&ctx, index, &pairs.right_prefix, &right_start, &twin).await
+        flat_list_run_to_complete(&ctx, index, &pairs.right_prefix, &right_start, &twin)
+            .await
+            .completed
     };
     let aborted = {
         let g_state = g_state.clone();
@@ -1165,6 +1262,7 @@ async fn run_range(
         same_prefix,
         pairs.compare,
         &mut out,
+        Some(side_tracker),
         &aborted,
         &failed,
     );
@@ -1186,6 +1284,8 @@ async fn run_range(
         index,
         completed,
         from_hints,
+        pages_sent: 0,
+        subdirs: Vec::new(),
     }
 }
 

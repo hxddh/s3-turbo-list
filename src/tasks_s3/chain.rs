@@ -20,13 +20,24 @@ const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(30);
 
 // ── Run one segment to completion (with retry) ─────────────
 
+/// Outcome of running a single segment to completion (or failure/quit).
+pub(super) struct SegmentRunResult {
+    pub completed: bool,
+    /// Exact number of batches delivered to `data_map_channel` for this segment
+    /// (used by S3 Express directory-tree WAL to retire directories atomically).
+    pub pages_sent: usize,
+    /// Disjoint child directory prefixes discovered via `delimiter="/"` in
+    /// S3 Express directory-tree mode (only populated when `completed == true`).
+    pub subdirs: Vec<String>,
+}
+
 pub(super) async fn flat_list_run_to_complete(
     ctx: &S3TaskContext,
     segment_index: usize,
     prefix: &str,
     start: &str,
     control: &SegmentControl,
-) -> bool {
+) -> SegmentRunResult {
     let mut start_after = start.to_string();
     let mut retry_attempt: u32 = 0;
     // A version listing keeps its place inside a key across retries (see
@@ -34,6 +45,9 @@ pub(super) async fn flat_list_run_to_complete(
     let mut versions = VersionsCursor::at(start);
     let is_s3_express = ctx.s3_client.is_s3_express();
     let mut express_token: Option<String> = None;
+    let mut pages_sent: usize = 0;
+    let mut subdirs: Vec<String> = Vec::new();
+    let mut seen_subdirs: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         let position = ctx.versions.then(|| versions.position());
         let prev_express_token = is_s3_express.then(|| express_token.clone());
@@ -55,6 +69,9 @@ pub(super) async fn flat_list_run_to_complete(
                 prefix,
                 &start_after,
                 &mut express_token,
+                &mut pages_sent,
+                &mut subdirs,
+                &mut seen_subdirs,
                 control,
                 retry_attempt,
             )
@@ -63,7 +80,11 @@ pub(super) async fn flat_list_run_to_complete(
         match attempt {
             Ok(()) => {
                 control.mark_finished();
-                return true;
+                return SegmentRunResult {
+                    completed: true,
+                    pages_sent,
+                    subdirs,
+                };
             }
             Err(err) => {
                 // Errors induced by shutdown (aborted siblings, the data-map
@@ -71,7 +92,11 @@ pub(super) async fn flat_list_run_to_complete(
                 // retrying them would inflate fatal_errors and burn S3
                 // requests against a run that is already ending.
                 if ctx.is_quit() {
-                    return false;
+                    return SegmentRunResult {
+                        completed: false,
+                        pages_sent,
+                        subdirs: Vec::new(),
+                    };
                 }
                 // `max_attempts` bounds *consecutive* failures, not the
                 // segment's lifetime. An attempt that listed part of its range
@@ -159,7 +184,11 @@ pub(super) async fn flat_list_run_to_complete(
                             _ = quit_signalled(ctx) => {}
                         }
                         if ctx.is_quit() {
-                            return false;
+                            return SegmentRunResult {
+                                completed: false,
+                                pages_sent,
+                                subdirs: Vec::new(),
+                            };
                         }
                     }
                     continue;
@@ -181,7 +210,11 @@ pub(super) async fn flat_list_run_to_complete(
                     format!("bucket '{}': {}", ctx.s3_bucket_name, err.summary()),
                 );
                 ctx.g_state.quit();
-                return false;
+                return SegmentRunResult {
+                    completed: false,
+                    pages_sent,
+                    subdirs: Vec::new(),
+                };
             }
         }
     }
@@ -271,22 +304,30 @@ pub(crate) fn throttle_backoff(initial_backoff_secs: u64, attempt: u32) -> Durat
 
 // ── Single ListObjectsV2 continuation chain ────────────────
 
+#[allow(clippy::too_many_arguments)]
 async fn flat_list(
     ctx: &S3TaskContext,
     segment_index: usize,
     prefix: &str,
     start_after: &str,
     express_token: &mut Option<String>,
+    pages_sent: &mut usize,
+    subdirs: &mut Vec<String>,
+    seen_subdirs: &mut std::collections::HashSet<String>,
     control: &SegmentControl,
     retry_attempt: u32,
 ) -> Result<(), FlatRuntimeError> {
     let req_prefix = control.scoped_prefix().unwrap_or(prefix);
     let is_s3_express = ctx.s3_client.is_s3_express();
+    let express_dir_tree = ctx.express_dir_tree;
     let start_after_opt = (!is_s3_express && !start_after.is_empty()).then_some(start_after);
-    let delimiter_opt = ctx
-        .delimiter
-        .as_deref()
-        .filter(|delimiter| !delimiter.is_empty());
+    let delimiter_opt = if express_dir_tree {
+        Some("/")
+    } else {
+        ctx.delimiter
+            .as_deref()
+            .filter(|delimiter| !delimiter.is_empty())
+    };
 
     debug!(
         "S3 request: bucket={}, prefix={}, start_after={}",
@@ -304,7 +345,8 @@ async fn flat_list(
     // ... on empty pages), which would page forever.
     let mut cycle_start = next_start.clone();
     let mut cycle_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let emit_common_prefixes = ctx.dir & core::OBJECT_PROPS_FLAG_DIFF_MODE == 0
+    let emit_common_prefixes = !express_dir_tree
+        && ctx.dir & core::OBJECT_PROPS_FLAG_DIFF_MODE == 0
         && !ctx.delimiter.as_deref().unwrap_or("").is_empty();
     let mut is_ended;
     let mut page_count: u32 = 0;
@@ -369,7 +411,16 @@ async fn flat_list(
         let shaping = control.shaping();
         let (until, end_exclusive) = control.current_end_spec();
         let batch = page.objects;
-        let prefixes = page.common_prefixes;
+        let prefixes = if express_dir_tree {
+            for cp in page.common_prefixes {
+                if !cp.is_empty() && cp != req_prefix && seen_subdirs.insert(cp.clone()) {
+                    subdirs.push(cp);
+                }
+            }
+            Vec::new()
+        } else {
+            page.common_prefixes
+        };
         let allow_unordered = is_s3_express && until.is_none() && start_after.is_empty();
         let shaped = shape_page(
             batch,
@@ -392,14 +443,38 @@ async fn flat_list(
                 next_start.clone(),
             )
         })?;
-        let batch = shaped.batch;
+        let mut batch = shaped.batch;
         is_ended = shaped.ended;
         object_count = object_count.saturating_add(shaped.objects);
+        if page_count == 0 {
+            control.adapt_wan_min_pages(ctx.window.latency_ms());
+        }
         control.record_page(&next_start);
         control.record_sample(&batch);
         drop(shaping);
 
+        let next_tok_res = if is_ended {
+            Ok(None)
+        } else {
+            advance_v2_token(
+                segment_index,
+                &page_token,
+                next_token,
+                is_truncated_reported,
+                &next_start,
+                &mut cycle_start,
+                &mut cycle_tokens,
+            )
+        };
+        let is_final_express_page = express_dir_tree && matches!(next_tok_res, Ok(None));
+        if is_final_express_page && (!batch.is_empty() || *pages_sent > 0) {
+            batch.page_hints |= core::PAGE_HINT_SEG_FINAL;
+        }
+        let will_send = !batch.is_empty() || (batch.page_hints & core::PAGE_HINT_SEG_FINAL) != 0;
         deliver_shaped_batch(ctx, segment_index, control, batch, &next_start, true).await?;
+        if will_send {
+            *pages_sent = pages_sent.saturating_add(1);
+        }
 
         page_count = page_count.saturating_add(1);
 
@@ -407,15 +482,7 @@ async fn flat_list(
             break;
         }
 
-        match advance_v2_token(
-            segment_index,
-            &page_token,
-            next_token,
-            is_truncated_reported,
-            &next_start,
-            &mut cycle_start,
-            &mut cycle_tokens,
-        )? {
+        match next_tok_res? {
             Some(tok) => {
                 if is_s3_express {
                     *express_token = Some(tok.clone());
@@ -595,7 +662,7 @@ async fn deliver_shaped_batch(
     next_start: &str,
     log_send_error: bool,
 ) -> Result<(), FlatRuntimeError> {
-    if !batch.is_empty() {
+    if !batch.is_empty() || (batch.page_hints & core::PAGE_HINT_SEG_FINAL) != 0 {
         batch.segment_id = segment_index as u32;
         if let Err(e) = send_batch(ctx, control, batch).await {
             if log_send_error && !ctx.is_quit() {
@@ -713,6 +780,20 @@ async fn send_batch(
     control: &SegmentControl,
     batch: ObjectPage,
 ) -> Result<(), tokio::sync::mpsc::error::SendError<ObjectPage>> {
+    let budget_bytes = if let Some(tracker) = &ctx.side_budget {
+        let bytes = batch.approx_heap_bytes();
+        let waits = control.waits_on_channel();
+        tracker
+            .acquire(bytes, &ctx.g_state, |w| {
+                if waits {
+                    control.set_waiting(w);
+                }
+            })
+            .await;
+        bytes
+    } else {
+        0
+    };
     let full = ctx.data_map_channel.capacity() == 0 && control.waits_on_channel();
     if full {
         control.set_waiting(true);
@@ -720,6 +801,11 @@ async fn send_batch(
     let sent = ctx.data_map_channel.send(batch).await;
     if full {
         control.set_waiting(false);
+    }
+    if sent.is_err()
+        && let Some(tracker) = &ctx.side_budget
+    {
+        tracker.release(budget_bytes);
     }
     sent
 }
@@ -979,6 +1065,9 @@ async fn versions_list(
         if let Some(key) = batch.last_key() {
             *next_start = key.to_string();
         }
+        if page_count == 0 {
+            control.adapt_wan_min_pages(ctx.window.latency_ms());
+        }
         control.record_page(&seen);
         control.record_sample(&batch);
         drop(shaping);
@@ -1172,17 +1261,19 @@ fn shape_page(
             batch = merge_by_key(std::mem::take(&mut batch), folders);
         }
     }
-    if let Some(key) = batch.last_key() {
-        cursor.clear();
-        cursor.push_str(key);
-    }
-    // Safe: a prefix sorts before every key it covers, and its keys are
-    // rolled up into it (never emitted), so nothing is skipped.
-    if !ended
-        && let Some(cp) = last_prefix
-        && cp.as_str() > cursor.as_str()
-    {
-        *cursor = cp;
+    if !allow_unordered {
+        if let Some(key) = batch.last_key() {
+            cursor.clear();
+            cursor.push_str(key);
+        }
+        // Safe: a prefix sorts before every key it covers, and its keys are
+        // rolled up into it (never emitted), so nothing is skipped.
+        if !ended
+            && let Some(cp) = last_prefix
+            && cp.as_str() > cursor.as_str()
+        {
+            *cursor = cp;
+        }
     }
     Ok(ShapedPage {
         batch,

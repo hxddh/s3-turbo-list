@@ -32,6 +32,9 @@ pub struct SsoConfig {
     /// Cache key string hashed with SHA-1 to locate `<sha1>.json`:
     /// `sso_session` name for `[sso-session]` profiles, or `sso_start_url` for legacy profiles.
     pub cache_key: String,
+    /// Optional `sso_start_url` from `[sso-session]` or profile, used as a
+    /// fallback key when locating OIDC client registration cache files.
+    pub sso_start_url: Option<String>,
     pub sso_region: String,
     pub account_id: String,
     pub role_name: String,
@@ -66,6 +69,80 @@ impl SsoCredentialsProvider {
         let hash = sha1_hex_lower(self.config.cache_key.as_bytes());
         self.config.cache_dir.join(format!("{hash}.json"))
     }
+
+    /// Look up fallback OIDC client registration (`clientId`, `clientSecret`,
+    /// `registrationExpiresAt`) in `cache_dir` when the primary token cache
+    /// entry omits embedded client credentials.
+    fn find_fallback_registration(
+        &self,
+        entry_start_url: Option<&str>,
+    ) -> Option<(String, String, Option<String>)> {
+        let start_url = entry_start_url
+            .filter(|s| !s.is_empty())
+            .or(self.config.sso_start_url.as_deref());
+        if let Some(url) = start_url
+            && url != self.config.cache_key
+        {
+            let alt = self
+                .config
+                .cache_dir
+                .join(format!("{}.json", sha1_hex_lower(url.as_bytes())));
+            if let Some(reg) = read_registration_from_file(&alt) {
+                return Some(reg);
+            }
+        }
+        let read_dir = std::fs::read_dir(&self.config.cache_dir).ok()?;
+        let mut fallback: Option<(String, String, Option<String>)> = None;
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(reg) = serde_json::from_str::<SsoRegistrationFile>(&raw) else {
+                continue;
+            };
+            let (Some(cid), Some(csec)) = (
+                reg.client_id.filter(|s| !s.is_empty()),
+                reg.client_secret.filter(|s| !s.is_empty()),
+            ) else {
+                continue;
+            };
+            if let (Some(want), Some(got)) = (start_url, reg.start_url.as_deref()) {
+                if want == got {
+                    return Some((cid, csec, reg.registration_expires_at));
+                }
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some((cid, csec, reg.registration_expires_at));
+            }
+        }
+        fallback
+    }
+}
+
+fn read_registration_from_file(path: &Path) -> Option<(String, String, Option<String>)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let reg: SsoRegistrationFile = serde_json::from_str(&raw).ok()?;
+    let cid = reg.client_id.filter(|s| !s.is_empty())?;
+    let csec = reg.client_secret.filter(|s| !s.is_empty())?;
+    Some((cid, csec, reg.registration_expires_at))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SsoRegistrationFile {
+    #[serde(default)]
+    start_url: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    registration_expires_at: Option<String>,
 }
 
 /// Compute lowercase hex SHA-1 digest using the crate's existing `aws-lc-rs`.
@@ -146,11 +223,37 @@ impl CredentialsProvider for SsoCredentialsProvider {
                 .is_none_or(|refresh_at| now >= refresh_at);
 
             if needs_refresh {
-                if let (Some(refresh_tok), Some(client_id), Some(client_secret)) = (
-                    entry.refresh_token.clone().filter(|s| !s.is_empty()),
+                let refresh_tok = entry.refresh_token.clone().filter(|s| !s.is_empty());
+                let client_reg = match (
                     entry.client_id.clone().filter(|s| !s.is_empty()),
                     entry.client_secret.clone().filter(|s| !s.is_empty()),
                 ) {
+                    (Some(cid), Some(csec)) => {
+                        Some((cid, csec, entry.registration_expires_at.clone()))
+                    }
+                    _ => self.find_fallback_registration(entry.start_url.as_deref()),
+                };
+
+                if let (Some(refresh_tok), Some((client_id, client_secret, reg_exp))) =
+                    (refresh_tok, client_reg)
+                {
+                    if let Some(reg_exp_str) =
+                        reg_exp.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        let reg_expiry = crate::time_util::parse_rfc3339_system_time(reg_exp_str)
+                            .map_err(|_| {
+                            CredsError::Provider(
+                                "SSO cache file has invalid registrationExpiresAt timestamp"
+                                    .to_string(),
+                            )
+                        })?;
+                        if now >= reg_expiry {
+                            return Err(CredsError::Provider(
+                                "SSO client registration has expired (run `aws sso login`)"
+                                    .to_string(),
+                            ));
+                        }
+                    }
                     let refreshed = self
                         .refresh_oidc_token(&client_id, &client_secret, &refresh_tok)
                         .await?;
@@ -167,11 +270,15 @@ impl CredentialsProvider for SsoCredentialsProvider {
                             ))
                         })?;
                     entry.expires_at = crate::time_util::format_rfc3339_utc(new_exp);
-                    // Best-effort atomic cache update (mode 0600 on Unix).
-                    let _ = write_cache_entry_atomic(&cache_path, &entry);
+                    if let Err(err) = write_cache_entry_atomic(&cache_path, &entry) {
+                        log::warn!(
+                            "failed to persist refreshed SSO cache '{}': {err}",
+                            cache_path.display()
+                        );
+                    }
                 } else if now >= token_expiry {
                     return Err(CredsError::Provider(
-                        "SSO access token is expired and has no refreshToken (run `aws sso login`)"
+                        "SSO access token is expired and cannot be refreshed (run `aws sso login`)"
                             .to_string(),
                     ));
                 }
@@ -182,16 +289,22 @@ impl CredentialsProvider for SsoCredentialsProvider {
     }
 }
 
-pub(crate) fn default_oidc_endpoint(sso_region: &str) -> String {
+pub(crate) fn default_oidc_endpoint(sso_region: &str, use_fips: bool) -> String {
     let region = sso_region.trim();
     let suffix = crate::s3::endpoint::aws_dns_suffix(region);
-    format!("https://oidc.{region}.{suffix}")
+    let host_prefix = if use_fips { "oidc-fips" } else { "oidc" };
+    format!("https://{host_prefix}.{region}.{suffix}")
 }
 
-pub(crate) fn default_portal_endpoint(sso_region: &str) -> String {
+pub(crate) fn default_portal_endpoint(sso_region: &str, use_fips: bool) -> String {
     let region = sso_region.trim();
     let suffix = crate::s3::endpoint::aws_dns_suffix(region);
-    format!("https://portal.sso.{region}.{suffix}")
+    let host_prefix = if use_fips {
+        "portal.sso-fips"
+    } else {
+        "portal.sso"
+    };
+    format!("https://{host_prefix}.{region}.{suffix}")
 }
 
 impl SsoCredentialsProvider {
@@ -201,7 +314,7 @@ impl SsoCredentialsProvider {
         client_secret: &str,
         refresh_token: &str,
     ) -> Result<OidcTokenResponse, CredsError> {
-        let base = self
+        let base = match self
             .config
             .oidc_endpoint_override
             .as_deref()
@@ -214,7 +327,18 @@ impl SsoCredentialsProvider {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| default_oidc_endpoint(&self.config.sso_region));
+            .or_else(|| {
+                std::env::var("AWS_ENDPOINT_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            }) {
+            Some(ep) => ep,
+            None => {
+                let use_fips = ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;
+                default_oidc_endpoint(&self.config.sso_region, use_fips)
+            }
+        };
 
         let uri: Uri = format!("{}/token", base.trim_end_matches('/'))
             .parse()
@@ -261,7 +385,7 @@ impl SsoCredentialsProvider {
         &self,
         access_token: &str,
     ) -> Result<Credentials, CredsError> {
-        let base = self
+        let base = match self
             .config
             .portal_endpoint_override
             .as_deref()
@@ -274,7 +398,18 @@ impl SsoCredentialsProvider {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| default_portal_endpoint(&self.config.sso_region));
+            .or_else(|| {
+                std::env::var("AWS_ENDPOINT_URL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            }) {
+            Some(ep) => ep,
+            None => {
+                let use_fips = ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;
+                default_portal_endpoint(&self.config.sso_region, use_fips)
+            }
+        };
 
         let mut query = String::with_capacity(96);
         query.push_str("account_id=");
@@ -340,14 +475,18 @@ impl SsoCredentialsProvider {
 
 fn write_cache_entry_atomic(path: &Path, entry: &SsoCacheEntry) -> std::io::Result<()> {
     use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let Some(parent) = path.parent() else {
         return Ok(());
     };
     let json = serde_json::to_vec_pretty(entry).map_err(std::io::Error::other)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("sso"),
-        std::process::id()
+        std::process::id(),
+        seq
     ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -356,9 +495,15 @@ fn write_cache_entry_atomic(path: &Path, entry: &SsoCacheEntry) -> std::io::Resu
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(&json)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }

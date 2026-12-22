@@ -315,10 +315,38 @@ fn test_parse_etag_malformed_non_ascii_and_verbatim_forms() {
 }
 
 #[test]
-fn test_pre_epoch_last_modified_clamps_to_zero() {
-    assert_eq!(epoch_millis_u64(-62_135_596_800_000), 0);
-    assert_eq!(epoch_millis_u64(0), 0);
-    assert_eq!(epoch_millis_u64(1_767_225_600_123), 1_767_225_600_123);
+fn test_pre_epoch_last_modified_preserved_losslessly() {
+    let mut page = ObjectPage::with_capacity(4, 32);
+    page.push_columns_with_md5(
+        "a",
+        1,
+        -62_135_596_800_000,
+        [0; 16],
+        0,
+        false,
+        0,
+        0,
+        None,
+        None,
+    );
+    page.push_columns_with_md5("b", 1, -1, [0; 16], 0, false, 0, 0, None, None);
+    page.push_columns_with_md5("c", 1, 0, [0; 16], 0, false, 0, 0, None, None);
+    page.push_columns_with_md5(
+        "d",
+        1,
+        LAST_MODIFIED_NULL,
+        [0; 16],
+        0,
+        false,
+        0,
+        0,
+        None,
+        None,
+    );
+    assert_eq!(page.last_modified_millis(0), -62_135_596_800_000);
+    assert_eq!(page.last_modified_millis(1), -1);
+    assert_eq!(page.last_modified_millis(2), 0);
+    assert_eq!(page.last_modified_millis(3), LAST_MODIFIED_NULL);
 }
 
 #[test]
@@ -694,4 +722,61 @@ fn appending_mismatched_non_empty_pages_panics() {
     summary.key_buf_mut().extend_from_slice(b"b");
     summary.commit_summary_row(20);
     full.append(&mut summary);
+}
+
+#[tokio::test]
+async fn side_byte_budget_bounds_non_head_and_grants_merge_head_green_lane() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let budget = Arc::new(SideByteBudget::new(1024));
+    let quit = GlobalState::new(Arc::new(AtomicBool::new(false)));
+    budget.set_head(0);
+
+    let (t0, g0) = budget.tracker(0);
+    let (t1, g1) = budget.tracker(1);
+    let (t2, g2) = budget.tracker(2);
+
+    // Non-head range 1 fills 100% of the budget.
+    t1.acquire(1024, &quit, |_| {}).await;
+    assert_eq!(budget.used_bytes.load(Ordering::Acquire), 1024);
+
+    // Merge head (range 0) still passes immediately via the green lane (zero deadlock).
+    t0.acquire(2048, &quit, |_| {}).await;
+    assert_eq!(budget.used_bytes.load(Ordering::Acquire), 3072);
+
+    // Non-head range 2 must wait while over budget, then unblock immediately when promoted to head.
+    let waited = Arc::new(AtomicBool::new(false));
+    let waited_c = Arc::clone(&waited);
+    let quit_c = quit.clone();
+    let t2_c = t2.clone();
+    let waiter = tokio::spawn(async move {
+        t2_c.acquire(512, &quit_c, |w| {
+            if w {
+                waited_c.store(true, Ordering::Release);
+            }
+        })
+        .await;
+    });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert!(
+        waited.load(Ordering::Acquire),
+        "non-head range must wait when budget is saturated"
+    );
+    assert!(!waiter.is_finished());
+
+    // Promote range 2 to head -> wakes immediately even though used_bytes > max_bytes.
+    budget.set_head(2);
+    tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+        .await
+        .expect("promoted merge_head must not deadlock")
+        .unwrap();
+    assert_eq!(budget.used_bytes.load(Ordering::Acquire), 3584);
+
+    // Dropping RAII guards releases every remaining byte cleanly.
+    drop(g0);
+    drop(g1);
+    drop(g2);
+    assert_eq!(budget.used_bytes.load(Ordering::Acquire), 0);
 }

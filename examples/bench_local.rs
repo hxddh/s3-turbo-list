@@ -450,6 +450,7 @@ fn main() {
                             true,
                             CompareMode::Etag,
                             &mut out,
+                            None,
                             &|| false,
                             &|_| {},
                         )

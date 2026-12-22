@@ -84,3 +84,40 @@ fn virtual_host_fallback_signal_strictly_matches_subdomain_dns_and_tls_name_mism
         );
     }
 }
+
+#[test]
+fn virtual_host_fallback_handles_non_s3_ingress_responses_without_masking_s3_errors() {
+    for status in [400u16, 404, 421, 502, 503] {
+        let ingress = S3Error::Service {
+            status,
+            code: None,
+            message: Some("<html>nginx 404</html>".into()),
+            request_id: None,
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: Some("<html>nginx</html>".into()),
+        };
+        assert!(!ingress.is_s3_protocol_response());
+        assert!(
+            ingress.is_virtual_host_fallback_signal(),
+            "non-S3 ingress HTTP {status} should trigger path-style fallback probe"
+        );
+    }
+    // Same status codes carrying any S3 protocol header (e.g. x-amz-request-id) must NOT fall back.
+    for status in [400u16, 404, 421, 502, 503] {
+        let real_s3 = S3Error::Service {
+            status,
+            code: None,
+            message: None,
+            request_id: Some("REQ123".into()),
+            request_id_2: None,
+            bucket_region: None,
+            body_excerpt: None,
+        };
+        assert!(real_s3.is_s3_protocol_response());
+        assert!(
+            !real_s3.is_virtual_host_fallback_signal(),
+            "S3 response HTTP {status} with request_id must not trigger fallback"
+        );
+    }
+}

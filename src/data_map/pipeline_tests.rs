@@ -7,7 +7,7 @@ use crate::data_map::diff::{
     DIFF_WRITE_PIPELINE_CAP, DiffMergeOutcome, DiffOptions as ProdDiffOptions, DiffParquetOut,
     DiffRowSink, DiffSideStream, merge_diff_streams, run_diff_pipeline,
 };
-use crate::utils::{AsyncByteSink, AsyncParquetOutput, Layout};
+use crate::parquet_output::{AsyncByteSink, AsyncParquetOutput, Layout};
 use std::sync::Arc;
 
 type Batch = ObjectPage;
@@ -185,8 +185,8 @@ async fn run_diff_merge_with<W: AsyncByteSink>(
     let lrx = sides.left.into_single_rx();
     let rrx = sides.right.into_single_rx();
     let merge_task = tokio::spawn(async move {
-        let mut left = DiffSideStream::of_range(lrx, "left");
-        let mut right = DiffSideStream::of_range(rrx, "right");
+        let mut left = DiffSideStream::of_range(lrx, "left", None);
+        let mut right = DiffSideStream::of_range(rrx, "right", None);
         let mut sink = DiffRowSink::for_range(compare);
         merge_diff_streams(
             &mut left,
@@ -844,7 +844,7 @@ async fn test_merge_stops_consuming_input_after_writer_failure() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailingWriter;
-    impl crate::utils::AsyncByteSink for FailingWriter {
+    impl crate::parquet_output::AsyncByteSink for FailingWriter {
         fn write(
             &mut self,
             _bs: bytes::Bytes,
@@ -1179,7 +1179,7 @@ async fn test_checksum_verification_stops_when_the_writer_fails() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FailingWriter;
-    impl crate::utils::AsyncByteSink for FailingWriter {
+    impl crate::parquet_output::AsyncByteSink for FailingWriter {
         fn write(
             &mut self,
             _bs: bytes::Bytes,
@@ -1286,7 +1286,7 @@ async fn test_checksum_verification_stops_when_the_run_aborts() {
 
 /// A writer whose writes fail (`Some(..)`) or never complete (`None`).
 struct TestWriter(Option<&'static str>);
-impl crate::utils::AsyncByteSink for TestWriter {
+impl crate::parquet_output::AsyncByteSink for TestWriter {
     fn write(
         &mut self,
         _bs: bytes::Bytes,

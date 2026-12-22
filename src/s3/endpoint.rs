@@ -112,6 +112,17 @@ impl BucketEndpoint {
 
     fn resolve_aws(bucket: &str, region: &str, force_path_style: bool) -> Result<Self, String> {
         let use_fips = crate::s3::credentials::ini::resolve_use_fips_endpoint()?;
+        let use_dualstack = crate::s3::credentials::ini::resolve_use_dualstack_endpoint()?;
+        Self::resolve_aws_with_flags(bucket, region, force_path_style, use_fips, use_dualstack)
+    }
+
+    fn resolve_aws_with_flags(
+        bucket: &str,
+        region: &str,
+        force_path_style: bool,
+        use_fips: bool,
+        use_dualstack: bool,
+    ) -> Result<Self, String> {
         let dns_suffix = aws_dns_suffix(region);
         let express_az = parse_s3_express_az_id(bucket);
         let is_s3_express = express_az.is_some();
@@ -120,6 +131,12 @@ impl BucketEndpoint {
                 "bucket '{bucket}' is an S3 Express directory bucket, which does not support FIPS endpoints (AWS_USE_FIPS_ENDPOINT / use_fips_endpoint)"
             ));
         }
+        if use_dualstack && is_s3_express {
+            return Err(format!(
+                "bucket '{bucket}' is an S3 Express directory bucket, which does not support dualstack endpoints (AWS_USE_DUALSTACK_ENDPOINT / use_dualstack_endpoint)"
+            ));
+        }
+        validate_aws_endpoint_flags(region, use_fips, use_dualstack)?;
         // S3 Express directory buckets always use virtual-hosted regional AZ endpoints:
         // `{bucket}.s3express-{az_id}.{region}.{dns_suffix}`.
         let (use_path_style, host, base_path) = if let Some(az_id) = express_az {
@@ -129,7 +146,7 @@ impl BucketEndpoint {
                 String::new(),
             )
         } else {
-            let service_host = if use_fips { "s3-fips" } else { "s3" };
+            let service_host = aws_s3_service_host(use_fips, use_dualstack);
             // Virtual-hosted style requires a DNS-compatible bucket name without dots
             // (dots break the wildcard TLS certificate `*.s3.<region>.amazonaws.com`).
             let use_path_style = force_path_style || !is_virtual_host_compatible(bucket);
@@ -288,21 +305,20 @@ impl BucketEndpoint {
     }
 }
 
-/// Resolve the display/check request URL for an optional bucket (used by `s3tl check`).
+/// Resolve the display/check request URL for an optional bucket (used by `s3tl check` and `--dry-run`).
 pub fn resolve_request_url(
     bucket: Option<&str>,
     region: &str,
     endpoint_url: Option<&str>,
     force_path_style: bool,
-) -> Option<String> {
+) -> Result<String, String> {
     if let Some(b) = bucket {
-        BucketEndpoint::resolve(b, region, endpoint_url, force_path_style)
-            .ok()
-            .map(|ep| ep.request_url)
+        BucketEndpoint::resolve(b, region, endpoint_url, force_path_style).map(|ep| ep.request_url)
     } else if let Some(raw_ep) = endpoint_url.filter(|s| !s.is_empty()) {
-        let parsed = crate::redact::parse_validated_http_uri(raw_ep.trim()).ok()?;
+        let parsed = crate::redact::parse_validated_http_uri(raw_ep.trim())
+            .map_err(|reason| format!("invalid endpoint URL: {reason}"))?;
         if parsed.has_query_or_fragment {
-            return None;
+            return Err("endpoint URL must not contain a query string or fragment".to_string());
         }
         let scheme = if parsed.is_https { "https" } else { "http" };
         let host_lower = parsed.host.to_ascii_lowercase();
@@ -318,9 +334,9 @@ pub fn resolve_request_url(
         };
         let path = parsed.path;
         if path.is_empty() {
-            Some(format!("{scheme}://{host_port}/"))
+            Ok(format!("{scheme}://{host_port}/"))
         } else {
-            Some(format!("{scheme}://{host_port}{path}"))
+            Ok(format!("{scheme}://{host_port}{path}"))
         }
     } else {
         let region = if region.is_empty() {
@@ -328,11 +344,45 @@ pub fn resolve_request_url(
         } else {
             region
         };
-        let use_fips = crate::s3::credentials::ini::resolve_use_fips_endpoint().ok()?;
-        let service_host = if use_fips { "s3-fips" } else { "s3" };
+        let use_fips = crate::s3::credentials::ini::resolve_use_fips_endpoint()?;
+        let use_dualstack = crate::s3::credentials::ini::resolve_use_dualstack_endpoint()?;
+        validate_aws_endpoint_flags(region, use_fips, use_dualstack)?;
+        let service_host = aws_s3_service_host(use_fips, use_dualstack);
         let suffix = aws_dns_suffix(region);
-        Some(format!("https://{service_host}.{region}.{suffix}/"))
+        Ok(format!("https://{service_host}.{region}.{suffix}/"))
     }
+}
+
+fn aws_s3_service_host(use_fips: bool, use_dualstack: bool) -> &'static str {
+    match (use_fips, use_dualstack) {
+        (true, true) => "s3-fips.dualstack",
+        (true, false) => "s3-fips",
+        (false, true) => "s3.dualstack",
+        (false, false) => "s3",
+    }
+}
+
+fn validate_aws_endpoint_flags(
+    region: &str,
+    use_fips: bool,
+    use_dualstack: bool,
+) -> Result<(), String> {
+    if use_fips && region.starts_with("cn-") {
+        return Err(format!(
+            "FIPS S3 endpoints are not supported in China partition region '{region}'"
+        ));
+    }
+    if use_dualstack
+        && (region.starts_with("us-iso-")
+            || region.starts_with("us-isob-")
+            || region.starts_with("eu-isoe-")
+            || region.starts_with("us-isof-"))
+    {
+        return Err(format!(
+            "dualstack S3 endpoints are not supported in ISO partition region '{region}'"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn aws_dns_suffix(region: &str) -> &'static str {

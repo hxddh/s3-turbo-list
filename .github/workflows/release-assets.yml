@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-assets-${{ inputs.tag }}
+  cancel-in-progress: false
+
 env:
   INPUT_TAG: ${{ inputs.tag }}
   CARGO_TERM_COLOR: always
@@ -83,7 +87,7 @@ jobs:
           fi
           echo "version=${MSRV}" >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
 
@@ -102,16 +106,20 @@ jobs:
         include:
           - platform: linux-x86_64
             runner: ubuntu-latest
-            target: ''
+            target: x86_64-unknown-linux-musl
+            cc_env: CC_x86_64_unknown_linux_musl
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
-            target: ''
+            target: aarch64-unknown-linux-musl
+            cc_env: CC_aarch64_unknown_linux_musl
           - platform: macos-aarch64
             runner: macos-15
             target: ''
+            cc_env: ''
           - platform: macos-x86_64
             runner: macos-15
             target: x86_64-apple-darwin
+            cc_env: ''
 
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
@@ -130,13 +138,19 @@ jobs:
             exit 1
           fi
 
+      - name: Install musl-tools (static Linux builds)
+        if: startsWith(matrix.platform, 'linux-')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.platform }}
+          key: release-${{ matrix.platform }}-musl
 
       - name: Derive release asset name
         run: |
@@ -149,6 +163,9 @@ jobs:
 
       - name: cargo build --release --locked
         run: |
+          if [ -n "${{ matrix.cc_env }}" ]; then
+            export "${{ matrix.cc_env }}=musl-gcc"
+          fi
           if [ -n "${{ matrix.target }}" ]; then
             cargo build --release --locked --target "${{ matrix.target }}"
           else
@@ -159,16 +176,38 @@ jobs:
         run: |
           if [ -n "${{ matrix.target }}" ]; then
             cp "target/${{ matrix.target }}/release/s3tl" "$ASSET"
-            chmod +x "$ASSET"
-            lipo -info "$ASSET"
-            lipo -info "$ASSET" | grep -q 'x86_64'
-            if [ "${{ matrix.platform }}" = "macos-x86_64" ]; then
-              arch -x86_64 ./"$ASSET" --version
-              arch -x86_64 ./"$ASSET" --help > help.txt
-            fi
           else
             cp target/release/s3tl "$ASSET"
-            chmod +x "$ASSET"
+          fi
+          chmod +x "$ASSET"
+
+          SIZE="$(stat -c%s "$ASSET" 2>/dev/null || stat -f%z "$ASSET")"
+          echo "Binary size: ${SIZE} bytes"
+          if [ "$SIZE" -ge 10000000 ]; then
+            echo "::error::Release binary ${ASSET} (${SIZE} bytes) exceeds 10,000,000 byte limit"
+            exit 1
+          fi
+
+          if [[ "${{ matrix.platform }}" == linux-* ]]; then
+            if readelf -d "$ASSET" | grep -q '(NEEDED)'; then
+              echo "::error::Linux binary ${ASSET} must be statically linked with zero NEEDED dynamic libraries:"
+              readelf -d "$ASSET" | grep '(NEEDED)'
+              exit 1
+            fi
+            if readelf --version-info -W "$ASSET" 2>/dev/null | grep -q 'GLIBC_'; then
+              echo "::error::Linux binary ${ASSET} must not reference GLIBC symbol versions:"
+              readelf --version-info -W "$ASSET" | grep 'GLIBC_'
+              exit 1
+            fi
+            ./"$ASSET" --version
+            ./"$ASSET" --help > help.txt
+            AWS_EC2_METADATA_DISABLED=true ./"$ASSET" check --dry-run > /dev/null
+          elif [ "${{ matrix.platform }}" = "macos-x86_64" ]; then
+            lipo -info "$ASSET"
+            lipo -info "$ASSET" | grep -q 'x86_64'
+            arch -x86_64 ./"$ASSET" --version
+            arch -x86_64 ./"$ASSET" --help > help.txt
+          else
             ./"$ASSET" --version
             ./"$ASSET" --help > help.txt
           fi
@@ -298,7 +337,6 @@ jobs:
           cat SHA256SUMS
           echo "=== Verification ==="
           sha256sum -c SHA256SUMS
-          sha256sum "s3tl-${VERSION}-linux-aarch64" > "s3tl-${VERSION}-linux-aarch64.sha256"
           ls -lh
 
       - name: List flat directory for debugging
@@ -307,10 +345,6 @@ jobs:
           ls -lh flat/
           echo "=== SHA256SUMS content ==="
           cat flat/SHA256SUMS
-          echo "=== linux-aarch64 SHA256 content ==="
-          TAG="$INPUT_TAG"
-          VERSION="${TAG#v}"
-          cat "flat/s3tl-${VERSION}-linux-aarch64.sha256"
 
       - name: Upload new assets to release
         run: |

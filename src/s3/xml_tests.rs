@@ -69,7 +69,7 @@ fn chunk_boundary_invariance_with_namespaces_comments_cdata_and_unicode() {
     );
     assert_eq!(full.objects.key(1), "dir/cdata&raw !");
     assert_eq!(full.objects.etag_other_at(1), Some("vendor-non-md5"));
-    assert_eq!(full.objects.last_modified_millis(1), 0); // pre-1970 clamped
+    assert_eq!(full.objects.last_modified_millis(1), -1_000); // 1969-12-31T23:59:59Z preserved losslessly
 
     // Verify byte-for-byte identical result at every pathological chunk size.
     for chunk_size in [1, 2, 3, 5, 7, 13, 19, 64] {
@@ -427,9 +427,9 @@ fn gen_contents(rng: &mut Rng, pretty: bool, expected: &mut ObjectPage) -> Strin
 
     let lm = if let Some((ms, ts)) = gen_timestamp(rng) {
         children.push(format!("<LastModified>{ts}</LastModified>"));
-        crate::core::epoch_millis_u64(ms) as i64
+        ms
     } else {
-        0
+        crate::core::LAST_MODIFIED_NULL
     };
     let (md5, parts, has_md5, other) = if let Some((raw_etag, xml_etag)) = gen_etag(rng) {
         children.push(if xml_etag.is_empty() && rng.chance(50) {
@@ -695,11 +695,11 @@ fn gen_version(
         let latest = if is_latest { "true" } else { "false" };
         children.push(format!("<IsLatest>{latest}</IsLatest>"));
     }
-    let raw_ms = if let Some((ms, ts)) = gen_timestamp(rng) {
+    let (raw_ms, lm) = if let Some((ms, ts)) = gen_timestamp(rng) {
         children.push(format!("<LastModified>{ts}</LastModified>"));
-        ms
+        (ms, ms)
     } else {
-        0
+        (0, crate::core::LAST_MODIFIED_NULL)
     };
     if rng.chance(20) {
         children.push(format!(
@@ -758,7 +758,7 @@ fn gen_version(
         expected.markers.push_columns_with_md5(
             &raw_key,
             0,
-            crate::core::epoch_millis_u64(raw_ms) as i64,
+            lm,
             [0; 16],
             0,
             false,
@@ -777,7 +777,7 @@ fn gen_version(
         expected.versions.push_columns_with_md5(
             &raw_key,
             size,
-            crate::core::epoch_millis_u64(raw_ms) as i64,
+            lm,
             md5,
             parts,
             has_md5,
@@ -1565,4 +1565,40 @@ fn list_v2_sets_page_hint_sorted_only_on_strictly_ascending_pages() {
         0,
         "retroactive URL-decoding must suppress PAGE_HINT_SORTED"
     );
+}
+
+#[test]
+fn list_v2_and_versions_parse_embedded_http_200_error_xml() {
+    let err_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+  <Code>SlowDown</Code>
+  <Message>Please reduce your request rate.</Message>
+  <RequestId>REQ-200-ERR</RequestId>
+  <HostId>HOST-200-ERR</HostId>
+</Error>"#;
+
+    for chunk in [1, 7, err_xml.len()] {
+        let mut p = ListV2StreamParser::new(false, Some(8));
+        for part in err_xml.chunks(chunk) {
+            p.feed(part).unwrap();
+        }
+        let page = p.finish().unwrap();
+        let err = page.embedded_error.expect("ListV2 embedded_error");
+        assert_eq!(err.code.as_deref(), Some("SlowDown"));
+        assert_eq!(
+            err.message.as_deref(),
+            Some("Please reduce your request rate.")
+        );
+        assert_eq!(err.request_id.as_deref(), Some("REQ-200-ERR"));
+        assert_eq!(err.host_id.as_deref(), Some("HOST-200-ERR"));
+
+        let mut vp = ListVersionsStreamParser::new(Some(8));
+        for part in err_xml.chunks(chunk) {
+            vp.feed(part).unwrap();
+        }
+        let vpage = vp.finish().unwrap();
+        let verr = vpage.embedded_error.expect("ListVersions embedded_error");
+        assert_eq!(verr.code.as_deref(), Some("SlowDown"));
+        assert_eq!(verr.request_id.as_deref(), Some("REQ-200-ERR"));
+    }
 }

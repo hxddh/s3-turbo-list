@@ -8,15 +8,16 @@ HeadObject checksums for `--compare checksum`). There are no provider presets.
 
 | Setting | Explicit | Default |
 |---|---|---|
-| Endpoint | `--endpoint-url` (`--target-endpoint-url` for diff right side) | `AWS_ENDPOINT_URL_S3` → `AWS_ENDPOINT_URL` → profile `endpoint_url` / `[services]` `s3.endpoint_url` → AWS S3 (honoring `AWS_USE_FIPS_ENDPOINT` / profile `use_fips_endpoint`, or S3 Express `s3express-{az_id}` for `--<az_id>--x-s3` buckets) |
+| Endpoint | `--endpoint-url` (`--target-endpoint-url` for diff right side) | `AWS_ENDPOINT_URL_S3` → `AWS_ENDPOINT_URL` → profile `endpoint_url` / `[services]` `s3.endpoint_url` → AWS S3 (honoring `AWS_USE_FIPS_ENDPOINT` / `use_fips_endpoint`, `AWS_USE_DUALSTACK_ENDPOINT` / `use_dualstack_endpoint`, or S3 Express `s3express-{az_id}` for `--<az_id>--x-s3` buckets) |
 | Region | `--region` | AWS S3: auto-detected via `x-amz-bucket-region`; custom endpoint: `AWS_REGION` / profile → `us-east-1` |
-| Addressing | `--path-style` | Path-style for IP or dotted buckets; virtual-hosted otherwise, with automatic one-shot path-style fallback on custom domains whose virtual subdomain fails DNS or TLS hostname verification |
+| Addressing | `--path-style` or profile `s3 = addressing_style = path` | Path-style for IP or dotted buckets; virtual-hosted otherwise, with automatic one-shot path-style fallback on custom domains whose virtual subdomain fails DNS, TLS hostname verification, or returns a non-S3 reverse-proxy/Ingress HTTP `400`/`404`/`421`/`502`/`503` (never masking real S3 errors) |
 | Root CA | `AWS_CA_BUNDLE` → profile `ca_bundle` | System root certificate store (fails fast if an explicitly configured CA bundle is unreadable or invalid) |
-| Auth | `--no-sign-request` (unsigned public buckets) | Native AWS chain (env static keys → `AWS_PROFILE` / shared profile → env web identity → container credentials → IMDS; fails fast if an explicitly set `AWS_PROFILE` is missing; automatic `CreateSession` on S3 Express directory buckets) |
+| Auth | `--no-sign-request` (unsigned public buckets) | Native AWS chain (env static keys → `AWS_PROFILE` / shared profile → env web identity → container credentials → IMDS; fails fast if an explicitly set `AWS_PROFILE` is missing; FIPS-aware STS/SSO endpoints and automatic `CreateSession` on S3 Express directory buckets) |
 
 Proxies honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`
-(including `*`, IPv6 literals, automatic link-local IMDS/ECS/EKS bypass, and
-loopback bypass for local container credential endpoints).
+(including `*`, IPv4/IPv6 CIDR blocks with optional `:port`, IPv6 literals,
+automatic link-local IMDS/ECS/EKS bypass, and loopback bypass for local
+container credential endpoints).
 
 ## Examples
 
@@ -67,6 +68,8 @@ s3tl check s3://public-bucket/ --no-sign-request
 pagination, `start-after`, and `ListObjectVersions` in 2 RTTs. Standard S3
 endpoints that return keys out of order fail listings with
 `endpoint.inconsistent_listing`. S3 Express One Zone directory buckets
-(`--<az_id>--x-s3`) are listed via single-chain continuation tokens without
-`start-after` splitting, omit `sorting_columns` in Parquet when unsorted, and
-reject unsupported `diff` / `--versions` upfront with `endpoint.unsupported`.
+(`--<az_id>--x-s3`) default to concurrent `prefix + delimiter="/"` directory-tree
+traversal with crash-safe directory-atomic `_checkpoint.wal` `--resume` (falling
+back to non-resumable single-chain continuation tokens when `--no-auto-hints` or
+custom `--delimiter` is set), omit `sorting_columns` in Parquet when unsorted,
+and reject unsupported `diff` / `--versions` upfront with `endpoint.unsupported`.

@@ -9,8 +9,8 @@
 
 use crate::core::OutputPart;
 use crate::error::ErrorKind;
+use crate::parquet_output::AsyncByteSink;
 use crate::s3::{CompletedPart, ListObjectsV2Request, S3Client, S3Error};
-use crate::utils::AsyncByteSink;
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;

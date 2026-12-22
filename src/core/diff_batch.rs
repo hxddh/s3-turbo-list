@@ -3,6 +3,7 @@
 use super::page::{
     ObjectPage, PAGE_HINT_NULL_ETAG, PAGE_HINT_ZERO_LM, SparseRowSet, SparseStringArena,
 };
+use super::props::LAST_MODIFIED_NULL;
 
 // ── DiffColumnBatch (zero-allocation SoA diff rows) ────────
 
@@ -268,7 +269,7 @@ impl DiffColumnBatch {
                 .push(idx);
         }
         self.hints |= DIFF_HINT_RIGHT_ABSENT;
-        if left.page_hints & PAGE_HINT_ZERO_LM != 0 && lm == 0 {
+        if left.page_hints & PAGE_HINT_ZERO_LM != 0 && lm == LAST_MODIFIED_NULL {
             self.hints |= DIFF_HINT_LEFT_ZERO_LM;
         }
         if left.page_hints & PAGE_HINT_NULL_ETAG != 0 {
@@ -279,7 +280,7 @@ impl DiffColumnBatch {
             self.right_checksum_mask.push(0);
         }
         self.right_size.push(0);
-        self.right_last_modified.push(0);
+        self.right_last_modified.push(LAST_MODIFIED_NULL);
         self.right_etag_md5.extend_from_slice(&[0u8; 16]);
         self.right_etag_parts.push(0);
     }
@@ -292,7 +293,7 @@ impl DiffColumnBatch {
             .push(i32::try_from(self.key_data.len()).expect("diff key arena fits i32"));
         self.status.push(DIFF_STATUS_RIGHT_ONLY);
         self.left_size.push(0);
-        self.left_last_modified.push(0);
+        self.left_last_modified.push(LAST_MODIFIED_NULL);
         self.left_etag_md5.extend_from_slice(&[0u8; 16]);
         self.left_etag_parts.push(0);
         let lm = right.last_modified[ri];
@@ -311,7 +312,7 @@ impl DiffColumnBatch {
                 .push(idx);
         }
         self.hints |= DIFF_HINT_LEFT_ABSENT;
-        if right.page_hints & PAGE_HINT_ZERO_LM != 0 && lm == 0 {
+        if right.page_hints & PAGE_HINT_ZERO_LM != 0 && lm == LAST_MODIFIED_NULL {
             self.hints |= DIFF_HINT_RIGHT_ZERO_LM;
         }
         if right.page_hints & PAGE_HINT_NULL_ETAG != 0 {
@@ -353,7 +354,7 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        if left.page_hints & PAGE_HINT_ZERO_LM != 0 && llm == 0 {
+        if left.page_hints & PAGE_HINT_ZERO_LM != 0 && llm == LAST_MODIFIED_NULL {
             self.hints |= DIFF_HINT_LEFT_ZERO_LM;
         }
         if left.page_hints & PAGE_HINT_NULL_ETAG != 0 {
@@ -374,7 +375,7 @@ impl DiffColumnBatch {
                 .get_or_insert_with(SparseRowSet::default)
                 .push(idx);
         }
-        if right.page_hints & PAGE_HINT_ZERO_LM != 0 && rlm == 0 {
+        if right.page_hints & PAGE_HINT_ZERO_LM != 0 && rlm == LAST_MODIFIED_NULL {
             self.hints |= DIFF_HINT_RIGHT_ZERO_LM;
         }
         if right.page_hints & PAGE_HINT_NULL_ETAG != 0 {

@@ -992,7 +992,7 @@ pub fn build_profile_provider(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
     {
-        let (cache_key, sso_region) = if let Some(sess_name) = profile
+        let (cache_key, sso_region, sso_start_url) = if let Some(sess_name) = profile
             .get("sso_session")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
@@ -1010,7 +1010,12 @@ pub fn build_profile_provider(
                 .ok_or_else(|| {
                     CredsError::Provider(format!("[sso-session {sess_name}] is missing sso_region"))
                 })?;
-            (sess_name.to_string(), reg.to_string())
+            let start_url = sess
+                .get("sso_start_url")
+                .or_else(|| profile.get("sso_start_url"))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (sess_name.to_string(), reg.to_string(), start_url)
         } else if let Some(start_url) = profile
             .get("sso_start_url")
             .map(|s| s.trim())
@@ -1025,7 +1030,11 @@ pub fn build_profile_provider(
                         "SSO profile '{profile_name}' is missing sso_region"
                     ))
                 })?;
-            (start_url.to_string(), reg.to_string())
+            (
+                start_url.to_string(),
+                reg.to_string(),
+                Some(start_url.to_string()),
+            )
         } else {
             return Err(CredsError::Provider(format!(
                 "SSO profile '{profile_name}' requires sso_session or sso_start_url"
@@ -1040,6 +1049,7 @@ pub fn build_profile_provider(
             transport.clone(),
             sso::SsoConfig {
                 cache_key,
+                sso_start_url,
                 sso_region,
                 account_id: account_id.to_string(),
                 role_name: role_name.to_string(),
@@ -1184,6 +1194,7 @@ fn classify_transport_error(err: TransportError, label: &str) -> CredsError {
         | TransportError::TlsConfig(m) => CredsError::Provider(format!("{label}: {m}")),
         TransportError::Connect(e) => CredsError::Transient(format!("{label}: {e}")),
         TransportError::DnsNotFound(m)
+        | TransportError::DnsTransient(m)
         | TransportError::ConnectTimeout(m)
         | TransportError::Tls(m)
         | TransportError::Proxy(m)

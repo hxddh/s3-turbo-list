@@ -1526,6 +1526,27 @@ impl RunScale {
         ))
     }
 
+    /// Evenly spaced candidate keys across `[from_spans, to_spans]` (in page
+    /// spans past `self.lo`), producing up to `k` interior positions via
+    /// overflow-safe thousandths scaling (`mul_div_u128`).
+    pub(crate) fn even_cuts(&self, from_spans: f64, to_spans: f64, k: usize) -> Vec<String> {
+        if k == 0 || !from_spans.is_finite() || !to_spans.is_finite() || to_spans <= from_spans {
+            return Vec::new();
+        }
+        let base = (from_spans.max(0.0) * 1000.0).round().min(u128::MAX as f64) as u128;
+        let span = ((to_spans - from_spans) * 1000.0)
+            .round()
+            .min(u128::MAX as f64) as u128;
+        let den = k as u128 + 1;
+        (1..=k as u128)
+            .filter_map(|j| {
+                let delta = mul_div_u128(span, j, den)?;
+                let pos = base.checked_add(delta)?;
+                self.at_fraction(pos, 1000)
+            })
+            .collect()
+    }
+
     /// The smallest key strictly greater than every key sharing the maximum
     /// `width`-digit value of this scale (e.g. `"fffg"` for 4-digit hex
     /// `"0000"`..`"ffff"`), used to detect post-alphabet tails like `"zzz/"`.

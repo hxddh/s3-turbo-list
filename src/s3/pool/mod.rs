@@ -188,8 +188,10 @@ pub enum TransportError {
     /// Non-retryable malformed URI / invalid HTTP header request construction error.
     InvalidRequest(String),
     ConnectTimeout(String),
-    /// DNS hostname resolution failed (NXDOMAIN / unresolvable host).
+    /// DNS hostname resolution failed permanently (NXDOMAIN / no records).
     DnsNotFound(String),
+    /// Transient DNS resolver failure (e.g. EAI_AGAIN / temporary resolver outage).
+    DnsTransient(String),
     Connect(std::io::Error),
     /// Non-retryable TLS certificate hostname mismatch (`NotValidForName` / `UnrecognisedName`).
     TlsHostnameMismatch(String),
@@ -210,6 +212,7 @@ impl std::fmt::Display for TransportError {
             TransportError::InvalidRequest(m) => write!(f, "invalid HTTP request: {m}"),
             TransportError::ConnectTimeout(m) => f.write_str(m),
             TransportError::DnsNotFound(m) => write!(f, "DNS lookup failed: {m}"),
+            TransportError::DnsTransient(m) => write!(f, "temporary DNS lookup failure: {m}"),
             TransportError::Connect(e) => write!(f, "connection error: {e}"),
             TransportError::TlsHostnameMismatch(m) => {
                 write!(f, "TLS certificate hostname mismatch: {m}")
@@ -1871,7 +1874,13 @@ impl S3Transport {
                 .map_err(|_| {
                     TransportError::ConnectTimeout(format!("DNS lookup for {host} timed out"))
                 })?
-                .map_err(|e| TransportError::DnsNotFound(format!("{host}: {e}")))?;
+                .map_err(|e| {
+                    if is_permanent_dns_not_found(&e) {
+                        TransportError::DnsNotFound(format!("{host}: {e}"))
+                    } else {
+                        TransportError::DnsTransient(format!("{host}: {e}"))
+                    }
+                })?;
 
         if let Some(pool) = sync_pool {
             pool.set_healthy_vips(healthy);
@@ -2002,6 +2011,33 @@ impl S3Transport {
             TransportError::ConnectTimeout(format!("TCP connect to {host}:{port} timed out"))
         }))
     }
+}
+
+/// Returns `true` only when a `std::io::Error` from `ToSocketAddrs` indicates
+/// a permanent NXDOMAIN / no-record lookup failure (glibc `EAI_NONAME` /
+/// `EAI_NODATA`, musl `"Name does not resolve"`, macOS/BSD `"nodename nor
+/// servname"`, Windows `"No such host is known"`, or `ErrorKind::NotFound`).
+/// Transient resolver errors (`EAI_AGAIN` / `"Temporary failure"` / `"Try again"`,
+/// `EAI_SYSTEM` with `raw_os_error`, or join errors) return `false` so they
+/// retry cleanly and never trigger false virtual-host path-style fallback.
+pub(crate) fn is_permanent_dns_not_found(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    if err.raw_os_error().is_some() {
+        return false;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("temporary failure") || msg.contains("try again") {
+        return false;
+    }
+    msg.contains("name or service not known")
+        || msg.contains("no address associated with hostname")
+        || msg.contains("nodename nor servname")
+        || msg.contains("name does not resolve")
+        || msg.contains("no such host is known")
+        || msg.contains("host not found")
+        || msg.contains("no addresses resolved")
 }
 
 #[cfg(test)]

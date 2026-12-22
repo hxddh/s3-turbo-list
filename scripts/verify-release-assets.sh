@@ -41,7 +41,6 @@ esac
 CURRENT_ASSET="s3tl-${VERSION}-${OS}-${ARCH}"
 EXPECTED_ASSETS=(
   "s3tl-${VERSION}-linux-aarch64"
-  "s3tl-${VERSION}-linux-aarch64.sha256"
   "s3tl-${VERSION}-linux-x86_64"
   "s3tl-${VERSION}-macos-aarch64"
   "s3tl-${VERSION}-macos-x86_64"

@@ -478,7 +478,6 @@ fn build_panic_outcome(command: &'static str, stdout_is_data: bool, message: Str
 fn install_panic_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        default(info);
         let (ctx, another_emitting) = {
             let mut slot = PANIC_CONTEXT.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ctx) = slot.take()
@@ -492,6 +491,17 @@ fn install_panic_hook() {
                 )
             }
         };
+        if another_emitting {
+            // Under `[profile.release] panic = "abort"`, returning from the
+            // panic hook immediately raises SIGABRT and would truncate the
+            // contract JSON being written by the first panicking thread; also
+            // skip `default(info)` so secondary panic output cannot interleave
+            // with `-o -` contract JSON on stderr.
+            loop {
+                std::thread::park();
+            }
+        }
+        default(info);
         if let Some(ctx) = ctx {
             use std::io::Write as _;
             let outcome = build_panic_outcome(ctx.command, ctx.stdout_is_data, info.to_string());
@@ -504,14 +514,6 @@ fn install_panic_hook() {
             }
             let _ = std::io::stderr().flush();
             std::process::exit(code);
-        }
-        if another_emitting {
-            // Under `[profile.release] panic = "abort"`, returning from the
-            // panic hook immediately raises SIGABRT and would truncate the
-            // contract JSON being written by the first panicking thread.
-            loop {
-                std::thread::park();
-            }
         }
     }));
 }

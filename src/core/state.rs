@@ -383,6 +383,167 @@ pub fn build_s3_client_with_session_mode(
 
 // ── S3TaskContext ──────────────────────────────────────────
 
+/// Shared byte budget capping buffered diff side-channel pages across
+/// concurrent ranges, with an unconditional green lane for the active
+/// `merge_head` (`head_id`) so head-of-line deadlock is structurally impossible.
+pub struct SideByteBudget {
+    max_bytes: usize,
+    pub(super) used_bytes: AtomicUsize,
+    head_id: AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl SideByteBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: AtomicUsize::new(0),
+            head_id: AtomicUsize::new(usize::MAX),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Update the active `merge_head` range and wake any waiters promoted to head.
+    pub fn set_head(&self, head: usize) {
+        self.head_id.store(head, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn tracker(self: &Arc<Self>, range_id: usize) -> (RangeSideTracker, RangeSideGuard) {
+        let held_bytes = Arc::new(AtomicUsize::new(0));
+        let tracker = RangeSideTracker {
+            budget: Arc::clone(self),
+            range_id,
+            held_bytes: Arc::clone(&held_bytes),
+        };
+        let guard = RangeSideGuard {
+            budget: Arc::clone(self),
+            held_bytes,
+        };
+        (tracker, guard)
+    }
+
+    fn release_raw(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.used_bytes.load(Ordering::Acquire);
+        while let Err(actual) = self.used_bytes.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(bytes),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            cur = actual;
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+/// Per-range handle into [`SideByteBudget`] shared by the range's left/right
+/// senders and `DiffSideStream` receivers.
+#[derive(Clone)]
+pub struct RangeSideTracker {
+    budget: Arc<SideByteBudget>,
+    range_id: usize,
+    held_bytes: Arc<AtomicUsize>,
+}
+
+impl RangeSideTracker {
+    fn try_claim(&self, bytes: usize, force: bool) -> bool {
+        if force {
+            self.budget.used_bytes.fetch_add(bytes, Ordering::AcqRel);
+            self.held_bytes.fetch_add(bytes, Ordering::AcqRel);
+            return true;
+        }
+        let mut cur = self.budget.used_bytes.load(Ordering::Acquire);
+        loop {
+            if cur.saturating_add(bytes) > self.budget.max_bytes {
+                return false;
+            }
+            match self.budget.used_bytes.compare_exchange_weak(
+                cur,
+                cur + bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.held_bytes.fetch_add(bytes, Ordering::AcqRel);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Reserve `bytes` in the shared diff side budget. If this range is the
+    /// active `merge_head` (or the run is quitting), it passes immediately via
+    /// the green lane.
+    pub async fn acquire(&self, bytes: usize, quit: &GlobalState, mut on_wait: impl FnMut(bool)) {
+        if bytes == 0 || self.budget.max_bytes == 0 {
+            return;
+        }
+        let is_head_or_quit =
+            || self.budget.head_id.load(Ordering::Acquire) == self.range_id || quit.is_quit();
+        if self.try_claim(bytes, is_head_or_quit()) {
+            return;
+        }
+        on_wait(true);
+        loop {
+            let notified = self.budget.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.try_claim(bytes, is_head_or_quit()) {
+                on_wait(false);
+                return;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = quit.quit_signalled() => {}
+            }
+        }
+    }
+
+    /// Release `bytes` previously acquired for this range (clamped to remaining
+    /// `held_bytes` so double-release or guard cleanup can never underflow).
+    pub fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.held_bytes.load(Ordering::Acquire);
+        let actual = loop {
+            let sub = cur.min(bytes);
+            if sub == 0 {
+                break 0;
+            }
+            match self.held_bytes.compare_exchange_weak(
+                cur,
+                cur - sub,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break sub,
+                Err(next) => cur = next,
+            }
+        };
+        self.budget.release_raw(actual);
+    }
+}
+
+/// RAII cleanup guard held by a diff range task so any bytes still buffered in
+/// side channels or `DiffSideStream` are released on normal exit, error, or abort.
+pub struct RangeSideGuard {
+    budget: Arc<SideByteBudget>,
+    held_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for RangeSideGuard {
+    fn drop(&mut self) {
+        let rem = self.held_bytes.swap(0, Ordering::AcqRel);
+        self.budget.release_raw(rem);
+    }
+}
+
 #[derive(Clone)]
 pub struct S3TaskContext {
     pub s3_bucket_name: String,
@@ -408,9 +569,14 @@ pub struct S3TaskContext {
     pub operation_timeout_secs: u64,
     /// Filled by the list reactor as it exits: the key ranges left unwritten,
     /// for the checkpoint a graceful interrupt saves.
-    pub resume_progress: Arc<Mutex<Option<crate::checkpoint::ResumeProgress>>>,
+    pub resume_progress: Arc<Mutex<Option<ResumeProgress>>>,
     /// This side's request window: every page and probe takes a slot.
     pub window: Arc<crate::window::Window>,
+    /// True when listing an S3 Express directory bucket via concurrent
+    /// `prefix + delimiter="/"` directory-tree traversal.
+    pub express_dir_tree: bool,
+    /// Optional shared diff side-channel byte budget tracker for this range.
+    pub side_budget: Option<RangeSideTracker>,
 }
 
 /// What `S3TaskContext::new` builds a list side's context from.
@@ -471,6 +637,8 @@ impl S3TaskContext {
             operation_timeout_secs: p.s3_config.operation_timeout_secs.max(1),
             resume_progress: Arc::new(Mutex::new(None)),
             window: p.window,
+            express_dir_tree: false,
+            side_budget: None,
         }
     }
 
@@ -577,6 +745,28 @@ pub struct KeySpaceHints {
     done: Vec<KeySpacePair>,
 }
 
+/// A key range still to be listed: keys after `start_after` (exclusive, `""`
+/// for the start of the listing prefix) up to and including `end` (`None`:
+/// the end of the listing prefix). When `prefix` is set, the range is scoped
+/// to that exact leaf prefix (starting inclusively at the prefix when
+/// `start_after` is empty).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResumeRange {
+    pub start_after: String,
+    #[serde(default)]
+    pub end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end_exclusive: bool,
+}
+
+/// Unfinished key-space summary published by the reactor at exit.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeProgress {
+    pub remaining: Vec<ResumeRange>,
+}
+
 impl KeySpaceHints {
     pub fn new_from(hints: &[String]) -> Self {
         let v = Self::pairs_from_boundaries(hints);
@@ -589,7 +779,7 @@ impl KeySpaceHints {
 
     /// Segments for exactly the given ranges — a resume from a checkpoint
     /// that recorded the unwritten key space.
-    pub fn from_ranges(ranges: &[crate::checkpoint::ResumeRange]) -> Self {
+    pub fn from_ranges(ranges: &[ResumeRange]) -> Self {
         let inner = ranges
             .iter()
             .enumerate()

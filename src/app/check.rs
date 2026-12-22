@@ -15,7 +15,7 @@ fn request_url(
     endpoint: Option<&str>,
     path_style: bool,
 ) -> Option<String> {
-    crate::s3::resolve_request_url(bucket, region, endpoint, path_style)
+    crate::s3::resolve_request_url(bucket, region, endpoint, path_style).ok()
 }
 
 /// The proxy our direct HTTP client routes `url` through: built from
@@ -77,17 +77,7 @@ fn fail_invalid_side(
         .global
         .endpoint_url
         .clone()
-        .or_else(|| {
-            std::env::var("AWS_ENDPOINT_URL_S3")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("AWS_ENDPOINT_URL")
-                        .ok()
-                        .filter(|v| !v.trim().is_empty())
-                })
-                .or_else(crate::s3::credentials::ini::resolve_profile_endpoint_url)
-        })
+        .or_else(super::job::default_endpoint_url_from_env)
         .as_deref()
         .map(crate::redact::redact_url);
     if let Some(u) = url {

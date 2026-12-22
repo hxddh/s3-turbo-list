@@ -2299,3 +2299,43 @@ async fn non_slash_dash_flat_avoids_stage_b2_sliver_storm() {
         "expected balanced skew <= 4.0x, got {skew:.2}x (max_span={max_span}, segs={segs}, probes={total_probes})"
     );
 }
+
+#[tokio::test]
+async fn test_depth_zero_exact_leaf_stops_without_depth_one_probes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let probes = AtomicUsize::new(0);
+    let dirs: Vec<String> = (0..20).map(|d| format!("dir-{d:02}/")).collect();
+    let no_fk = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+    let disc = discover_with_paged_probe(
+        "",
+        &|| 40, // structural_target for c = 20
+        &|_| {},
+        |p: String, _pages| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            let prefixes = if p.is_empty() {
+                dirs.clone()
+            } else {
+                Vec::new()
+            };
+            async move {
+                Ok(ProbePage {
+                    prefixes,
+                    truncated: false,
+                    keys: 0,
+                    first_key: None,
+                    last_key: None,
+                })
+            }
+        },
+        Some(&no_fk),
+    )
+    .await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        1,
+        "20 pure untruncated root dirs at c=20 must stop at depth 0 with 1 probe"
+    );
+    assert_eq!(disc.boundaries.len(), 20);
+    assert!(disc.exact_leaf_prefixes);
+    assert!(disc.flat_runs.is_empty());
+}

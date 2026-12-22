@@ -581,3 +581,22 @@ fn open_auto_respects_ceiling_below_auto_start() {
     assert_eq!(w.limit(), 10);
     assert_eq!(w.state.lock().unwrap().max, 10);
 }
+
+#[test]
+fn probe_try_acquire_yields_to_waiting_list_pages() {
+    let w = Window::new(4);
+    assert!(w.try_acquire(Kind::Probe).is_some());
+    w.page_waiters
+        .store(1, std::sync::atomic::Ordering::Release);
+    assert!(
+        w.try_acquire(Kind::Probe).is_none(),
+        "probes must yield to waiting data pages"
+    );
+    assert!(
+        w.try_acquire(Kind::List).is_some(),
+        "waiting data pages must still acquire normally"
+    );
+    w.page_waiters
+        .store(0, std::sync::atomic::Ordering::Release);
+    assert!(w.try_acquire(Kind::Probe).is_some());
+}

@@ -430,27 +430,7 @@ pub fn normalized_endpoint(endpoint: &Option<String>) -> Option<String> {
     })
 }
 
-/// A key range still to be listed: keys after `start_after` (exclusive, `""`
-/// for the start of the listing prefix) up to and including `end` (`None`:
-/// the end of the listing prefix). When `prefix` is set, the range is scoped
-/// to that exact leaf prefix (starting inclusively at the prefix when
-/// `start_after` is empty).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResumeRange {
-    pub start_after: String,
-    #[serde(default)]
-    pub end: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub end_exclusive: bool,
-}
-
-/// Unfinished key-space summary published by the reactor at exit.
-#[derive(Debug, Clone, Default)]
-pub struct ResumeProgress {
-    pub remaining: Vec<ResumeRange>,
-}
+pub use crate::core::{ResumeProgress, ResumeRange};
 
 /// Recovered checkpoint state from `DIR/_checkpoint.wal`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -893,6 +873,12 @@ struct TrackedSegment {
     durable_cursor: Option<String>,
     final_last_key: Option<String>,
     finished: bool,
+    /// True for S3 Express unordered directory-tree segments: retired by exact
+    /// durable page count (`durable_pages >= final_pages_sent`) and always
+    /// persisted with `start_after: ""`.
+    unordered: bool,
+    final_pages_sent: usize,
+    durable_pages: usize,
 }
 
 /// Exact key-space partition tracker for mid-run incremental WAL commits in
@@ -902,9 +888,17 @@ pub struct ListWalTracker {
     unstarted_hints: std::collections::BTreeMap<usize, ResumeRange>,
     pending_children: std::collections::HashMap<usize, ResumeRange>,
     segments: std::collections::HashMap<usize, TrackedSegment>,
+    /// Parent directory segment index for each discovered S3 Express subdir child.
+    express_parent_of: std::collections::HashMap<usize, usize>,
+    /// True when tracking an S3 Express directory-tree run.
+    express_dir_tree: bool,
 }
 
 impl ListWalTracker {
+    pub fn set_express_dir_tree(&mut self, enabled: bool) {
+        self.express_dir_tree = enabled;
+    }
+
     pub fn init_hints(
         &mut self,
         pairs: impl IntoIterator<Item = (usize, String, Option<String>, Option<String>, bool)>,
@@ -912,6 +906,7 @@ impl ListWalTracker {
         self.unstarted_hints.clear();
         self.pending_children.clear();
         self.segments.clear();
+        self.express_parent_of.clear();
         for (index, start_after, end, prefix, end_exclusive) in pairs {
             self.unstarted_hints.insert(
                 index,
@@ -942,13 +937,24 @@ impl ListWalTracker {
         self.segments.insert(
             index,
             TrackedSegment {
-                start,
-                end,
+                start: if self.express_dir_tree {
+                    String::new()
+                } else {
+                    start
+                },
+                end: if self.express_dir_tree { None } else { end },
                 prefix,
-                end_exclusive,
+                end_exclusive: if self.express_dir_tree {
+                    false
+                } else {
+                    end_exclusive
+                },
                 durable_cursor: None,
                 final_last_key: None,
                 finished: false,
+                unordered: self.express_dir_tree,
+                final_pages_sent: 0,
+                durable_pages: 0,
             },
         );
     }
@@ -993,6 +999,34 @@ impl ListWalTracker {
         }
     }
 
+    /// Atomically register disjoint S3 Express child subdirectories discovered
+    /// by `parent_index` and mark `parent_index` finished with its exact
+    /// direct-file page count (`pages_sent`).
+    pub fn register_express_subdirs_and_finish(
+        &mut self,
+        parent_index: usize,
+        children: &[(usize, String)],
+        pages_sent: usize,
+    ) {
+        for (child_index, child_prefix) in children {
+            self.express_parent_of.insert(*child_index, parent_index);
+            self.pending_children.insert(
+                *child_index,
+                ResumeRange {
+                    start_after: String::new(),
+                    end: None,
+                    prefix: Some(child_prefix.clone()),
+                    end_exclusive: false,
+                },
+            );
+        }
+        if let Some(seg) = self.segments.get_mut(&parent_index) {
+            seg.finished = true;
+            seg.unordered = true;
+            seg.final_pages_sent = pages_sent;
+        }
+    }
+
     pub fn finish_segment(&mut self, index: usize, sent_cursor: Option<String>) {
         if let Some(seg) = self.segments.get_mut(&index) {
             seg.finished = true;
@@ -1000,12 +1034,34 @@ impl ListWalTracker {
         }
     }
 
+    fn has_unretired_express_ancestor(&self, mut id: usize) -> bool {
+        while let Some(&parent) = self.express_parent_of.get(&id) {
+            if self.segments.contains_key(&parent) {
+                return true;
+            }
+            id = parent;
+        }
+        false
+    }
+
     pub fn advance_durable_and_remaining(
         &mut self,
         seg_max_keys: &std::collections::HashMap<u32, String>,
     ) -> Vec<ResumeRange> {
+        self.advance_durable_and_remaining_with_pages(
+            seg_max_keys,
+            &std::collections::HashMap::new(),
+        )
+    }
+
+    pub fn advance_durable_and_remaining_with_pages(
+        &mut self,
+        seg_max_keys: &std::collections::HashMap<u32, String>,
+        seg_pages: &std::collections::HashMap<u32, usize>,
+    ) -> Vec<ResumeRange> {
         for (&seg_id, max_key) in seg_max_keys {
             if let Some(seg) = self.segments.get_mut(&(seg_id as usize))
+                && !seg.unordered
                 && seg
                     .durable_cursor
                     .as_deref()
@@ -1014,9 +1070,19 @@ impl ListWalTracker {
                 seg.durable_cursor = Some(max_key.clone());
             }
         }
+        for (&seg_id, &pages) in seg_pages {
+            if let Some(seg) = self.segments.get_mut(&(seg_id as usize))
+                && seg.unordered
+            {
+                seg.durable_pages = seg.durable_pages.saturating_add(pages);
+            }
+        }
         self.segments.retain(|_, seg| {
             if !seg.finished {
                 return true;
+            }
+            if seg.unordered {
+                return seg.durable_pages < seg.final_pages_sent;
             }
             match (&seg.final_last_key, &seg.durable_cursor) {
                 (None, _) => false,
@@ -1030,10 +1096,25 @@ impl ListWalTracker {
         for range in self.unstarted_hints.values() {
             remaining.push(range.clone());
         }
-        for range in self.pending_children.values() {
+        for (&child_id, range) in &self.pending_children {
+            if self.express_dir_tree && self.has_unretired_express_ancestor(child_id) {
+                continue;
+            }
             remaining.push(range.clone());
         }
-        for seg in self.segments.values() {
+        for (&seg_id, seg) in &self.segments {
+            if seg.unordered {
+                if self.has_unretired_express_ancestor(seg_id) {
+                    continue;
+                }
+                remaining.push(ResumeRange {
+                    start_after: String::new(),
+                    end: None,
+                    prefix: seg.prefix.clone(),
+                    end_exclusive: false,
+                });
+                continue;
+            }
             let start_after = seg
                 .durable_cursor
                 .clone()
@@ -1077,6 +1158,12 @@ struct WalState {
     /// Open WAL file handle + current valid byte length for O(1) appends.
     wal_file: Option<std::fs::File>,
     wal_len: u64,
+    /// Per-segment durable Express page counts from the final closed (not yet
+    /// renamed) local part, applied once both reactor & data_map have joined.
+    final_express_pages: std::collections::HashMap<u32, usize>,
+    /// True if the final open part contained a partially written Express
+    /// directory and was discarded on shutdown.
+    final_express_part_tainted: bool,
 }
 
 /// Coordinates crash-safe mid-run Parquet part rotation and O(1) incremental
@@ -1085,6 +1172,7 @@ pub struct WalCommitter {
     dir: PathBuf,
     identity: CheckpointIdentity,
     rotate_rows: usize,
+    express_dir_tree: bool,
     next_part_index: std::sync::atomic::AtomicUsize,
     /// Cumulative totals inherited from a resumed checkpoint.
     base_totals: WalTotals,
@@ -1129,6 +1217,7 @@ impl WalCommitter {
             dir,
             identity,
             rotate_rows: rotate_rows.max(1),
+            express_dir_tree: false,
             next_part_index: std::sync::atomic::AtomicUsize::new(first_part),
             base_totals: WalTotals::default(),
             initial_wal_len,
@@ -1139,6 +1228,8 @@ impl WalCommitter {
                 list_tracker: ListWalTracker::default(),
                 wal_file: None,
                 wal_len: start_len,
+                final_express_pages: std::collections::HashMap::new(),
+                final_express_part_tainted: false,
             }),
         }
     }
@@ -1146,6 +1237,16 @@ impl WalCommitter {
     pub fn with_base_totals(mut self, totals: WalTotals) -> Self {
         self.base_totals = totals;
         self
+    }
+
+    pub fn with_express_dir_tree(mut self, enabled: bool) -> Self {
+        self.express_dir_tree = enabled;
+        self.lock_state().list_tracker.set_express_dir_tree(enabled);
+        self
+    }
+
+    pub fn is_express_dir_tree(&self) -> bool {
+        self.express_dir_tree
     }
 
     #[inline]
@@ -1208,10 +1309,55 @@ impl WalCommitter {
         }
     }
 
+    pub fn register_express_subdirs_and_finish(
+        &self,
+        parent_index: usize,
+        children: &[(usize, String)],
+        pages_sent: usize,
+    ) {
+        self.lock_state()
+            .list_tracker
+            .register_express_subdirs_and_finish(parent_index, children, pages_sent);
+    }
+
     pub fn finish_list_segment(&self, index: usize, sent_cursor: Option<String>) {
         self.lock_state()
             .list_tracker
             .finish_segment(index, sent_cursor);
+    }
+
+    pub fn record_final_express_pages(&self, seg_pages: &std::collections::HashMap<u32, usize>) {
+        let mut state = self.lock_state();
+        for (&seg_id, &pages) in seg_pages {
+            *state.final_express_pages.entry(seg_id).or_insert(0) += pages;
+        }
+    }
+
+    pub fn mark_final_express_part_tainted(&self) {
+        self.lock_state().final_express_part_tainted = true;
+    }
+
+    /// Compute the exact remaining S3 Express directory ranges after both
+    /// `reactor` and `data_map` have joined. Returns `None` if no durable
+    /// Express work was committed (e.g. a tainted final part was discarded
+    /// with no prior WAL commits).
+    pub fn take_final_express_remaining(&self) -> Option<Vec<ResumeRange>> {
+        let mut state = self.lock_state();
+        if state.final_express_part_tainted {
+            if state.published_this_run.is_empty() && state.committed_parts.is_empty() {
+                return None;
+            }
+            let remaining = state
+                .list_tracker
+                .advance_durable_and_remaining(&std::collections::HashMap::new());
+            return (!remaining.is_empty()).then_some(remaining);
+        }
+        let final_pages = std::mem::take(&mut state.final_express_pages);
+        let remaining = state.list_tracker.advance_durable_and_remaining_with_pages(
+            &std::collections::HashMap::new(),
+            &final_pages,
+        );
+        (!remaining.is_empty()).then_some(remaining)
     }
 
     /// Publish a closed `list -o DIR` part file and append a synced WAL commit
@@ -1220,6 +1366,7 @@ impl WalCommitter {
         &self,
         part_index: usize,
         seg_max_keys: &std::collections::HashMap<u32, String>,
+        seg_pages: &std::collections::HashMap<u32, usize>,
         run_totals: WalTotals,
     ) -> Result<(), String> {
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
@@ -1230,7 +1377,8 @@ impl WalCommitter {
             .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
         let mut state = self.lock_state();
         let mut next_tracker = state.list_tracker.clone();
-        let remaining = next_tracker.advance_durable_and_remaining(seg_max_keys);
+        let remaining =
+            next_tracker.advance_durable_and_remaining_with_pages(seg_max_keys, seg_pages);
         let totals = self.base_totals.saturating_add(run_totals);
         self.publish_renamed_and_append_locked(part_index, &mut state, remaining, totals)?;
         state.list_tracker = next_tracker;

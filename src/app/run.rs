@@ -42,16 +42,17 @@ pub fn plan(job: &Job, result: &mut RunResult) {
         .as_ref()
         .map(|_| format!("{:?}", job.compare).to_lowercase());
     result.output = Some(job.output_info());
-    let (partitioning, reason) = job.partitioning();
+    let partitioning = job.partitioning();
     let planned_request_url = crate::s3::resolve_request_url(
         Some(&job.source.url.bucket),
         source_region.unwrap_or("us-east-1"),
         job.source.endpoint.as_deref(),
         job.source.path_style,
-    );
+    )
+    .ok();
     result.plan = Some(serde_json::json!({
-        "partitioning": partitioning,
-        "partitioning_reason": reason,
+        "partitioning": partitioning.as_str(),
+        "partitioning_reason": partitioning.reason(),
         "concurrency": job.concurrency,
         "compare": result.compare.clone(),
         "versions": result.versions,
@@ -478,10 +479,27 @@ pub(super) async fn probe_custom_endpoint_path_style(
     };
     match run_head(vhost_client).await? {
         Ok(Err(err)) if err.is_virtual_host_fallback_signal() => {
+            let vhost_dns_or_tls = matches!(
+                err,
+                crate::s3::S3Error::DnsNotFound(_) | crate::s3::S3Error::TlsHostnameMismatch(_)
+            );
             let path_client =
                 core::build_s3_client(shared, &side.url.bucket, Some(region), Some(raw_ep), true);
             match run_head(path_client).await? {
-                Ok(Ok(_)) | Ok(Err(crate::s3::S3Error::Service { .. })) => {
+                Ok(Ok(_)) => {
+                    info!(
+                        "Custom endpoint '{}' virtual-hosted probe failed ({}); switching session to path-style addressing",
+                        crate::redact::redact_url(raw_ep),
+                        err
+                    );
+                    side.path_style = true;
+                    Ok(true)
+                }
+                Ok(Err(path_err))
+                    if path_err.is_s3_protocol_response()
+                        || (vhost_dns_or_tls
+                            && matches!(path_err, crate::s3::S3Error::Service { .. })) =>
+                {
                     info!(
                         "Custom endpoint '{}' virtual-hosted probe failed ({}); switching session to path-style addressing",
                         crate::redact::redact_url(raw_ep),
@@ -672,17 +690,26 @@ async fn run_listing(
                 .resume_from
                 .as_ref()
                 .map_or_else(crate::checkpoint::WalTotals::default, |cp| cp.totals);
-            Some(Arc::new(
-                crate::checkpoint::WalCommitter::new(
-                    dir.clone(),
-                    job.identity(),
-                    job.first_part,
-                    initial_seq,
-                    existing_parts,
-                    crate::checkpoint::wal_part_rows_from_env(),
-                )
-                .with_base_totals(base_totals),
-            ))
+            let is_express = crate::s3::parse_s3_express_az_id(&job.source.url.bucket).is_some();
+            let express_dir_tree = is_express_dir_tree(job);
+            if is_express && !express_dir_tree {
+                // Single-chain S3 Express listings cannot resume mid-stream
+                // (no `start-after` support): never write an unresumable WAL.
+                None
+            } else {
+                Some(Arc::new(
+                    crate::checkpoint::WalCommitter::new(
+                        dir.clone(),
+                        job.identity(),
+                        job.first_part,
+                        initial_seq,
+                        existing_parts,
+                        crate::checkpoint::wal_part_rows_from_env(),
+                    )
+                    .with_base_totals(base_totals)
+                    .with_express_dir_tree(express_dir_tree),
+                ))
+            }
         }
         _ => None,
     };
@@ -794,6 +821,14 @@ async fn open_s3_output(
 /// hands its boundaries to the reactor as cuts (`LateBoundaries`). Waiting
 /// for discovery first cost 6 to 17 round trips before the first object —
 /// about half the run for a bucket of a million keys.
+fn is_express_dir_tree(job: &Job) -> bool {
+    job.mode == RunMode::List
+        && crate::s3::parse_s3_express_az_id(&job.source.url.bucket).is_some()
+        && job.delimiter.is_empty()
+        && !job.no_auto_hints
+        && (job.source.url.prefix.is_empty() || job.source.url.prefix.ends_with('/'))
+}
+
 fn list_partition(
     contexts: &Contexts<'_>,
     region: &str,
@@ -804,7 +839,18 @@ fn list_partition(
         info!("Resuming: {} key range(s) left to list", cp.remaining.len());
         return (core::KeySpaceHints::from_ranges(&cp.remaining), None);
     }
-    if job.partitioning().0 != "startup_discovery" {
+    if job.partitioning() == super::job::Partitioning::DirectoryTree {
+        return (
+            core::KeySpaceHints::from_ranges(&[crate::checkpoint::ResumeRange {
+                start_after: String::new(),
+                end: None,
+                prefix: Some(job.source.url.prefix.clone()),
+                end_exclusive: false,
+            }]),
+            None,
+        );
+    }
+    if job.partitioning() != super::job::Partitioning::StartupDiscovery {
         return (core::KeySpaceHints::new_from(&[]), None);
     }
     let client = core::build_s3_client(
@@ -884,13 +930,14 @@ async fn spawn_list(
     let window = open_window(job, contexts.trace.clone());
     let (hints, late) = list_partition(contexts, region, &window);
     let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(contexts.cfg.channel.capacity);
-    let task_ctx = contexts.side(
+    let mut task_ctx = contexts.side(
         &job.source,
         region,
         tx,
         core::S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
         &window,
     );
+    task_ctx.express_dir_tree = is_express_dir_tree(job);
     let resume_slot = task_ctx.resume_progress.clone();
     let prefix = job.source.url.prefix.clone();
     let concurrency = concurrency_ceiling(job);
@@ -1823,7 +1870,8 @@ fn finalize_local(
                 || matches!(f.exit, ExitCode::Retryable | ExitCode::Setup);
             match ctx.job_mode {
                 RunMode::List => {
-                    f.exit == ExitCode::Interrupted || (stoppable && ctx.objects_plus_folders > 0)
+                    (f.exit == ExitCode::Interrupted || (stoppable && ctx.objects_plus_folders > 0))
+                        && ctx.progress.is_some()
                 }
                 RunMode::BiDir => stoppable && ctx.progress.is_some(),
             }
@@ -2166,10 +2214,22 @@ fn finish(
     };
 
     let (final_result, result_dir) = if let Some(dir) = dir_buf.as_deref() {
-        let progress = listing
-            .resume_slot
+        let progress = if listing
+            .wal
             .as_ref()
-            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+            .is_some_and(|w| w.is_express_dir_tree())
+        {
+            listing
+                .wal
+                .as_ref()
+                .and_then(|w| w.take_final_express_remaining())
+                .map(|remaining| crate::checkpoint::ResumeProgress { remaining })
+        } else {
+            listing
+                .resume_slot
+                .as_ref()
+                .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+        };
         let identity = job.identity();
         let prior_seq = job.resume_from.as_ref().map(|cp| cp.seq);
         let creates_dir = job.creates_dir;

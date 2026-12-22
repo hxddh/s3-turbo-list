@@ -87,7 +87,8 @@ duckdb.sql("SELECT count(*), sum(size) FROM 'out/part-*.parquet'")
 ```
 
 - **`list` (`s3tl.list/2`)**: `key` (string), `size` (uint64), `last_modified`
-  (timestamp ms UTC; timestamps `<= 1970-01-01T00:00:00Z` are stored as `NULL`),
+  (timestamp ms UTC; pre-1970 timestamps are preserved losslessly as signed
+  milliseconds, and absent timestamps are `NULL`),
   `etag_md5` (fixed_size_binary(16)), `etag_parts` (uint16), `etag_other`
   (string), `storage_class` (string, dictionary-encoded in Parquet).
   `--delimiter` adds folder rows (`size = 0`, metadata null).
@@ -98,6 +99,11 @@ duckdb.sql("SELECT count(*), sum(size) FROM 'out/part-*.parquet'")
   (`left_only` / `right_only` / `changed`), plus `left_*` and `right_*`
   (`size`, `last_modified`, `etag_md5`, `etag_parts`, `etag_other`). Equal keys
   are counted in `diff.equal`.
+- **Parquet v2 engine compatibility**: files use standard Parquet v2 data pages
+  (`DELTA_BYTE_ARRAY`, `DELTA_BINARY_PACKED`, `RLE_DICTIONARY`, `PLAIN` + Zstd),
+  readable directly by DuckDB, Polars, Apache Arrow / PyArrow, Apache Spark,
+  Trino, ClickHouse, and DataFusion (legacy Parquet v1-only readers such as old
+  Hive/Impala releases are not supported).
 - **NDJSON (`list -o -`)**: `{"key","size","last_modified","etag","storage_class"}`
   (plus `version_id`, `is_latest`, `is_delete_marker` with `--versions`).
 - **S3 output (`-o s3://bucket/prefix/`)**: streams 16 MiB multipart parts

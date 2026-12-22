@@ -1367,3 +1367,44 @@ async fn h2_two_vip_make_before_break_preserves_load_balance() {
     s1.abort();
     s2.abort();
 }
+
+#[test]
+fn no_proxy_supports_ipv4_and_ipv6_cidrs_and_ports() {
+    let spec = "10.0.0.0/8, 192.168.1.0/24:9000, fd00:ec2::/32, [2001:db8::]/32:8443, .corp.local";
+    let u = |s: &str| s.parse::<http::Uri>().unwrap();
+    assert!(no_proxy_matches(spec, &u("https://10.25.3.4/")));
+    assert!(!no_proxy_matches(spec, &u("https://11.0.0.1/")));
+    assert!(no_proxy_matches(spec, &u("http://192.168.1.42:9000/")));
+    assert!(!no_proxy_matches(spec, &u("http://192.168.1.42:9001/")));
+    assert!(no_proxy_matches(spec, &u("http://[fd00:ec2::254]/")));
+    assert!(no_proxy_matches(spec, &u("http://[fd00:ec2::23]:80/")));
+    assert!(!no_proxy_matches(spec, &u("http://[fd00:ec3::1]/")));
+    assert!(no_proxy_matches(spec, &u("https://[2001:db8::1]:8443/")));
+    assert!(!no_proxy_matches(spec, &u("https://[2001:db8::1]/")));
+    assert!(no_proxy_matches(spec, &u("http://s3.corp.local:9000/")));
+    // Prefix length 0 matches any address of that family; invalid prefixes never match.
+    assert!(no_proxy_matches("0.0.0.0/0", &u("https://1.2.3.4/")));
+    assert!(!no_proxy_matches("0.0.0.0/0", &u("https://[::1]/")));
+    assert!(!no_proxy_matches("10.0.0.0/33", &u("https://10.0.0.1/")));
+}
+
+#[test]
+fn dns_error_classification_distinguishes_nxdomain_from_transient() {
+    let err = |msg: &str| std::io::Error::other(msg);
+    assert!(is_permanent_dns_not_found(&err(
+        "failed to lookup address information: Name or service not known"
+    )));
+    assert!(is_permanent_dns_not_found(&err(
+        "failed to lookup address information: Name does not resolve"
+    )));
+    assert!(is_permanent_dns_not_found(&err(
+        "nodename nor servname provided, or not known"
+    )));
+    assert!(!is_permanent_dns_not_found(&err(
+        "failed to lookup address information: Temporary failure in name resolution"
+    )));
+    assert!(!is_permanent_dns_not_found(&err(
+        "failed to lookup address information: Try again"
+    )));
+    assert!(!is_permanent_dns_not_found(&err("connection timed out")));
+}

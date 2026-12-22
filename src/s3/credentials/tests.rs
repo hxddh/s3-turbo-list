@@ -964,6 +964,7 @@ async fn sso_provider_refreshes_expired_token_via_oidc_and_fetches_portal_creds(
         transport,
         sso::SsoConfig {
             cache_key: session_name.to_string(),
+            sso_start_url: Some("https://corp.awsapps.com/start".to_string()),
             sso_region: "us-east-1".to_string(),
             account_id: "123456789012".to_string(),
             role_name: "ReadOnlyRole".to_string(),
@@ -992,27 +993,35 @@ async fn sso_provider_refreshes_expired_token_via_oidc_and_fetches_portal_creds(
 #[test]
 fn sso_default_endpoints_respect_aws_partition_suffixes() {
     assert_eq!(
-        sso::default_oidc_endpoint("us-east-1"),
+        sso::default_oidc_endpoint("us-east-1", false),
         "https://oidc.us-east-1.amazonaws.com"
     );
     assert_eq!(
-        sso::default_portal_endpoint("us-east-1"),
+        sso::default_portal_endpoint("us-east-1", false),
         "https://portal.sso.us-east-1.amazonaws.com"
     );
     assert_eq!(
-        sso::default_oidc_endpoint("cn-north-1"),
+        sso::default_oidc_endpoint("us-east-1", true),
+        "https://oidc-fips.us-east-1.amazonaws.com"
+    );
+    assert_eq!(
+        sso::default_portal_endpoint("us-east-1", true),
+        "https://portal.sso-fips.us-east-1.amazonaws.com"
+    );
+    assert_eq!(
+        sso::default_oidc_endpoint("cn-north-1", false),
         "https://oidc.cn-north-1.amazonaws.com.cn"
     );
     assert_eq!(
-        sso::default_portal_endpoint("cn-northwest-1"),
+        sso::default_portal_endpoint("cn-northwest-1", false),
         "https://portal.sso.cn-northwest-1.amazonaws.com.cn"
     );
     assert_eq!(
-        sso::default_oidc_endpoint("us-iso-east-1"),
+        sso::default_oidc_endpoint("us-iso-east-1", false),
         "https://oidc.us-iso-east-1.c2s.ic.gov"
     );
     assert_eq!(
-        sso::default_portal_endpoint("us-isob-east-1"),
+        sso::default_portal_endpoint("us-isob-east-1", false),
         "https://portal.sso.us-isob-east-1.sc2s.sgov.gov"
     );
 }
@@ -1057,6 +1066,7 @@ async fn sso_oidc_expires_in_overflow_returns_provider_error_without_panic() {
         transport,
         sso::SsoConfig {
             cache_key: session_name.to_string(),
+            sso_start_url: None,
             sso_region: "us-east-1".to_string(),
             account_id: "123456789012".to_string(),
             role_name: "ReadOnlyRole".to_string(),
@@ -1232,4 +1242,147 @@ async fn container_credentials_on_localhost_bypass_http_proxy() {
 
     cred_task.await.unwrap();
     proxy_task.abort();
+}
+
+#[test]
+fn ini_parses_nested_s3_addressing_style_and_dualstack() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config");
+    std::fs::write(
+        &cfg,
+        "\
+[default]
+s3 =
+  addressing_style = path
+use_dualstack_endpoint = true
+
+[profile vh]
+s3 =
+  addressing_style = virtual
+use_dualstack_endpoint = false
+",
+    )
+    .unwrap();
+    let files = ini::AwsIniFiles::load_from_paths(Some(&cfg), None);
+    assert_eq!(
+        files.profile_s3_addressing_style("default").as_deref(),
+        Some("path")
+    );
+    assert_eq!(
+        files.profile_s3_addressing_style("vh").as_deref(),
+        Some("virtual")
+    );
+    assert_eq!(
+        files
+            .profile("default")
+            .and_then(|p| p.get("use_dualstack_endpoint"))
+            .map(String::as_str),
+        Some("true")
+    );
+}
+
+#[tokio::test]
+async fn sso_expired_registration_fails_cleanly_and_fallback_registration_cache_works() {
+    let oidc_calls = Arc::new(AtomicUsize::new(0));
+    let oc = Arc::clone(&oidc_calls);
+    let base = spawn_mock_http(move |method, target, _headers, body| {
+        if method == "POST" && target == "/token" {
+            oc.fetch_add(1, Ordering::SeqCst);
+            assert!(body.contains(r#""clientId":"fallback-cid""#));
+            return (
+                200,
+                "application/json",
+                r#"{"accessToken":"refreshed-from-fallback","expiresIn":3600,"refreshToken":"rt-new"}"#.to_string(),
+            );
+        }
+        if method == "GET" && target.starts_with("/federation/credentials?") {
+            return (
+                200,
+                "application/json",
+                r#"{"roleCredentials":{"accessKeyId":"ASIAFALLBACK","secretAccessKey":"s","sessionToken":"t","expiration":1900000000000}}"#.to_string(),
+            );
+        }
+        (404, "text/plain", "not found".to_string())
+    })
+    .await;
+
+    // 1. Expired registrationExpiresAt must fail cleanly before calling OIDC.
+    let dir1 = tempfile::tempdir().unwrap();
+    let k1 = "expired-reg-sso";
+    std::fs::write(
+        dir1.path()
+            .join(format!("{}.json", sso::sha1_hex_lower(k1.as_bytes()))),
+        r#"{
+  "accessToken": "old",
+  "expiresAt": "2020-01-01T00:00:00Z",
+  "clientId": "cid",
+  "clientSecret": "csec",
+  "refreshToken": "rt",
+  "registrationExpiresAt": "2020-01-01T00:00:00Z"
+}"#,
+    )
+    .unwrap();
+    let transport = S3Transport::new(Duration::from_secs(2));
+    let p1 = sso::SsoCredentialsProvider::new(
+        transport.clone(),
+        sso::SsoConfig {
+            cache_key: k1.to_string(),
+            sso_start_url: None,
+            sso_region: "us-east-1".to_string(),
+            account_id: "123456789012".to_string(),
+            role_name: "ReadOnly".to_string(),
+            cache_dir: dir1.path().to_path_buf(),
+            portal_endpoint_override: Some(base.clone()),
+            oidc_endpoint_override: Some(base.clone()),
+        },
+    );
+    let err = p1.provide_credentials().await.unwrap_err();
+    assert!(
+        matches!(err, CredsError::Provider(ref m) if m.contains("registration has expired")),
+        "expected expired registration error, got {err:?}"
+    );
+    assert_eq!(oidc_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Missing clientId/clientSecret in token file falls back to sibling registration cache.
+    let dir2 = tempfile::tempdir().unwrap();
+    let k2 = "fallback-reg-sso";
+    std::fs::write(
+        dir2.path()
+            .join(format!("{}.json", sso::sha1_hex_lower(k2.as_bytes()))),
+        r#"{
+  "startUrl": "https://corp.awsapps.com/start",
+  "region": "us-east-1",
+  "accessToken": "expired-tok",
+  "expiresAt": "2020-01-01T00:00:00Z",
+  "refreshToken": "rt-1"
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir2.path().join("botocore-client-id-us-east-1.json"),
+        r#"{
+  "startUrl": "https://corp.awsapps.com/start",
+  "region": "us-east-1",
+  "clientId": "fallback-cid",
+  "clientSecret": "fallback-csec",
+  "expiresAt": "2099-01-01T00:00:00Z"
+}"#,
+    )
+    .unwrap();
+    let p2 = sso::SsoCredentialsProvider::new(
+        transport,
+        sso::SsoConfig {
+            cache_key: k2.to_string(),
+            sso_start_url: Some("https://corp.awsapps.com/start".to_string()),
+            sso_region: "us-east-1".to_string(),
+            account_id: "123456789012".to_string(),
+            role_name: "ReadOnly".to_string(),
+            cache_dir: dir2.path().to_path_buf(),
+            portal_endpoint_override: Some(base.clone()),
+            oidc_endpoint_override: Some(base),
+        },
+    );
+    let creds = p2.provide_credentials().await.unwrap();
+    assert_eq!(creds.access_key_id, "ASIAFALLBACK");
+    assert_eq!(oidc_calls.load(Ordering::SeqCst), 1);
 }

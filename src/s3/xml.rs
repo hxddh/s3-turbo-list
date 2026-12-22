@@ -15,8 +15,8 @@
 //!   precedes rows, or on `finish()` if an endpoint emits it at the end).
 
 use crate::core::{
-    ObjectPage, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, checksum_algorithm_bit, epoch_millis_u64,
-    parse_etag, parse_etag_inner, storage_class_code,
+    LAST_MODIFIED_NULL, ObjectPage, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST,
+    checksum_algorithm_bit, parse_etag, parse_etag_inner, storage_class_code,
 };
 use memchr::{memchr, memchr2, memmem};
 
@@ -29,6 +29,7 @@ pub struct ListV2Page {
     pub is_truncated_reported: Option<bool>,
     pub next_continuation_token: Option<String>,
     pub key_count: Option<i32>,
+    pub embedded_error: Option<S3ErrorXml>,
 }
 
 /// Parsed `ListObjectVersions` page.
@@ -42,6 +43,7 @@ pub struct ListVersionsPage {
     pub is_truncated: bool,
     pub next_key_marker: Option<String>,
     pub next_version_id_marker: Option<String>,
+    pub embedded_error: Option<S3ErrorXml>,
 }
 
 /// Parsed S3 `<Error>` XML body.
@@ -1942,7 +1944,6 @@ fn parse_i64_trimmed(s: &str) -> Result<i64, String> {
 
 // ── ListObjectsV2 Sink ─────────────────────────────────────
 
-#[derive(Default)]
 struct ActiveObject {
     has_key: bool,
     key_start: usize,
@@ -1957,13 +1958,31 @@ struct ActiveObject {
     checksum_unknown: bool,
 }
 
+impl Default for ActiveObject {
+    fn default() -> Self {
+        Self {
+            has_key: false,
+            key_start: 0,
+            size: 0,
+            last_modified: LAST_MODIFIED_NULL,
+            etag_md5: [0u8; 16],
+            etag_parts: 0,
+            etag_has_md5: false,
+            etag_other: None,
+            storage_class: 0,
+            checksum_mask: 0,
+            checksum_unknown: false,
+        }
+    }
+}
+
 impl ActiveObject {
     #[inline]
     fn reset(&mut self, key_start: usize) {
         self.has_key = false;
         self.key_start = key_start;
         self.size = 0;
-        self.last_modified = 0;
+        self.last_modified = LAST_MODIFIED_NULL;
         self.etag_md5 = [0u8; 16];
         self.etag_parts = 0;
         self.etag_has_md5 = false;
@@ -1994,6 +2013,7 @@ struct ListV2Sink {
     rows_before_encoding: usize,
     prefixes_before_encoding: usize,
     container: ListV2Container,
+    error: Option<S3ErrorXml>,
     active: ActiveObject,
     date_cache: DateCache,
     scratch: String,
@@ -2045,6 +2065,7 @@ impl ListV2Sink {
             rows_before_encoding: 0,
             prefixes_before_encoding: 0,
             container: ListV2Container::None,
+            error: None,
             active: ActiveObject::default(),
             date_cache: DateCache::default(),
             scratch: String::new(),
@@ -2080,6 +2101,7 @@ impl ListV2Sink {
             is_truncated_reported: self.is_truncated_reported,
             next_continuation_token: self.next_continuation_token,
             key_count: self.key_count,
+            embedded_error: self.error,
         })
     }
 }
@@ -2088,6 +2110,10 @@ impl XmlSink for ListV2Sink {
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
         match depth {
             1 => {
+                if name == b"Error" {
+                    self.error = Some(S3ErrorXml::default());
+                    return Ok(false);
+                }
                 if name != b"ListBucketResult" {
                     return Err(format!(
                         "unexpected root element <{}> for ListObjectsV2",
@@ -2096,6 +2122,10 @@ impl XmlSink for ListV2Sink {
                 }
                 Ok(false)
             }
+            2 if self.error.is_some() => Ok(matches!(
+                name,
+                b"Code" | b"Message" | b"RequestId" | b"HostId"
+            )),
             2 => match name {
                 b"Contents" => {
                     self.container = ListV2Container::Contents;
@@ -2112,6 +2142,7 @@ impl XmlSink for ListV2Sink {
                 }
                 _ => Ok(false),
             },
+            3 if self.error.is_some() => Ok(false),
             3 => match self.container {
                 ListV2Container::Contents => {
                     if self.summary_only {
@@ -2137,12 +2168,19 @@ impl XmlSink for ListV2Sink {
 
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
         if depth == 1 {
+            if name == b"Error" {
+                self.error = Some(S3ErrorXml::default());
+                return Ok(());
+            }
             if name != b"ListBucketResult" {
                 return Err(format!(
                     "unexpected empty root element <{}/> for ListObjectsV2",
                     String::from_utf8_lossy(name)
                 ));
             }
+            return Ok(());
+        }
+        if self.error.is_some() {
             return Ok(());
         }
         if depth == 2 && name == b"NextContinuationToken" {
@@ -2220,7 +2258,7 @@ impl XmlSink for ListV2Sink {
             }
             b"LastModified" if !self.summary_only => {
                 let ms = parse_canonical_timestamp(raw, &mut self.date_cache)?;
-                self.active.last_modified = epoch_millis_u64(ms) as i64;
+                self.active.last_modified = ms;
                 Some(Ok(()))
             }
             b"ETag" if !self.summary_only => {
@@ -2266,6 +2304,19 @@ impl XmlSink for ListV2Sink {
         text: &str,
         already_unescaped: bool,
     ) -> Result<(), String> {
+        if let Some(err) = self.error.as_mut() {
+            if depth == 2 {
+                let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                match name {
+                    b"Code" => err.code = Some(s.trim().to_string()),
+                    b"Message" => err.message = Some(s.trim().to_string()),
+                    b"RequestId" => err.request_id = Some(s.trim().to_string()),
+                    b"HostId" => err.host_id = Some(s.trim().to_string()),
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
         match depth {
             2 => match name {
                 b"Contents" => {
@@ -2342,7 +2393,7 @@ impl XmlSink for ListV2Sink {
                     b"LastModified" if !self.summary_only => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
                         let ms = parse_timestamp_millis(s.trim(), &mut self.date_cache)?;
-                        self.active.last_modified = epoch_millis_u64(ms) as i64;
+                        self.active.last_modified = ms;
                     }
                     b"ETag" if !self.summary_only => {
                         let (md5, parts, has_md5, other) =
@@ -2398,7 +2449,6 @@ enum VersionsContainer {
     CommonPrefixes,
 }
 
-#[derive(Default)]
 struct ActiveVersion {
     has_key: bool,
     size: u64,
@@ -2413,12 +2463,30 @@ struct ActiveVersion {
     has_version_id: bool,
 }
 
+impl Default for ActiveVersion {
+    fn default() -> Self {
+        Self {
+            has_key: false,
+            size: 0,
+            last_modified: LAST_MODIFIED_NULL,
+            raw_ms: 0,
+            etag_md5: [0u8; 16],
+            etag_parts: 0,
+            etag_has_md5: false,
+            etag_other: None,
+            storage_class: 0,
+            is_latest: false,
+            has_version_id: false,
+        }
+    }
+}
+
 impl ActiveVersion {
     #[inline]
     fn reset(&mut self) {
         self.has_key = false;
         self.size = 0;
-        self.last_modified = 0;
+        self.last_modified = LAST_MODIFIED_NULL;
         self.raw_ms = 0;
         self.etag_md5 = [0u8; 16];
         self.etag_parts = 0;
@@ -2445,6 +2513,7 @@ struct ListVersionsSink {
     prefixes_before_encoding: usize,
     next_key_marker_before_encoding: bool,
     container: VersionsContainer,
+    error: Option<S3ErrorXml>,
     active: ActiveVersion,
     date_cache: DateCache,
     scratch: String,
@@ -2473,6 +2542,7 @@ impl ListVersionsSink {
             prefixes_before_encoding: 0,
             next_key_marker_before_encoding: false,
             container: VersionsContainer::None,
+            error: None,
             active: ActiveVersion::default(),
             date_cache: DateCache::default(),
             scratch: String::with_capacity(128),
@@ -2513,6 +2583,7 @@ impl ListVersionsSink {
             is_truncated: self.is_truncated,
             next_key_marker: self.next_key_marker,
             next_version_id_marker: self.next_version_id_marker,
+            embedded_error: self.error,
         })
     }
 }
@@ -2521,6 +2592,10 @@ impl XmlSink for ListVersionsSink {
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
         match depth {
             1 => {
+                if name == b"Error" {
+                    self.error = Some(S3ErrorXml::default());
+                    return Ok(false);
+                }
                 if name != b"ListVersionsResult" {
                     return Err(format!(
                         "unexpected root element <{}> for ListObjectVersions",
@@ -2529,6 +2604,10 @@ impl XmlSink for ListVersionsSink {
                 }
                 Ok(false)
             }
+            2 if self.error.is_some() => Ok(matches!(
+                name,
+                b"Code" | b"Message" | b"RequestId" | b"HostId"
+            )),
             2 => match name {
                 b"Version" => {
                     self.container = VersionsContainer::Version;
@@ -2549,6 +2628,7 @@ impl XmlSink for ListVersionsSink {
                 }
                 _ => Ok(false),
             },
+            3 if self.error.is_some() => Ok(false),
             3 => match self.container {
                 VersionsContainer::Version => Ok(matches!(
                     name,
@@ -2573,12 +2653,19 @@ impl XmlSink for ListVersionsSink {
 
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
         if depth == 1 {
+            if name == b"Error" {
+                self.error = Some(S3ErrorXml::default());
+                return Ok(());
+            }
             if name != b"ListVersionsResult" {
                 return Err(format!(
                     "unexpected empty root element <{}/> for ListObjectVersions",
                     String::from_utf8_lossy(name)
                 ));
             }
+            return Ok(());
+        }
+        if self.error.is_some() {
             return Ok(());
         }
         if depth == 2 {
@@ -2694,7 +2781,7 @@ impl XmlSink for ListVersionsSink {
             b"LastModified" => {
                 let ms = parse_canonical_timestamp(raw, &mut self.date_cache)?;
                 self.active.raw_ms = ms;
-                self.active.last_modified = epoch_millis_u64(ms) as i64;
+                self.active.last_modified = ms;
                 Some(Ok(()))
             }
             b"ETag" => {
@@ -2726,6 +2813,19 @@ impl XmlSink for ListVersionsSink {
         text: &str,
         already_unescaped: bool,
     ) -> Result<(), String> {
+        if let Some(err) = self.error.as_mut() {
+            if depth == 2 {
+                let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+                match name {
+                    b"Code" => err.code = Some(s.trim().to_string()),
+                    b"Message" => err.message = Some(s.trim().to_string()),
+                    b"RequestId" => err.request_id = Some(s.trim().to_string()),
+                    b"HostId" => err.host_id = Some(s.trim().to_string()),
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
         match depth {
             2 => match name {
                 b"Version" => {
@@ -2839,7 +2939,7 @@ impl XmlSink for ListVersionsSink {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
                         let ms = parse_timestamp_millis(s.trim(), &mut self.date_cache)?;
                         self.active.raw_ms = ms;
-                        self.active.last_modified = epoch_millis_u64(ms) as i64;
+                        self.active.last_modified = ms;
                     }
                     b"Size" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;

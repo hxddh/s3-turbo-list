@@ -3,12 +3,12 @@ use crate::core::{ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, storage_class_code};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::RowAccessor;
 
-fn default_parquet_writer<W: crate::utils::AsyncByteSink>(
+fn default_parquet_writer<W: crate::parquet_output::AsyncByteSink>(
     buf_wr: W,
     layout: Layout,
-) -> crate::utils::AsyncParquetOutput<W> {
+) -> crate::parquet_output::AsyncParquetOutput<W> {
     let defaults = crate::config::OutputConfig::default();
-    crate::utils::AsyncParquetOutput::with_settings(
+    crate::parquet_output::AsyncParquetOutput::with_settings(
         buf_wr,
         layout,
         defaults.row_group_size,
@@ -140,8 +140,8 @@ fn bit_pack_32_u32_and_u64_exact_across_all_widths() {
 #[tokio::test]
 async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
     // Exercise both low-cardinality dictionary MD5 and high-entropy plain MD5,
-    // NULL timestamps (<= 1970), folder rows, multipart ETags, raw etag_other,
-    // and custom storage classes across multi-batch row groups.
+    // NULL timestamps (LAST_MODIFIED_NULL), pre-1970 negative timestamps,
+    // folder rows, multipart ETags, raw etag_other, and custom storage classes.
     let mut page = ObjectPage::with_capacity(6, 128);
     page.push_columns_with_md5(
         "a/zero.bin",
@@ -158,7 +158,7 @@ async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
     page.push_columns_with_md5(
         "a/multi.bin",
         123_456,
-        0, // NULL timestamp sentinel
+        crate::core::LAST_MODIFIED_NULL, // NULL timestamp sentinel
         [0x22; 16],
         7,
         true,
@@ -170,7 +170,7 @@ async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
     page.push_columns_with_md5(
         "b/custom.bin",
         42,
-        0,
+        -86_400_001, // 1969-12-30T23:59:59.999Z preserved losslessly
         [0; 16],
         0,
         false,
@@ -203,12 +203,13 @@ async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
     assert_eq!(rows[1].get_ulong(1).unwrap(), 123_456);
     assert!(
         rows[1].get_timestamp_millis(2).is_err(),
-        "0 sentinel must decode as NULL"
+        "LAST_MODIFIED_NULL sentinel must decode as NULL"
     );
     assert_eq!(rows[1].get_ushort(4).unwrap(), 7);
     assert_eq!(rows[1].get_string(6).unwrap(), "GLACIER");
 
     assert_eq!(rows[2].get_string(0).unwrap(), "b/custom.bin");
+    assert_eq!(rows[2].get_timestamp_millis(2).unwrap(), -86_400_001);
     assert_eq!(rows[2].get_string(5).unwrap(), "non-md5-custom-etag");
     assert_eq!(rows[2].get_string(6).unwrap(), "CUSTOM_TIER");
 
@@ -416,10 +417,11 @@ async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds()
                 1 => u64::MAX / 4,
                 _ => splitmix(&mut rng) % 10_000_000,
             };
-            let lm = if splitmix(&mut rng) % 3 == 0 {
-                0i64
-            } else {
-                (1_700_000_000_000 + (splitmix(&mut rng) % 10_000_000)) as i64
+            let lm = match splitmix(&mut rng) % 5 {
+                0 => crate::core::LAST_MODIFIED_NULL,
+                1 => -((splitmix(&mut rng) % 10_000_000) as i64) - 1,
+                2 => 0i64,
+                _ => (1_700_000_000_000 + (splitmix(&mut rng) % 10_000_000)) as i64,
             };
             let (exp_md5, exp_parts, exp_other) = match splitmix(&mut rng) % 5 {
                 0 => (Some([0u8; 16]), 0u16, None),
@@ -476,7 +478,7 @@ async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds()
             );
             expected_keys.push(key);
             expected_sizes.push(size);
-            expected_lms.push((lm != 0).then_some(lm));
+            expected_lms.push((lm != crate::core::LAST_MODIFIED_NULL).then_some(lm));
             expected_md5s.push(exp_md5);
             expected_parts.push(exp_parts);
             expected_others.push(exp_other);
@@ -531,7 +533,7 @@ async fn differential_oracle_parquet_v2_list_versions_and_diff_across_40_seeds()
                 rp.push_columns_with_md5(
                     &k,
                     (i as u64) * 20,
-                    0,
+                    crate::core::LAST_MODIFIED_NULL,
                     [0x22; 16],
                     2,
                     true,

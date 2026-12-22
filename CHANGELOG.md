@@ -3,6 +3,29 @@
 All notable changes to `s3tl` are documented in this file.
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.0] - 2026-12-22
+
+Five-pillar architecture, portability, performance, and multi-cloud compatibility release — zero new CLI parameters, zero new runtime crates, static `musl` Linux binaries with zero `GLIBC` dependency (`< 10 MB`), concurrent S3 Express directory-tree listing with crash-safe `--resume`, faster WAN cold-start ramp, acyclic module layout, and deadlock-free global diff side-channel byte backpressure.
+
+### Engineering & Portability
+- **Static `musl` Linux Release Binaries (`.github/workflows/release-assets.yml`, `scripts/verify-release-assets.sh`)**: Switched official Linux `x86_64` and `aarch64` release artifacts to statically linked `musl` targets (retaining `mimalloc` as the global allocator), eliminating `GLIBC_2.38`/`2.39` incompatibility on Amazon Linux 2023, RHEL/Rocky 9, Ubuntu 22.04, and Debian 12; added hard ELF static-linking (`0` `NEEDED` dynamic libs) and `< 10,000,000 B` size gates.
+- **CI & Release Workflow Hardening (`.github/workflows/ci.yml`, `release-tag.yml`, `release-assets.yml`)**: Added minimal top-level `permissions: contents: read` and pinned `dtolnay/rust-toolchain` commit SHA in `ci.yml`, enforced target-commit `CI` success verification on `release-tag.yml` `workflow_dispatch`, added a `concurrency:` group to `release-assets.yml`, and removed the duplicate `linux-aarch64.sha256` upload.
+
+### S3 Express One Zone (`--<azid>--x-s3`)
+- **Concurrent Directory-Tree Listing & Crash-Safe `--resume` (`src/tasks_s3/chain.rs`, `reactor.rs`, `src/checkpoint.rs`, `src/data_map/mod.rs`, `src/app/run.rs`)**: Replaced fixed single-segment listing with concurrent `prefix + delimiter="/"` directory-tree traversal (`Partitioning::DirectoryTree`) that fans out across disjoint subdirectories without `start-after` or ordering assumptions, achieving `>= 12x` faster listing on multi-directory WAN buckets while retiring directories atomically in `_checkpoint.wal` for exact zero-duplicate, zero-loss `--resume`. Single-chain fallback runs (`--no-auto-hints` or custom `--delimiter`) no longer write dead-end WAL checkpoints.
+
+### Performance & Memory Governance
+- **WAN Cold-Start Ramp & Probe Discipline (`src/auto_hints.rs`, `src/window.rs`, `src/tasks_s3/split.rs`, `chain.rs`)**: Stopped depth-0 structural discovery immediately with `exact_leaf_prefixes = true` when an untruncated root page already saturates concurrency (`>= (target_boundaries / 2).max(16)` pure top-level directories), lowered Segment 0's split watermark to 2 pages on Page 1 once `>= 50 ms` WAN latency is measured, enabled page-1 `deep_tail` splitting with direct `RunScale` reuse on flat leaf samples (skipping a redundant delimiter probe RTT), and prevented `Kind::Probe` fast-path acquisition from barging ahead of waiting `Kind::List` pages.
+- **Bounded Reactor Channels & Deadlock-Free `SideByteBudget` (`src/core/state.rs`, `src/segment_order.rs`, `src/tasks_s3/`, `src/data_map/diff.rs`)**: Replaced reactor `unbounded_channel` usage with bounded `EarlyBoundaries` (`cap = 64`) and congestion-aware `SplitQueue`, and added a 64 MiB shared diff side-channel byte budget with an unconditional `merge_head` green lane and RAII `RangeSideGuard` cleanup. (A candidate user-space `ObjectPage` pool was empirically benchmarked and dropped after 5-round alternating A/B runs showed `mimalloc`'s thread-local slabs outperformed cross-thread pooling with lower RSS.)
+
+### Multi-Cloud & Enterprise Compatibility
+- **Reverse-Proxy / Ingress Auto Path-Style Fallback (`src/s3/client.rs`, `src/app/run.rs`)**: Extended one-shot custom-domain path-style fallback to detect non-S3 Ingress/NGINX HTTP `400`/`404`/`421`/`502`/`503` responses (absent `<Code>` and S3 request-ID headers), switching only when Path-Style yields a confirmed S3 protocol response and never masking genuine S3 `NoSuchBucket`/`AccessDenied` errors.
+- **Lossless Pre-1970 Timestamps (`src/core/props.rs`, `src/s3/xml.rs`, `src/parquet_v2.rs`, `src/data_map/ndjson.rs`)**: Replaced `0` with `LAST_MODIFIED_NULL = i64::MIN` so pre-1970 negative timestamps and `1970-01-01T00:00:00Z` round-trip losslessly in Parquet v2 and NDJSON.
+- **Dual-Stack, Profile Addressing, SSO FIPS, `NO_PROXY` CIDR & HTTP 200 `<Error>` XML (`src/s3/`)**: Added `AWS_USE_DUALSTACK_ENDPOINT` / profile `use_dualstack_endpoint` (with China FIPS / ISO / S3 Express guards), `[profile]` nested `s3 = addressing_style = path`, SSO FIPS (`oidc-fips.*` / `portal.sso-fips.*`) + `registration_expires_at` + fallback registration cache + global `AWS_ENDPOINT_URL` fallback, `NO_PROXY` IPv4/IPv6 CIDR matching with optional `:port`, `EAI_AGAIN` transient DNS classification, and HTTP 200 `<Error>` XML parsing in `ListObjectsV2` / `ListObjectVersions`.
+
+### Architecture & Hygiene
+- **Acyclic Module Layout & Panic Lock Ordering (`src/parquet_output.rs`, `src/parquet_thrift.rs`, `src/core/state.rs`, `src/app/job.rs`, `src/app/mod.rs`)**: Extracted `parquet_output.rs`, moved `Layout` to `parquet_thrift.rs` and `ResumeRange`/`ResumeProgress` to `core/state.rs`, replaced stringly-typed partitioning with `Partitioning` enum, made `resolve_request_url` fallible (`Result`), deduplicated endpoint-env and `RunScale::even_cuts` helpers, and fixed `install_panic_hook` `stderr` lock ordering.
+
 ## [4.1.1] - 2026-12-22
 
 Correctness, crash-recovery, and AWS credential/endpoint compatibility bugfix release addressing all verified `v4.1.0` P0/P1 audit findings with zero CLI surface changes, zero new runtime crates, and zero hot-path performance regression.

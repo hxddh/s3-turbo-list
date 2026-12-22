@@ -107,6 +107,76 @@ pub(super) fn no_proxy_matches(raw: &str, uri: &Uri) -> bool {
         if entry == "*" {
             return true;
         }
+        if entry.contains('/') {
+            // CIDR entry: `10.0.0.0/8`, `192.168.1.0/24:9000`, `fd00::/32`,
+            // `[2001:db8::]/32:8443`, or `[2001:db8::/32]:8443`.
+            let (cidr_part, entry_port) = if let Some(rest) = entry.strip_prefix('[') {
+                if let Some((inside, after)) = rest.split_once(']') {
+                    if inside.contains('/') {
+                        // `[2001:db8::/32]` or `[2001:db8::/32]:8443`
+                        let port = match after.strip_prefix(':') {
+                            Some(p) => match p.parse::<u16>() {
+                                Ok(v) => Some(v),
+                                Err(_) => continue,
+                            },
+                            None if after.is_empty() => None,
+                            None => continue,
+                        };
+                        (inside, port)
+                    } else if let Some(after_slash) = after.strip_prefix('/') {
+                        // `[2001:db8::]/32` or `[2001:db8::]/32:8443`
+                        let (prefix_str, port) = match after_slash.split_once(':') {
+                            Some((pr, p)) => match p.parse::<u16>() {
+                                Ok(v) => (pr, Some(v)),
+                                Err(_) => continue,
+                            },
+                            None => (after_slash, None),
+                        };
+                        if let Some(p) = port
+                            && p != target_port
+                        {
+                            continue;
+                        }
+                        if cidr_parts_match(inside, prefix_str, target_host) {
+                            return true;
+                        }
+                        continue;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            } else if let Some((net, rest)) = entry.split_once('/') {
+                let (prefix_str, port) = match rest.split_once(':') {
+                    Some((pr, p)) => match p.parse::<u16>() {
+                        Ok(v) => (pr, Some(v)),
+                        Err(_) => continue,
+                    },
+                    None => (rest, None),
+                };
+                if let Some(p) = port
+                    && p != target_port
+                {
+                    continue;
+                }
+                if cidr_parts_match(net, prefix_str, target_host) {
+                    return true;
+                }
+                continue;
+            } else {
+                continue;
+            };
+            if let Some(p) = entry_port
+                && p != target_port
+            {
+                continue;
+            }
+            if cidr_matches(cidr_part, target_host) {
+                return true;
+            }
+            continue;
+        }
         // Split optional `:port`, handling bracketed IPv6 `[::1]:port` and bare
         // IPv6 `::1` cleanly; skip malformed `:port` entries.
         let (entry_host, entry_port) = if entry.starts_with('[') || entry.matches(':').count() <= 1
@@ -161,6 +231,52 @@ pub(super) fn no_proxy_matches(raw: &str, uri: &Uri) -> bool {
         }
     }
     false
+}
+
+/// Match an IPv4 or IPv6 CIDR range (e.g. `10.0.0.0/8`, `172.16.0.0/12`,
+/// `fd00::/8`, `[fd00::]/8`) against a bare IP target host.
+fn cidr_matches(cidr: &str, target_host: &str) -> bool {
+    let Some((raw_net, raw_prefix)) = cidr.split_once('/') else {
+        return false;
+    };
+    cidr_parts_match(raw_net, raw_prefix, target_host)
+}
+
+fn cidr_parts_match(raw_net: &str, raw_prefix: &str, target_host: &str) -> bool {
+    let Ok(prefix_len) = raw_prefix.parse::<u8>() else {
+        return false;
+    };
+    let Ok(net_ip) = strip_ipv6_brackets(raw_net).parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(target_ip) = target_host.parse::<IpAddr>() else {
+        return false;
+    };
+    match (net_ip, target_ip) {
+        (IpAddr::V4(net), IpAddr::V4(tgt)) => {
+            if prefix_len > 32 {
+                return false;
+            }
+            let mask = if prefix_len == 0 {
+                0u32
+            } else {
+                !0u32 << (32 - prefix_len)
+            };
+            (u32::from(net) & mask) == (u32::from(tgt) & mask)
+        }
+        (IpAddr::V6(net), IpAddr::V6(tgt)) => {
+            if prefix_len > 128 {
+                return false;
+            }
+            let mask = if prefix_len == 0 {
+                0u128
+            } else {
+                !0u128 << (128 - prefix_len)
+            };
+            (u128::from(net) & mask) == (u128::from(tgt) & mask)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn parse_proxy_target(
