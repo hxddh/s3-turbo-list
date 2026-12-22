@@ -16,6 +16,7 @@ where
         &|_| {},
         |p, _pages| probe(p),
         Some(&no_first_key),
+        None,
     )
     .await
 }
@@ -389,6 +390,7 @@ async fn test_root_probe_gets_pages_and_truncated_probes_leave_tails() {
             }
         },
         Some(&no_first_key),
+        None,
     )
     .await;
     let asked = asked.into_inner().unwrap();
@@ -1181,6 +1183,7 @@ async fn test_deep_single_child_chain_fast_forwards_in_parallel_rtt() {
             }
         },
         Some(&fk_probe),
+        None,
     )
     .await;
     assert_eq!(fk_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -1231,6 +1234,7 @@ async fn test_wide_hex_root_prefixes_produce_scale_sample_and_lean_page1() {
             }
         },
         Some(&no_first_key),
+        None,
     )
     .await;
     assert_eq!(disc.boundaries.len(), 16);
@@ -1344,6 +1348,7 @@ async fn test_wide_prefix_root_marker_and_multi_family_flat_post_scope() {
             }
         },
         Some(&no_first_key),
+        None,
     )
     .await;
     assert_eq!(disc.tails.len(), 1);
@@ -1546,6 +1551,7 @@ async fn test_v334_distribution_matrix_multi_family_gapped_wide_and_small_c() {
             }
         },
         Some(&no_fk),
+        None,
     )
     .await;
     assert_eq!(small_c.boundaries.len(), 16);
@@ -1805,6 +1811,7 @@ async fn hive_daily_and_hourly_date_prefixes_avoid_coarse_scale_short_circuit() 
             }
         },
         Some(&no_first_key),
+        None,
     )
     .await;
     // Root pagination reads all 3 pages (2,555 <= 8*1,000) with zero tail run
@@ -1893,6 +1900,7 @@ async fn hive_daily_and_hourly_date_prefixes_avoid_coarse_scale_short_circuit() 
             }
         },
         Some(&no_first_key),
+        None,
     )
     .await;
     // Paginates 8 root pages (8,000 of 8,760 prefixes, covering Jan..Nov!)
@@ -2328,6 +2336,7 @@ async fn test_depth_zero_exact_leaf_stops_without_depth_one_probes() {
             }
         },
         Some(&no_fk),
+        None,
     )
     .await;
     assert_eq!(
@@ -2338,4 +2347,66 @@ async fn test_depth_zero_exact_leaf_stops_without_depth_one_probes() {
     assert_eq!(disc.boundaries.len(), 20);
     assert!(disc.exact_leaf_prefixes);
     assert!(disc.flat_runs.is_empty());
+}
+
+#[tokio::test]
+async fn head_progress_prunes_small_multilevel_date_tree_without_depth2_probe_storm() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 3-level date tree: 2024/ -> 12 months -> 25 days each (~3,000 objects total).
+    // While depth 0..1 runs, Segment 0 has already swept 2 pages up to 2024/09/05/.
+    // Live HeadProgress must prune months 01..08 and stop before launching 12
+    // unnecessary Depth-2 probes.
+    let hp = crate::core::HeadProgress::default();
+    let probes = std::sync::Arc::new(AtomicUsize::new(0));
+    let months: Vec<String> = (1..=12).map(|m| format!("2024/{m:02}/")).collect();
+    let no_fk = |_p: String| std::future::ready(Ok::<Option<String>, String>(None));
+    let disc = discover_with_paged_probe(
+        "",
+        &|| 128,
+        &|_| {},
+        |p: String, _pages| {
+            let n = probes.fetch_add(1, Ordering::SeqCst);
+            let prefixes = if p.is_empty() {
+                hp.record(1, "2024/05/05/obj9");
+                vec!["2024/".to_string()]
+            } else if p == "2024/" {
+                hp.record(2, "2024/09/05/obj9");
+                months.clone()
+            } else {
+                // Depth 2: should NEVER be reached for this small tree!
+                (1..=25).map(|d| format!("{p}{d:02}/")).collect()
+            };
+            let _ = n;
+            async move {
+                Ok(ProbePage {
+                    prefixes,
+                    truncated: false,
+                    keys: 0,
+                    first_key: None,
+                    last_key: None,
+                })
+            }
+        },
+        Some(&no_fk),
+        Some(&hp),
+    )
+    .await;
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        2,
+        "small 3-level date tree must stop after depth 0+1 (2 probes) when Segment 0 already swept >60%"
+    );
+    assert!(
+        disc.boundaries.len() <= 4,
+        "small-tree cap must avoid over-partitioning remaining 1-2 pages: {:?}",
+        disc.boundaries
+    );
+    assert!(
+        disc.boundaries
+            .iter()
+            .all(|b| b.as_str() > "2024/09/05/obj9"),
+        "returned boundaries must stay ahead of Segment 0 cursor: {:?}",
+        disc.boundaries
+    );
 }

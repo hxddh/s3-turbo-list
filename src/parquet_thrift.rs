@@ -816,8 +816,12 @@ pub(crate) fn serialize_footer(
             w.field_str(2, &mut klast, schema_val);
             w.struct_end();
         }
-        // 6: created_by
-        w.field_str(6, &mut last, concat!("s3tl ", env!("CARGO_PKG_VERSION")));
+        // 6: created_by (Parquet VersionParser expects `<app> version <semver>`)
+        w.field_str(
+            6,
+            &mut last,
+            concat!("s3tl version ", env!("CARGO_PKG_VERSION")),
+        );
         // 7: column_orders (TYPE_DEFINED_ORDER for each leaf column)
         w.field_list_begin(7, &mut last, CT_STRUCT, cols.len());
         for _ in cols {

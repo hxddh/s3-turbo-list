@@ -31,12 +31,32 @@ pub(super) struct SegmentRunResult {
     pub subdirs: Vec<String>,
 }
 
+/// Pre-fetched page-1 continuation state handed from the S3 Express adaptive
+/// density gate into a segment task so already-fetched pages are never re-listed.
+#[derive(Debug, Clone)]
+pub(super) struct ExpressSeed {
+    pub token: Option<String>,
+    pub pages_sent: usize,
+    pub subdirs: Vec<String>,
+}
+
+/// Result of a single pre-emission S3 Express density probe page.
+pub(super) struct ExpressProbePage {
+    pub batch: ObjectPage,
+    pub subdirs: Vec<String>,
+    pub next_token: Option<String>,
+    pub truncated: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn flat_list_run_to_complete(
     ctx: &S3TaskContext,
     segment_index: usize,
     prefix: &str,
     start: &str,
     control: &SegmentControl,
+    express_dir_tree: bool,
+    express_seed: Option<ExpressSeed>,
 ) -> SegmentRunResult {
     let mut start_after = start.to_string();
     let mut retry_attempt: u32 = 0;
@@ -44,10 +64,13 @@ pub(super) async fn flat_list_run_to_complete(
     // `VersionsCursor`); `flat_list` resumes from `start_after` alone.
     let mut versions = VersionsCursor::at(start);
     let is_s3_express = ctx.s3_client.is_s3_express();
-    let mut express_token: Option<String> = None;
-    let mut pages_sent: usize = 0;
-    let mut subdirs: Vec<String> = Vec::new();
-    let mut seen_subdirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let (mut express_token, mut pages_sent, mut subdirs, mut seen_subdirs) = match express_seed {
+        Some(seed) => {
+            let seen: std::collections::HashSet<String> = seed.subdirs.iter().cloned().collect();
+            (seed.token, seed.pages_sent, seed.subdirs, seen)
+        }
+        None => (None, 0usize, Vec::new(), std::collections::HashSet::new()),
+    };
     loop {
         let position = ctx.versions.then(|| versions.position());
         let prev_express_token = is_s3_express.then(|| express_token.clone());
@@ -68,6 +91,7 @@ pub(super) async fn flat_list_run_to_complete(
                 segment_index,
                 prefix,
                 &start_after,
+                express_dir_tree,
                 &mut express_token,
                 &mut pages_sent,
                 &mut subdirs,
@@ -302,6 +326,202 @@ pub(crate) fn throttle_backoff(initial_backoff_secs: u64, attempt: u32) -> Durat
     jittered.min(RETRY_BACKOFF_CAP)
 }
 
+/// Enforce S3 Express `delimiter="/"` ownership & strict prefix monotonicity:
+/// - Keys not starting with `req_prefix` violate the listing contract.
+/// - Keys strictly beneath `req_prefix` containing `'/'` (e.g. a 0-byte directory
+///   marker `sub/` or any descendant) belong to their immediate child directory
+///   prefix, never the parent: drop them from `batch` and register their immediate
+///   child prefix in `subdirs` so the child emits them exactly once.
+/// - `<CommonPrefixes>` must strictly extend `req_prefix` (`cp.starts_with(req_prefix)
+///   && cp.len() > req_prefix.len()`); malformed sibling/ancestor prefixes are
+///   logged and ignored so traversal cycles (`a/ -> b/ -> a/`) are impossible.
+pub(crate) fn filter_express_dir_page(
+    mut batch: ObjectPage,
+    common_prefixes: Vec<String>,
+    req_prefix: &str,
+    subdirs: &mut Vec<String>,
+    seen_subdirs: &mut std::collections::HashSet<String>,
+) -> Result<ObjectPage, String> {
+    for cp in common_prefixes {
+        if cp.is_empty() || cp == req_prefix {
+            continue;
+        }
+        if !cp.starts_with(req_prefix) || cp.len() <= req_prefix.len() {
+            warn!(
+                "S3 Express listing for prefix '{}' returned non-child CommonPrefix '{}'; ignoring to prevent traversal cycle",
+                req_prefix, cp
+            );
+            continue;
+        }
+        if seen_subdirs.insert(cp.clone()) {
+            subdirs.push(cp);
+        }
+    }
+
+    let n = batch.len();
+    let is_child_owned = |key: &str, seen: &std::collections::HashSet<String>| -> Option<String> {
+        if key.len() <= req_prefix.len() {
+            return None;
+        }
+        let tail = &key[req_prefix.len()..];
+        let slash = tail.find('/')?;
+        let child_prefix = &key[..req_prefix.len() + slash + 1];
+        // Drop if the server listed this child directory in `<CommonPrefixes>`
+        // OR if `key` itself is a 0-byte child directory marker (`.../`), so
+        // the child directory task emits it once with zero duplicates. Leave
+        // nested file keys untouched when `<CommonPrefixes>` is empty (e.g.
+        // servers/mocks that ignore `delimiter="/"`).
+        if seen.contains(child_prefix) || key.ends_with('/') {
+            Some(child_prefix.to_string())
+        } else {
+            None
+        }
+    };
+
+    let mut needs_filter = false;
+    for i in 0..n {
+        let key = batch.key(i);
+        if !key.starts_with(req_prefix) {
+            return Err(format!(
+                "key '{}' does not start with requested prefix '{}'",
+                key, req_prefix
+            ));
+        }
+        if is_child_owned(key, seen_subdirs).is_some() {
+            needs_filter = true;
+            break;
+        }
+    }
+    if !needs_filter {
+        return Ok(batch);
+    }
+
+    let mut keep_flags = vec![false; n];
+    for (i, flag) in keep_flags.iter_mut().enumerate() {
+        let key = batch.key(i);
+        if !key.starts_with(req_prefix) {
+            return Err(format!(
+                "key '{}' does not start with requested prefix '{}'",
+                key, req_prefix
+            ));
+        }
+        if let Some(child_prefix) = is_child_owned(key, seen_subdirs) {
+            if seen_subdirs.insert(child_prefix.clone()) {
+                subdirs.push(child_prefix);
+            }
+            continue;
+        }
+        *flag = true;
+    }
+    batch.retain_indices(|i| keep_flags[i]);
+    Ok(batch)
+}
+
+/// Fetch one un-emitted S3 Express page for the pre-emission adaptive density
+/// gate (with `delimiter = Some("/")` for directory probes or `None` for the
+/// speculative flat page-1 probe). Any transport/protocol error returns `Err(())`
+/// so the caller falls back cleanly to the standard retryable reactor path.
+pub(super) async fn fetch_express_probe_page(
+    ctx: &S3TaskContext,
+    req_prefix: &str,
+    delimiter: Option<&str>,
+) -> Result<ExpressProbePage, ()> {
+    let window = &ctx.window;
+    let (response, traced) = fetch_hedged_page(
+        ctx,
+        window,
+        req_prefix,
+        "",
+        None,
+        0,
+        "",
+        "ListObjectsV2",
+        || {
+            let req = ListObjectsV2Request {
+                prefix: req_prefix,
+                start_after: None,
+                continuation_token: None,
+                delimiter,
+                max_keys: ctx.max_keys,
+                summary_only: ctx.summary_only,
+                want_trace_headers: ctx.trace_writer.is_some(),
+            };
+            async move { ctx.s3_client.list_objects_v2(&req).await }
+        },
+    )
+    .await
+    .map_err(|_| ())?;
+
+    let page = response.page;
+    let is_truncated = page.is_truncated;
+    let is_truncated_reported = page.is_truncated_reported;
+    let next_token = page.next_continuation_token.filter(|t| !t.is_empty());
+    let key_count_opt = page.key_count;
+    let cp_count = page.common_prefixes.len() as i32;
+
+    write_trace(
+        ctx,
+        traced.event(ctx, response.status).map(|mut event| {
+            event.is_truncated = is_truncated;
+            event.next_continuation_token = next_token.clone();
+            event.next_continuation_token_present = Some(next_token.is_some());
+            event.key_count = key_count_opt;
+            event.contents_count = Some(page.objects.len() as i32);
+            event.common_prefixes_count = Some(cp_count);
+            event.first_key = page.objects.first_key().map(str::to_string);
+            event.last_key = page.objects.last_key().map(str::to_string);
+            event.request_id = response.request_id;
+            event
+        }),
+    );
+
+    if is_truncated_reported == Some(true) && next_token.is_none() {
+        return Err(());
+    }
+    let truncated = next_token.is_some() && is_truncated_reported != Some(false);
+    let mut subdirs = Vec::new();
+    let mut seen_subdirs = std::collections::HashSet::new();
+    let batch = if delimiter == Some("/") {
+        filter_express_dir_page(
+            page.objects,
+            page.common_prefixes,
+            req_prefix,
+            &mut subdirs,
+            &mut seen_subdirs,
+        )
+        .map_err(|_| ())?
+    } else {
+        page.objects
+    };
+    Ok(ExpressProbePage {
+        batch,
+        subdirs,
+        next_token: truncated.then_some(next_token).flatten(),
+        truncated,
+    })
+}
+
+/// Deliver a pre-fetched S3 Express density probe page to `data_map_channel`.
+/// Returns `Ok(true)` if a batch was sent (`pages_sent += 1`), `Ok(false)` if
+/// the batch was empty and non-final, or `Err(())` if the channel closed.
+pub(super) async fn deliver_express_probe_batch(
+    ctx: &S3TaskContext,
+    segment_index: usize,
+    mut batch: ObjectPage,
+    is_final: bool,
+) -> Result<bool, ()> {
+    if is_final && !batch.is_empty() {
+        batch.page_hints |= core::PAGE_HINT_SEG_FINAL;
+    }
+    if batch.is_empty() && (batch.page_hints & core::PAGE_HINT_SEG_FINAL) == 0 {
+        batch.recycle();
+        return Ok(false);
+    }
+    batch.segment_id = segment_index as u32;
+    ctx.data_map_channel.send(batch).await.map_err(|_| ())?;
+    Ok(true)
+}
+
 // ── Single ListObjectsV2 continuation chain ────────────────
 
 #[allow(clippy::too_many_arguments)]
@@ -310,6 +530,7 @@ async fn flat_list(
     segment_index: usize,
     prefix: &str,
     start_after: &str,
+    express_dir_tree: bool,
     express_token: &mut Option<String>,
     pages_sent: &mut usize,
     subdirs: &mut Vec<String>,
@@ -319,7 +540,6 @@ async fn flat_list(
 ) -> Result<(), FlatRuntimeError> {
     let req_prefix = control.scoped_prefix().unwrap_or(prefix);
     let is_s3_express = ctx.s3_client.is_s3_express();
-    let express_dir_tree = ctx.express_dir_tree;
     let start_after_opt = (!is_s3_express && !start_after.is_empty()).then_some(start_after);
     let delimiter_opt = if express_dir_tree {
         Some("/")
@@ -410,16 +630,28 @@ async fn flat_list(
 
         let shaping = control.shaping();
         let (until, end_exclusive) = control.current_end_spec();
-        let batch = page.objects;
-        let prefixes = if express_dir_tree {
-            for cp in page.common_prefixes {
-                if !cp.is_empty() && cp != req_prefix && seen_subdirs.insert(cp.clone()) {
-                    subdirs.push(cp);
-                }
-            }
-            Vec::new()
+        let (batch, prefixes) = if express_dir_tree {
+            let filtered = filter_express_dir_page(
+                page.objects,
+                page.common_prefixes,
+                req_prefix,
+                subdirs,
+                seen_subdirs,
+            )
+            .map_err(|violation| {
+                FlatRuntimeError::new(
+                    ErrorKind::InconsistentListing,
+                    format!(
+                        "ListObjectsV2 returned invalid S3 Express entry ({}); the endpoint \
+                         breaks the S3 listing contract",
+                        violation
+                    ),
+                    next_start.clone(),
+                )
+            })?;
+            (filtered, Vec::new())
         } else {
-            page.common_prefixes
+            (page.objects, page.common_prefixes)
         };
         let allow_unordered = is_s3_express && until.is_none() && start_after.is_empty();
         let shaped = shape_page(
@@ -450,6 +682,11 @@ async fn flat_list(
             control.adapt_wan_min_pages(ctx.window.latency_ms());
         }
         control.record_page(&next_start);
+        if segment_index == 0
+            && let Some(hp) = &ctx.head_progress
+        {
+            hp.record(page_count.saturating_add(1), &next_start);
+        }
         control.record_sample(&batch);
         drop(shaping);
 

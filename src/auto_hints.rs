@@ -154,6 +154,7 @@ pub async fn discover_startup_boundaries_sized(
     window: &std::sync::Arc<crate::window::Window>,
     emit: &(dyn Fn(&[String]) + Sync),
     versions: bool,
+    head_progress: Option<&crate::core::HeadProgress>,
 ) -> StartupDiscovery {
     let root_prefix = prefix.to_string();
     let root_start_after = start_after.filter(|s| !s.is_empty()).map(str::to_string);
@@ -308,6 +309,7 @@ pub async fn discover_startup_boundaries_sized(
             }
         },
         Some(&first_key_probe),
+        head_progress,
     )
     .await
 }
@@ -439,6 +441,7 @@ async fn discover_with_paged_probe<F, Fut, FK, FKFut>(
     emit: &(dyn Fn(&[String]) + Sync),
     probe: F,
     first_key_probe: Option<&FK>,
+    head_progress: Option<&crate::core::HeadProgress>,
 ) -> StartupDiscovery
 where
     F: Fn(String, usize) -> Fut,
@@ -460,6 +463,8 @@ where
     let mut root_last_key: Option<String> = None;
     let mut tails: Vec<TailRun> = Vec::new();
     let mut emitted = 0usize;
+    let mut prev_branching_factor: usize = 0;
+    let mut small_tree_cap: Option<usize> = None;
 
     for depth in 0..STARTUP_DISCOVERY_NARROW_MAX_DEPTH {
         let was_fast_forward_wave = fast_forward_wave;
@@ -471,12 +476,48 @@ where
         if depth >= STARTUP_DISCOVERY_MAX_DEPTH && frontier.len() > STARTUP_DISCOVERY_NARROW_WIDTH {
             break;
         }
+        // Live Segment-0 progress feedback: prune prefixes already swept past by
+        // Segment 0, and stop deeper BFS early when Segment 0 has already covered
+        // a large fraction of this level in a handful of pages (small date trees).
+        if depth >= 1
+            && let Some(hp) = head_progress
+        {
+            let (pages, cursor) = hp.snapshot();
+            if pages >= 1 && !cursor.is_empty() {
+                let before = frontier.len();
+                frontier
+                    .retain(|p| p.as_str() >= cursor.as_str() || cursor.starts_with(p.as_str()));
+                let passed = before.saturating_sub(frontier.len());
+                if frontier.is_empty() {
+                    boundaries.retain(|b| b.as_str() > cursor.as_str());
+                    small_tree_cap = Some(2);
+                    break;
+                }
+                if passed >= 2 {
+                    let est_rem = (pages as usize)
+                        .saturating_mul(frontier.len())
+                        .div_ceil(passed)
+                        .max(1);
+                    if est_rem <= 8 {
+                        boundaries.retain(|b| b.as_str() > cursor.as_str());
+                        small_tree_cap = Some(est_rem.max(2));
+                        break;
+                    }
+                }
+            }
+        }
+        let max_probes_this_level =
+            if depth >= 2 && !was_fast_forward_wave && prev_branching_factor >= 4 {
+                let need = target_boundaries.saturating_sub(boundaries.len());
+                need.div_ceil(prev_branching_factor)
+                    .clamp(4, 16)
+                    .min(STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL)
+            } else {
+                STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL
+            };
         // Probe a spread of the level, not its first prefixes: those all sit
         // at the start of the key space.
-        let level = spread(
-            std::mem::take(&mut frontier),
-            STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL,
-        );
+        let level = spread(std::mem::take(&mut frontier), max_probes_this_level);
         for p in &level {
             probed.insert(p.clone());
         }
@@ -647,13 +688,16 @@ where
                 frontier.extend(chain);
             }
         }
+        if let Some(bf) = level_prefixes_seen.checked_div(answered) {
+            prev_branching_factor = bf;
+        }
         let target_boundaries = target_fn();
         let done_here = frontier.is_empty()
             || boundaries.len() >= target_boundaries
             || (depth == 0
                 && !root_page_truncated
                 && root_page_keys == 0
-                && boundaries.len() >= (target_boundaries / 2).max(16))
+                && boundaries.len() >= (target_boundaries / 2).clamp(16, 32))
             || (depth + 1 >= STARTUP_DISCOVERY_MAX_DEPTH
                 && frontier.len() > STARTUP_DISCOVERY_NARROW_WIDTH)
             || depth + 1 >= STARTUP_DISCOVERY_NARROW_MAX_DEPTH;
@@ -685,7 +729,8 @@ where
     } else {
         final_target
     };
-    let all_exact_leaf = !root_page_truncated
+    let all_exact_leaf = small_tree_cap.is_none()
+        && !root_page_truncated
         && root_page_keys == 0
         && !all_boundaries.is_empty()
         && all_boundaries.len() <= exact_leaf_limit
@@ -700,13 +745,16 @@ where
     // pages, while explicit small `-c` runs stay bounded by `final_target`.
     // When the root listing stayed truncated with a large tail, reserve budget
     // so the sampled head does not monopolize all segments at 10x+ density.
-    let cap_limit = if all_exact_leaf {
+    let mut cap_limit = if all_exact_leaf {
         final_target.max(total_found)
     } else if root_page_truncated && !tails.is_empty() && total_found >= 1000 {
         final_target.min(64)
     } else {
         final_target
     };
+    if let Some(cap) = small_tree_cap {
+        cap_limit = cap_limit.min(cap);
+    }
     let capped = cap_boundaries(all_boundaries, cap_limit);
     let exact_leaf_prefixes = all_exact_leaf && capped.len() == total_found;
     StartupDiscovery {

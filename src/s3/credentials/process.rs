@@ -85,7 +85,7 @@ fn run_credential_process(command: &str, timeout: Duration) -> Result<Credential
     let stdout_handle =
         std::thread::spawn(move || read_bounded(stdout_pipe, MAX_PROCESS_STDOUT_BYTES));
     let stderr_handle =
-        std::thread::spawn(move || read_bounded(stderr_pipe, MAX_PROCESS_STDERR_BYTES));
+        std::thread::spawn(move || read_and_drain_bounded(stderr_pipe, MAX_PROCESS_STDERR_BYTES));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -187,6 +187,27 @@ fn read_bounded<R: Read>(reader: Option<R>, limit: usize) -> Result<Vec<u8>, Str
             return Err(format!("credential_process output exceeded {limit} bytes"));
         }
         out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Capture up to `limit` bytes of stderr for diagnostics while draining any
+/// remaining output to EOF so chatty helpers never hit `EPIPE` / `SIGPIPE`.
+fn read_and_drain_bounded<R: Read>(reader: Option<R>, limit: usize) -> Result<Vec<u8>, String> {
+    let Some(mut r) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = r.read(&mut buf).map_err(|e| format!("read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() < limit {
+            let take = (limit - out.len()).min(n);
+            out.extend_from_slice(&buf[..take]);
+        }
     }
     Ok(out)
 }

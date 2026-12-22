@@ -261,3 +261,78 @@ fn test_retry_backoff_honours_a_zero_seed() {
         assert_eq!(retry_backoff(0, attempt), Duration::ZERO);
     }
 }
+
+#[test]
+fn filter_express_dir_page_dedups_zero_byte_dir_markers_and_rejects_non_child_cycles() {
+    let mut page = ObjectPage::with_capacity(8, 128);
+    page.push_columns_with_md5(
+        "a/",
+        0,
+        1_700_000_000_000,
+        [0; 16],
+        0,
+        false,
+        1,
+        0,
+        None,
+        None,
+    );
+    page.push_columns_with_md5(
+        "a/direct.txt",
+        10,
+        1_700_000_000_000,
+        [0; 16],
+        0,
+        false,
+        1,
+        0,
+        None,
+        None,
+    );
+    page.push_columns_with_md5(
+        "a/sub/",
+        0,
+        1_700_000_000_000,
+        [0; 16],
+        0,
+        false,
+        1,
+        0,
+        None,
+        None,
+    );
+    let mut subdirs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let filtered = filter_express_dir_page(
+        page,
+        vec![
+            "a/sub/".to_string(),
+            "a/".to_string(),       // self echo -> ignore
+            "b/".to_string(),       // sibling -> ignore (prevents cycle)
+            "other/a/".to_string(), // non-child -> ignore
+        ],
+        "a/",
+        &mut subdirs,
+        &mut seen,
+    )
+    .unwrap();
+    let kept: Vec<&str> = (0..filtered.len()).map(|i| filtered.key(i)).collect();
+    assert_eq!(kept, vec!["a/", "a/direct.txt"]);
+    assert_eq!(subdirs, vec!["a/sub/".to_string()]);
+
+    // Off-prefix key must fail with an explicit error.
+    let mut bad = ObjectPage::with_capacity(2, 32);
+    bad.push_columns_with_md5(
+        "z/escape.txt",
+        1,
+        1_700_000_000_000,
+        [0; 16],
+        0,
+        false,
+        1,
+        0,
+        None,
+        None,
+    );
+    assert!(filter_express_dir_page(bad, Vec::new(), "a/", &mut subdirs, &mut seen).is_err());
+}

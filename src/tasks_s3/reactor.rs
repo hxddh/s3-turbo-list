@@ -4,7 +4,9 @@
 //! and merges them, its differing rows linked into a `RangeOrder` so the
 //! writer reads them in key order.
 
-use super::chain::flat_list_run_to_complete;
+use super::chain::{
+    ExpressSeed, deliver_express_probe_batch, fetch_express_probe_page, flat_list_run_to_complete,
+};
 use super::split::{
     FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SPLIT_QUEUE_SOFT_CAP, SegmentControl,
     SplitProbePolicy, SplitRange, SplitReceiver, SplitSender, SplitWake,
@@ -15,7 +17,7 @@ use crate::core;
 use crate::core::{KeySpaceHints, S3TaskContext};
 use crate::segment_order::SealOnDrop;
 use log::{error, info};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -255,6 +257,21 @@ fn diff_combined_limit(left: &crate::window::Window, right: &crate::window::Wind
     }
 }
 
+const EXPRESS_SEEN_DIRS_CAP: usize = 500_000;
+const EXPRESS_SAMPLE_DIRS: usize = 6;
+const EXPRESS_SPARSE_AVG_OBJS_THRESHOLD: usize = 32;
+const EXPRESS_SPARSE_MIN_SUBDIRS: usize = 32;
+
+fn spread_indices(len: usize, max_count: usize) -> Vec<usize> {
+    if len == 0 || max_count == 0 {
+        return Vec::new();
+    }
+    if len <= max_count {
+        return (0..len).collect();
+    }
+    (0..max_count).map(|k| k * len / max_count).collect()
+}
+
 struct ReactorState<'a> {
     ctx: &'a S3TaskContext,
     start_prefix: &'a str,
@@ -262,6 +279,13 @@ struct ReactorState<'a> {
     pairs: Option<Arc<Pairs>>,
     ranges: Option<Arc<crate::data_map::RangeOrder>>,
     wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+    /// Active S3 Express directory-tree mode (may adaptively fall back to
+    /// `false` during the pre-emission density gate on sparse directory forests).
+    express_dir_tree_active: bool,
+    /// Job-wide bounded dedup set of scheduled S3 Express directory prefixes.
+    express_seen_dirs: HashSet<String>,
+    /// Pre-fetched page-1 continuation seeds populated by the Express density gate.
+    express_seeds: HashMap<usize, ExpressSeed>,
     allow_split: bool,
     in_key_order: bool,
     max_spawned: usize,
@@ -288,6 +312,479 @@ struct ReactorState<'a> {
 }
 
 impl<'a> ReactorState<'a> {
+    fn record_express_dir(&mut self, dir: &str) -> bool {
+        if self.express_seen_dirs.contains(dir) {
+            return false;
+        }
+        if self.express_seen_dirs.len() < EXPRESS_SEEN_DIRS_CAP {
+            self.express_seen_dirs.insert(dir.to_string());
+        }
+        true
+    }
+
+    /// Pre-emission adaptive density gate for fresh S3 Express `DirectoryTree`
+    /// runs. Fetches root page 1 (`delimiter="/"`), and when many subdirs are
+    /// present, concurrently samples up to 6 spread subdirs (plus 1 speculative
+    /// flat page 1 when `root_truncated || subdirs >= 32`) in a single RTT
+    /// BEFORE emitting any rows or writing WAL:
+    /// - Sparse directory forest (e.g. 5,000 dirs × 1 obj): discards probe
+    ///   pages (0 dupes, 0 loss), switches to flat `delimiter=""` listing, and
+    ///   reuses speculative flat page 1 immediately.
+    /// - Dense directory tree (e.g. 40 dirs × 2,500 objs): reuses root page 1
+    ///   and (when root finished in 1 page) all 6 sampled subdir page 1s with
+    ///   zero wasted requests and zero extra RTTs.
+    async fn run_express_density_gate(&mut self) {
+        let root_page = tokio::select! {
+            biased;
+            _ = self.ctx.g_state.quit_signalled() => return,
+            res = fetch_express_probe_page(self.ctx, self.start_prefix, Some("/")) => match res {
+                Ok(p) => p,
+                Err(()) => return,
+            },
+        };
+        if self.ctx.is_quit() {
+            root_page.batch.recycle();
+            return;
+        }
+
+        // Fast path A/B: single-page root whose subdir count fits within the
+        // concurrency window (clamped to 8..=64) needs no RTT-2 density
+        // sampling — fanning out <= 64 subdirs takes 1 RTT even if sparse, and
+        // saves a full RTT on typical 10–64 partition directory trees.
+        let fast_fanout_cap = self.flat_concurrency.clamp(8, 64);
+        if !root_page.truncated && root_page.subdirs.len() <= fast_fanout_cap {
+            let Some(root) = self.hints.next() else {
+                root_page.batch.recycle();
+                return;
+            };
+            if let Some(wal) = &self.wal {
+                wal.start_list_segment(
+                    root.index,
+                    true,
+                    String::new(),
+                    None,
+                    root.prefix.clone(),
+                    false,
+                );
+            }
+            self.ctx.g_state.inc_segments_started();
+            let sent = match deliver_express_probe_batch(
+                self.ctx,
+                root.index,
+                root_page.batch,
+                true,
+            )
+            .await
+            {
+                Ok(sent) => sent,
+                Err(()) => {
+                    self.ctx.g_state.quit();
+                    return;
+                }
+            };
+            let pages_sent = usize::from(sent);
+            let mut wal_children = Vec::with_capacity(root_page.subdirs.len());
+            for child_prefix in root_page.subdirs {
+                if !self.record_express_dir(&child_prefix) {
+                    continue;
+                }
+                let child_idx = self.next_child_index;
+                self.next_child_index += 1;
+                if self.wal.is_some() {
+                    wal_children.push((child_idx, child_prefix.clone()));
+                }
+                self.pending_children.push((
+                    child_idx,
+                    SplitRange {
+                        parent: root.index,
+                        start: String::new(),
+                        end: None,
+                        scoped_prefix: Some(child_prefix),
+                        end_exclusive: false,
+                        from_discovery: false,
+                    },
+                ));
+            }
+            if let Some(wal) = &self.wal {
+                wal.register_express_subdirs_and_finish(root.index, &wal_children, pages_sent);
+            }
+            self.hints.finish(root.index);
+            return;
+        }
+
+        // Fast path C: truncated root with 0 subdirectories (flat multi-page
+        // root directory). Reuse page 1 directly and continue from `next_token`
+        // without issuing any extra RTT-2 probes.
+        if root_page.subdirs.is_empty() {
+            let root_idx = self.hints.iter_remaining().next().map_or(0, |p| p.index);
+            match deliver_express_probe_batch(self.ctx, root_idx, root_page.batch, false).await {
+                Ok(sent) => {
+                    self.express_seeds.insert(
+                        root_idx,
+                        ExpressSeed {
+                            token: root_page.next_token,
+                            pages_sent: usize::from(sent),
+                            subdirs: Vec::new(),
+                        },
+                    );
+                }
+                Err(()) => {
+                    self.ctx.g_state.quit();
+                }
+            }
+            return;
+        }
+
+        // RTT 2: concurrently sample up to 6 spread subdirs (+ speculative flat
+        // page 1 when the root looks wide enough to possibly be a sparse forest).
+        let sample_positions = spread_indices(root_page.subdirs.len(), EXPRESS_SAMPLE_DIRS);
+        let sample_prefixes: Vec<String> = sample_positions
+            .iter()
+            .map(|&pos| root_page.subdirs[pos].clone())
+            .collect();
+        let do_spec_flat =
+            root_page.truncated || root_page.subdirs.len() >= EXPRESS_SPARSE_MIN_SUBDIRS;
+        let ctx = self.ctx;
+        let start_prefix = self.start_prefix;
+
+        let sample_futs = futures_util::future::join_all(
+            sample_prefixes
+                .iter()
+                .map(|dir| async { fetch_express_probe_page(ctx, dir, Some("/")).await }),
+        );
+        let flat_fut = async {
+            if do_spec_flat {
+                Some(fetch_express_probe_page(ctx, start_prefix, None).await)
+            } else {
+                None
+            }
+        };
+        let (sample_results, spec_flat_res) = tokio::select! {
+            biased;
+            _ = self.ctx.g_state.quit_signalled() => {
+                root_page.batch.recycle();
+                return;
+            }
+            both = async { tokio::join!(sample_futs, flat_fut) } => both,
+        };
+        if self.ctx.is_quit() {
+            root_page.batch.recycle();
+            for p in sample_results.into_iter().flatten() {
+                p.batch.recycle();
+            }
+            if let Some(Ok(p)) = spec_flat_res {
+                p.batch.recycle();
+            }
+            return;
+        }
+
+        let mut samples = Vec::with_capacity(sample_positions.len());
+        let mut probe_failed = false;
+        for (pos, res) in sample_positions.into_iter().zip(sample_results) {
+            match res {
+                Ok(page) => samples.push((pos, page)),
+                Err(()) => probe_failed = true,
+            }
+        }
+        if probe_failed || samples.is_empty() {
+            root_page.batch.recycle();
+            for (_, p) in samples {
+                p.batch.recycle();
+            }
+            if let Some(Ok(p)) = spec_flat_res {
+                p.batch.recycle();
+            }
+            return;
+        }
+
+        // Case 1: speculative flat page 1 already captured the entire bucket.
+        if spec_flat_res
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|p| !p.truncated))
+        {
+            let Some(Ok(flat_p1)) = spec_flat_res else {
+                unreachable!()
+            };
+            root_page.batch.recycle();
+            for (_, p) in samples {
+                p.batch.recycle();
+            }
+            self.express_dir_tree_active = false;
+            if let Some(wal) = &self.wal {
+                wal.disable_for_flat_express();
+            }
+            let Some(root) = self.hints.next() else {
+                flat_p1.batch.recycle();
+                return;
+            };
+            self.ctx.g_state.inc_segments_started();
+            if deliver_express_probe_batch(self.ctx, root.index, flat_p1.batch, false)
+                .await
+                .is_err()
+            {
+                self.ctx.g_state.quit();
+                return;
+            }
+            self.hints.finish(root.index);
+            info!(
+                "S3 Express adaptive gate: entire listing fit in 1 flat page; completed without directory fanout"
+            );
+        } else {
+            let any_truncated = samples.iter().any(|(_, p)| p.truncated);
+            let total_sample_subdirs: usize = samples.iter().map(|(_, p)| p.subdirs.len()).sum();
+            let total_sample_objs: usize = samples.iter().map(|(_, p)| p.batch.len()).sum();
+            let sparse_forest = !any_truncated
+                && total_sample_subdirs == 0
+                && total_sample_objs
+                    < samples
+                        .len()
+                        .saturating_mul(EXPRESS_SPARSE_AVG_OBJS_THRESHOLD)
+                && (root_page.truncated || root_page.subdirs.len() >= EXPRESS_SPARSE_MIN_SUBDIRS);
+
+            if sparse_forest {
+                let avg_objs = total_sample_objs as f64 / samples.len() as f64;
+                info!(
+                    "S3 Express adaptive gate: sparse directory forest detected (sample avg {:.1} objs/dir, {} root subdirs{}); switching to flat listing",
+                    avg_objs,
+                    root_page.subdirs.len(),
+                    if root_page.truncated { "+" } else { "" }
+                );
+                root_page.batch.recycle();
+                for (_, p) in samples {
+                    p.batch.recycle();
+                }
+                self.express_dir_tree_active = false;
+                if let Some(wal) = &self.wal {
+                    wal.disable_for_flat_express();
+                }
+                if let Some(Ok(flat_p1)) = spec_flat_res {
+                    let root_idx = self.hints.iter_remaining().next().map_or(0, |p| p.index);
+                    match deliver_express_probe_batch(self.ctx, root_idx, flat_p1.batch, false)
+                        .await
+                    {
+                        Ok(sent) => {
+                            if flat_p1.truncated && flat_p1.next_token.is_some() {
+                                self.express_seeds.insert(
+                                    root_idx,
+                                    ExpressSeed {
+                                        token: flat_p1.next_token,
+                                        pages_sent: usize::from(sent),
+                                        subdirs: Vec::new(),
+                                    },
+                                );
+                            } else if let Some(root) = self.hints.next() {
+                                self.ctx.g_state.inc_segments_started();
+                                self.hints.finish(root.index);
+                            }
+                        }
+                        Err(()) => {
+                            self.ctx.g_state.quit();
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Case 3: dense or hierarchical directory tree — keep DirectoryTree!
+            if let Some(Ok(p)) = spec_flat_res {
+                p.batch.recycle();
+            }
+
+            if !root_page.truncated {
+                // Root already finished in RTT 1: register all root subdirs and
+                // reuse all 6 sampled subdir page 1s with zero wasted requests.
+                let Some(root) = self.hints.next() else {
+                    root_page.batch.recycle();
+                    for (_, p) in samples {
+                        p.batch.recycle();
+                    }
+                    return;
+                };
+                if let Some(wal) = &self.wal {
+                    wal.start_list_segment(
+                        root.index,
+                        true,
+                        String::new(),
+                        None,
+                        root.prefix.clone(),
+                        false,
+                    );
+                }
+                self.ctx.g_state.inc_segments_started();
+                let root_sent =
+                    match deliver_express_probe_batch(self.ctx, root.index, root_page.batch, true)
+                        .await
+                    {
+                        Ok(sent) => sent,
+                        Err(()) => {
+                            for (_, p) in samples {
+                                p.batch.recycle();
+                            }
+                            self.ctx.g_state.quit();
+                            return;
+                        }
+                    };
+                let mut sample_map: HashMap<usize, super::chain::ExpressProbePage> =
+                    samples.into_iter().collect();
+                let mut wal_children = Vec::with_capacity(root_page.subdirs.len());
+                let mut ready_samples = Vec::with_capacity(sample_map.len());
+                for (pos, child_prefix) in root_page.subdirs.into_iter().enumerate() {
+                    if !self.record_express_dir(&child_prefix) {
+                        if let Some(p) = sample_map.remove(&pos) {
+                            p.batch.recycle();
+                        }
+                        continue;
+                    }
+                    let child_idx = self.next_child_index;
+                    self.next_child_index += 1;
+                    if self.wal.is_some() {
+                        wal_children.push((child_idx, child_prefix.clone()));
+                    }
+                    if let Some(sample_page) = sample_map.remove(&pos) {
+                        ready_samples.push((child_idx, child_prefix, sample_page));
+                    } else {
+                        self.pending_children.push((
+                            child_idx,
+                            SplitRange {
+                                parent: root.index,
+                                start: String::new(),
+                                end: None,
+                                scoped_prefix: Some(child_prefix),
+                                end_exclusive: false,
+                                from_discovery: false,
+                            },
+                        ));
+                    }
+                }
+                if let Some(wal) = &self.wal {
+                    wal.register_express_subdirs_and_finish(
+                        root.index,
+                        &wal_children,
+                        usize::from(root_sent),
+                    );
+                }
+                self.hints.finish(root.index);
+
+                for (child_idx, child_prefix, sample_page) in ready_samples {
+                    if !sample_page.truncated {
+                        if let Some(wal) = &self.wal {
+                            wal.start_list_segment(
+                                child_idx,
+                                false,
+                                String::new(),
+                                None,
+                                Some(child_prefix.clone()),
+                                false,
+                            );
+                        }
+                        self.ctx.g_state.inc_segments_started();
+                        let sent = match deliver_express_probe_batch(
+                            self.ctx,
+                            child_idx,
+                            sample_page.batch,
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(sent) => sent,
+                            Err(()) => {
+                                self.ctx.g_state.quit();
+                                return;
+                            }
+                        };
+                        let mut wal_grand = Vec::with_capacity(sample_page.subdirs.len());
+                        for grand_prefix in sample_page.subdirs {
+                            if !self.record_express_dir(&grand_prefix) {
+                                continue;
+                            }
+                            let grand_idx = self.next_child_index;
+                            self.next_child_index += 1;
+                            if self.wal.is_some() {
+                                wal_grand.push((grand_idx, grand_prefix.clone()));
+                            }
+                            self.pending_children.push((
+                                grand_idx,
+                                SplitRange {
+                                    parent: child_idx,
+                                    start: String::new(),
+                                    end: None,
+                                    scoped_prefix: Some(grand_prefix),
+                                    end_exclusive: false,
+                                    from_discovery: false,
+                                },
+                            ));
+                        }
+                        if let Some(wal) = &self.wal {
+                            wal.register_express_subdirs_and_finish(
+                                child_idx,
+                                &wal_grand,
+                                usize::from(sent),
+                            );
+                        }
+                    } else {
+                        let sent = match deliver_express_probe_batch(
+                            self.ctx,
+                            child_idx,
+                            sample_page.batch,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(sent) => sent,
+                            Err(()) => {
+                                self.ctx.g_state.quit();
+                                return;
+                            }
+                        };
+                        self.express_seeds.insert(
+                            child_idx,
+                            ExpressSeed {
+                                token: sample_page.next_token,
+                                pages_sent: usize::from(sent),
+                                subdirs: sample_page.subdirs,
+                            },
+                        );
+                        self.pending_children.push((
+                            child_idx,
+                            SplitRange {
+                                parent: root.index,
+                                start: String::new(),
+                                end: None,
+                                scoped_prefix: Some(child_prefix),
+                                end_exclusive: false,
+                                from_discovery: false,
+                            },
+                        ));
+                    }
+                }
+            } else {
+                // Root is truncated (thousands of dense subdirs): discard sample
+                // pages so WAL never registers children before root finishes, and
+                // seed root segment 0 with page 1's continuation token.
+                for (_, p) in samples {
+                    p.batch.recycle();
+                }
+                let root_idx = self.hints.iter_remaining().next().map_or(0, |p| p.index);
+                match deliver_express_probe_batch(self.ctx, root_idx, root_page.batch, false).await
+                {
+                    Ok(sent) => {
+                        self.express_seeds.insert(
+                            root_idx,
+                            ExpressSeed {
+                                token: root_page.next_token,
+                                pages_sent: usize::from(sent),
+                                subdirs: root_page.subdirs,
+                            },
+                        );
+                    }
+                    Err(()) => {
+                        self.ctx.g_state.quit();
+                    }
+                }
+            }
+        }
+    }
+
     fn linked(&self) -> Linked<'_> {
         Linked::of(
             self.ranges.as_ref(),
@@ -501,10 +998,19 @@ impl<'a> ReactorState<'a> {
                 continue;
             }
 
+            let express_dir_tree = self.express_dir_tree_active;
+            let express_seed = self.express_seeds.remove(&index);
             self.set.spawn(async move {
-                let res =
-                    flat_list_run_to_complete(&task_ctx, index, &start_prefix, &start, &control)
-                        .await;
+                let res = flat_list_run_to_complete(
+                    &task_ctx,
+                    index,
+                    &start_prefix,
+                    &start,
+                    &control,
+                    express_dir_tree,
+                    express_seed,
+                )
+                .await;
                 SegmentOutcome {
                     index,
                     completed: res.completed,
@@ -681,9 +1187,12 @@ impl<'a> ReactorState<'a> {
                     }
                 } else {
                     self.starts.remove(&outcome.index);
-                    if self.ctx.express_dir_tree {
+                    if self.express_dir_tree_active {
                         let mut wal_children = Vec::with_capacity(outcome.subdirs.len());
                         for child_prefix in outcome.subdirs {
+                            if !self.record_express_dir(&child_prefix) {
+                                continue;
+                            }
                             let child_idx = self.next_child_index;
                             self.next_child_index += 1;
                             if self.wal.is_some() {
@@ -708,7 +1217,9 @@ impl<'a> ReactorState<'a> {
                                 outcome.pages_sent,
                             );
                         }
-                    } else if let Some(wal) = &self.wal {
+                    } else if let Some(wal) = &self.wal
+                        && !wal.is_non_resumable()
+                    {
                         let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
                         wal.finish_list_segment(outcome.index, sent);
                     }
@@ -816,13 +1327,13 @@ impl<'a> ReactorState<'a> {
                 {
                     let control = self.controls.remove(&outcome.index);
                     self.starts.remove(&outcome.index);
-                    if self.ctx.express_dir_tree {
+                    if self.express_dir_tree_active {
                         express_finished_on_abort.push((
                             outcome.index,
                             outcome.pages_sent,
                             outcome.subdirs,
                         ));
-                    } else if self.wal.is_some() {
+                    } else if self.wal.as_ref().is_some_and(|w| !w.is_non_resumable()) {
                         let sent = control.as_deref().and_then(SegmentControl::sent_cursor);
                         finished_on_abort.push((outcome.index, sent));
                     }
@@ -836,10 +1347,13 @@ impl<'a> ReactorState<'a> {
             if !self.in_key_order {
                 self.link_children_batch(abort_children);
             }
-            if self.ctx.express_dir_tree {
+            if self.express_dir_tree_active {
                 for (parent_index, pages_sent, subdirs) in express_finished_on_abort {
                     let mut wal_children = Vec::with_capacity(subdirs.len());
                     for child_prefix in subdirs {
+                        if !self.record_express_dir(&child_prefix) {
+                            continue;
+                        }
                         let child_idx = self.next_child_index;
                         self.next_child_index += 1;
                         if self.wal.is_some() {
@@ -865,7 +1379,9 @@ impl<'a> ReactorState<'a> {
                         );
                     }
                 }
-            } else if let Some(wal) = &self.wal {
+            } else if let Some(wal) = &self.wal
+                && !wal.is_non_resumable()
+            {
                 for (index, sent) in finished_on_abort {
                     wal.finish_list_segment(index, sent);
                 }
@@ -889,7 +1405,7 @@ impl<'a> ReactorState<'a> {
             from_discovery: false,
         }));
         let non_resumable_express =
-            self.ctx.s3_client.is_s3_express() && !self.ctx.express_dir_tree;
+            self.ctx.s3_client.is_s3_express() && !self.express_dir_tree_active;
         if non_resumable_express && !completed_normally {
             *self.ctx.resume_progress.lock().unwrap() = None;
         } else {
@@ -955,6 +1471,12 @@ async fn flat_reactor_task(
     };
     let (split_tx, mut split_rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
     let next_child_index = hints.index_end();
+    let mut express_seen_dirs = HashSet::new();
+    if ctx.express_dir_tree {
+        for p in hints.iter_remaining() {
+            express_seen_dirs.insert(p.prefix.as_deref().unwrap_or(start_prefix).to_string());
+        }
+    }
     let mut state = ReactorState {
         ctx,
         start_prefix,
@@ -962,6 +1484,9 @@ async fn flat_reactor_task(
         pairs,
         ranges,
         wal,
+        express_dir_tree_active: ctx.express_dir_tree,
+        express_seen_dirs,
+        express_seeds: HashMap::new(),
         // A --delimiter run is never split: a page's CommonPrefixes are not
         // range-bounded, so a split parent would keep paging past its cut.
         allow_split: ctx.delimiter.as_deref().unwrap_or("").is_empty()
@@ -989,6 +1514,26 @@ async fn flat_reactor_task(
         split_wake: SplitWake::default(),
         last_heartbeat: tokio::time::Instant::now(),
     };
+
+    let single_root_hint = {
+        let mut it = state.hints.iter_remaining();
+        match (it.next(), it.next()) {
+            (Some(p), None) => {
+                p.start.is_empty()
+                    && p.end.is_none()
+                    && p.prefix.as_deref().unwrap_or("") == start_prefix
+            }
+            _ => false,
+        }
+    };
+    if state.express_dir_tree_active
+        && !state.in_key_order
+        && single_root_hint
+        && state.wal.as_ref().is_none_or(|w| !w.has_prior_parts())
+        && !ctx.is_quit()
+    {
+        state.run_express_density_gate().await;
+    }
 
     let check_every = if in_key_order {
         SPLIT_CHECK_INTERVAL_MS / 4
@@ -1226,15 +1771,23 @@ async fn run_range(
     let same_prefix = left_prefix == pairs.right_prefix;
     let left = async {
         let ctx = left_ctx;
-        flat_list_run_to_complete(&ctx, index, &left_prefix, &start, &control)
+        flat_list_run_to_complete(&ctx, index, &left_prefix, &start, &control, false, None)
             .await
             .completed
     };
     let right = async {
         let ctx = right_ctx;
-        flat_list_run_to_complete(&ctx, index, &pairs.right_prefix, &right_start, &twin)
-            .await
-            .completed
+        flat_list_run_to_complete(
+            &ctx,
+            index,
+            &pairs.right_prefix,
+            &right_start,
+            &twin,
+            false,
+            None,
+        )
+        .await
+        .completed
     };
     let aborted = {
         let g_state = g_state.clone();

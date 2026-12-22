@@ -241,6 +241,8 @@ enum WalRecord {
         committed_at: String,
         #[serde(default, skip_serializing_if = "WalTotals::is_zero")]
         totals: WalTotals,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prefix_stats: Vec<crate::core::PrefixSketchEntry>,
     },
 }
 
@@ -445,6 +447,8 @@ pub struct Checkpoint {
     pub seq: u64,
     #[serde(default, skip_serializing_if = "WalTotals::is_zero")]
     pub totals: WalTotals,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix_stats: Vec<crate::core::PrefixSketchEntry>,
 }
 
 /// Why a checkpoint cannot be resumed.
@@ -479,6 +483,7 @@ impl Checkpoint {
             parts: None,
             seq: 0,
             totals: WalTotals::default(),
+            prefix_stats: Vec::new(),
         }
     }
 
@@ -497,6 +502,12 @@ impl Checkpoint {
     /// Persist cumulative dataset totals across resumed runs.
     pub fn with_totals(mut self, totals: WalTotals) -> Self {
         self.totals = totals;
+        self
+    }
+
+    /// Persist the bounded `PrefixStats` heavy-hitter sketch across resumed runs.
+    pub fn with_prefix_stats(mut self, prefix_stats: Vec<crate::core::PrefixSketchEntry>) -> Self {
+        self.prefix_stats = prefix_stats;
         self
     }
 
@@ -579,6 +590,7 @@ impl Checkpoint {
             Vec<ResumeRange>,
             String,
             WalTotals,
+            Vec<crate::core::PrefixSketchEntry>,
         )> = None;
 
         while pos < bytes.len() {
@@ -661,13 +673,15 @@ impl Checkpoint {
                     remaining,
                     committed_at,
                     totals,
+                    prefix_stats,
                 } => {
                     if header_identity.is_none() {
                         return Err(CheckpointError::Unreadable(
                             "WAL commit record appeared before header".to_string(),
                         ));
                     }
-                    latest_commit = Some((seq, parts, remaining, committed_at, totals));
+                    latest_commit =
+                        Some((seq, parts, remaining, committed_at, totals, prefix_stats));
                 }
             }
             pos = end;
@@ -678,7 +692,7 @@ impl Checkpoint {
                 "checkpoint WAL missing header record".to_string(),
             ));
         };
-        let Some((seq, parts, remaining, updated_at, totals)) = latest_commit else {
+        let Some((seq, parts, remaining, updated_at, totals, prefix_stats)) = latest_commit else {
             return Err(CheckpointError::Unreadable(
                 "checkpoint WAL has no commit records".to_string(),
             ));
@@ -701,6 +715,7 @@ impl Checkpoint {
             parts,
             seq,
             totals,
+            prefix_stats,
         })
     }
 
@@ -752,6 +767,7 @@ impl Checkpoint {
             remaining: self.remaining.clone(),
             committed_at: self.updated_at.clone(),
             totals: self.totals,
+            prefix_stats: self.prefix_stats.clone(),
         };
         buf.extend_from_slice(&encode_frame(&commit).map_err(|e| e.to_string())?);
 
@@ -1172,10 +1188,16 @@ pub struct WalCommitter {
     dir: PathBuf,
     identity: CheckpointIdentity,
     rotate_rows: usize,
-    express_dir_tree: bool,
+    express_dir_tree: std::sync::atomic::AtomicBool,
+    /// Set when an S3 Express run adaptively falls back from `DirectoryTree` to
+    /// single-stream flat listing (which cannot resume mid-stream without
+    /// `start-after`), suppressing mid-run WAL commits.
+    non_resumable: std::sync::atomic::AtomicBool,
     next_part_index: std::sync::atomic::AtomicUsize,
     /// Cumulative totals inherited from a resumed checkpoint.
     base_totals: WalTotals,
+    /// Cumulative `PrefixStats` heavy-hitter sketch inherited from a resumed checkpoint.
+    base_prefix_stats: Vec<crate::core::PrefixSketchEntry>,
     /// Valid byte length of `_checkpoint.wal` before this run started (`None` if absent
     /// or corrupt/foreign).
     initial_wal_len: Option<u64>,
@@ -1217,9 +1239,11 @@ impl WalCommitter {
             dir,
             identity,
             rotate_rows: rotate_rows.max(1),
-            express_dir_tree: false,
+            express_dir_tree: std::sync::atomic::AtomicBool::new(false),
+            non_resumable: std::sync::atomic::AtomicBool::new(false),
             next_part_index: std::sync::atomic::AtomicUsize::new(first_part),
             base_totals: WalTotals::default(),
+            base_prefix_stats: Vec::new(),
             initial_wal_len,
             state: std::sync::Mutex::new(WalState {
                 seq: initial_seq,
@@ -1239,14 +1263,44 @@ impl WalCommitter {
         self
     }
 
-    pub fn with_express_dir_tree(mut self, enabled: bool) -> Self {
-        self.express_dir_tree = enabled;
+    pub fn with_base_prefix_stats(
+        mut self,
+        prefix_stats: Vec<crate::core::PrefixSketchEntry>,
+    ) -> Self {
+        self.base_prefix_stats = prefix_stats;
+        self
+    }
+
+    pub fn with_express_dir_tree(self, enabled: bool) -> Self {
+        self.express_dir_tree
+            .store(enabled, std::sync::atomic::Ordering::Release);
         self.lock_state().list_tracker.set_express_dir_tree(enabled);
         self
     }
 
     pub fn is_express_dir_tree(&self) -> bool {
         self.express_dir_tree
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Disable WAL commits for this run after an S3 Express directory-tree run
+    /// adaptively falls back to single-stream flat listing (before any page is
+    /// emitted).
+    pub fn disable_for_flat_express(&self) {
+        self.express_dir_tree
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.non_resumable
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.lock_state().list_tracker.set_express_dir_tree(false);
+    }
+
+    pub fn is_non_resumable(&self) -> bool {
+        self.non_resumable
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn has_prior_parts(&self) -> bool {
+        !self.lock_state().committed_parts.is_empty()
     }
 
     #[inline]
@@ -1344,7 +1398,7 @@ impl WalCommitter {
     pub fn take_final_express_remaining(&self) -> Option<Vec<ResumeRange>> {
         let mut state = self.lock_state();
         if state.final_express_part_tainted {
-            if state.published_this_run.is_empty() && state.committed_parts.is_empty() {
+            if state.published_this_run.is_empty() {
                 return None;
             }
             let remaining = state
@@ -1361,13 +1415,15 @@ impl WalCommitter {
     }
 
     /// Publish a closed `list -o DIR` part file and append a synced WAL commit
-    /// with cumulative dataset totals (`base_totals + run_totals`).
+    /// with cumulative dataset totals (`base_totals + run_totals`) and merged
+    /// `PrefixStats` heavy-hitter sketch.
     pub fn publish_list_part_and_commit_with_totals(
         &self,
         part_index: usize,
         seg_max_keys: &std::collections::HashMap<u32, String>,
         seg_pages: &std::collections::HashMap<u32, usize>,
         run_totals: WalTotals,
+        run_prefix_stats: &[crate::core::PrefixSketchEntry],
     ) -> Result<(), String> {
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
         std::fs::OpenOptions::new()
@@ -1380,18 +1436,28 @@ impl WalCommitter {
         let remaining =
             next_tracker.advance_durable_and_remaining_with_pages(seg_max_keys, seg_pages);
         let totals = self.base_totals.saturating_add(run_totals);
-        self.publish_renamed_and_append_locked(part_index, &mut state, remaining, totals)?;
+        let prefix_stats =
+            crate::data_map::merge_prefix_snapshots(&self.base_prefix_stats, run_prefix_stats);
+        self.publish_renamed_and_append_locked(
+            part_index,
+            &mut state,
+            remaining,
+            totals,
+            prefix_stats,
+        )?;
         state.list_tracker = next_tracker;
         Ok(())
     }
 
     /// Publish a closed `diff -o DIR` part file and append a synced WAL commit
-    /// with cumulative diff totals (`base_totals + run_totals`).
+    /// with cumulative diff totals (`base_totals + run_totals`) and merged
+    /// `PrefixStats` heavy-hitter sketch.
     pub fn publish_diff_part_and_commit_with_totals(
         &self,
         part_index: usize,
         resume_after: &str,
         run_totals: WalTotals,
+        run_prefix_stats: &[crate::core::PrefixSketchEntry],
     ) -> Result<(), String> {
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
         std::fs::OpenOptions::new()
@@ -1407,7 +1473,15 @@ impl WalCommitter {
             end_exclusive: false,
         }];
         let totals = self.base_totals.saturating_add(run_totals);
-        self.publish_renamed_and_append_locked(part_index, &mut state, remaining, totals)
+        let prefix_stats =
+            crate::data_map::merge_prefix_snapshots(&self.base_prefix_stats, run_prefix_stats);
+        self.publish_renamed_and_append_locked(
+            part_index,
+            &mut state,
+            remaining,
+            totals,
+            prefix_stats,
+        )
     }
 
     /// Append a synced WAL progress commit for a sparse/zero-diff run that has
@@ -1416,6 +1490,7 @@ impl WalCommitter {
         &self,
         resume_after: &str,
         run_totals: WalTotals,
+        run_prefix_stats: &[crate::core::PrefixSketchEntry],
     ) -> Result<(), String> {
         let mut state = self.lock_state();
         let remaining = vec![ResumeRange {
@@ -1425,16 +1500,25 @@ impl WalCommitter {
             end_exclusive: false,
         }];
         let totals = self.base_totals.saturating_add(run_totals);
+        let prefix_stats =
+            crate::data_map::merge_prefix_snapshots(&self.base_prefix_stats, run_prefix_stats);
         let next_seq = state.seq.saturating_add(1);
         let parts = state.committed_parts.clone();
-        self.append_commit_locked(&mut state, next_seq, &parts, &remaining, totals)
-            .map_err(|(e, _)| {
-                format!(
-                    "cannot append WAL commit {}: {}",
-                    Checkpoint::path(&self.dir).display(),
-                    e
-                )
-            })?;
+        self.append_commit_locked(
+            &mut state,
+            next_seq,
+            &parts,
+            &remaining,
+            totals,
+            prefix_stats,
+        )
+        .map_err(|(e, _)| {
+            format!(
+                "cannot append WAL commit {}: {}",
+                Checkpoint::path(&self.dir).display(),
+                e
+            )
+        })?;
         state.seq = next_seq;
         Ok(())
     }
@@ -1454,6 +1538,7 @@ impl WalCommitter {
         parts: &[String],
         remaining: &[ResumeRange],
         totals: WalTotals,
+        prefix_stats: Vec<crate::core::PrefixSketchEntry>,
     ) -> Result<(), (std::io::Error, bool)> {
         let wal_path = Checkpoint::path(&self.dir);
         let mut buf = Vec::new();
@@ -1472,6 +1557,7 @@ impl WalCommitter {
             remaining: remaining.to_vec(),
             committed_at: crate::time_util::format_rfc3339_now(),
             totals,
+            prefix_stats,
         };
         buf.extend_from_slice(&encode_frame(&commit).map_err(|e| (e, true))?);
 
@@ -1552,6 +1638,7 @@ impl WalCommitter {
         state: &mut WalState,
         remaining: Vec<ResumeRange>,
         totals: WalTotals,
+        prefix_stats: Vec<crate::core::PrefixSketchEntry>,
     ) -> Result<(), String> {
         let name = crate::data_map::part_file_name(part_index);
         let tmp = crate::data_map::tmp_part_path(&self.dir, part_index);
@@ -1570,9 +1657,14 @@ impl WalCommitter {
         if !next_parts.contains(&name) {
             next_parts.push(name);
         }
-        if let Err((e, wal_clean)) =
-            self.append_commit_locked(state, next_seq, &next_parts, &remaining, totals)
-        {
+        if let Err((e, wal_clean)) = self.append_commit_locked(
+            state,
+            next_seq,
+            &next_parts,
+            &remaining,
+            totals,
+            prefix_stats,
+        ) {
             if wal_clean {
                 let _ = std::fs::remove_file(&target);
                 let _ = crate::utils::sync_dir(&self.dir);

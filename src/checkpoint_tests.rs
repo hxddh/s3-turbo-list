@@ -19,6 +19,7 @@ impl WalCommitterTestExt for WalCommitter {
             seg_max_keys,
             &std::collections::HashMap::new(),
             WalTotals::default(),
+            &[],
         )
     }
 }
@@ -150,6 +151,7 @@ fn torn_multibyte_utf8_tail_and_corrupt_crc_tail_recover_and_self_heal() {
         remaining: cp2.remaining.clone(),
         committed_at: cp2.updated_at.clone(),
         totals: WalTotals::default(),
+        prefix_stats: Vec::new(),
     })
     .unwrap();
     // Cut right inside a UTF-8 byte sequence of `测试`!
@@ -443,4 +445,91 @@ fn dir_lock_release_never_unlinks_replaced_inode() {
     );
     lock2.release_and_remove();
     assert!(!lock_path.exists());
+}
+
+#[test]
+fn wal_prefix_stats_persists_across_resume_and_reads_legacy_wal_without_prefix_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = identity();
+    let base_sketch = vec![crate::core::PrefixSketchEntry {
+        prefix: "a/".to_string(),
+        objects: 50,
+        bytes: 5000,
+        est_objects: 50,
+    }];
+    let wal = WalCommitter::new(dir.path().to_path_buf(), id.clone(), 0, 0, Vec::new(), 1)
+        .with_base_prefix_stats(base_sketch);
+    wal.init_list_hints([(0usize, String::new(), None, None, false)]);
+    wal.start_list_segment(0, true, String::new(), None, None, false);
+    std::fs::write(crate::data_map::tmp_part_path(dir.path(), 0), b"PAR1").unwrap();
+    let run_sketch = vec![crate::core::PrefixSketchEntry {
+        prefix: "b/".to_string(),
+        objects: 30,
+        bytes: 3000,
+        est_objects: 30,
+    }];
+    wal.publish_list_part_and_commit_with_totals(
+        0,
+        &std::collections::HashMap::from([(0u32, "b/030".to_string())]),
+        &std::collections::HashMap::new(),
+        WalTotals {
+            objects: 30,
+            bytes: 3000,
+            ..Default::default()
+        },
+        &run_sketch,
+    )
+    .unwrap();
+    wal.close_wal_handle();
+
+    let loaded = Checkpoint::load(dir.path(), &id).unwrap();
+    assert_eq!(loaded.prefix_stats.len(), 2);
+    assert!(
+        loaded
+            .prefix_stats
+            .iter()
+            .any(|e| e.prefix == "a/" && e.objects == 50)
+    );
+    assert!(
+        loaded
+            .prefix_stats
+            .iter()
+            .any(|e| e.prefix == "b/" && e.objects == 30)
+    );
+
+    // Legacy WAL JSON without `prefix_stats` deserializes cleanly with empty vec.
+    let legacy_json = r#"{"type":"commit","seq":1,"committed_at":"2026-01-01T00:00:00Z","part":"part-00000.parquet","remaining":[]}"#;
+    let rec: WalRecord = serde_json::from_str(legacy_json).unwrap();
+    match rec {
+        WalRecord::Commit { prefix_stats, .. } => assert!(prefix_stats.is_empty()),
+        other => panic!("unexpected record: {other:?}"),
+    }
+}
+
+#[test]
+fn tainted_express_final_part_on_resume_with_zero_new_parts_returns_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = WalCommitter::new(
+        dir.path().to_path_buf(),
+        identity(),
+        1,
+        1,
+        vec!["part-00000.parquet".to_string()],
+        10_000,
+    )
+    .with_express_dir_tree(true);
+    wal.init_list_hints([(0usize, String::new(), None, Some("dir/".to_string()), false)]);
+    wal.start_list_segment(
+        0,
+        true,
+        String::new(),
+        None,
+        Some("dir/".to_string()),
+        false,
+    );
+    wal.mark_final_express_part_tainted();
+    assert!(
+        wal.take_final_express_remaining().is_none(),
+        "tainted resumed Express run with 0 newly published parts must return None so rollback reverts to prior checkpoint"
+    );
 }

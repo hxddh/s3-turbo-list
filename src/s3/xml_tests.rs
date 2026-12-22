@@ -240,7 +240,14 @@ fn timestamps_match_reference_parser_across_calendar_and_edge_cases() {
         ("1970-01-01T00:00:00Z", Some(0)),
         ("1969-12-31T23:59:59.500Z", Some(-500)),
         ("1900-01-01T00:00:00Z", Some(-2_208_988_800_000)),
-        ("0001-01-01T00:00:00Z", Some(-62_135_596_800_000)),
+        (
+            "0001-01-01T00:00:00Z",
+            Some(crate::core::LAST_MODIFIED_NULL),
+        ),
+        (
+            "0001-01-01T00:00:00.000Z",
+            Some(crate::core::LAST_MODIFIED_NULL),
+        ),
         ("9999-12-31T23:59:59.999Z", Some(253_402_300_799_999)),
         ("2026-05-17T00:00:00+02:00", Some(1_778_968_800_000)),
         ("2026-05-17T00:00:00.123-07:30", Some(1_779_003_000_123)),
@@ -699,7 +706,10 @@ fn gen_version(
         children.push(format!("<LastModified>{ts}</LastModified>"));
         (ms, ms)
     } else {
-        (0, crate::core::LAST_MODIFIED_NULL)
+        (
+            crate::core::LAST_MODIFIED_NULL,
+            crate::core::LAST_MODIFIED_NULL,
+        )
     };
     if rng.chance(20) {
         children.push(format!(
@@ -1601,4 +1611,46 @@ fn list_v2_and_versions_parse_embedded_http_200_error_xml() {
         assert_eq!(verr.code.as_deref(), Some("SlowDown"));
         assert_eq!(verr.request_id.as_deref(), Some("REQ-200-ERR"));
     }
+}
+
+#[test]
+fn go_zero_time_last_modified_maps_to_null_in_list_v2_and_versions() {
+    let v2_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Contents><Key>go-zero</Key><LastModified>0001-01-01T00:00:00Z</LastModified><Size>1</Size></Contents>
+  <Contents><Key>go-zero-ms</Key><LastModified>0001-01-01T00:00:00.000Z</LastModified><Size>2</Size></Contents>
+  <Contents><Key>pre-epoch</Key><LastModified>1969-12-31T23:59:59.500Z</LastModified><Size>3</Size></Contents>
+  <Contents><Key>epoch</Key><LastModified>1970-01-01T00:00:00Z</LastModified><Size>4</Size></Contents>
+</ListBucketResult>"#;
+    let mut p = ListV2StreamParser::new(false, Some(8));
+    p.feed(v2_xml).unwrap();
+    let page = p.finish().unwrap();
+    assert_eq!(page.objects.len(), 4);
+    assert_eq!(
+        page.objects.last_modified_millis(0),
+        crate::core::LAST_MODIFIED_NULL
+    );
+    assert_eq!(
+        page.objects.last_modified_millis(1),
+        crate::core::LAST_MODIFIED_NULL
+    );
+    assert_eq!(page.objects.last_modified_millis(2), -500);
+    assert_eq!(page.objects.last_modified_millis(3), 0);
+
+    let ver_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult>
+  <Version><Key>v-zero</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><LastModified>0001-01-01T00:00:00Z</LastModified><Size>1</Size></Version>
+  <DeleteMarker><Key>dm-zero</Key><VersionId>v2</VersionId><IsLatest>false</IsLatest><LastModified>0001-01-01T00:00:00.000Z</LastModified></DeleteMarker>
+</ListVersionsResult>"#;
+    let mut vp = ListVersionsStreamParser::new(Some(8));
+    vp.feed(ver_xml).unwrap();
+    let vpage = vp.finish().unwrap();
+    assert_eq!(
+        vpage.versions.last_modified_millis(0),
+        crate::core::LAST_MODIFIED_NULL
+    );
+    assert_eq!(
+        vpage.markers.last_modified_millis(0),
+        crate::core::LAST_MODIFIED_NULL
+    );
 }

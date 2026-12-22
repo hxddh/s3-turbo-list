@@ -426,6 +426,7 @@ async fn diff_boundaries_pair_inner(
             &left.window,
             &emit_left,
             false,
+            None,
         ),
         auto_hints::discover_startup_boundaries_sized(
             &right_client,
@@ -438,6 +439,7 @@ async fn diff_boundaries_pair_inner(
             &right.window,
             &emit_right,
             false,
+            None,
         ),
     );
 
@@ -619,6 +621,7 @@ pub async fn startup_boundaries(
     flat_target: usize,
     versions: bool,
     latency_sized: bool,
+    head_progress: Option<&core::HeadProgress>,
 ) -> Option<crate::tasks_s3::DiscoveryBatch> {
     startup_boundaries_from(
         client,
@@ -634,6 +637,7 @@ pub async fn startup_boundaries(
         flat_target,
         versions,
         latency_sized,
+        head_progress,
     )
     .await
 }
@@ -653,6 +657,7 @@ pub async fn startup_boundaries_from(
     flat_target: usize,
     versions: bool,
     latency_sized: bool,
+    head_progress: Option<&core::HeadProgress>,
 ) -> Option<crate::tasks_s3::DiscoveryBatch> {
     let timeout_secs = cfg.s3.operation_timeout_secs;
     let start_after = start_after.filter(|s| !s.is_empty());
@@ -680,6 +685,7 @@ pub async fn startup_boundaries_from(
                 window,
                 &emit,
                 versions,
+                head_progress,
             )
             .await;
             let exact_leaf_prefixes = discovery.exact_leaf_prefixes && start_after.is_none();

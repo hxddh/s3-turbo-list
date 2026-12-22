@@ -122,11 +122,9 @@ impl Job {
         side
     }
 
-    /// Strongly-typed startup partitioning mode for this job.
-    pub fn partitioning(&self) -> Partitioning {
-        if self.resume_from.is_some() {
-            Partitioning::Checkpoint
-        } else if !self.delimiter.is_empty() {
+    /// Underlying non-resume partitioning strategy for this job.
+    pub fn base_partitioning(&self) -> Partitioning {
+        if !self.delimiter.is_empty() {
             Partitioning::SingleSegment("a --delimiter listing is one ListObjectsV2 chain")
         } else if self.no_auto_hints {
             Partitioning::SingleSegment("--no-auto-hints")
@@ -141,6 +139,21 @@ impl Job {
         } else {
             Partitioning::StartupDiscovery
         }
+    }
+
+    /// Strongly-typed startup partitioning mode for this job.
+    pub fn partitioning(&self) -> Partitioning {
+        if self.resume_from.is_some() {
+            Partitioning::Checkpoint
+        } else {
+            self.base_partitioning()
+        }
+    }
+
+    /// Whether this job uses S3 Express directory-tree listing (including when
+    /// resumed from a checkpoint created by a `Partitioning::DirectoryTree` run).
+    pub fn uses_express_dir_tree(&self) -> bool {
+        self.mode == RunMode::List && self.base_partitioning() == Partitioning::DirectoryTree
     }
 
     /// The output section of the result as known before the run.
@@ -232,8 +245,13 @@ pub fn s3_output_url(url: &S3Url) -> String {
 
 /// Default S3 endpoint URL from standard AWS environment variables and the
 /// active AWS config profile (`AWS_ENDPOINT_URL_S3` -> `AWS_ENDPOINT_URL` ->
-/// profile `endpoint_url` / `[services]` `s3.endpoint_url`).
+/// profile `endpoint_url` / `[services]` `s3.endpoint_url`), unless
+/// `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` / profile `ignore_configured_endpoint_urls`
+/// is enabled.
 pub(super) fn default_endpoint_url_from_env() -> Option<String> {
+    if crate::s3::credentials::ini::resolve_ignore_configured_endpoint_urls().unwrap_or(false) {
+        return None;
+    }
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     env("AWS_ENDPOINT_URL_S3")
         .or_else(|| env("AWS_ENDPOINT_URL"))
@@ -246,7 +264,15 @@ pub(super) fn default_endpoint_url_from_env() -> Option<String> {
 fn resolve_endpoint(explicit: Option<&str>) -> Result<Option<String>, Failure> {
     let raw = match explicit {
         Some(e) => Some(e.to_string()),
-        None => default_endpoint_url_from_env(),
+        None => {
+            if crate::s3::credentials::ini::resolve_ignore_configured_endpoint_urls()
+                .map_err(|e| Failure::usage("usage.invalid_endpoint", e))?
+            {
+                None
+            } else {
+                default_endpoint_url_from_env()
+            }
+        }
     };
     let Some(e) = raw else {
         return Ok(None);
@@ -444,13 +470,18 @@ fn next_part_index(dir: &Path) -> usize {
         .map_or(0, |max| max + 1)
 }
 
+/// Whether `name` is an uncommitted hidden temp file created by `s3tl`.
+pub(crate) fn is_s3tl_temp_file(name: &str) -> bool {
+    (name.starts_with(".part-") && name.ends_with(".parquet.tmp"))
+        || name == "._checkpoint.wal.tmp"
+        || name == "._result.json.tmp"
+}
+
 /// Remove temp part/WAL/result files a crashed run left behind (never committed).
-fn remove_stale_temp_parts(dir: &Path) {
+pub(super) fn remove_stale_temp_parts(dir: &Path) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         if let Ok(name) = entry.file_name().into_string()
-            && ((name.starts_with(".part-") && name.ends_with(".tmp"))
-                || name == "._checkpoint.wal.tmp"
-                || name == "._result.json.tmp")
+            && is_s3tl_temp_file(&name)
         {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -476,13 +507,19 @@ pub(super) fn acquire_dir_lock(dir: &Path) -> Result<crate::checkpoint::DirLock,
     })
 }
 
-/// Whether `dir` contains any entry other than the advisory lockfile `._s3tl.lock`.
+/// Whether `dir` contains any committed/user entry (ignoring only the advisory
+/// lockfile `._s3tl.lock` and uncommitted zero-progress hidden `.*.tmp` files).
 pub(super) fn dir_has_non_lock_entries(dir: &Path) -> std::io::Result<bool> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name() != crate::checkpoint::DIR_LOCK_FILE {
-            return Ok(true);
+        let name = entry.file_name();
+        if name == crate::checkpoint::DIR_LOCK_FILE {
+            continue;
         }
+        if name.to_str().is_some_and(is_s3tl_temp_file) {
+            continue;
+        }
+        return Ok(true);
     }
     Ok(false)
 }
@@ -971,14 +1008,26 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         job.first_part = next_part_index(&dir);
         job.resume_from = Some(checkpoint);
     } else if let Some(dir) = job.output.dir().map(Path::to_path_buf) {
-        let probed_lock =
-            if !cli.global.dry_run && dir.join(crate::checkpoint::DIR_LOCK_FILE).exists() {
-                Some(acquire_dir_lock(&dir)?)
-            } else {
-                None
-            };
+        let has_existing_dir = dir.is_dir();
+        let probed_lock = if !cli.global.dry_run
+            && has_existing_dir
+            && (dir.join(crate::checkpoint::DIR_LOCK_FILE).exists()
+                || std::fs::read_dir(&dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| e.file_name().to_str().is_some_and(is_s3tl_temp_file)))
+        {
+            Some(acquire_dir_lock(&dir)?)
+        } else {
+            None
+        };
         match check_fresh_dir(&dir) {
             Ok(creates_dir) => {
+                if !cli.global.dry_run && probed_lock.is_some() {
+                    remove_stale_temp_parts(&dir);
+                }
                 job.creates_dir = creates_dir;
                 job.dir_lock = probed_lock;
             }

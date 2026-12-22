@@ -98,6 +98,16 @@ pub enum CompareMode {
     Checksum,
 }
 
+/// Compact serializable Space-Saving heavy-hitter sketch entry persisted inside
+/// `_checkpoint.wal` so `stats.top_prefixes` stays accurate across `--resume`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrefixSketchEntry {
+    pub prefix: String,
+    pub est_objects: usize,
+    pub objects: usize,
+    pub bytes: u64,
+}
+
 /// What the data map saw and wrote.
 #[derive(Debug, Clone, Default)]
 pub struct DataSummary {
@@ -110,6 +120,8 @@ pub struct DataSummary {
     /// Rows written to the output (Parquet or NDJSON).
     pub rows_written: usize,
     pub top_prefixes: Vec<PrefixMetric>,
+    /// Bounded heavy-hitter sketch snapshot for lossless `--resume` merging.
+    pub prefix_sketch: Vec<PrefixSketchEntry>,
     /// Parquet parts written, in index order.
     pub parts: Vec<OutputPart>,
     pub diff: Option<DiffCounts>,
@@ -544,6 +556,40 @@ impl Drop for RangeSideGuard {
     }
 }
 
+/// Live progress of Segment 0's listing cursor, read by concurrent startup
+/// discovery to prune already-swept subtrees and avoid over-probing small trees.
+#[derive(Default)]
+pub struct HeadProgress {
+    pages: std::sync::atomic::AtomicU32,
+    cursor: Mutex<String>,
+}
+
+impl HeadProgress {
+    pub fn record(&self, pages: u32, cursor: &str) {
+        if !cursor.is_empty() {
+            let mut guard = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            if cursor > guard.as_str() {
+                guard.clear();
+                guard.push_str(cursor);
+            }
+        }
+        self.pages.store(pages, Ordering::Release);
+    }
+
+    pub fn snapshot(&self) -> (u32, String) {
+        let pages = self.pages.load(Ordering::Acquire);
+        if pages == 0 {
+            return (0, String::new());
+        }
+        let cursor = self
+            .cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (pages, cursor)
+    }
+}
+
 #[derive(Clone)]
 pub struct S3TaskContext {
     pub s3_bucket_name: String,
@@ -577,6 +623,8 @@ pub struct S3TaskContext {
     pub express_dir_tree: bool,
     /// Optional shared diff side-channel byte budget tracker for this range.
     pub side_budget: Option<RangeSideTracker>,
+    /// Optional live Segment-0 progress fed back to concurrent startup discovery.
+    pub head_progress: Option<Arc<HeadProgress>>,
 }
 
 /// What `S3TaskContext::new` builds a list side's context from.
@@ -639,6 +687,7 @@ impl S3TaskContext {
             window: p.window,
             express_dir_tree: false,
             side_budget: None,
+            head_progress: None,
         }
     }
 

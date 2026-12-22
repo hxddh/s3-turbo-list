@@ -1425,9 +1425,27 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
         let Self::Rotating(r) = self else {
             return false;
         };
-        r.wal.is_some()
-            && covered_equal.saturating_sub(r.last_wal_equal)
-                >= r.rotate_rows.clamp(1, SPARSE_DIFF_WAL_EQUAL_STEP)
+        if r.wal.is_none() {
+            return false;
+        }
+        let delta_equal = covered_equal.saturating_sub(r.last_wal_equal);
+        let equal_step = r.rotate_rows.clamp(1, SPARSE_DIFF_WAL_EQUAL_STEP);
+        let Some(writer) = r.writer.as_ref() else {
+            return false;
+        };
+        let open_rows = writer.total_rows();
+        if open_rows == 0 {
+            // Pure equal stretch: cheap WAL-only progress frame (0 Parquet files).
+            return delta_equal >= equal_step;
+        }
+        // Decouple equal-key cursor advancement from creating tiny fragmented
+        // Parquet parts: rotate an under-full part only once it holds a compact
+        // batch (>= 10,000 rows or >= 4 MiB key bytes) after an equal stride,
+        // or once total scanned keys since the last WAL commit reach `rotate_rows`.
+        let compact_part =
+            open_rows >= r.rotate_rows.min(10_000) || writer.total_key_bytes() >= 4 * 1024 * 1024;
+        (compact_part && delta_equal >= equal_step)
+            || open_rows.saturating_add(delta_equal) >= r.rotate_rows
     }
 
     async fn write_diff_batch(&mut self, batch: DiffColumnBatch) -> Result<(), String> {
@@ -1446,6 +1464,7 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
         after: &str,
         covered_equal: usize,
         run_totals: crate::checkpoint::WalTotals,
+        run_prefix_stats: &[crate::core::PrefixSketchEntry],
         force_sparse: bool,
     ) -> Result<(), String> {
         let Self::Rotating(r) = self else {
@@ -1464,8 +1483,9 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
             if let Some(wal) = &r.wal {
                 let wal = Arc::clone(wal);
                 let after_owned = after.to_string();
+                let prefix_owned = run_prefix_stats.to_vec();
                 tokio::task::spawn_blocking(move || {
-                    wal.commit_diff_progress_with_totals(&after_owned, run_totals)
+                    wal.commit_diff_progress_with_totals(&after_owned, run_totals, &prefix_owned)
                 })
                 .await
                 .map_err(|e| format!("WAL commit task failed: {}", e))??;
@@ -1481,11 +1501,13 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
         let next_part = if let Some(wal) = &r.wal {
             let wal = Arc::clone(wal);
             let after_owned = after.to_string();
+            let prefix_owned = run_prefix_stats.to_vec();
             tokio::task::spawn_blocking(move || {
                 wal.publish_diff_part_and_commit_with_totals(
                     finished_part,
                     &after_owned,
                     run_totals,
+                    &prefix_owned,
                 )
             })
             .await
@@ -1644,11 +1666,12 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
                     progress.finished_batch();
                     let (after, covered_equal) = progress.resume_snapshot();
                     if parquet.needs_sparse_wal_checkpoint(covered_equal) {
+                        prefix_run.flush(&mut prefix_stats);
                         let equal = covered_equal + verified_equal;
                         let run_totals = crate::checkpoint::WalTotals {
                             objects: written.plus + written.minus + written.astrisk + equal,
                             folders: 0,
-                            bytes: prefix_stats.total_bytes.saturating_add(prefix_run.bytes),
+                            bytes: prefix_stats.total_bytes,
                             left_only: written.plus,
                             right_only: written.minus,
                             changed: written.astrisk,
@@ -1656,8 +1679,9 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
                             verified_equal,
                             unverified,
                         };
+                        let prefix_snap = prefix_stats.snapshot();
                         if let Err(e) = parquet
-                            .maybe_rotate(&after, covered_equal, run_totals, true)
+                            .maybe_rotate(&after, covered_equal, run_totals, &prefix_snap, true)
                             .await
                         {
                             write_error = Some(e);
@@ -1705,11 +1729,12 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
             let needs_rotate = parquet.needs_rotate();
             let needs_sparse = !needs_rotate && parquet.needs_sparse_wal_checkpoint(covered_equal);
             if needs_rotate || needs_sparse {
+                prefix_run.flush(&mut prefix_stats);
                 let equal = covered_equal + verified_equal;
                 let run_totals = crate::checkpoint::WalTotals {
                     objects: written.plus + written.minus + written.astrisk + equal,
                     folders: 0,
-                    bytes: prefix_stats.total_bytes.saturating_add(prefix_run.bytes),
+                    bytes: prefix_stats.total_bytes,
                     left_only: written.plus,
                     right_only: written.minus,
                     changed: written.astrisk,
@@ -1717,8 +1742,15 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
                     verified_equal,
                     unverified,
                 };
+                let prefix_snap = prefix_stats.snapshot();
                 if let Err(e) = parquet
-                    .maybe_rotate(&after, covered_equal, run_totals, needs_sparse)
+                    .maybe_rotate(
+                        &after,
+                        covered_equal,
+                        run_totals,
+                        &prefix_snap,
+                        needs_sparse,
+                    )
                     .await
                 {
                     write_error = Some(e);
@@ -1781,6 +1813,7 @@ fn diff_data_summary(
         bytes: outcome.bytes_total,
         rows_written,
         top_prefixes: outcome.prefix_stats.top_prefixes(TOP_PREFIXES),
+        prefix_sketch: outcome.prefix_stats.snapshot(),
         parts,
         diff: Some(core::DiffCounts {
             left_only: outcome.plus,

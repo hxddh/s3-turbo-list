@@ -212,7 +212,7 @@ pub async fn data_map_task_list_blocking_writer_with<W, F>(
 /// cluster in time, avoiding calendar math and division per row.
 pub(super) struct DatePrefixCache {
     day: i64,
-    sec: i64,
+    sec_ms: i64,
     prefix: [u8; 21],
 }
 
@@ -220,7 +220,7 @@ impl Default for DatePrefixCache {
     fn default() -> Self {
         Self {
             day: i64::MIN,
-            sec: i64::MIN,
+            sec_ms: i64::MIN,
             prefix: *b"\"1970-01-01T00:00:00.",
         }
     }
@@ -892,37 +892,38 @@ pub(super) fn render_text_row_at(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn update_date_prefix_cache_day(days: i64, cache: &mut DatePrefixCache) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as usize;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as usize;
+    let year = (yoe + era * 400 + i64::from(month <= 2)).clamp(0, 9999) as usize;
+    let hi = (year / 100) * 2;
+    let lo = (year % 100) * 2;
+    let mo = month * 2;
+    let dy = day * 2;
+    cache.prefix[1] = TWO_DIGITS[hi];
+    cache.prefix[2] = TWO_DIGITS[hi + 1];
+    cache.prefix[3] = TWO_DIGITS[lo];
+    cache.prefix[4] = TWO_DIGITS[lo + 1];
+    cache.prefix[5] = b'-';
+    cache.prefix[6] = TWO_DIGITS[mo];
+    cache.prefix[7] = TWO_DIGITS[mo + 1];
+    cache.prefix[8] = b'-';
+    cache.prefix[9] = TWO_DIGITS[dy];
+    cache.prefix[10] = TWO_DIGITS[dy + 1];
+    cache.prefix[11] = b'T';
+    cache.day = days;
+}
+
 #[inline]
-fn update_date_prefix_cache(secs: i64, cache: &mut DatePrefixCache) {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400) as usize;
-    if days != cache.day {
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let day = (doy - (153 * mp + 2) / 5 + 1) as usize;
-        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as usize;
-        let year = (yoe + era * 400 + i64::from(month <= 2)).clamp(0, 9999) as usize;
-        let hi = (year / 100) * 2;
-        let lo = (year % 100) * 2;
-        let mo = month * 2;
-        let dy = day * 2;
-        cache.prefix[1] = TWO_DIGITS[hi];
-        cache.prefix[2] = TWO_DIGITS[hi + 1];
-        cache.prefix[3] = TWO_DIGITS[lo];
-        cache.prefix[4] = TWO_DIGITS[lo + 1];
-        cache.prefix[5] = b'-';
-        cache.prefix[6] = TWO_DIGITS[mo];
-        cache.prefix[7] = TWO_DIGITS[mo + 1];
-        cache.prefix[8] = b'-';
-        cache.prefix[9] = TWO_DIGITS[dy];
-        cache.prefix[10] = TWO_DIGITS[dy + 1];
-        cache.prefix[11] = b'T';
-        cache.day = days;
-    }
+fn write_hms_prefix(rem: usize, cache: &mut DatePrefixCache) {
     let h = (rem / 3600) * 2;
     let m = ((rem / 60) % 60) * 2;
     let s = (rem % 60) * 2;
@@ -935,7 +936,35 @@ fn update_date_prefix_cache(secs: i64, cache: &mut DatePrefixCache) {
     cache.prefix[18] = TWO_DIGITS[s];
     cache.prefix[19] = TWO_DIGITS[s + 1];
     cache.prefix[20] = b'.';
-    cache.sec = secs;
+}
+
+#[inline]
+fn update_date_prefix_cache_pos(secs: u64, cache: &mut DatePrefixCache) {
+    let days = (secs / 86_400) as i64;
+    let rem = (secs % 86_400) as usize;
+    if days != cache.day {
+        update_date_prefix_cache_day(days, cache);
+    }
+    write_hms_prefix(rem, cache);
+    cache.sec_ms = (secs as i64).saturating_mul(1000);
+}
+
+#[cold]
+#[inline(never)]
+fn update_date_prefix_cache_neg(ms: i64, cache: &mut DatePrefixCache) -> usize {
+    let secs = ms.div_euclid(1000);
+    let frac = ms.rem_euclid(1000) as usize;
+    let sec_ms = secs.saturating_mul(1000);
+    if sec_ms != cache.sec_ms {
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400) as usize;
+        if days != cache.day {
+            update_date_prefix_cache_day(days, cache);
+        }
+        write_hms_prefix(rem, cache);
+        cache.sec_ms = sec_ms;
+    }
+    frac
 }
 
 /// `"YYYY-MM-DDTHH:MM:SS.mmmZ"` (quotes folded in) directly into `out`.
@@ -945,11 +974,18 @@ pub(super) fn push_rfc3339_millis_quoted_cached(
     ms: i64,
     cache: &mut DatePrefixCache,
 ) {
-    let secs = ms.div_euclid(1000);
-    if secs != cache.sec {
-        update_date_prefix_cache(secs, cache);
-    }
-    let frac = ms.rem_euclid(1000) as usize;
+    let frac = if ms >= 0 {
+        let delta = ms.wrapping_sub(cache.sec_ms) as u64;
+        if delta < 1000 {
+            delta as usize
+        } else {
+            let u = ms as u64;
+            update_date_prefix_cache_pos(u / 1000, cache);
+            (u % 1000) as usize
+        }
+    } else {
+        update_date_prefix_cache_neg(ms, cache)
+    };
     let lo2 = (frac % 100) * 2;
     out.extend_from_slice(&cache.prefix);
     out.extend_from_slice(&[

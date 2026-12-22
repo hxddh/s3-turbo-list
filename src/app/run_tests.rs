@@ -142,6 +142,7 @@ impl LocalCommitOps for FaultyCommitOps {
         remaining: Vec<crate::checkpoint::ResumeRange>,
         seq: u64,
         totals: crate::checkpoint::WalTotals,
+        prefix_stats: Vec<crate::core::PrefixSketchEntry>,
     ) -> Result<Checkpoint, String> {
         if let Some(e) = &self.save_cp_err {
             return Err(e.clone());
@@ -160,7 +161,8 @@ impl LocalCommitOps for FaultyCommitOps {
         names.sort();
         let mut cp = Checkpoint::new(identity, remaining)
             .with_seq(seq)
-            .with_totals(totals);
+            .with_totals(totals)
+            .with_prefix_stats(prefix_stats);
         cp.parts = Some(names);
         Ok(cp)
     }
@@ -358,6 +360,7 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
             resumed,
             prior_totals: p_totals,
             run_totals,
+            prior_prefix_stats: &[],
             rows_written: 12,
             first_part,
             has_diff_data: true,
@@ -376,6 +379,7 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
             resumed,
             prior_seq: resumed.then_some(1),
             cumulative_totals: p_totals.saturating_add(run_totals),
+            cumulative_prefix_stats: &[],
             objects_plus_folders: 50,
             parts: &parts,
             progress: Some(ResumeProgress {

@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use self::ndjson::ingest_list_streaming_batch;
 use self::prefix_stats::{PrefixRunFolder, PrefixStats};
+pub(crate) use self::prefix_stats::{merge_prefix_snapshots, top_prefixes_from_snapshot};
 use crate::config::OutputConfig;
 use crate::core::{self, DataMapContext, ObjectPage};
 use crate::s3_output::PartSink;
@@ -89,7 +90,6 @@ struct ListStreamState {
     sink: PartSink,
     output_config: OutputConfig,
     wal: Option<Arc<crate::checkpoint::WalCommitter>>,
-    is_express_wal: bool,
     is_s3_sink: bool,
     s3_rotate_rows: usize,
     parquet: Option<crate::parquet_output::AsyncParquetOutput<crate::s3_output::PartWriter>>,
@@ -97,6 +97,10 @@ struct ListStreamState {
     part_path: String,
     parts: Vec<core::OutputPart>,
     total_parquet_rows: usize,
+    /// Totals and prefix sketch for parts already durably closed/published.
+    committed_stats: ListStreamingStats,
+    committed_prefix_stats: PrefixStats,
+    /// Incremental totals and prefix sketch for the currently open (uncommitted) part.
     stats: ListStreamingStats,
     prefix_stats: PrefixStats,
     prefix_folder: PrefixRunFolder,
@@ -113,8 +117,33 @@ struct ListStreamState {
 }
 
 impl ListStreamState {
+    #[inline]
+    fn is_express_wal(&self) -> bool {
+        self.wal.as_ref().is_some_and(|w| w.is_express_dir_tree())
+    }
+
+    #[inline]
+    fn wal_enabled(&self) -> bool {
+        self.wal.as_ref().is_some_and(|w| !w.is_non_resumable())
+    }
+
+    fn commit_open_stats(&mut self) {
+        self.prefix_folder.flush(&mut self.prefix_stats);
+        self.committed_stats.add(&self.stats);
+        self.stats = ListStreamingStats::default();
+        self.committed_prefix_stats
+            .merge(std::mem::take(&mut self.prefix_stats));
+        self.prefix_folder = PrefixRunFolder::default();
+    }
+
+    fn discard_open_stats(&mut self) {
+        self.stats = ListStreamingStats::default();
+        self.prefix_stats = PrefixStats::default();
+        self.prefix_folder = PrefixRunFolder::default();
+    }
+
     async fn rotate_wal_part(&mut self, g_state: &core::GlobalState) -> bool {
-        let Some(wal_ref) = self.wal.as_ref() else {
+        let Some(wal_ref) = self.wal.as_ref().map(Arc::clone) else {
             return true;
         };
         if !self.express_partial_segs.is_empty() {
@@ -128,41 +157,51 @@ impl ListStreamState {
         }
         let closing = self.parquet.take().expect("open parquet writer");
         if let Err(e) = closing.close().await {
+            self.discard_open_stats();
             self.sink.discard(self.current_index).await;
             g_state.note_output_error(format!("{}: {}", self.part_path, e));
             g_state.inc_output_error();
             return false;
         }
-        let wal_clone = Arc::clone(wal_ref);
+        let wal_clone = Arc::clone(&wal_ref);
         let flushed_cursors = std::mem::take(&mut self.seg_max_keys);
         let flushed_pages = std::mem::take(&mut self.seg_pages);
         let finished_idx = self.current_index;
+        self.prefix_folder.flush(&mut self.prefix_stats);
+        let mut next_stats = self.committed_stats;
+        next_stats.add(&self.stats);
         let run_totals = crate::checkpoint::WalTotals {
-            objects: self.stats.non_folder_objects,
-            folders: self
-                .stats
+            objects: next_stats.non_folder_objects,
+            folders: next_stats
                 .streamed_rows
-                .saturating_sub(self.stats.non_folder_objects),
-            bytes: self.stats.bytes_total,
+                .saturating_sub(next_stats.non_folder_objects),
+            bytes: next_stats.bytes_total,
             ..Default::default()
         };
+        let run_prefix_snap = merge_prefix_snapshots(
+            &self.committed_prefix_stats.snapshot(),
+            &self.prefix_stats.snapshot(),
+        );
         let commit_res = tokio::task::spawn_blocking(move || {
             wal_clone.publish_list_part_and_commit_with_totals(
                 finished_idx,
                 &flushed_cursors,
                 &flushed_pages,
                 run_totals,
+                &run_prefix_snap,
             )
         })
         .await
         .map_err(|e| format!("WAL commit task failed: {}", e))
         .and_then(|r| r);
         if let Err(e) = commit_res {
+            self.discard_open_stats();
             self.sink.discard(finished_idx).await;
             g_state.note_output_error(e);
             g_state.inc_output_error();
             return false;
         }
+        self.commit_open_stats();
         self.parts.push(core::OutputPart {
             index: finished_idx,
             rows: open_rows,
@@ -179,6 +218,7 @@ impl ListStreamState {
         }
         let closing = self.parquet.take().expect("open S3 parquet writer");
         if let Err(e) = closing.close().await {
+            self.discard_open_stats();
             if !g_state.is_quit() {
                 g_state.note_output_error(format!("{}: {}", self.part_path, e));
                 g_state.inc_output_error();
@@ -187,6 +227,7 @@ impl ListStreamState {
             self.sink.discard(self.current_index).await;
             return false;
         }
+        self.commit_open_stats();
         self.parts.push(core::OutputPart {
             index: self.current_index,
             rows: open_rows,
@@ -236,7 +277,7 @@ impl ListStreamState {
     }
 
     async fn process_batch(&mut self, batch: ObjectPage, g_state: &core::GlobalState) -> bool {
-        if self.is_express_wal {
+        if self.is_express_wal() {
             let seg_id = batch.segment_id;
             let is_final = (batch.page_hints & core::PAGE_HINT_SEG_FINAL) != 0;
             if is_final {
@@ -302,7 +343,7 @@ impl ListStreamState {
         if batch.is_empty() {
             return true;
         }
-        let seg_id_for_wal = if self.wal.is_some() {
+        let seg_id_for_wal = if self.wal_enabled() {
             batch.last_key().map(|k| {
                 self.seg_cursor_scratch.clear();
                 self.seg_cursor_scratch.push_str(k);
@@ -336,20 +377,27 @@ impl ListStreamState {
     }
 
     async fn finalize_open_part(&mut self, g_state: &core::GlobalState, output_ok: &mut bool) {
-        if self.is_express_wal {
+        let is_express_wal = self.is_express_wal();
+        if is_express_wal {
             // Incomplete buffered Express directories were never written to Parquet;
             // drop them cleanly so `--resume` re-lists them from scratch with 0 dupes.
-            self.express_dir_buffers.clear();
+            for (_, pages) in self.express_dir_buffers.drain() {
+                for p in pages {
+                    p.recycle();
+                }
+            }
             self.express_buffered_bytes = 0;
         }
         let Some(closing) = self.parquet.take() else {
+            self.discard_open_stats();
             return;
         };
         let skip_s3_close_on_quit = self.is_s3_sink && g_state.is_quit();
-        let express_tainted_on_stop = self.is_express_wal && !self.express_partial_segs.is_empty();
+        let express_tainted_on_stop = is_express_wal && !self.express_partial_segs.is_empty();
         if *output_ok && !skip_s3_close_on_quit && !express_tainted_on_stop {
             let final_rows = closing.total_rows();
             if let Err(e) = closing.close().await {
+                self.discard_open_stats();
                 self.sink.discard(self.current_index).await;
                 *output_ok = false;
                 if !self.is_s3_sink || !g_state.is_quit() {
@@ -357,11 +405,10 @@ impl ListStreamState {
                     g_state.inc_output_error();
                 }
             } else {
-                if self.is_express_wal
-                    && let Some(wal) = &self.wal
-                {
+                if is_express_wal && let Some(wal) = &self.wal {
                     wal.record_final_express_pages(&self.seg_pages);
                 }
+                self.commit_open_stats();
                 self.parts.push(core::OutputPart {
                     index: self.current_index,
                     rows: final_rows,
@@ -376,6 +423,7 @@ impl ListStreamState {
             } else {
                 *output_ok = false;
             }
+            self.discard_open_stats();
             drop(closing);
             self.sink.discard(self.current_index).await;
         }
@@ -418,12 +466,10 @@ pub async fn data_map_task_list_streaming_with_wal(
         }
     };
     let is_s3_sink = matches!(sink, PartSink::S3(_));
-    let is_express_wal = wal.as_ref().is_some_and(|w| w.is_express_dir_tree());
     let mut state = ListStreamState {
         sink,
         output_config,
         wal,
-        is_express_wal,
         is_s3_sink,
         s3_rotate_rows: crate::s3_output::s3_part_rows_from_env(),
         parquet,
@@ -431,6 +477,8 @@ pub async fn data_map_task_list_streaming_with_wal(
         part_path,
         parts: Vec::new(),
         total_parquet_rows: 0,
+        committed_stats: ListStreamingStats::default(),
+        committed_prefix_stats: PrefixStats::default(),
         stats: ListStreamingStats::default(),
         prefix_stats: PrefixStats::default(),
         prefix_folder: PrefixRunFolder::default(),
@@ -507,17 +555,18 @@ pub async fn data_map_task_list_streaming_with_wal(
 
         if last_heartbeat.elapsed().as_secs() > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
             let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+            let rx_batches = state.committed_stats.received_batches + state.stats.received_batches;
+            let rx_objects = state.committed_stats.received_objects + state.stats.received_objects;
             info!(
                 "Data Map Task — list streaming received batches {}, received objects {}, {:.0} objects/sec",
-                state.stats.received_batches,
-                state.stats.received_objects,
-                state.stats.received_objects as f64 / elapsed
+                rx_batches,
+                rx_objects,
+                rx_objects as f64 / elapsed
             );
             last_heartbeat = Instant::now();
         }
     }
 
-    state.prefix_folder.flush(&mut state.prefix_stats);
     state.finalize_open_part(&ctx.g_state, &mut output_ok).await;
     if output_ok {
         ctx.g_state.set_list_output_complete();
@@ -527,19 +576,19 @@ pub async fn data_map_task_list_streaming_with_wal(
     let write_elapsed = write_started_at.elapsed().as_secs_f64();
     state.parts.sort_by_key(|part| part.index);
     ctx.g_state.record_data(list_summary(
-        &state.prefix_stats,
-        &state.stats,
+        &state.committed_prefix_stats,
+        &state.committed_stats,
         state.total_parquet_rows,
         state.parts,
     ));
     info!(
         "Data Map Task — list streaming complete: streamed rows {}, received batches {}, received objects {}, unique prefixes {}, elapsed {:.3}s, {:.0} objects/sec",
-        state.stats.streamed_rows,
-        state.stats.received_batches,
-        state.stats.received_objects,
-        state.prefix_stats.len(),
+        state.committed_stats.streamed_rows,
+        state.committed_stats.received_batches,
+        state.committed_stats.received_objects,
+        state.committed_prefix_stats.len(),
         elapsed,
-        state.stats.received_objects as f64 / elapsed,
+        state.committed_stats.received_objects as f64 / elapsed,
     );
     info!(
         "Data Map Task — list streaming output metrics: Parquet rows {}, write elapsed {:.3}s",
@@ -648,6 +697,7 @@ fn ingest_list_summary_batch(
     stats.non_folder_objects += non_folders;
     stats.streamed_rows += n;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);
+    batch.recycle();
 }
 
 /// The data summary of a list run.
@@ -664,6 +714,7 @@ fn list_summary(
         bytes: stats.bytes_total,
         rows_written,
         top_prefixes: prefix_stats.top_prefixes(TOP_PREFIXES),
+        prefix_sketch: prefix_stats.snapshot(),
         parts,
         diff: None,
     }

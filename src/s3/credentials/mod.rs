@@ -889,6 +889,16 @@ pub fn build_profile_provider(
             ))));
         }
 
+        if profile
+            .get("mfa_serial")
+            .map(|s| s.trim())
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(CredsError::Provider(format!(
+                "profile '{profile_name}' configures mfa_serial, but interactive MFA prompts are not supported; use credential_process (e.g. aws-vault or `aws configure export-credentials --format process`), AWS SSO, or exported temporary STS credentials"
+            )));
+        }
+
         let source_provider: SharedCredentialsProvider = if let Some(src_profile) = profile
             .get("source_profile")
             .map(|s| s.trim())
@@ -966,7 +976,7 @@ pub fn build_profile_provider(
         ))));
     }
 
-    // B. Static keys directly in profile.
+    // B. Static keys directly in profile (matches AWS SDK/CLI precedence: static keys override sso_*).
     if let Some(static_provider) = static_creds_from_profile(profile)? {
         return Ok(Some(static_provider));
     }
@@ -1058,6 +1068,16 @@ pub fn build_profile_provider(
                 oidc_endpoint_override: None,
             },
         ))));
+    }
+
+    if profile
+        .get("login_session")
+        .map(|s| s.trim())
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(CredsError::Provider(format!(
+            "profile '{profile_name}' uses AWS CLI login_session (`aws login`), which is not natively supported; configure `credential_process = aws configure export-credentials --profile {profile_name} --format process` or export temporary credentials via `eval \"$(aws configure export-credentials --profile {profile_name} --format env)\"`"
+        )));
     }
 
     Ok(None)

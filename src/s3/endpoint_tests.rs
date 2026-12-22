@@ -182,3 +182,21 @@ fn resolves_aws_dualstack_and_fips_combinations_with_partition_guards() {
     );
     assert!(express_ds.is_err());
 }
+
+#[test]
+fn eusc_sovereign_region_uses_amazonaws_eu_for_s3_and_express() {
+    assert_eq!(super::aws_dns_suffix("eusc-de-east-1"), "amazonaws.eu");
+    let std_vh = BucketEndpoint::resolve_aws("my-eu-bucket", "eusc-de-east-1", false).unwrap();
+    assert_eq!(std_vh.host, "my-eu-bucket.s3.eusc-de-east-1.amazonaws.eu");
+    let std_ds =
+        BucketEndpoint::resolve_aws_with_flags("my-eu-bucket", "eusc-de-east-1", true, false, true)
+            .unwrap();
+    assert_eq!(std_ds.host, "s3.dualstack.eusc-de-east-1.amazonaws.eu");
+
+    let express =
+        BucketEndpoint::resolve_aws("my-eu-dir--eusc1-az1--x-s3", "eusc-de-east-1", false).unwrap();
+    assert_eq!(
+        express.host,
+        "my-eu-dir--eusc1-az1--x-s3.s3express-eusc1-az1.eusc-de-east-1.amazonaws.eu"
+    );
+}

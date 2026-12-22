@@ -382,6 +382,30 @@ pub fn resolve_use_dualstack_endpoint() -> Result<bool, String> {
     Ok(false)
 }
 
+/// Resolve whether configured endpoint URLs from environment variables and
+/// `~/.aws/config` should be ignored (`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` ->
+/// active profile `ignore_configured_endpoint_urls` -> `false`). Explicit CLI
+/// flags (`--endpoint-url` / `--target-endpoint-url`) are still honored.
+pub fn resolve_ignore_configured_endpoint_urls() -> Result<bool, String> {
+    if let Ok(raw) = std::env::var("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return parse_aws_bool(trimmed, "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS");
+        }
+    }
+    let files = AwsIniFiles::load_default();
+    let profile_name = active_profile_name();
+    if let Some(raw) = files
+        .profile(&profile_name)
+        .and_then(|p| p.get("ignore_configured_endpoint_urls"))
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        return parse_aws_bool(raw, "profile ignore_configured_endpoint_urls");
+    }
+    Ok(false)
+}
+
 fn parse_aws_bool(raw: &str, source: &str) -> Result<bool, String> {
     if raw.eq_ignore_ascii_case("true") {
         Ok(true)

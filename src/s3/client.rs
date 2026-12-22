@@ -118,6 +118,7 @@ pub enum S3Error {
         request_id_2: Option<String>,
         bucket_region: Option<String>,
         body_excerpt: Option<String>,
+        has_s3_headers: bool,
     },
     /// No AWS credentials were found in any provider.
     MissingCredentials(String),
@@ -212,8 +213,9 @@ impl S3Error {
     }
 
     /// Whether a `Service` response carries a structured S3 error `<Code>` or
-    /// recognized object-storage response header (`x-amz-*`, `x-oss-request-id`,
-    /// `x-bce-request-id`, `x-obs-request-id`, `x-cos-request-id`).
+    /// recognized object-storage response header (`x-amz-*`, `cf-ray`,
+    /// `x-bz-*`, `x-minio-*`, `x-rgw-*`, `x-oss-*`, `x-bce-*`, `x-obs-*`,
+    /// `x-cos-*`, or known S3 `Server` header).
     pub fn is_s3_protocol_response(&self) -> bool {
         matches!(
             self,
@@ -222,11 +224,13 @@ impl S3Error {
                 request_id,
                 request_id_2,
                 bucket_region,
+                has_s3_headers,
                 ..
             } if code.is_some()
                 || request_id.is_some()
                 || request_id_2.is_some()
                 || bucket_region.is_some()
+                || *has_s3_headers
         )
     }
 
@@ -942,6 +946,36 @@ impl S3Client {
         Ok(())
     }
 
+    /// Execute conditional `PutObject` with `If-None-Match: *` so concurrent
+    /// writers targeting the same S3 prefix cannot silently overwrite `_result.json`.
+    pub async fn put_object_if_none_match_with_sha256(
+        &self,
+        key: &str,
+        content_type: &str,
+        body: Bytes,
+        payload_sha256: &str,
+    ) -> Result<(), S3Error> {
+        let path = self.inner.endpoint.object_path(key);
+        let extra = [
+            ExtraHeader {
+                name: "content-type",
+                value: content_type,
+            },
+            ExtraHeader {
+                name: "if-none-match",
+                value: "*",
+            },
+        ];
+        let resp = self
+            .send_signed(Method::PUT, &path, &[], &extra, body, Some(payload_sha256))
+            .await?;
+        if !resp.status.is_success() {
+            return Err(read_service_error(resp).await);
+        }
+        drain_empty_body(resp.body).await;
+        Ok(())
+    }
+
     /// Execute `CreateMultipartUpload` and return the `UploadId`.
     pub async fn create_multipart_upload(
         &self,
@@ -1127,6 +1161,7 @@ impl S3Client {
                     request_id_2: err.host_id.or(request_id_2),
                     bucket_region: None,
                     body_excerpt: excerpt_of(&excerpt_buf),
+                    has_s3_headers: true,
                 })
             }
             Err(e) => Err(map_xml_parse_error(format!(
@@ -1437,6 +1472,7 @@ fn embedded_xml_error_to_s3_error(err: crate::s3::xml::S3ErrorXml, headers: &Hea
         request_id_2: err.host_id.or(request_id_2),
         bucket_region,
         body_excerpt: None,
+        has_s3_headers: true,
     }
 }
 
@@ -1522,6 +1558,7 @@ async fn read_service_error(resp: RawResponse) -> S3Error {
     let req_id_hdr = vendor_request_id(&resp.headers);
     let req_id_2_hdr = header_str(&resp.headers, "x-amz-id-2");
     let bucket_region = header_str(&resp.headers, "x-amz-bucket-region");
+    let has_s3_headers = headers_indicate_s3_storage(&resp.headers);
     let bytes = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES)
         .await
         .unwrap_or_default();
@@ -1539,7 +1576,58 @@ async fn read_service_error(resp: RawResponse) -> S3Error {
         request_id_2: xml.host_id.or(req_id_2_hdr),
         bucket_region,
         body_excerpt,
+        has_s3_headers,
     }
+}
+
+/// Whether HTTP response headers identify an S3 or S3-compatible object store
+/// (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Ceph RGW, Garage, SeaweedFS,
+/// Alibaba OSS, Baidu BOS, Huawei OBS, Tencent COS). Prevents `HeadBucket`
+/// virtual-hosted `404`/`400` responses (which carry no XML body) from falsely
+/// triggering reverse-proxy Ingress path-style fallback.
+fn headers_indicate_s3_storage(headers: &HeaderMap) -> bool {
+    for (name, value) in headers {
+        let n = name.as_str();
+        if n == "cf-ray"
+            || n.starts_with("x-amz-")
+            || n.starts_with("x-oss-")
+            || n.starts_with("x-bce-")
+            || n.starts_with("x-obs-")
+            || n.starts_with("x-cos-")
+            || n.starts_with("x-minio-")
+            || n.starts_with("x-rgw-")
+            || n.starts_with("x-bz-")
+        {
+            return true;
+        }
+        if n == "server"
+            && let Ok(v) = value.to_str()
+        {
+            let low = v.to_ascii_lowercase();
+            if low.contains("amazons3")
+                || low.contains("minio")
+                || low.contains("cloudflare")
+                || low.contains("ceph")
+                || low.contains("radosgw")
+                || low.contains("garage")
+                || low.contains("seaweedfs")
+                || low.contains("aliyunoss")
+                || low.contains("bcebos")
+                || low.contains("tencent-cos")
+                || low.contains("backblaze")
+                || low == "obs"
+            {
+                return true;
+            }
+        }
+        if n == "content-type"
+            && let Ok(v) = value.to_str()
+            && v.to_ascii_lowercase().contains("xml")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -1550,6 +1638,8 @@ fn vendor_request_id(headers: &HeaderMap) -> Option<String> {
         "x-bce-request-id",
         "x-obs-request-id",
         "x-cos-request-id",
+        "x-bz-request-id",
+        "cf-ray",
     ] {
         if let Some(v) = header_str(headers, name) {
             return Some(v);
@@ -1570,8 +1660,11 @@ fn excerpt_of(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    let end = bytes.len().min(ERROR_EXCERPT_BYTES);
-    Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    // Redact over a bounded prefix larger than ERROR_EXCERPT_BYTES so a
+    // reflected header/token straddling byte 512 is still redacted before cut.
+    let scan_end = bytes.len().min(ERROR_EXCERPT_BYTES * 8);
+    let raw = String::from_utf8_lossy(&bytes[..scan_end]);
+    Some(crate::redact::redact_error_body(&raw, ERROR_EXCERPT_BYTES))
 }
 
 fn escape_xml_text(s: &str) -> String {
