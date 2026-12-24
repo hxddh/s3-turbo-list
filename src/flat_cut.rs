@@ -1196,13 +1196,14 @@ const SIZE_POINTS: [u64; 14] = [
 /// Further 2x points, probed in a second round only for a run that reaches the
 /// last of `SIZE_POINTS`: up to about a million pages (a billion keys).
 const SIZE_FAR_POINTS: [u64; 6] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576];
-/// Single-round ~1.3x dense points covering 2..=1,048,576 pages (up to ~1B
-/// keys) in one RTT for single flat runs: guarantees `upto <= 1.3 * actual`,
-/// so >= 77% of a contiguous run launches at RTT 2 with zero overshoot.
-const SIZE_DENSE_POINTS: [u64; 43] = [
-    2, 3, 5, 7, 10, 14, 20, 28, 38, 52, 70, 95, 130, 175, 235, 315, 420, 560, 740, 980, 1280, 1680,
-    2200, 2880, 3760, 4900, 6400, 8320, 10_800, 14_000, 18_200, 23_700, 30_800, 40_000, 52_000,
-    67_600, 88_000, 114_400, 148_700, 193_300, 251_300, 524_288, 1_048_576,
+/// Single-round geometric points covering 2..=1,048,576 pages (up to ~1B keys)
+/// in one RTT for single flat runs: sparser in small ranges to avoid probe
+/// amplification on modest buckets, ~1.3x in multi-thousand-page ranges so
+/// 5M–20M key runs cover >97% in 1 RTT.
+const SIZE_DENSE_POINTS: [u64; 34] = [
+    2, 4, 8, 16, 24, 36, 52, 72, 100, 140, 200, 280, 400, 560, 780, 1080, 1500, 2100, 2900, 4000,
+    4900, 6400, 8320, 10_800, 14_000, 18_200, 23_700, 30_800, 40_000, 65_536, 131_072, 262_144,
+    524_288, 1_048_576,
 ];
 /// Positions a radix run is read over, past the first differing one.
 const SIZE_EXTRA_POSITIONS: usize = 4;

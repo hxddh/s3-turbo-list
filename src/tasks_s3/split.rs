@@ -1,7 +1,7 @@
 //! Adaptive long-tail splitting of list-mode segments.
 
+use super::S3TaskContext;
 use crate::auto_hints::FlatRun;
-use crate::core::S3TaskContext;
 use crate::s3::ListObjectsV2Request;
 use log::{debug, info};
 use std::collections::HashMap;
@@ -503,6 +503,16 @@ impl SegmentControl {
         self.waits_on_channel
     }
 
+    pub(super) fn is_splitting(&self) -> bool {
+        self.splitting.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_right_splitting(&self) -> bool {
+        self.twin
+            .as_ref()
+            .is_some_and(|t| t.control.splitting.load(Ordering::Acquire))
+    }
+
     /// The segment listed its range to the end (taken under `shaping`, so a
     /// cut accepted from outside lands before or not at all).
     pub(super) fn mark_finished(&self) {
@@ -620,6 +630,15 @@ impl SegmentControl {
         if advanced && let Some(wake) = &self.split_wake {
             wake.maybe_notify_on_page(self, new_pages);
         }
+    }
+
+    /// Update the seen-key cursor without counting the page toward runtime
+    /// splitting or waking the split scheduler (used on final pages and
+    /// broken-pagination recovery so neither triggers spurious split probes).
+    pub(super) fn advance_cursor_only(&self, cursor: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.cursor.clear();
+        inner.cursor.push_str(cursor);
     }
 
     /// Where the remaining range starts, and its end. A diff range's
@@ -1484,7 +1503,7 @@ const RANGE_PROBE_CUTS: usize = 4;
 pub(super) struct SplitProbePolicy {
     pub(super) in_key_order: bool,
     pub(super) deep_tail: bool,
-    pub(super) allow_network_probes: bool,
+    pub(super) network_probe_budget: usize,
     /// Current `merge_head` segment index blocking `SegmentOrder` in diff mode.
     pub(super) priority_head: Option<usize>,
     /// `true` in diff mode when ahead segments are already parked waiting on
@@ -1599,6 +1618,9 @@ pub(super) fn maybe_start_split_probes(
         SPLIT_CHILD_MIN_SPAN_PAGES
     };
     let page = ctx.max_keys.filter(|m| *m > 0).map_or(1000, |m| m as usize);
+    let mut rem_net_probes = policy.network_probe_budget;
+    let mut spawned_net_probes = 0usize;
+    let max_net_spawns = if policy.in_key_order { 4 } else { 2 };
     for index in targets {
         let control = Arc::clone(&controls[&index]);
         let (cursor, end) = control.snapshot();
@@ -1650,9 +1672,11 @@ pub(super) fn maybe_start_split_probes(
             }
             continue;
         }
-        if !policy.allow_network_probes {
+        if rem_net_probes < 10 || spawned_net_probes >= max_net_spawns {
             continue;
         }
+        rem_net_probes = rem_net_probes.saturating_sub(12);
+        spawned_net_probes += 1;
         control.reserved.store(share as u32, Ordering::Relaxed);
         control.splitting.store(true, Ordering::Release);
         let probe_ctx = ctx.clone();
@@ -1812,6 +1836,7 @@ pub(super) fn maybe_start_right_split_probes(
         .max_keys
         .filter(|m| *m > 0)
         .map_or(1000, |m| m as usize);
+    let mut rem_net_probes = policy.network_probe_budget;
     for index in targets {
         let control = Arc::clone(&controls[&index]);
         let Some(twin) = control.twin.as_ref() else {
@@ -1860,9 +1885,10 @@ pub(super) fn maybe_start_right_split_probes(
             }
             continue;
         }
-        if !policy.allow_network_probes {
+        if rem_net_probes < 10 {
             continue;
         }
+        rem_net_probes = rem_net_probes.saturating_sub(12);
         twin_control.reserved.store(share as u32, Ordering::Relaxed);
         twin_control.splitting.store(true, Ordering::Release);
         let probe_ctx = right_ctx.clone();

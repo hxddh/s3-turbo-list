@@ -132,17 +132,19 @@ concurrently and hands cuts to running and queued segments as they arrive.
 ## 4. Native Parquet v2 & Turbo NDJSON (`src/parquet_v2.rs`, `src/parquet_thrift.rs`, `src/data_map/`)
 
 - **Zero Arrow and zero Parquet crate runtime dependencies**: `s3tl` encodes
-  Parquet v2 pages and Thrift Compact Protocol headers/footers directly from
-  SoA `ObjectPage` / `DiffColumnBatch` buffers using `zstd` (level 1,
-  thread-local reusable `ZSTD_CCtx` + reusable compression scratch buffer per
-  worker, skipping Zstd on tiny `<= 64 B` dictionary chunks) and streams split
-  `prefix + body` chunks zero-copy (eliminating multi-MiB `memcpy` and
-  `mmap`/`munmap` churn):
-  - `DELTA_BYTE_ARRAY` with word-wise common-prefix scan, fast native `u32`
-    bit-packing (`pack_32_u32`), and streaming multi-slice Zstd compression for `key`
-  - `DELTA_BINARY_PACKED` for `size` / `last_modified` (O(n/128) fast path for
-    all-zero/constant runs)
-  - Direct `RLE_DICTIONARY` for `storage_class` and `status`
+  Parquet v2 pages, native Page Indexes (`ColumnIndex` + `OffsetIndex`), and
+  Thrift Compact Protocol headers/footers directly from SoA `ObjectPage` /
+  `DiffColumnBatch` buffers using `zstd` (level 1, thread-local reusable
+  `ZSTD_CCtx` + reusable compression scratch buffer per worker, skipping Zstd
+  on tiny `<= 64 B` dictionary chunks) and streams split `prefix + body` chunks
+  zero-copy (eliminating multi-MiB `memcpy` and `mmap`/`munmap` churn):
+  - `DELTA_BYTE_ARRAY` with runtime-dispatched AVX2/NEON/SWAR `common_prefix_len`
+    (zero extra `memcmp` calls per row on sorted buckets), fast native `u32`
+    bit-packing (`pack_32_u32`), 16,384-row `DataPageV2` pages with exact
+    `ColumnIndex`/`OffsetIndex`, and streaming multi-slice Zstd compression for `key`
+  - `DELTA_BINARY_PACKED` with 16,384-row Page Index pages for `size` /
+    `last_modified` (O(n/128) fast path for all-zero/constant runs)
+  - Direct `RLE_DICTIONARY` with all-column `Statistics` for `storage_class` and `status`
   - **Adaptive `etag_md5`**: uses a 512-slot stack hash table + lazy index
     allocation for `RLE_DICTIONARY` when low-cardinality and switches
     automatically to zero-copy raw uncompressed `PLAIN` streamed via
@@ -153,23 +155,27 @@ concurrently and hands cuts to running and queued segments as they arrive.
   - Verified `RowGroup.sorting_columns` (`key ASC`) emitted on both `list` and
     `diff` Row Groups whenever keys are verified non-decreasing during
     `DELTA_BYTE_ARRAY` encoding (and honestly omitted for unsorted Row Groups
-    such as S3 Express directory buckets), enabling zero-sort merge/pruning in
-    DuckDB, Polars, Spark, and DataFusion
+    such as S3 Express directory buckets), enabling zero-sort merge and
+    page-level predicate pushdown in DuckDB, Polars, Spark, and DataFusion
+- **Runtime SIMD & static `musl` CPU parity (`src/utils.rs`)**: hot byte-slice
+  primitives (`common_prefix_len`, `bytes_cmp_fast`, `json_needs_escape`, and
+  `encode_md5_hex_32`) dispatch at runtime to AVX2/SSSE3 on `x86_64` and NEON
+  on `aarch64` with u64 SWAR fallback, eliminating static `musl` libc scalar
+  `memcmp` bottlenecks while keeping full portability across all CPUs.
 - **Multi-core scaling**: Parquet encodes row groups concurrently across
   `available_parallelism().clamp(2, 16)` bounded in-flight workers
   (`MAX_ROW_GROUPS_IN_FLIGHT = 16`, exact `approx_heap_bytes()` 256 MiB
   in-flight input cap, 8 MiB thread-local compression scratch retention cap,
-  32 MiB pending key-byte flush cap) with `IOV_MAX`-chunked single-hop vectored
-  file writes and cooperative `Drop` cancellation; NDJSON (`-o -` and file
-  output) parallelizes formatting across cores with 4 MiB upfront-reserved
-  buffer pooling, bounded 4,000-row chunk coalescing, and a dedicated direct
-  `BlockingWriteSink` writer thread (eliminating double-buffered async copies).
-- **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally (retaining
-  lock-free thread-local slab reuse for `ObjectPage` buffers), a 64 MiB shared
-  diff side-channel byte budget with an unconditional merge-head green lane, a
-  256-slot L1-resident open-addressed hash table + 1-slot MRU cache + indexed
-  binary min-heap for `PrefixStats` (zero per-row heap allocation, O(1) victim
-  lookup, O(log 256) eviction with in-place string reuse on sparse-leaf
-  buckets), incremental WAL part rotation every 2M rows
+  32 MiB pending key-byte flush cap, 48 MiB allocated-capacity flush cap) with
+  `IOV_MAX`-chunked single-hop vectored file writes and cooperative `Drop`
+  cancellation; NDJSON (`-o -` and file output) parallelizes formatting across
+  cores with 4 MiB upfront-reserved buffer pooling, bounded 4,000-row chunk
+  coalescing, and a dedicated direct `BlockingWriteSink` writer thread.
+- **Memory & Heavy-Hitter Tracking**: uses `mimalloc` globally alongside
+  bounded `ObjectPage` recycle pools (`cap = 64`, all column capacities guarded),
+  a 64 MiB shared diff side-channel byte budget with an unconditional merge-head
+  green lane, a 256-slot L1-resident open-addressed hash table + 1-slot MRU
+  cache + indexed binary min-heap for `PrefixStats` (`src/core/prefix_stats.rs`,
+  zero per-row heap allocation), immutable ledger part rotation every 2M rows
   (`S3TL_WAL_PART_ROWS`), and S3 output part rotation every 10M rows
   (`S3TL_S3_PART_ROWS`).

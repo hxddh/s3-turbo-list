@@ -393,14 +393,14 @@ async fn diff_boundaries_pair_inner(
 ) -> Vec<String> {
     let timeout_secs = cfg.s3.operation_timeout_secs;
     let (structural_target, flat_target) = startup_targets(cfg.runtime.max_concurrency);
-    let left_client = core::build_s3_client(
+    let left_client = crate::tasks_s3::build_s3_client(
         shared,
         &left.bucket,
         Some(&left.region),
         left.endpoint.as_deref(),
         left.force_path_style,
     );
-    let right_client = core::build_s3_client(
+    let right_client = crate::tasks_s3::build_s3_client(
         shared,
         &right.bucket,
         Some(&right.region),

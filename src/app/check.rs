@@ -5,7 +5,6 @@ use super::Outcome;
 use super::cli::{Cli, Command, S3Url};
 use super::result::{ExitCode, Failure, RunResult};
 use crate::config::EngineConfig;
-use crate::core;
 use serde_json::json;
 
 /// The URL a request for `bucket` goes to, as resolved by our S3 endpoint table.
@@ -377,10 +376,13 @@ pub fn run(cli: &Cli) -> Outcome {
             } else {
                 None
             };
-            let shared =
-                core::S3TaskContext::try_load_s3_shared(&cfg.s3, sdk_region_hint, no_sign_request)
-                    .await
-                    .map_err(|e| Failure::from_error_kind(crate::error::ErrorKind::TlsError, e))?;
+            let shared = crate::tasks_s3::S3TaskContext::try_load_s3_shared(
+                &cfg.s3,
+                sdk_region_hint,
+                no_sign_request,
+            )
+            .await
+            .map_err(|e| Failure::from_error_kind(crate::error::ErrorKind::TlsError, e))?;
             let (credentials, creds_failure, can_probe) = if no_sign_request {
                 (
                     json!({"found": null, "skipped": "no_sign_request"}),
@@ -433,7 +435,7 @@ pub fn run(cli: &Cli) -> Outcome {
                 })
             });
             if let (Some(u), true) = (&url, can_probe) {
-                let client = core::build_s3_client(
+                let client = crate::tasks_s3::build_s3_client(
                     &shared,
                     &u.bucket,
                     Some(&region),

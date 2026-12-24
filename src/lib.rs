@@ -51,7 +51,9 @@ pub fn cli_main() -> i32 {
     app::main()
 }
 
-pub use checkpoint::{Checkpoint, CheckpointIdentity, DIR_LOCK_FILE, DirLock, ResumeRange};
+pub use checkpoint::{
+    Checkpoint, CheckpointIdentity, CommittedChunk, DIR_LOCK_FILE, DirLock, ResumeRange,
+};
 pub use config::OutputConfig;
 pub use error::ErrorKind;
 pub use redact::{RedactedUri, is_valid_s3_bucket, redact_url};
@@ -75,3 +77,7 @@ pub mod __bench {
     pub use crate::s3_output::PartSink;
     pub use crate::tasks_s3::DIFF_OUTPUT_BUDGET;
 }
+
+#[cfg(test)]
+#[path = "dst_tests.rs"]
+mod dst_tests;

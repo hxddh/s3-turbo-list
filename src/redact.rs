@@ -414,6 +414,7 @@ pub(crate) fn redact_error_body(raw: &str, max_bytes: usize) -> String {
         return String::new();
     }
     let s = redact_xml_sensitive_tags(raw);
+    let s = redact_json_secret_fields(&s);
     let s = redact_header_lines(&s);
     let s = redact_embedded_urls(&s);
     let s = redact_sensitive_kv(&s);
@@ -601,7 +602,84 @@ fn redact_sensitive_kv(input: &str) -> String {
     cur
 }
 
+fn redact_json_secret_fields(input: &str) -> String {
+    const FIELDS: &[&str] = &[
+        "\"secretaccesskey\"",
+        "\"sessiontoken\"",
+        "\"accesskeyid\"",
+        "\"accesstoken\"",
+        "\"clientsecret\"",
+        "\"refreshtoken\"",
+        "\"idtoken\"",
+        "\"token\"",
+        "\"secret\"",
+    ];
+    let mut cur = input.to_string();
+    for &field in FIELDS {
+        let mut out = String::with_capacity(cur.len());
+        let mut pos = 0;
+        while let Some(start) = find_ascii_ci(&cur, field, pos) {
+            let after_key = start + field.len();
+            let bytes = cur.as_bytes();
+            let mut i = after_key;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b':' {
+                out.push_str(&cur[pos..after_key]);
+                pos = after_key;
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'"' {
+                out.push_str(&cur[pos..i]);
+                pos = i;
+                continue;
+            }
+            let val_quote = i;
+            out.push_str(&cur[pos..=val_quote]);
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str("<redacted>");
+            if i < bytes.len() && bytes[i] == b'"' {
+                out.push('"');
+                pos = i + 1;
+            } else {
+                pos = bytes.len();
+                break;
+            }
+        }
+        if pos == 0 {
+            continue;
+        }
+        out.push_str(&cur[pos..]);
+        cur = out;
+    }
+    cur
+}
+
 fn redact_aws_key_ids(input: &str) -> String {
+    const PREFIXES: &[[u8; 4]] = &[*b"AKIA", *b"ASIA", *b"AIDA", *b"AROA", *b"ABIA", *b"ACCA"];
     let bytes = input.as_bytes();
     if bytes.len() < 20 {
         return input.to_string();
@@ -610,7 +688,7 @@ fn redact_aws_key_ids(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if i + 20 <= bytes.len()
-            && (&bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA")
+            && PREFIXES.iter().any(|p| &bytes[i..i + 4] == p)
             && bytes[i + 4..i + 20]
                 .iter()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())

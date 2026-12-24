@@ -71,6 +71,6 @@ endpoints that return keys out of order fail listings with
 (`--<az_id>--x-s3`) default to concurrent `prefix + delimiter="/"` directory-tree
 traversal with adaptive density gating (automatically falling back to flat
 continuation-token streaming on sparse single-file directory forests while
-staying concurrent with crash-safe directory-atomic `_checkpoint.wal` `--resume`
+staying concurrent with crash-safe directory-atomic `_checkpoint` `--resume`
 on dense trees), omit `sorting_columns` in Parquet when unsorted, and reject
 unsupported `diff` / `--versions` upfront with `endpoint.unsupported`.

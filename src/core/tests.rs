@@ -841,3 +841,153 @@ fn go_zero_time_normalizes_to_last_modified_null_while_real_pre_epoch_preserved(
         1_700_000_000_000
     );
 }
+
+#[test]
+fn object_page_pool_drops_oversized_secondary_columns() {
+    let mut page = ObjectPage::with_capacity(1000, 32_000);
+    page.last_modified.reserve(8_192);
+    page.recycle();
+    let fresh = ObjectPage::acquire_pooled(1000, 32_000);
+    assert!(
+        fresh.last_modified.capacity() <= 2048,
+        "page with oversized last_modified capacity must not enter pool (got {})",
+        fresh.last_modified.capacity()
+    );
+    fresh.recycle();
+}
+
+#[test]
+fn architecture_module_graph_is_strictly_acyclic() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    fn collect_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect_rs(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.ends_with("_tests.rs") && name != "tests.rs" {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src_dir, &mut files);
+
+    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut nodes: BTreeSet<String> = BTreeSet::new();
+    for path in files {
+        let rel = path.strip_prefix(&src_dir).unwrap();
+        let first = rel
+            .components()
+            .next()
+            .unwrap()
+            .as_os_str()
+            .to_str()
+            .unwrap();
+        if first == "lib.rs" || first == "main.rs" {
+            continue;
+        }
+        let module = first.strip_suffix(".rs").unwrap_or(first).to_string();
+        nodes.insert(module.clone());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while let Some(pos) = text[i..].find("crate::") {
+            let start = i + pos + "crate::".len();
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > start {
+                let target = &text[start..end];
+                if target != module && target != "self" && target != "super" {
+                    nodes.insert(target.to_string());
+                    edges
+                        .entry(module.clone())
+                        .or_default()
+                        .insert(target.to_string());
+                }
+            }
+            i = end;
+        }
+    }
+
+    // Tarjan SCC: fail if any strongly connected component has size > 1.
+    struct Tarjan<'a> {
+        edges: &'a BTreeMap<String, BTreeSet<String>>,
+        index: usize,
+        indices: BTreeMap<String, usize>,
+        lowlink: BTreeMap<String, usize>,
+        stack: Vec<String>,
+        on_stack: BTreeSet<String>,
+        cycles: Vec<Vec<String>>,
+    }
+    impl<'a> Tarjan<'a> {
+        fn visit(&mut self, v: &str) {
+            let idx = self.index;
+            self.index += 1;
+            self.indices.insert(v.to_string(), idx);
+            self.lowlink.insert(v.to_string(), idx);
+            self.stack.push(v.to_string());
+            self.on_stack.insert(v.to_string());
+            if let Some(neighbors) = self.edges.get(v) {
+                for w in neighbors {
+                    if !self.indices.contains_key(w) {
+                        self.visit(w);
+                        let lw = self.lowlink[w];
+                        let lv = self.lowlink.get_mut(v).unwrap();
+                        if lw < *lv {
+                            *lv = lw;
+                        }
+                    } else if self.on_stack.contains(w) {
+                        let iw = self.indices[w];
+                        let lv = self.lowlink.get_mut(v).unwrap();
+                        if iw < *lv {
+                            *lv = iw;
+                        }
+                    }
+                }
+            }
+            if self.lowlink[v] == self.indices[v] {
+                let mut scc = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack.remove(&w);
+                    let done = w == v;
+                    scc.push(w);
+                    if done {
+                        break;
+                    }
+                }
+                if scc.len() > 1 {
+                    scc.sort();
+                    self.cycles.push(scc);
+                }
+            }
+        }
+    }
+    let mut tarjan = Tarjan {
+        edges: &edges,
+        index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        cycles: Vec::new(),
+    };
+    for n in &nodes {
+        if !tarjan.indices.contains_key(n) {
+            tarjan.visit(n);
+        }
+    }
+    assert!(
+        tarjan.cycles.is_empty(),
+        "production module graph must be strictly acyclic; found cycles: {:?}",
+        tarjan.cycles
+    );
+}

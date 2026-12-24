@@ -559,3 +559,30 @@ fn redact_error_body_sanitizes_headers_xml_urls_tokens_and_boundary_secrets() {
         "partial AKIA prefix leaked across 512B boundary: {boundary_out}"
     );
 }
+
+#[test]
+fn redact_error_body_sanitizes_all_aws_key_prefixes_and_json_credentials() {
+    let raw = concat!(
+        r#"{"AccessKeyId":"AIDA1234567890ABCDEF","#,
+        r#""SecretAccessKey":"SuperSecretJsonValue/+=99","#,
+        r#""SessionToken":"IQoJb3JpZ2luX2VjECSessionTok88","#,
+        r#""accessToken":"sso-bearer-secret-77","#,
+        r#""clientSecret":"oidc-client-secret-66","#,
+        r#""note":"roles AROA1234567890ABCDEF ABIA1234567890ABCDEF ACCA1234567890ABCDEF"}"#
+    );
+    let out = super::redact_error_body(raw, 1024);
+    for leaked in [
+        "AIDA1234567890ABCDEF",
+        "SuperSecretJsonValue",
+        "IQoJb3JpZ2luX2VjECSessionTok88",
+        "sso-bearer-secret-77",
+        "oidc-client-secret-66",
+        "AROA1234567890ABCDEF",
+        "ABIA1234567890ABCDEF",
+        "ACCA1234567890ABCDEF",
+    ] {
+        assert!(!out.contains(leaked), "leaked '{leaked}' in: {out}");
+    }
+    assert!(out.contains("\"SecretAccessKey\":\"<redacted>\""));
+    assert!(out.contains("\"SessionToken\":\"<redacted>\""));
+}

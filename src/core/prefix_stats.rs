@@ -14,7 +14,7 @@ use crate::core;
 /// Hard cap on tracked prefixes per worker (Space-Saving heavy-hitter sketch).
 /// Exact for buckets with <= 256 unique prefixes; caps RAM at ~24 KiB/worker on
 /// buckets with millions of unique directories (e.g. UUID/date-per-object).
-pub(super) const PREFIX_SKETCH_CAPACITY: usize = 256;
+pub(crate) const PREFIX_SKETCH_CAPACITY: usize = 256;
 
 /// Power-of-two open-addressed index table (<= 25% load factor -> ~1.15 avg
 /// probe length, 2 KiB fits cleanly in L1 cache).
@@ -23,14 +23,14 @@ const PREFIX_TABLE_MASK: usize = PREFIX_TABLE_SIZE - 1;
 const EMPTY_SLOT: u16 = u16::MAX;
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct PrefixAggregate {
+pub(crate) struct PrefixAggregate {
     /// Space-Saving upper bound used for eviction & parallel merge ordering
     /// (true count <= `est_objects`, guaranteeing heavy hitters > N/k survive).
-    pub(super) est_objects: usize,
+    pub(crate) est_objects: usize,
     /// Exact observed object count while tracked in the sketch.
-    pub(super) objects: usize,
+    pub(crate) objects: usize,
     /// Exact observed byte total while tracked in the sketch.
-    pub(super) bytes: u64,
+    pub(crate) bytes: u64,
 }
 
 impl PrefixAggregate {
@@ -53,7 +53,7 @@ struct PrefixSlotMeta {
 /// a 1-slot MRU cache, and a 2 KiB open-addressed index table with
 /// backward-shift deletion.
 #[derive(Debug)]
-pub(super) struct PrefixStats {
+pub(crate) struct PrefixStats {
     slots: Vec<PrefixSlotMeta>,
     prefixes: Vec<String>,
     /// Binary min-heap of slot indices ordered by `PrefixAggregate::evict_key()`.
@@ -65,8 +65,8 @@ pub(super) struct PrefixStats {
     hasher: foldhash::fast::RandomState,
     /// Most recently touched slot index (`EMPTY_SLOT` when unset).
     last_slot: u16,
-    pub(super) total_objects: usize,
-    pub(super) total_bytes: u64,
+    pub(crate) total_objects: usize,
+    pub(crate) total_bytes: u64,
 }
 
 impl Default for PrefixStats {
@@ -86,7 +86,7 @@ impl Default for PrefixStats {
 
 impl PrefixStats {
     #[inline]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.slots.len()
     }
 
@@ -201,7 +201,7 @@ impl PrefixStats {
     }
 
     #[inline]
-    pub(super) fn add_run(&mut self, prefix: &str, objects: usize, bytes: u64) {
+    pub(crate) fn add_run(&mut self, prefix: &str, objects: usize, bytes: u64) {
         self.total_objects += objects;
         self.total_bytes = self.total_bytes.saturating_add(bytes);
 
@@ -315,7 +315,7 @@ impl PrefixStats {
 
     /// Parallel Space-Saving merge (Cafaro et al.): preserves the upper-bound
     /// heavy-hitter guarantee across independent worker sketches.
-    pub(super) fn merge(&mut self, other: PrefixStats) {
+    pub(crate) fn merge(&mut self, other: PrefixStats) {
         self.total_objects += other.total_objects;
         self.total_bytes = self.total_bytes.saturating_add(other.total_bytes);
         if self.slots.is_empty() {
@@ -382,7 +382,7 @@ impl PrefixStats {
         }
     }
 
-    pub(super) fn snapshot(&self) -> Vec<core::PrefixSketchEntry> {
+    pub(crate) fn snapshot(&self) -> Vec<core::PrefixSketchEntry> {
         self.prefixes
             .iter()
             .zip(&self.slots)
@@ -395,7 +395,7 @@ impl PrefixStats {
             .collect()
     }
 
-    pub(super) fn from_snapshot(entries: &[core::PrefixSketchEntry]) -> Self {
+    pub(crate) fn from_snapshot(entries: &[core::PrefixSketchEntry]) -> Self {
         let mut stats = Self::default();
         if entries.is_empty() {
             return stats;
@@ -432,7 +432,7 @@ impl PrefixStats {
         stats
     }
 
-    pub(super) fn top_prefixes(&self, limit: usize) -> Vec<core::PrefixMetric> {
+    pub(crate) fn top_prefixes(&self, limit: usize) -> Vec<core::PrefixMetric> {
         let mut entries: Vec<(&str, usize, u64)> = self
             .prefixes
             .iter()
@@ -461,48 +461,21 @@ impl PrefixStats {
     }
 }
 
-/// Merge two persisted `PrefixStats` snapshots via Space-Saving parallel merge.
-pub(crate) fn merge_prefix_snapshots(
-    a: &[core::PrefixSketchEntry],
-    b: &[core::PrefixSketchEntry],
-) -> Vec<core::PrefixSketchEntry> {
-    if a.is_empty() {
-        return b.to_vec();
-    }
-    if b.is_empty() {
-        return a.to_vec();
-    }
-    let mut left = PrefixStats::from_snapshot(a);
-    left.merge(PrefixStats::from_snapshot(b));
-    left.snapshot()
-}
-
-/// Rank top-`limit` prefixes from a persisted `PrefixStats` snapshot.
-pub(crate) fn top_prefixes_from_snapshot(
-    entries: &[core::PrefixSketchEntry],
-    limit: usize,
-) -> Vec<core::PrefixMetric> {
-    if entries.is_empty() || limit == 0 {
-        return Vec::new();
-    }
-    PrefixStats::from_snapshot(entries).top_prefixes(limit)
-}
-
 /// Prefix accounting that coalesces runs of equal prefixes. Listing batches
 /// arrive in S3 key order, so consecutive objects overwhelmingly share a
 /// prefix; folding a whole run into one sketch update replaces the per-object
 /// hash lookup with a per-object string compare against a reused buffer.
 /// Callers must `flush` after their batch loop.
 #[derive(Default)]
-pub(super) struct PrefixRunFolder {
+pub(crate) struct PrefixRunFolder {
     prefix: String,
     objects: usize,
-    pub(super) bytes: u64,
+    pub(crate) bytes: u64,
 }
 
 impl PrefixRunFolder {
     #[inline]
-    pub(super) fn add(&mut self, prefix_stats: &mut PrefixStats, prefix: &str, size: u64) {
+    pub(crate) fn add(&mut self, prefix_stats: &mut PrefixStats, prefix: &str, size: u64) {
         if self.objects > 0
             && self.prefix.len() == prefix.len()
             && (prefix.is_empty() || self.prefix == prefix)
@@ -519,7 +492,7 @@ impl PrefixRunFolder {
     }
 
     #[inline]
-    pub(super) fn flush(&mut self, prefix_stats: &mut PrefixStats) {
+    pub(crate) fn flush(&mut self, prefix_stats: &mut PrefixStats) {
         if self.objects == 0 {
             return;
         }

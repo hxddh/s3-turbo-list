@@ -2,7 +2,6 @@
 
 mod diff;
 mod ndjson;
-mod prefix_stats;
 
 pub(crate) use diff::DIFF_ORDER_VIOLATION;
 pub use diff::{
@@ -15,15 +14,13 @@ pub use ndjson::data_map_task_list_stdout;
 
 use log::info;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use self::ndjson::ingest_list_streaming_batch;
-use self::prefix_stats::{PrefixRunFolder, PrefixStats};
-pub(crate) use self::prefix_stats::{merge_prefix_snapshots, top_prefixes_from_snapshot};
+pub use crate::checkpoint::{part_file_name, tmp_part_path};
 use crate::config::OutputConfig;
-use crate::core::{self, DataMapContext, ObjectPage};
+use crate::core::{self, DataMapContext, ObjectPage, PrefixRunFolder, PrefixStats};
 use crate::s3_output::PartSink;
 
 // ── Output direction flags ─────────────────────────────────
@@ -52,18 +49,6 @@ fn close_and_drain_start(rx: &mut tokio::sync::mpsc::Receiver<ObjectPage>) {
     rx.close();
 }
 
-/// File name of committed part `index` in an output directory.
-pub fn part_file_name(index: usize) -> String {
-    format!("part-{:05}.parquet", index)
-}
-
-/// Where part `index` is written before the run commits it: a hidden temp
-/// file next to its final name, so a reader globbing `part-*.parquet` never
-/// sees a half-written file.
-pub fn tmp_part_path(dir: &Path, index: usize) -> PathBuf {
-    dir.join(format!(".{}.tmp", part_file_name(index)))
-}
-
 fn open_list_parquet(
     writer: crate::s3_output::PartWriter,
     output_config: &OutputConfig,
@@ -84,8 +69,46 @@ fn open_list_parquet(
 const EXPRESS_DIR_BUFFER_MAX_PAGES: usize = 16;
 const EXPRESS_DIR_BUFFER_MAX_BYTES: usize = 32 * 1024 * 1024;
 
+#[inline]
+fn update_key_bounds(min_k: &mut Option<String>, max_k: &mut Option<String>, batch: &ObjectPage) {
+    if batch.is_empty() {
+        return;
+    }
+    if batch.page_hints & core::PAGE_HINT_SORTED != 0 {
+        if let Some(first) = batch.first_key() {
+            if min_k.as_deref().is_none_or(|m| first < m) {
+                *min_k = Some(first.to_string());
+            }
+        }
+        if let Some(last) = batch.last_key() {
+            if max_k.as_deref().is_none_or(|m| last > m) {
+                *max_k = Some(last.to_string());
+            }
+        }
+    } else {
+        let mut lo = batch.key(0);
+        let mut hi = lo;
+        for i in 1..batch.len() {
+            let k = batch.key(i);
+            if k < lo {
+                lo = k;
+            }
+            if k > hi {
+                hi = k;
+            }
+        }
+        if min_k.as_deref().is_none_or(|m| lo < m) {
+            *min_k = Some(lo.to_string());
+        }
+        if max_k.as_deref().is_none_or(|m| hi > m) {
+            *max_k = Some(hi.to_string());
+        }
+    }
+}
+
 /// Stream a list run into sequential Parquet parts of `sink`, encoding row
-/// groups across all CPU cores inside `AsyncParquetOutput` and optionally
+/// groups across all CPU cores inside `AsyncParquetOutput` and committing
+/// immutable [`crate::checkpoint::CommittedChunk`] entries on part rotation.
 struct ListStreamState {
     sink: PartSink,
     output_config: OutputConfig,
@@ -97,22 +120,20 @@ struct ListStreamState {
     part_path: String,
     parts: Vec<core::OutputPart>,
     total_parquet_rows: usize,
-    /// Totals and prefix sketch for parts already durably closed/published.
+    /// Run-local totals across closed parts (used for logging & summary fallback).
     committed_stats: ListStreamingStats,
     committed_prefix_stats: PrefixStats,
-    /// Incremental totals and prefix sketch for the currently open (uncommitted) part.
+    /// Ephemeral draft state for the currently open (uncommitted) part only.
     stats: ListStreamingStats,
     prefix_stats: PrefixStats,
     prefix_folder: PrefixRunFolder,
+    part_min_key: Option<String>,
+    part_max_key: Option<String>,
     seg_max_keys: HashMap<u32, String>,
     seg_pages: HashMap<u32, usize>,
     seg_cursor_scratch: String,
-    /// Per-directory page buffer for multi-page S3 Express directories under
-    /// WAL so ordinary multi-page directories flush atomically on `PAGE_HINT_SEG_FINAL`.
     express_dir_buffers: HashMap<u32, Vec<ObjectPage>>,
     express_buffered_bytes: usize,
-    /// Giant Express directories whose intermediate pages spilled into the open
-    /// Parquet part before `PAGE_HINT_SEG_FINAL`; defers WAL rotation until clear.
     express_partial_segs: std::collections::HashSet<u32>,
 }
 
@@ -127,19 +148,39 @@ impl ListStreamState {
         self.wal.as_ref().is_some_and(|w| !w.is_non_resumable())
     }
 
-    fn commit_open_stats(&mut self) {
+    /// Seal the open part's draft metrics into an [`core::OutputPart`] and fold
+    /// them into run-local logging counters.
+    fn take_open_part_meta(&mut self, index: usize, rows: usize) -> core::OutputPart {
         self.prefix_folder.flush(&mut self.prefix_stats);
-        self.committed_stats.add(&self.stats);
-        self.stats = ListStreamingStats::default();
-        self.committed_prefix_stats
-            .merge(std::mem::take(&mut self.prefix_stats));
+        let part_stats = std::mem::take(&mut self.stats);
+        let part_prefixes = std::mem::take(&mut self.prefix_stats);
         self.prefix_folder = PrefixRunFolder::default();
+        let min_key = self.part_min_key.take();
+        let max_key = self.part_max_key.take();
+        let prefix_sketch = part_prefixes.snapshot();
+        self.committed_stats.add(&part_stats);
+        self.committed_prefix_stats.merge(part_prefixes);
+        core::OutputPart {
+            index,
+            rows,
+            objects: part_stats.non_folder_objects,
+            folders: part_stats
+                .streamed_rows
+                .saturating_sub(part_stats.non_folder_objects),
+            data_bytes: part_stats.bytes_total,
+            min_key,
+            max_key,
+            diff: core::DiffCounts::default(),
+            prefix_sketch,
+        }
     }
 
     fn discard_open_stats(&mut self) {
         self.stats = ListStreamingStats::default();
         self.prefix_stats = PrefixStats::default();
         self.prefix_folder = PrefixRunFolder::default();
+        self.part_min_key = None;
+        self.part_max_key = None;
     }
 
     async fn rotate_wal_part(&mut self, g_state: &core::GlobalState) -> bool {
@@ -159,53 +200,48 @@ impl ListStreamState {
         if let Err(e) = closing.close().await {
             self.discard_open_stats();
             self.sink.discard(self.current_index).await;
-            g_state.note_output_error(format!("{}: {}", self.part_path, e));
-            g_state.inc_output_error();
+            if !self.is_s3_sink || !g_state.is_quit() {
+                g_state.note_output_error(format!("{}: {}", self.part_path, e));
+                g_state.inc_output_error();
+            }
             return false;
         }
-        let wal_clone = Arc::clone(&wal_ref);
+
+        let finished_idx = self.current_index;
         let flushed_cursors = std::mem::take(&mut self.seg_max_keys);
         let flushed_pages = std::mem::take(&mut self.seg_pages);
-        let finished_idx = self.current_index;
-        self.prefix_folder.flush(&mut self.prefix_stats);
-        let mut next_stats = self.committed_stats;
-        next_stats.add(&self.stats);
-        let run_totals = crate::checkpoint::WalTotals {
-            objects: next_stats.non_folder_objects,
-            folders: next_stats
-                .streamed_rows
-                .saturating_sub(next_stats.non_folder_objects),
-            bytes: next_stats.bytes_total,
-            ..Default::default()
+        let part_meta = self.take_open_part_meta(finished_idx, open_rows);
+        let mut chunk =
+            crate::checkpoint::CommittedChunk::from_output_part(0, &part_meta, String::new(), 0);
+        chunk.rows = part_meta.rows;
+
+        let commit_res: Result<(), String> = if let Some(s3_out) = self.sink.s3() {
+            match s3_out.commit_single_part(finished_idx).await {
+                Ok((part_name, file_bytes)) => {
+                    chunk.part_name = part_name;
+                    chunk.file_bytes = file_bytes;
+                    let cp = wal_ref.record_s3_list_chunk(chunk, &flushed_cursors, &flushed_pages);
+                    s3_out.put_checkpoint(&cp).await
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let wal_clone = Arc::clone(&wal_ref);
+            tokio::task::spawn_blocking(move || {
+                wal_clone.publish_list_part_and_commit(chunk, &flushed_cursors, &flushed_pages)
+            })
+            .await
+            .map_err(|e| format!("ledger commit task failed: {}", e))
+            .and_then(|r| r)
         };
-        let run_prefix_snap = merge_prefix_snapshots(
-            &self.committed_prefix_stats.snapshot(),
-            &self.prefix_stats.snapshot(),
-        );
-        let commit_res = tokio::task::spawn_blocking(move || {
-            wal_clone.publish_list_part_and_commit_with_totals(
-                finished_idx,
-                &flushed_cursors,
-                &flushed_pages,
-                run_totals,
-                &run_prefix_snap,
-            )
-        })
-        .await
-        .map_err(|e| format!("WAL commit task failed: {}", e))
-        .and_then(|r| r);
+
         if let Err(e) = commit_res {
-            self.discard_open_stats();
             self.sink.discard(finished_idx).await;
             g_state.note_output_error(e);
             g_state.inc_output_error();
             return false;
         }
-        self.commit_open_stats();
-        self.parts.push(core::OutputPart {
-            index: finished_idx,
-            rows: open_rows,
-        });
+        self.parts.push(part_meta);
         self.total_parquet_rows += open_rows;
         self.current_index = wal_ref.alloc_part_index();
         self.open_next_part(g_state).await
@@ -227,11 +263,8 @@ impl ListStreamState {
             self.sink.discard(self.current_index).await;
             return false;
         }
-        self.commit_open_stats();
-        self.parts.push(core::OutputPart {
-            index: self.current_index,
-            rows: open_rows,
-        });
+        let part_meta = self.take_open_part_meta(self.current_index, open_rows);
+        self.parts.push(part_meta);
         self.total_parquet_rows += open_rows;
         self.current_index += 1;
         self.open_next_part(g_state).await
@@ -256,6 +289,7 @@ impl ListStreamState {
         if batch.is_empty() {
             return true;
         }
+        update_key_bounds(&mut self.part_min_key, &mut self.part_max_key, &batch);
         let res = ingest_list_streaming_batch(
             self.parquet.as_mut().expect("open parquet writer"),
             &mut self.prefix_stats,
@@ -265,8 +299,6 @@ impl ListStreamState {
         )
         .await;
         if let Err(e) = res {
-            // Never swallow local disk write errors during quit — only S3 upload
-            // cancellation errors are expected when a run is interrupted.
             if !self.is_s3_sink || !g_state.is_quit() {
                 g_state.note_output_error(format!("{}: {}", self.part_path, e));
                 g_state.inc_output_error();
@@ -317,8 +349,6 @@ impl ListStreamState {
                     .push(batch);
                 return true;
             }
-            // Giant multi-page Express directory: spill into the open part and
-            // taint it so WAL rotation defers until `PAGE_HINT_SEG_FINAL`.
             self.express_partial_segs.insert(seg_id);
             let mut pages_written = 0usize;
             if let Some(buffered) = self.express_dir_buffers.remove(&seg_id) {
@@ -379,8 +409,6 @@ impl ListStreamState {
     async fn finalize_open_part(&mut self, g_state: &core::GlobalState, output_ok: &mut bool) {
         let is_express_wal = self.is_express_wal();
         if is_express_wal {
-            // Incomplete buffered Express directories were never written to Parquet;
-            // drop them cleanly so `--resume` re-lists them from scratch with 0 dupes.
             for (_, pages) in self.express_dir_buffers.drain() {
                 for p in pages {
                     p.recycle();
@@ -392,7 +420,10 @@ impl ListStreamState {
             self.discard_open_stats();
             return;
         };
-        let skip_s3_close_on_quit = self.is_s3_sink && g_state.is_quit();
+        // When an S3 run has a ledger (`wal_enabled()`), allow cleanly closing
+        // the already-buffered rows on graceful quit so `--resume` can continue
+        // from S3 `_checkpoint`; discard on output error or non-resumable quit.
+        let skip_s3_close_on_quit = self.is_s3_sink && g_state.is_quit() && !self.wal_enabled();
         let express_tainted_on_stop = is_express_wal && !self.express_partial_segs.is_empty();
         if *output_ok && !skip_s3_close_on_quit && !express_tainted_on_stop {
             let final_rows = closing.total_rows();
@@ -408,11 +439,8 @@ impl ListStreamState {
                 if is_express_wal && let Some(wal) = &self.wal {
                     wal.record_final_express_pages(&self.seg_pages);
                 }
-                self.commit_open_stats();
-                self.parts.push(core::OutputPart {
-                    index: self.current_index,
-                    rows: final_rows,
-                });
+                let part_meta = self.take_open_part_meta(self.current_index, final_rows);
+                self.parts.push(part_meta);
                 self.total_parquet_rows += final_rows;
             }
         } else {
@@ -430,7 +458,8 @@ impl ListStreamState {
     }
 }
 
-/// rotating and durably WAL-committing closed parts mid-run via `wal`.
+/// Stream a list run into Parquet parts, rotating and committing immutable
+/// ledger chunks mid-run via `wal` (local `-o DIR` or S3 `-o s3://`).
 pub async fn data_map_task_list_streaming_with_wal(
     mut ctx: DataMapContext,
     sink: PartSink,
@@ -457,7 +486,7 @@ pub async fn data_map_task_list_streaming_with_wal(
                 0,
                 vec![core::OutputPart {
                     index: current_index,
-                    rows: 0,
+                    ..Default::default()
                 }],
             ));
             ctx.complete();
@@ -482,6 +511,8 @@ pub async fn data_map_task_list_streaming_with_wal(
         stats: ListStreamingStats::default(),
         prefix_stats: PrefixStats::default(),
         prefix_folder: PrefixRunFolder::default(),
+        part_min_key: None,
+        part_max_key: None,
         seg_max_keys: HashMap::new(),
         seg_pages: HashMap::new(),
         seg_cursor_scratch: String::new(),
@@ -492,7 +523,7 @@ pub async fn data_map_task_list_streaming_with_wal(
     let mut output_ok = true;
 
     loop {
-        if is_s3_sink && ctx.is_quit() {
+        if is_s3_sink && ctx.is_quit() && !state.wal_enabled() {
             close_and_drain_start(&mut ctx.data_map_channel);
             output_ok = false;
             info!(
@@ -502,7 +533,7 @@ pub async fn data_map_task_list_streaming_with_wal(
         }
         match ctx.data_map_channel.recv().await {
             Some(batch) => {
-                if is_s3_sink && ctx.is_quit() {
+                if is_s3_sink && ctx.is_quit() && !state.wal_enabled() {
                     close_and_drain_start(&mut ctx.data_map_channel);
                     output_ok = false;
                     info!(
@@ -523,7 +554,7 @@ pub async fn data_map_task_list_streaming_with_wal(
         }
 
         if ctx.is_quit() || !ctx.all_list_tasks_is_running() {
-            if is_s3_sink && ctx.is_quit() {
+            if is_s3_sink && ctx.is_quit() && !state.wal_enabled() {
                 close_and_drain_start(&mut ctx.data_map_channel);
                 output_ok = false;
                 info!(
@@ -533,7 +564,7 @@ pub async fn data_map_task_list_streaming_with_wal(
             }
             close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
-                if is_s3_sink && ctx.is_quit() {
+                if is_s3_sink && ctx.is_quit() && !state.wal_enabled() {
                     output_ok = false;
                     break;
                 }
@@ -714,7 +745,6 @@ fn list_summary(
         bytes: stats.bytes_total,
         rows_written,
         top_prefixes: prefix_stats.top_prefixes(TOP_PREFIXES),
-        prefix_sketch: prefix_stats.snapshot(),
         parts,
         diff: None,
     }

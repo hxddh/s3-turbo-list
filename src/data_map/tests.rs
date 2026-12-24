@@ -4,7 +4,7 @@ use super::ndjson::{
     render_text_row_at, run_ndjson_pipeline_with_pool,
 };
 use super::part_file_name;
-use super::prefix_stats::PREFIX_SKETCH_CAPACITY;
+use crate::core::prefix_stats::PREFIX_SKETCH_CAPACITY;
 
 const AWKWARD_KEYS: &[&str] = &[
     "a/plain",
@@ -105,11 +105,14 @@ fn rfc3339_formatting_matches_calendar_roundtrip() {
 
 #[test]
 fn part_names_are_zero_padded_and_temp_paths_hidden() {
-    assert_eq!(part_file_name(0), "part-00000.parquet");
-    assert_eq!(part_file_name(123), "part-00123.parquet");
+    assert_eq!(part_file_name("a1b2c3d4", 0), "part-a1b2c3d4-00000.parquet");
     assert_eq!(
-        super::tmp_part_path(std::path::Path::new("out"), 7),
-        std::path::Path::new("out/.part-00007.parquet.tmp")
+        part_file_name("a1b2c3d4", 123),
+        "part-a1b2c3d4-00123.parquet"
+    );
+    assert_eq!(
+        super::tmp_part_path(std::path::Path::new("out"), "a1b2c3d4", 7),
+        std::path::Path::new("out/._part-a1b2c3d4-00007.parquet.tmp")
     );
 }
 

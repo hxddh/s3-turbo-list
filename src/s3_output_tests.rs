@@ -9,7 +9,7 @@ fn test_s3_output() -> Arc<S3Output> {
         creds,
         Some("us-east-1".into()),
     );
-    let client = crate::core::build_s3_client(
+    let client = crate::tasks_s3::build_s3_client(
         &shared,
         "test-bucket",
         Some("us-east-1"),
@@ -755,7 +755,11 @@ mod whitebox_s3_mock {
             writer.complete().await.unwrap();
 
             let err = out
-                .commit(&[crate::core::OutputPart { index: 0, rows: 1 }])
+                .commit(&[crate::core::OutputPart {
+                    index: 0,
+                    rows: 1,
+                    ..Default::default()
+                }])
                 .await
                 .expect_err("commit should fail after attempt 1 drop + attempt 2 503");
             assert!(

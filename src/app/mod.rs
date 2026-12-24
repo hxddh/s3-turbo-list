@@ -19,12 +19,13 @@ pub struct Outcome {
     pub result: RunResult,
     /// stdout carries data rows; the result goes to stderr.
     pub stdout_is_data: bool,
-    /// The dataset directory that also receives the result as `_result.json`.
+    /// The dataset directory that also receives `_manifest.json` (only if not already written in `run::finish`).
     pub result_dir: Option<PathBuf>,
-    /// A finished dataset's own result, reported as is (`--resume` of a
-    /// dataset that is already complete).
+    /// Optional `(run_tag, identity)` persisted inside `_manifest.json` when `result_dir` is written here.
+    pub manifest_meta: Option<(String, crate::checkpoint::CheckpointIdentity)>,
+    /// A finished dataset's own `_manifest.json`, reported with `resume_state: "already_completed"`.
     pub stored: Option<String>,
-    /// Exclusive output directory lock released and removed once `_result.json`
+    /// Exclusive output directory lock released and removed once `_manifest.json`
     /// has been written.
     pub dir_lock: Option<crate::checkpoint::DirLock>,
 }
@@ -35,14 +36,15 @@ impl Outcome {
             result,
             stdout_is_data: false,
             result_dir: None,
+            manifest_meta: None,
             stored: None,
             dir_lock: None,
         }
     }
 }
 
-/// File name of the result copy inside a dataset directory.
-const RESULT_FILE: &str = "_result.json";
+/// File name of the atomic manifest inside a dataset directory / S3 prefix.
+const RESULT_FILE: &str = crate::checkpoint::MANIFEST_FILE;
 
 pub fn main() -> i32 {
     install_panic_hook();
@@ -338,6 +340,26 @@ fn report_stdout_write_failure(err: &std::io::Error, result: &mut RunResult) -> 
     ExitCode::Output.code()
 }
 
+/// Normalize a stored `_manifest.json` for `--resume` replay on an already-completed
+/// dataset: set `resume_state = "already_completed"`, clear internal manifest-only
+/// fields (`run_tag`, `identity`), and return pretty JSON.
+fn format_already_completed_manifest(stored: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(stored) {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "resume_state".to_string(),
+                    serde_json::Value::String("already_completed".to_string()),
+                );
+                obj.remove("run_tag");
+                obj.remove("identity");
+            }
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| stored.to_string())
+        }
+        Err(_) => stored.to_string(),
+    }
+}
+
 /// Print the result, keep a copy in the dataset directory, and return the
 /// exit code.
 fn emit(mut outcome: Outcome) -> i32 {
@@ -345,14 +367,19 @@ fn emit(mut outcome: Outcome) -> i32 {
         if let Some(lock) = outcome.dir_lock.take() {
             lock.release_and_remove();
         }
+        let rendered = format_already_completed_manifest(stored);
         write_stderr_line("s3tl: the dataset is already complete; its result follows");
         if outcome.stdout_is_data {
-            return match write_stderr_line_checked(stored) {
+            let compact = serde_json::from_str::<serde_json::Value>(&rendered)
+                .ok()
+                .and_then(|v| serde_json::to_string(&v).ok())
+                .unwrap_or(rendered);
+            return match write_stderr_line_checked(&compact) {
                 Ok(()) => 0,
                 Err(_) => ExitCode::Output.code(),
             };
         }
-        return match write_stdout_line(stored) {
+        return match write_stdout_line(&rendered) {
             Ok(()) => 0,
             Err(e) => {
                 let mut fallback = RunResult::new(outcome.result.command);
@@ -360,8 +387,9 @@ fn emit(mut outcome: Outcome) -> i32 {
             }
         };
     }
+    outcome.result.check_probe_overhead_warning();
     if let Some(dir) = &outcome.result_dir
-        && let Err(e) = write_result_file(dir, &outcome.result)
+        && let Err(e) = write_result_file(dir, &outcome.result, outcome.manifest_meta.as_ref())
     {
         if outcome.result.ok {
             outcome.result.fail(Failure::output(format!(
@@ -411,13 +439,21 @@ fn emit(mut outcome: Outcome) -> i32 {
     }
 }
 
-/// Atomically write `_result.json` into the dataset directory.
-fn write_result_file(dir: &std::path::Path, result: &RunResult) -> std::io::Result<()> {
+/// Atomically write `_manifest.json` into the dataset directory.
+fn write_result_file(
+    dir: &std::path::Path,
+    result: &RunResult,
+    manifest_meta: Option<&(String, crate::checkpoint::CheckpointIdentity)>,
+) -> std::io::Result<()> {
     use std::io::Write;
+    let payload = match manifest_meta {
+        Some((tag, id)) => result.to_manifest_json(tag.clone(), id.clone()),
+        None => result.to_json(),
+    };
     let tmp = dir.join(format!(".{}.tmp", RESULT_FILE));
     let res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(result.to_json().as_bytes())?;
+        file.write_all(payload.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         std::fs::rename(&tmp, dir.join(RESULT_FILE))?;

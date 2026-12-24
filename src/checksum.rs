@@ -368,9 +368,9 @@ impl SideState {
                 }));
             }
             let delay = if kind.is_throttle() {
-                crate::tasks_s3::throttle_backoff(retry.initial_backoff_secs, attempt)
+                crate::window::throttle_backoff(retry.initial_backoff_secs, attempt)
             } else {
-                crate::tasks_s3::retry_backoff(retry.initial_backoff_secs, attempt)
+                crate::window::retry_backoff(retry.initial_backoff_secs, attempt)
             };
             if !delay.is_zero() {
                 tokio::select! {
@@ -515,9 +515,9 @@ async fn head_checksums(
             });
         }
         let delay = if throttled {
-            crate::tasks_s3::throttle_backoff(retry.initial_backoff_secs, attempt)
+            crate::window::throttle_backoff(retry.initial_backoff_secs, attempt)
         } else {
-            crate::tasks_s3::retry_backoff(retry.initial_backoff_secs, attempt)
+            crate::window::retry_backoff(retry.initial_backoff_secs, attempt)
         };
         if !delay.is_zero() {
             tokio::select! {

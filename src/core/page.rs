@@ -41,6 +41,11 @@ impl SparseStringArena {
     }
 
     #[inline]
+    pub fn approx_allocated_bytes(&self) -> usize {
+        self.data.capacity() + self.entries.capacity() * std::mem::size_of::<(u32, u32, u32)>()
+    }
+
+    #[inline]
     pub fn push(&mut self, row_idx: usize, val: &str) {
         let start = u32::try_from(self.data.len()).expect("sparse arena fits u32");
         self.data.extend_from_slice(val.as_bytes());
@@ -122,6 +127,11 @@ impl SparseRowSet {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    #[inline]
+    pub fn approx_allocated_bytes(&self) -> usize {
+        self.rows.capacity() * std::mem::size_of::<u32>()
     }
 
     #[inline]
@@ -433,14 +443,32 @@ impl ObjectPage {
         out
     }
 
-    /// Return a consumed `ObjectPage` to the bounded recycle pool if its
-    /// capacities are within standard bounds; oversized or tiny pages are
-    /// dropped immediately to keep RSS bounded.
+    /// Return a consumed `ObjectPage` to the bounded recycle pool if every
+    /// column vector's capacity is within standard bounds; oversized or tiny
+    /// pages are dropped immediately to keep RSS strictly bounded.
     pub fn recycle(mut self) {
         let rows_cap = self.sizes.capacity();
-        if !(64..=PAGE_POOL_MAX_ROWS_CAP).contains(&rows_cap)
+        let max_rows = PAGE_POOL_MAX_ROWS_CAP;
+        if !(64..=max_rows).contains(&rows_cap)
             || self.key_data.capacity() > PAGE_POOL_MAX_KEY_CAP
-            || self.etag_md5.capacity() > PAGE_POOL_MAX_ROWS_CAP * 16
+            || self.key_offsets.capacity() > max_rows + 1
+            || self.last_modified.capacity() > max_rows
+            || self.etag_md5.capacity() > max_rows * 16
+            || self.etag_parts.capacity() > max_rows
+            || self.storage_class.capacity() > max_rows
+            || self.row_flags.capacity() > max_rows
+            || self
+                .etag_other
+                .as_ref()
+                .is_some_and(|a| a.approx_allocated_bytes() > 64 * 1024)
+            || self
+                .version_id
+                .as_ref()
+                .is_some_and(|a| a.approx_allocated_bytes() > 64 * 1024)
+            || self
+                .zero_md5_rows
+                .as_ref()
+                .is_some_and(|s| s.approx_allocated_bytes() > 16 * 1024)
         {
             return;
         }

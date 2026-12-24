@@ -22,14 +22,14 @@ non-trivial changes.
 - **Pure zero-SDK, zero-Arrow runtime engine**: HTTP/2 + HTTP/1.1 direct S3
   transport (`src/s3/`), native zero-SDK AWS credential & region chain
   (`src/s3/credentials/`), direct native Parquet v2 encoder (`src/parquet_v2.rs`),
-  and single-file CRC32-framed crash-recovery WAL (`DIR/_checkpoint.wal`,
-  `src/checkpoint.rs`).
+  and immutable CRC32-framed chunk ledger (`_checkpoint`, `src/checkpoint.rs`).
 - **Narrow `src/lib.rs` facade & zero dead code**: keep internal engine modules
   crate-private in `src/lib.rs` so `rustc` enforces strict `dead_code` hygiene
   (`0` warnings, `0` `#[allow(dead_code)]`, tests in sibling `*_tests.rs` files).
-- **Atomic datasets & resume**: outputs are written via hidden temp files and
-  renamed on commit; interrupted or mid-run failed local `-o DIR` runs keep
-  committed parts + `_checkpoint.wal` for `--resume`.
+- **Atomic datasets & resume**: outputs are written via Run-Tag isolated temp
+  files and published atomically via `_manifest.json`; interrupted or mid-run
+  failed `-o DIR` and `-o s3://` runs keep committed parts + `_checkpoint` for
+  idempotent `--resume`.
 - **Keep docs & tests aligned**: do not remove or weaken tests; update
   `README.md`, `docs/`, and `CHANGELOG.md` whenever public behavior changes.
 - `dist/` and `target/` are generated and ignored.

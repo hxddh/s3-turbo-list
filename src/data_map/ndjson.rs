@@ -4,9 +4,9 @@ use log::info;
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::prefix_stats::{PrefixRunFolder, PrefixStats};
 use super::{ListStreamingStats, close_and_drain_start, record_list_stdout_metrics};
 use crate::core::{self, DataMapContext, ObjectPage};
+use crate::core::{PrefixRunFolder, PrefixStats};
 
 const NDJSON_POOL_MAX_BUF_BYTES: usize = 4 * 1024 * 1024;
 type NdjsonBufPool = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
@@ -743,36 +743,14 @@ pub(super) fn format_list_stdout_batch(
     true
 }
 
-/// SWAR 8-byte check: returns `true` iff any byte in `w` is `< 0x20`, `"` (`0x22`),
-/// or `\` (`0x5C`). Valid multi-byte UTF-8 (`>= 0x80`) never triggers a false positive.
-#[inline]
-fn word_needs_json_escape(w: u64) -> bool {
-    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-    let has_ctrl = (!w & w.wrapping_sub(0x2020_2020_2020_2020)) & HIGH_BITS;
-    let xq = w ^ 0x2222_2222_2222_2222;
-    let has_quote = xq.wrapping_sub(LOW_ONES) & !xq & HIGH_BITS;
-    let xs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
-    let has_slash = xs.wrapping_sub(LOW_ONES) & !xs & HIGH_BITS;
-    (has_ctrl | has_quote | has_slash) != 0
-}
-
-/// Write a JSON string literal: SWAR 8-byte fast path for strings without
+/// Write a JSON string literal: SIMD/SWAR fast path for strings without
 /// control bytes, `"` or `\`, falling back to `serde_json::to_writer` only
 /// when escaping is needed.
 #[inline]
 fn push_json_str(out: &mut Vec<u8>, s: &str) -> Result<(), serde_json::Error> {
     let bytes = s.as_bytes();
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for &ch in chunks {
-        if word_needs_json_escape(u64::from_ne_bytes(ch)) {
-            return serde_json::to_writer(&mut *out, s);
-        }
-    }
-    for &b in remainder {
-        if b < 0x20 || b == b'"' || b == b'\\' {
-            return serde_json::to_writer(&mut *out, s);
-        }
+    if crate::utils::json_needs_escape(bytes) {
+        return serde_json::to_writer(&mut *out, s);
     }
     out.push(b'"');
     out.extend_from_slice(bytes);
@@ -794,13 +772,10 @@ static TWO_DIGITS: &[u8; 200] = b"\
 
 #[inline]
 fn push_md5_etag_quoted(out: &mut Vec<u8>, md5: &[u8; 16], parts: u32, ints: &mut itoa::Buffer) {
+    let digest = crate::utils::encode_md5_hex_32(md5);
     let mut hex = [0u8; 34];
     hex[0] = b'"';
-    for (i, &b) in md5.iter().enumerate() {
-        let pair = crate::utils::HEX_LOWER_PAIRS[b as usize];
-        hex[1 + i * 2] = pair[0];
-        hex[2 + i * 2] = pair[1];
-    }
+    hex[1..33].copy_from_slice(&digest);
     if parts == 0 {
         hex[33] = b'"';
         out.extend_from_slice(&hex);

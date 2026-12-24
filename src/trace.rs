@@ -151,6 +151,17 @@ impl S3CompatEvent {
 /// they can be shared across concurrent list tasks.
 pub trait S3TraceWriter: Send + Sync {
     fn write_event(&self, event: S3CompatEvent);
+
+    /// Emit a compact 1 Hz `progress` JSONL heartbeat when `--trace` is enabled.
+    fn record_progress(
+        &self,
+        _elapsed_ms: u64,
+        _requests: u64,
+        _probes: u64,
+        _peak_concurrency: usize,
+        _segments: usize,
+    ) {
+    }
 }
 
 // ── JsonlTraceWriter ───────────────────────────────────────
@@ -211,12 +222,54 @@ fn sanitize_event_for_trace(mut event: S3CompatEvent) -> S3CompatEvent {
     event
 }
 
+fn format_progress_json_line(
+    elapsed_ms: u64,
+    requests: u64,
+    probes: u64,
+    peak_concurrency: usize,
+    segments: usize,
+) -> String {
+    format!(
+        "{{\"type\":\"progress\",\"timestamp\":\"{}\",\"elapsed_ms\":{},\"requests\":{},\"probes\":{},\"peak_concurrency\":{},\"segments\":{}}}",
+        crate::time_util::format_rfc3339_now(),
+        elapsed_ms,
+        requests,
+        probes,
+        peak_concurrency,
+        segments
+    )
+}
+
 impl S3TraceWriter for JsonlTraceWriter {
     fn write_event(&self, event: S3CompatEvent) {
         let event = sanitize_event_for_trace(event);
         let Ok(mut buf) = serde_json::to_vec(&event) else {
             return;
         };
+        buf.push(b'\n');
+        let tx = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(tx) = tx
+            && tx.try_send(buf).is_err()
+        {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn record_progress(
+        &self,
+        elapsed_ms: u64,
+        requests: u64,
+        probes: u64,
+        peak_concurrency: usize,
+        segments: usize,
+    ) {
+        let mut buf =
+            format_progress_json_line(elapsed_ms, requests, probes, peak_concurrency, segments)
+                .into_bytes();
         buf.push(b'\n');
         let tx = {
             let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -264,6 +317,21 @@ impl S3TraceWriter for StderrTraceWriter {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "{}", json);
         }
+    }
+
+    fn record_progress(
+        &self,
+        elapsed_ms: u64,
+        requests: u64,
+        probes: u64,
+        peak_concurrency: usize,
+        segments: usize,
+    ) {
+        use std::io::Write;
+        let json =
+            format_progress_json_line(elapsed_ms, requests, probes, peak_concurrency, segments);
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "{}", json);
     }
 }
 
