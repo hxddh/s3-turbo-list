@@ -992,7 +992,7 @@ impl Window {
     #[inline]
     pub fn latency_ms(&self) -> Option<f64> {
         let us = self.cached_latency_us.load(Ordering::Acquire);
-        (us > 0).then(|| us as f64 / 1000.0)
+        (us > 0).then_some(us as f64 / 1000.0)
     }
 
     /// Whether this side's endpoint recently pushed back (throttled or timed
