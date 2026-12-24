@@ -44,26 +44,26 @@ directory buckets (`--<azid>--x-s3`) are detected automatically; pass
 | Option | Meaning |
 |---|---|
 | `-o DIR` | Write a Parquet dataset to `DIR` (must be absent or empty unless `--resume`). |
-| `-o s3://bucket/prefix/` | Stream a Parquet dataset directly to S3 (prefix must be empty; `_result.json` marks completion). |
+| `-o s3://bucket/prefix/` | Stream a Parquet dataset directly to S3 (Run-Tag isolated parts; `_manifest.json` marks completion; supports `--resume`). |
 | `-o -` | `list` only: stream NDJSON rows to stdout (result JSON goes to stderr). |
 | *(no `-o`)* | Statistics only (`objects`, `bytes`, `top_prefixes`, or `diff` counts). |
 | `--delimiter /` | `list`: single-level listing with folder rows. |
 | `--versions` | `list`: all object versions and delete markers (`ListObjectVersions`). |
 | `--compare etag\|size\|checksum` | `diff`: comparison mode (default `etag`). |
-| `--resume` | Continue an interrupted or crashed local `-o DIR` run from `_checkpoint.wal`. |
+| `--resume` | Idempotently start, continue, or replay an already-completed `-o DIR` or `-o s3://` run via `_checkpoint` / `_manifest.json`. |
 | `--endpoint-url URL` | Custom S3-compatible endpoint (MinIO, R2, B2, OSS, BOS, …). |
 | `--target-endpoint-url URL` | `diff`: right-side endpoint for cross-provider diffs. |
 | `--path-style` | Force path-style addressing (automatic for IP / `localhost` endpoints and custom domains without wildcard DNS/TLS). |
 | `--no-sign-request` | Send unsigned requests without loading AWS credentials (for public buckets). |
 | `--region REGION` | Override signing region. |
 | `-c N` | Max concurrent requests per side. Without `-c`, auto-scales from 100 up to 1,024 by RTT and backs off on throttling. |
-| `--dry-run` | Print the execution plan without contacting S3. |
-| `--trace FILE` | Write per-request JSONL diagnostics (`-` for stderr). |
-| `-v`, `-vv` | Human progress/debug logs on stderr. |
+| `--dry-run` | Print the execution plan (including target Parquet schema) without contacting S3. |
+| `--trace FILE` | Write per-request JSONL diagnostics plus 1 Hz `progress` heartbeats (`-` for stderr). |
+| `-v`, `-vv` | Human progress/debug logs on stderr (interactive TTYs also show a compact single-line progress bar, never emitted on non-TTY pipes). |
 
 ## Result Contract
 
-Every invocation emits one JSON document (`s3tl.result/1`) on stdout (or the
+Every invocation emits one JSON document (`s3tl.result/2`) on stdout (or the
 last line of stderr for `list -o -`). Full schema and error codes:
 [docs/agent-usage.md](docs/agent-usage.md).
 
@@ -75,67 +75,75 @@ last line of stderr for `list -o -`). Full schema and error codes:
 | 3 | Credentials, bucket, region, or endpoint error | `auth.*`, `config.*`, `endpoint.*`, `compat.*` |
 | 4 | Retryable network / throttle / 5xx failure | `net.*` |
 | 5 | Output write or commit failure | `output.*` |
-| 130 | Interrupted (`SIGINT` / `SIGTERM`); resumable for `-o DIR` | `interrupted` |
+| 130 | Interrupted (`SIGINT` / `SIGTERM`); resumable for `-o DIR` & `-o s3://` | `interrupted` |
 
 ## Output Formats
 
-`-o DIR` writes atomic Parquet parts (`part-NNNNN.parquet`) and `_result.json`:
+`-o DIR` and `-o s3://` write Run-Tag isolated Parquet parts
+(`part-<run_tag>-NNNNN.parquet`) and `_manifest.json` (`s3tl.result/2`):
 
 ```python
 import duckdb
 duckdb.sql("SELECT count(*), sum(size) FROM 'out/part-*.parquet'")
 ```
 
-- **`list` (`s3tl.list/2`)**: `key` (string), `size` (uint64), `last_modified`
+- **`list` (`s3tl.list/3`)**: `key` (string), `size` (uint64), `last_modified`
   (timestamp ms UTC; pre-1970 timestamps are preserved losslessly as signed
-  milliseconds, and absent timestamps are `NULL`),
+  milliseconds, absent timestamps and Go zero-time sentinels are `NULL`),
   `etag_md5` (fixed_size_binary(16)), `etag_parts` (uint16), `etag_other`
   (string), `storage_class` (string, dictionary-encoded in Parquet).
   `--delimiter` adds folder rows (`size = 0`, metadata null).
-- **`list --versions` (`s3tl.list-versions/2`)**: adds `version_id` (string),
+- **`list --versions` (`s3tl.list-versions/3`)**: adds `version_id` (string),
   `is_latest` (bool), `is_delete_marker` (bool), ordered newest-first per key.
-- **`diff` (`s3tl.diff/2`)**: writes differing keys only, relative to each
+- **`diff` (`s3tl.diff/3`)**: writes differing keys only, relative to each
   side's prefix, in key order across parts: `key`, `status`
   (`left_only` / `right_only` / `changed`), plus `left_*` and `right_*`
   (`size`, `last_modified`, `etag_md5`, `etag_parts`, `etag_other`). Equal keys
   are counted in `diff.equal`.
-- **Parquet v2 engine compatibility**: files use standard Parquet v2 data pages
-  (`DELTA_BYTE_ARRAY`, `DELTA_BINARY_PACKED`, `RLE_DICTIONARY`, `PLAIN` + Zstd),
-  readable directly by DuckDB, Polars, Apache Arrow / PyArrow, Apache Spark,
-  Trino, ClickHouse, and DataFusion (legacy Parquet v1-only readers such as old
-  Hive/Impala releases are not supported).
+- **Parquet v2 native Page Index & Statistics**: files use Parquet v2 data pages
+  (`DELTA_BYTE_ARRAY`, `DELTA_BINARY_PACKED`, `RLE_DICTIONARY`, `PLAIN` + Zstd)
+  with native `ColumnIndex` + `OffsetIndex` (16,384-row pages on `key`, `size`,
+  `last_modified`), all-column `Statistics`, and verified `sorting_columns`
+  (`key ASC`), enabling direct page-level predicate pushdown and zero-sort
+  reads in DuckDB, Polars, Apache Arrow / PyArrow, Spark, Trino, ClickHouse,
+  and DataFusion. All control/temp files start with `_` or `._` so lakehouse
+  readers auto-ignore them.
 - **NDJSON (`list -o -`)**: `{"key","size","last_modified","etag","storage_class"}`
   (plus `version_id`, `is_latest`, `is_delete_marker` with `--versions`).
 - **S3 output (`-o s3://bucket/prefix/`)**: streams 16 MiB multipart parts
-  directly to S3, rotating across `part-NNNNN.parquet` every 10M rows to stay
-  well below S3's 10,000-part limit; parts are finalized on full success before
-  uploading `_result.json` as the completion marker (S3 has no cross-object
-  transactions, so readers should treat `_result.json` with `ok: true` as
-  authoritative), and any error/interrupt aborts and cleans up (not resumable).
+  directly to S3 into Run-Tag isolated `part-<run_tag>-NNNNN.parquet` objects
+  (rotating every 10M rows), uses Fail-Closed preflight checks, and publishes
+  `_manifest.json` atomically via conditional `If-None-Match: *` (concurrent
+  losers roll back only their own `part-<run_tag>-*` objects without touching
+  the winner). Interrupted or mid-run failed runs persist `_checkpoint` on S3
+  for seamless `--resume`.
 
 ## Interrupt and Resume
 
-Local `-o DIR` runs (`list` and `diff`) rotate Parquet parts incrementally and
-append CRC32-framed commits to `DIR/_checkpoint.wal`. On `Ctrl-C`, `SIGTERM`,
-hard `SIGKILL`, or mid-run network/setup/output failure (including disk full),
-already-committed parts and `_checkpoint.wal` are preserved — rerun the same
-command with `--resume` (a second `SIGINT`/`SIGTERM` exits immediately with
-code 130 without emitting JSON):
+Both local `-o DIR` and S3 `-o s3://` runs (`list` and `diff`) persist an
+immutable CRC32-framed chunk ledger (`_checkpoint`, `s3tl.ledger/5`). On
+`Ctrl-C`, `SIGTERM`, hard `SIGKILL`, or mid-run network/setup/output failure
+(including disk full), already-committed chunks and `_checkpoint` are preserved.
+`--resume` is 100% idempotent:
 
 ```bash
-s3tl list s3://my-bucket/ -o out/            # stopped: exit 130
-s3tl list s3://my-bucket/ -o out/ --resume   # completes missing ranges
+# Safe to run unconditionally in retries/pipelines (local or s3://):
+s3tl list s3://my-bucket/ -o out/ --resume
+s3tl list s3://my-bucket/ -o s3://reports/inv/ --resume
 ```
 
-`_checkpoint.wal` is removed when the run succeeds, and `_result.json` reports
-cumulative `stats.{objects,folders,bytes}` and `diff.*` counts across all
-resumed runs. Resuming a completed dataset with matching parameters replays
-`_result.json` (exit 0).
+- Empty target (or leftover temp files only) → starts fresh (`resume_state: "fresh"`).
+- Matching `_checkpoint` → continues remaining ranges (`resume_state: "resumed"`).
+- Matching completed `_manifest.json` → returns immediately with zero S3 scans (`resume_state: "already_completed"`, exit 0).
+- Mismatched parameters → fails fast (`usage.checkpoint_mismatch`, exit 2).
+
+`_checkpoint` is removed on completion, and `_manifest.json` reports exact
+cumulative totals derived by pure-folding the committed chunk ledger.
 
 ## Docs
 
-- [docs/agent-usage.md](docs/agent-usage.md) — JSON result schema, error codes, WAL & trace contract
-- [docs/tuning.md](docs/tuning.md) — Partitioning, splitting, congestion window, and Parquet v2 architecture
+- [docs/agent-usage.md](docs/agent-usage.md) — `s3tl.result/2` schema, error codes, ledger & trace contract
+- [docs/tuning.md](docs/tuning.md) — Partitioning, splitting, congestion window, SIMD, and Parquet v2 Page Index architecture
 - [docs/providers.md](docs/providers.md) — AWS S3, MinIO, R2, B2, OSS, BOS, proxy, and `s3tl check`
 - [docs/development.md](docs/development.md) — Building, testing, and benchmarking locally
 - [docs/releasing.md](docs/releasing.md) — Release packaging and verification

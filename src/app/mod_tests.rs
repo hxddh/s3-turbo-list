@@ -91,7 +91,7 @@ fn panic_hook_emits_internal_panic_json_and_exits_1_in_subprocess() {
         .find('{')
         .unwrap_or_else(|| panic!("missing JSON on stdout: {stdout}"));
     let doc: serde_json::Value = serde_json::from_str(&stdout[json_start..]).unwrap();
-    assert_eq!(doc["schema"], "s3tl.result/1");
+    assert_eq!(doc["schema"], "s3tl.result/2");
     assert_eq!(doc["command"], "list");
     assert_eq!(doc["exit_code"], 1);
     assert_eq!(doc["error"]["code"], "internal.panic");
@@ -120,7 +120,7 @@ fn panic_hook_emits_internal_panic_json_and_exits_1_in_subprocess() {
         .find(|l| l.starts_with('{'))
         .unwrap_or_else(|| panic!("missing JSON on stderr: {stderr}"));
     let doc2: serde_json::Value = serde_json::from_str(last_json).unwrap();
-    assert_eq!(doc2["schema"], "s3tl.result/1");
+    assert_eq!(doc2["schema"], "s3tl.result/2");
     assert_eq!(doc2["exit_code"], 1);
     assert_eq!(doc2["error"]["code"], "internal.panic");
 }

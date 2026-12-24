@@ -1,16 +1,19 @@
-# The s3tl Contract
+# The s3tl Contract (`v5.0.0`)
 
 Machine-readable specification for scripts, CI jobs, and agents.
 
 ## Streams
 
-- **stdout** carries one JSON result document (`s3tl.result/1`) for every
+- **stdout** carries one JSON result document (`s3tl.result/2`) for every
   invocation (success, failure, usage error, `--dry-run`, `check`).
 - With `list -o -`, stdout carries NDJSON rows (unordered) and the result JSON
   is the **last line of stderr** (compact JSON). The first frames flush early
   so closing the pipe (e.g. `| head -n 1`) cancels pending S3 requests
   immediately and stops the run with exit 5 (`output.write_failed`).
-- All other stderr output is human diagnostics (`-v` / `-vv`, failure summary).
+- On interactive TTY stderr (when not `-o -` and not `--trace -`), `s3tl`
+  renders a single-line in-place `\r` progress bar (rate, requests, concurrency)
+  and clears it cleanly before exit. When stderr is not a TTY (pipes/CI/agents),
+  **0 bytes of ANSI or progress noise are emitted**.
 - `s3tl` never prompts. `--help` and `--version` print text and exit 0.
 
 ## Exit Codes
@@ -22,34 +25,34 @@ Machine-readable specification for scripts, CI jobs, and agents.
 | 2 | usage | `usage.*` | Fix CLI arguments or output path. |
 | 3 | setup | `auth.*`, `config.*`, `endpoint.*`, `compat.*` | Fix credentials, bucket, region, or endpoint. |
 | 4 | retryable | `net.*` | Retry later (`--resume` when `resume.checkpoint` is set). |
-| 5 | output | `output.*` | Fix destination (disk space, permissions, closed pipe); rerun with `--resume` when `resume.checkpoint` is set. |
-| 130 | interrupted | `interrupted` | For `-o DIR`, rerun with `--resume`. A second `SIGINT`/`SIGTERM` exits immediately with code 130 without emitting JSON. |
+| 5 | output | `output.*` | Fix destination (disk space, permissions, conflict, closed pipe); rerun with `--resume` when `resume.checkpoint` is set. |
+| 130 | interrupted | `interrupted` | For `-o DIR` or `-o s3://`, rerun with `--resume`. A second `SIGINT`/`SIGTERM` exits immediately with code 130 without emitting JSON. |
 
 `error.retryable` is `true` only for exit codes 4 and 130.
 
-## Result Document (`s3tl.result/1`)
+## Result Document (`s3tl.result/2`)
 
 All top-level keys are always present (`null` when not applicable):
 
 | Key | Type | Notes |
 |---|---|---|
-| `schema` | string | `"s3tl.result/1"` |
+| `schema` | string | `"s3tl.result/2"` |
 | `version` | string | `s3tl` version |
 | `command` | string | `list`, `diff`, `check`, or `unknown` |
 | `ok` | bool | `exit_code == 0` |
 | `status` | string | `success`, `failed`, `interrupted`, or `planned` |
 | `exit_code` | int | See exit code table |
-| `error` | object \| null | `{code, message, retryable, hint}` |
+| `error` | object \| null | `{code, message, retryable, hint, stage, retry_after_ms, recovery_action}` |
 | `source`, `target` | object \| null | `{url, bucket, prefix, region, endpoint_url, path_style, delimiter}` (`endpoint_url` redacted; `null` = AWS S3) |
 | `versions` | bool \| null | `list`: whether `--versions` was enabled (`null` for `diff` / `check`) |
 | `compare` | string \| null | `diff`: comparison mode (`etag`, `size`, `checksum`; `null` for `list` / `check`) |
-| `output` | object \| null | `{format, path, files: [{path, rows, bytes}], rows}` (`rows` = rows written in this run; `0` if rolled back) |
-| `stats` | object \| null | `{objects, folders, bytes, elapsed_secs, throttled, timeouts, top_prefixes, requests, probes, hedged, head_requests, segments, avg_concurrency, peak_concurrency}` (`objects`, `folders`, `bytes` are cumulative across `--resume` runs; timing/request metrics are per-run) |
-| `diff` | object \| null | `{left_only, right_only, changed, equal, verified_equal, unverified}` (cumulative across `--resume` runs) |
-| `resume` | object \| null | `{resumed, checkpoint, remaining_ranges}` |
+| `output` | object \| null | `{format, path, glob, schema, files: [{path, rows, bytes, min_key, max_key}], rows}` (also populated with `schema` / `glob` on `--dry-run`) |
+| `stats` | object \| null | `{objects, folders, bytes, elapsed_secs, throttled, timeouts, top_prefixes, requests, probes, hedged, head_requests, segments, avg_concurrency, peak_concurrency}` (dataset counts pure-folded from committed ledger; timing/request metrics per-run) |
+| `diff` | object \| null | `{left_only, right_only, changed, equal, verified_equal, unverified}` (pure-folded from committed ledger) |
+| `resume` | object \| null | `{resumed, resume_state, resume_command, checkpoint, remaining_ranges}` (`resume_state`: `fresh` \| `resumed` \| `already_completed`) |
 | `plan` | object \| null | `--dry-run` only: `{partitioning, partitioning_reason, concurrency, compare, versions, no_sign_request, request_url, max_keys, resume_ranges, first_part, already_complete, region}` |
 | `check` | object \| null | `check` only: `{credentials, region, endpoint_url, path_style, request_url, proxy, probe}` |
-| `warnings` | string[] | Non-fatal warnings |
+| `warnings` | string[] | Non-fatal warnings (including probe overhead warnings when `probes > requests` on successful runs) |
 
 `check.probe` (when a URL is passed) contains `{endpoint_url, region, bucket,
 addressing_style, overall_status: compatible|partial|incompatible, tests,
@@ -67,13 +70,12 @@ With `--no-sign-request`, `check.credentials` reports `{"found": null, "skipped"
 | `usage.invalid_region` | 2 | Invalid or malformed region name. |
 | `usage.invalid_output` | 2 | Disallowed `-o` value (e.g. `diff -o -`). |
 | `usage.output_not_a_directory` | 2 | `-o` path exists and is a file. |
-| `usage.output_not_empty` | 2 | `-o DIR` is non-empty or `-o s3://` prefix has objects. |
+| `usage.output_not_empty` | 2 | `-o DIR` is non-empty or `-o s3://` prefix already has objects. |
 | `usage.output_locked` | 2 | `-o DIR` is actively locked by another running `s3tl` process (`._s3tl.lock`). |
-| `usage.resume_needs_output` | 2 | `--resume` requires a local `-o DIR`. |
-| `usage.no_checkpoint` | 2 | No resumable WAL and no matching completed dataset. |
-| `usage.checkpoint_mismatch` | 2 | Checkpoint belongs to a different source/target/options. |
-| `usage.checkpoint_unreadable` | 2 | Corrupt or non-WAL `_checkpoint.wal`, or missing referenced part file. |
-| `usage.invalid_trace` | 2 | `--trace` is empty or conflicts with stdout result stream (including aliases/symlinks; `/dev/null` is allowed when stdout is also `/dev/null`). |
+| `usage.resume_needs_output` | 2 | `--resume` requires `-o DIR` or `-o s3://...`. |
+| `usage.checkpoint_mismatch` | 2 | `_checkpoint` or `_manifest.json` belongs to a different source/target/options. |
+| `usage.checkpoint_unreadable` | 2 | Corrupt or non-ledger `_checkpoint`, or missing referenced part file. |
+| `usage.invalid_trace` | 2 | `--trace` is empty or conflicts with stdout result stream (including aliases/symlinks). |
 | `auth.missing_credentials` | 3 | No credentials found in AWS chain. |
 | `auth.credentials_error` | 3 | Credential provider failed (SSO/process/profile/IMDS configuration error). |
 | `auth.expired_token` | 3 | Session token expired or invalid. |
@@ -94,76 +96,58 @@ With `--no-sign-request`, `check.credentials` reports `{"found": null, "skipped"
 | `net.timeout` | 4 | Requests timed out past retry budget. |
 | `net.unavailable` | 4 | Repeated 5xx server errors. |
 | `net.error` | 4 | Other transient transport, service, or credential-refresh failure. |
+| `output.conflict` | 5 | Concurrent writer published `_manifest.json` first (`412 PreconditionFailed`); loser's isolated parts rolled back cleanly. |
 | `output.write_failed` | 5 | Local file, result JSON (`stdout` or `-o -` `stderr`)/pipe write, or S3 multipart upload failed. |
 | `internal.error`, `internal.panic` | 1 | Unexpected internal failure. |
 | `interrupted` | 130 | Stopped by `SIGINT` / `SIGTERM`. |
 
-## Dataset Directory & Crash-Recovery WAL
+## Immutable Chunk Ledger & Dataset Layout
 
-Local `-o DIR` datasets contain:
+Both local `-o DIR` and S3 `-o s3://bucket/prefix/` datasets use the same
+lakehouse-clean file naming (all control/temp files start with `_` or `._`):
 
-| File | Description |
+| File / Object | Description |
 |---|---|
-| `part-NNNNN.parquet` | Committed Parquet v2 parts (atomic rename from `.part-NNNNN.parquet.tmp`). |
-| `_result.json` | Copy of the result JSON written on commit. |
-| `_checkpoint.wal` | Single-file CRC32-framed binary WAL (`s3tl.wal/3`, magic `S3TLWAL3`), created atomically and deleted on completion. |
-| `._s3tl.lock` | Advisory exclusive lockfile held while a run writes to `DIR` and removed on exit. |
+| `part-<run_tag>-NNNNN.parquet` | Run-Tag isolated committed Parquet v2 parts (local atomic rename from `._part-<run_tag>-NNNNN.parquet.tmp`). |
+| `_manifest.json` | Authoritative atomic publish fence (`s3tl.result/2` + `run_tag` + identity). |
+| `_checkpoint` | Immutable CRC32-framed chunk ledger (`s3tl.ledger/5`, magic `S3TLLDG5`), deleted upon publishing `_manifest.json`. |
+| `._s3tl.lock` | Local advisory exclusive lockfile held while a run writes to `DIR` and removed on exit. |
 
-- Long runs rotate parts incrementally and append synced WAL commits (with
-  cumulative totals and `top_prefixes` sketches), so `SIGKILL`, OOM, or mid-run
-  output errors (such as disk full / `ENOSPC`) preserve durable committed parts
-  and `_checkpoint.wal` for `--resume`. Sparse-diff and zero-diff runs also
-  flush periodic synced WAL progress commits as equal keys advance (without
-  fragmenting tiny open diff buffers into tiny part files) so hard `SIGKILL`
-  keeps resumable checkpoints.
-- Recovery validates every frame's CRC32 from raw bytes, verifies all
-  referenced parts exist on disk, stops cleanly before any torn or corrupt tail,
-  and deletes unaccounted parts and `.tmp` files. A fresh `-o DIR` run also
-  self-heals leftover orphan `.*.tmp` files and unlocked `._s3tl.lock` files
-  (after acquiring the lock), while still rejecting any committed parts or WAL
-  unless `--resume` is passed.
-- **A dataset is complete when `_result.json` has `ok: true` and
-  `_checkpoint.wal` is absent.**
-- Resuming an already-complete dataset with matching parameters replays
-  `_result.json` (exit 0).
-- Parquet file key-value metadata records `s3tl.schema` = `s3tl.list/2`,
-  `s3tl.list-versions/2`, or `s3tl.diff/2` and `created_by` =
-  `s3tl version <version>`. Pre-1970 `last_modified` timestamps and
-  `1970-01-01T00:00:00Z` are preserved losslessly as signed milliseconds;
-  absent timestamps and Go zero-time sentinels (`0001-01-01T00:00:00Z`) are
-  written as `NULL`.
-
-## S3 Output (`-o s3://bucket/prefix/`)
-
-Streams 16 MiB multipart parts directly to S3 with no local disk spooling,
-rotating to a new `part-NNNNN.parquet` object every 10M rows so large datasets
-never hit S3's 10,000-part per-object limit. On full success, `s3tl` re-checks
-that the target prefix is still empty, finalizes the multipart part objects,
-and uploads `prefix/_result.json` (`ok: true`) last using conditional
-`If-None-Match: *` (with automatic HTTP 501 fallback on endpoints that do not
-support conditional PUT) so concurrent writers never silently overwrite a
-winning run's `_result.json`. Because S3 has no cross-object transactions,
-parts become visible as they complete; **downstream consumers should treat
-`prefix/_result.json` with `ok: true` as the authoritative dataset completion
-marker.** Any error or interrupt drains in-flight part uploads, aborts
-unfinished multipart uploads, and best-effort deletes already-completed parts
-(surfacing any failed rollback deletes honestly in `error.message` and
-`warnings`). Not resumable.
+- **Single source of truth**: every committed part (or zero-row equal-diff
+  progress commit) appends one CRC32-sealed `CommittedChunk` record (`rows`,
+  `file_bytes`, `objects`, `folders`, `data_bytes`, `min_key`, `max_key`,
+  `diff`, `prefix_sketch`). Uncommitted buffers are pure in-memory drafts;
+  final `stats`, `diff`, `top_prefixes`, and `output.files` are derived solely
+  by pure-folding the committed ledger.
+- **100% idempotent `--resume` (local & S3)**:
+  - Empty target / orphan temps only → starts fresh (`resume_state: "fresh"`).
+  - Matching `_checkpoint` → resumes remaining ranges (`resume_state: "resumed"`), inheriting `run_tag`.
+  - Matching `_manifest.json` → zero source scans, replays manifest immediately (`resume_state: "already_completed"`, exit 0).
+  - Mismatched parameters → fails fast (`usage.checkpoint_mismatch`, exit 2).
+- **Fail-Closed S3 preflight & Run-Tag isolation**: `-o s3://` verifies prefix
+  emptiness fail-closed (if `ListObjectsV2` returns `403`, falls back to
+  `HEAD _manifest.json` + `HEAD _checkpoint`; if still unreadable, refuses).
+  On completion, `_manifest.json` is uploaded with conditional
+  `If-None-Match: *` (with HTTP 501 fallback + warning). On `412` conflict, the
+  losing run deletes **only** its own `part-<run_tag>-*` objects — zero damage
+  to the winning run.
+- **Parquet `s3tl.*/3` metadata**: `s3tl.schema` = `s3tl.list/3`,
+  `s3tl.list-versions/3`, or `s3tl.diff/3`; `created_by` =
+  `s3tl version <version>`; native `ColumnIndex` + `OffsetIndex` (16,384-row
+  pages on `key`, `size`, `last_modified`), all-column `Statistics`, and
+  verified `sorting_columns` (`key ASC`).
 
 ## Recipes
 
 ```bash
-# Retry or resume based on exit class
-out=$(s3tl list s3://b/p/ -o run/); code=$?
+# Idempotent pipeline step (safe on first run, retry, or replay — local or S3)
+out=$(s3tl list s3://b/p/ -o run/ --resume); code=$?
 case $code in
   0) jq -r '.output.files[].path' <<<"$out" ;;
   4|130)
-    if jq -e '.resume.checkpoint' <<<"$out" >/dev/null; then
-      s3tl list s3://b/p/ -o run/ --resume
-    else
-      sleep 60; s3tl list s3://b/p/ -o run/
-    fi ;;
-  *) jq -r '.error.code, .error.hint' <<<"$out"; exit $code ;;
+    cmd=$(jq -r '.resume.resume_command // empty' <<<"$out")
+    echo "retryable ($code): $cmd" >&2 ;;
+  *) jq -r '.error.code, .error.stage, .error.recovery_action' <<<"$out"; exit $code ;;
 esac
 
 # Check if two prefixes are identical
@@ -174,13 +158,8 @@ s3tl diff s3://a/p/ s3://b/p/ \
 ## Trace Events (`--trace`)
 
 JSONL, one event per request (`ListObjectsV2`, `ListObjectVersions`,
-`HeadBucket`, `Probe`, plus `ListObjectsV2SegmentSummary` /
-`ListObjectVersionsSegmentSummary` per segment) with fields: `timestamp`,
-`operation`, `endpoint_url` (redacted), `region`, `addressing_style`, `bucket`,
-`prefix`, `delimiter`, `start_after`, `max_keys`, `continuation_token`,
-`http_status`, `s3_error_code`, `s3_error_message`, `request_id`,
-`request_id_2`, `retry_attempt`, `latency_ms`, `retryable`, `fatal`,
-`is_truncated`, `next_continuation_token`, `key_count`, `contents_count`,
-`common_prefixes_count`, `first_key`, `last_key`, `hedged`, and segment summary
-fields (`segment_index`, `segment_pages`, `segment_objects`,
-`segment_common_prefixes`, `ended_by`, `end_before`).
+`HeadBucket`, `Probe`, `ListObjectsV2SegmentSummary` /
+`ListObjectVersionsSegmentSummary`), plus a 1 Hz `progress` heartbeat event
+(`operation: "progress"`, `elapsed_ms`, `objects`, `bytes`, `requests`,
+`probes`, `in_flight`, `window_limit`). Every secret/token in URLs, headers,
+and reflected error bodies is redacted before output.

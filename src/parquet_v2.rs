@@ -31,9 +31,15 @@ use crate::core::{
     ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST, SparseStringArena, extra_storage_classes_snapshot,
 };
 use crate::parquet_thrift::{
-    ColumnChunkMeta, ColumnSpec, ColumnStats, CompressionCodec, Encoding, Layout, PageEncodingStat,
-    PageType, columns_for, write_data_page_v2_header, write_dictionary_page_header,
+    BoundaryOrder, ColumnChunkMeta, ColumnPageIndex, ColumnSpec, ColumnStats, CompressionCodec,
+    Encoding, Layout, PageEncodingStat, PageIndexEntry, PageType, columns_for,
+    write_data_page_v2_header, write_dictionary_page_header,
 };
+
+/// Target rows per `DataPageV2` for multi-page indexed columns (`key`, `size`,
+/// `last_modified`) so DuckDB / Spark / Polars / PyArrow can prune at 16k-row
+/// page granularity inside each Row Group via `ColumnIndex` + `OffsetIndex`.
+const PAGE_INDEX_ROWS: usize = 16_384;
 
 /// Payload body for an [`EncodedColumnChunk`]: either empty (compressed
 /// payload lives in `prefix`), a single `Bytes` buffer, or zero-copy moved
@@ -184,11 +190,15 @@ fn zstd_compress_slices_into(
                 &mut guard.as_mut().expect("just initialized").1
             }
         };
-        cctx.set_pledged_src_size(Some(total_len as u64))
-            .map_err(|code| format!("ZSTD pledged size failed: {code}"))?;
-
         dst.clear();
         dst.reserve(zstd::zstd_safe::compress_bound(total_len));
+        if slices.len() == 1 {
+            cctx.compress2(dst, slices[0])
+                .map_err(|code| format!("ZSTD compress2 failed: {code}"))?;
+            return Ok(());
+        }
+        cctx.set_pledged_src_size(Some(total_len as u64))
+            .map_err(|code| format!("ZSTD pledged size failed: {code}"))?;
         let empty_fallback: [&[u8]; 1] = [&[]];
         let input_slices: &[&[u8]] = if slices.is_empty() {
             &empty_fallback
@@ -580,12 +590,29 @@ impl DeltaI64Encoder {
         self.in_block = 0;
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish_slice(&mut self) -> &[u8] {
         debug_assert!(self.total_count == 0 || self.started);
         if !self.started {
             put_zigzag_i64(&mut self.out, 0);
+            self.started = true;
         }
         self.flush_block();
+        &self.out
+    }
+
+    fn reset(&mut self, total_count: usize) {
+        self.out.clear();
+        put_uleb128(&mut self.out, 128);
+        put_uleb128(&mut self.out, 4);
+        put_uleb128(&mut self.out, total_count as u64);
+        self.total_count = total_count;
+        self.started = false;
+        self.prev = 0;
+        self.in_block = 0;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let _ = self.finish_slice();
         self.out
     }
 }
@@ -669,11 +696,27 @@ impl DeltaI32Encoder {
         self.in_block = 0;
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    fn finish_slice(&mut self) -> &[u8] {
         if !self.started {
             put_zigzag_i64(&mut self.out, 0);
+            self.started = true;
         }
         self.flush_block();
+        &self.out
+    }
+
+    fn reset(&mut self, total_count: usize) {
+        self.out.clear();
+        put_uleb128(&mut self.out, 128);
+        put_uleb128(&mut self.out, 4);
+        put_uleb128(&mut self.out, total_count as u64);
+        self.started = false;
+        self.prev = 0;
+        self.in_block = 0;
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let _ = self.finish_slice();
         self.out
     }
 }
@@ -886,6 +929,17 @@ fn finalize_column_chunk(
     };
     debug_assert_eq!(prefix.len() + body.len(), total_compressed_size);
 
+    let data_page_compressed_size = i32::try_from(data_hdr.len() + def_len + val_len)
+        .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?;
+    let page_index = ColumnPageIndex::single_page(
+        rel_data_page_offset,
+        data_page_compressed_size,
+        statistics.as_ref(),
+        num_rows,
+        num_nulls,
+        BoundaryOrder::Unordered,
+    );
+
     Ok(EncodedColumnChunk {
         prefix,
         body,
@@ -901,8 +955,204 @@ fn finalize_column_chunk(
             rel_dict_page_offset,
             statistics,
             unencoded_byte_array_data_bytes: unencoded_byte_array_bytes,
+            page_index,
         },
     })
+}
+
+/// Accumulates multiple `DataPageV2` pages into one contiguous column chunk
+/// while recording exact per-page `ColumnIndex` and `OffsetIndex` metadata.
+struct MultiPageBuilder {
+    col: &'static ColumnSpec,
+    compression: CompressionConfig,
+    encoding: Encoding,
+    out: Vec<u8>,
+    data_hdr: Vec<u8>,
+    pages: Vec<PageIndexEntry>,
+    total_rows: usize,
+    total_uncompressed_size: usize,
+    any_compressed: bool,
+    has_def_levels: bool,
+}
+
+impl MultiPageBuilder {
+    fn new(
+        col: &'static ColumnSpec,
+        compression: CompressionConfig,
+        encoding: Encoding,
+        est_bytes: usize,
+        est_pages: usize,
+    ) -> Self {
+        Self {
+            col,
+            compression,
+            encoding,
+            out: Vec::with_capacity(est_bytes),
+            data_hdr: Vec::with_capacity(48),
+            pages: Vec::with_capacity(est_pages),
+            total_rows: 0,
+            total_uncompressed_size: 0,
+            any_compressed: false,
+            has_def_levels: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_page_slices(
+        &mut self,
+        def_levels: &[u8],
+        value_slices: &[&[u8]],
+        num_rows: usize,
+        num_nulls: usize,
+        min_value: Option<Vec<u8>>,
+        max_value: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        let def_len = def_levels.len();
+        if def_len > 0 {
+            self.has_def_levels = true;
+        }
+        let val_raw_len: usize = value_slices.iter().map(|s| s.len()).sum();
+        let uncomp_size = def_len + val_raw_len;
+        let uncomp_size_i32 =
+            i32::try_from(uncomp_size).map_err(|_| "Parquet data page exceeds i32::MAX")?;
+        let num_rows_i32 =
+            i32::try_from(num_rows).map_err(|_| "Parquet data page exceeds i32::MAX rows")?;
+        let num_nulls_i32 =
+            i32::try_from(num_nulls).map_err(|_| "Parquet null count exceeds i32::MAX")?;
+        let def_len_i32 =
+            i32::try_from(def_len).map_err(|_| "Parquet def_levels exceeds i32::MAX")?;
+
+        let rel_offset = self.out.len() as i64;
+        let first_row_index = self.total_rows as i64;
+        self.data_hdr.clear();
+        let mut wrote_compressed = false;
+
+        if let Some(lvl) = self.compression.zstd_level
+            && val_raw_len > 128
+        {
+            wrote_compressed = LOCAL_COMPRESS_SCRATCH.with(|slot| -> Result<bool, String> {
+                let mut scratch = slot.borrow_mut();
+                zstd_compress_slices_into(lvl, value_slices, val_raw_len, &mut scratch)?;
+                let used = if scratch.len() < val_raw_len {
+                    write_data_page_v2_header(
+                        &mut self.data_hdr,
+                        uncomp_size_i32,
+                        i32::try_from(def_len + scratch.len())
+                            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
+                        num_rows_i32,
+                        num_nulls_i32,
+                        num_rows_i32,
+                        self.encoding,
+                        def_len_i32,
+                        true,
+                    );
+                    self.out.extend_from_slice(&self.data_hdr);
+                    self.out.extend_from_slice(def_levels);
+                    self.out.extend_from_slice(&scratch);
+                    true
+                } else {
+                    false
+                };
+                if scratch.capacity() > MAX_LOCAL_COMPRESS_SCRATCH_CAP {
+                    scratch.clear();
+                    scratch.shrink_to(4 * 1024 * 1024);
+                }
+                Ok(used)
+            })?;
+        }
+
+        if wrote_compressed {
+            self.any_compressed = true;
+        } else {
+            write_data_page_v2_header(
+                &mut self.data_hdr,
+                uncomp_size_i32,
+                uncomp_size_i32,
+                num_rows_i32,
+                num_nulls_i32,
+                num_rows_i32,
+                self.encoding,
+                def_len_i32,
+                false,
+            );
+            self.out.extend_from_slice(&self.data_hdr);
+            self.out.extend_from_slice(def_levels);
+            for s in value_slices {
+                self.out.extend_from_slice(s);
+            }
+        }
+
+        let compressed_size = i32::try_from(self.out.len() as i64 - rel_offset)
+            .map_err(|_| "Parquet page size exceeds i32::MAX")?;
+        self.total_uncompressed_size += self.data_hdr.len() + uncomp_size;
+        self.total_rows += num_rows;
+
+        let null_page = num_nulls == num_rows;
+        self.pages.push(PageIndexEntry {
+            rel_offset,
+            compressed_size,
+            first_row_index,
+            null_page,
+            min_value: if null_page {
+                Vec::new()
+            } else {
+                min_value.unwrap_or_default()
+            },
+            max_value: if null_page {
+                Vec::new()
+            } else {
+                max_value.unwrap_or_default()
+            },
+            null_count: num_nulls as i64,
+        });
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        statistics: Option<ColumnStats>,
+        unencoded_byte_array_data_bytes: Option<i64>,
+        boundary_order: BoundaryOrder,
+    ) -> EncodedColumnChunk {
+        let mut encodings = Vec::with_capacity(2);
+        if self.has_def_levels && self.encoding != Encoding::Rle {
+            encodings.push(Encoding::Rle);
+        }
+        encodings.push(self.encoding);
+        let page_count = self.pages.len() as i32;
+        let total_compressed_size = self.out.len();
+        let codec = if self.any_compressed {
+            self.compression.codec
+        } else {
+            CompressionCodec::Uncompressed
+        };
+        let page_index = (!self.pages.is_empty()).then_some(ColumnPageIndex {
+            pages: self.pages,
+            boundary_order,
+        });
+        EncodedColumnChunk {
+            prefix: self.out,
+            body: ChunkBody::Empty,
+            meta: ColumnChunkMeta {
+                col: self.col,
+                codec,
+                encodings,
+                encoding_stats: vec![PageEncodingStat {
+                    page_type: PageType::DataPageV2,
+                    encoding: self.encoding,
+                    count: page_count,
+                }],
+                num_values: self.total_rows as i64,
+                total_uncompressed_size: self.total_uncompressed_size as i64,
+                total_compressed_size: total_compressed_size as i64,
+                rel_data_page_offset: 0,
+                rel_dict_page_offset: None,
+                statistics,
+                unencoded_byte_array_data_bytes,
+                page_index,
+            },
+        }
+    }
 }
 
 /// Fast O(1) all-null optional column chunk (e.g. `etag_other` / `version_id`).
@@ -927,9 +1177,9 @@ fn encode_all_null_column(
 
 // ── Specialized Column Encoders ────────────────────────────
 
-/// Encode `key` (`BYTE_ARRAY`, `REQUIRED`, `DELTA_BYTE_ARRAY`) across key arenas,
-/// returning `(chunk, sorted_by_key)` where `sorted_by_key` is verified across every
-/// adjacent key pair (`prev <= cur`) at zero extra cost on the sorted fast path.
+/// Encode `key` (`BYTE_ARRAY`, `REQUIRED`, `DELTA_BYTE_ARRAY`) across key arenas
+/// in `PAGE_INDEX_ROWS`-row `DataPageV2` pages, returning `(chunk, sorted_by_key)`
+/// where `sorted_by_key` is verified across every adjacent key pair (`prev <= cur`).
 fn encode_keys_column<'a, I>(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
@@ -940,150 +1190,429 @@ fn encode_keys_column<'a, I>(
 where
     I: IntoIterator<Item = (&'a [u8], &'a [i32])>,
 {
-    let mut prefix_enc = DeltaI32Encoder::new(total_rows);
-    let mut suffix_enc = DeltaI32Encoder::new(total_rows);
-    let mut suffixes = Vec::with_capacity(total_key_bytes / 3 + 64);
+    if total_rows == 0 {
+        let mut pfx = DeltaI32Encoder::new(0).finish();
+        let sfx = DeltaI32Encoder::new(0).finish();
+        pfx.extend_from_slice(&sfx);
+        return finalize_column_chunk(
+            col,
+            CompressionConfig::UNCOMPRESSED,
+            None,
+            Vec::new(),
+            pfx,
+            Encoding::DeltaByteArray,
+            0,
+            0,
+            Some(ColumnStats::bytes(None, None, None, 0)),
+            Some(0),
+        )
+        .map(|chunk| (chunk, true));
+    }
 
-    let mut prev: &[u8] = &[];
+    let est_pages = total_rows.div_ceil(PAGE_INDEX_ROWS).max(1);
+    let mut builder = MultiPageBuilder::new(
+        col,
+        compression,
+        Encoding::DeltaByteArray,
+        total_key_bytes / 2 + 128 * est_pages,
+        est_pages,
+    );
+
+    let mut page_cap = total_rows.min(PAGE_INDEX_ROWS);
+    let mut prefix_enc = DeltaI32Encoder::new(page_cap);
+    let mut suffix_enc = DeltaI32Encoder::new(page_cap);
+    let mut suffixes = Vec::with_capacity((total_key_bytes / est_pages) / 3 + 64);
+    let mut page_rows = 0usize;
+    let mut page_prev: &[u8] = &[];
+    let mut page_min: Option<&[u8]> = None;
+    let mut page_max: Option<&[u8]> = None;
+
+    let mut prev_global: &[u8] = &[];
+    let mut has_prev_global = false;
     let mut sorted_asc = true;
     let mut min_key: Option<&[u8]> = None;
     let mut max_key: Option<&[u8]> = None;
+    let mut remaining_rows = total_rows;
+
+    let flush_page = |builder: &mut MultiPageBuilder,
+                      prefix_enc: &mut DeltaI32Encoder,
+                      suffix_enc: &mut DeltaI32Encoder,
+                      suffixes: &mut Vec<u8>,
+                      page_rows: &mut usize,
+                      page_prev: &mut &[u8],
+                      page_min: &mut Option<&[u8]>,
+                      page_max: &mut Option<&[u8]>,
+                      next_cap: usize|
+     -> Result<(), String> {
+        if *page_rows == 0 {
+            return Ok(());
+        }
+        let pfx_lens = prefix_enc.finish_slice();
+        let sfx_lens = suffix_enc.finish_slice();
+        let slices: [&[u8]; 3] = [pfx_lens, sfx_lens, suffixes.as_slice()];
+        builder.push_page_slices(
+            &[],
+            &slices,
+            *page_rows,
+            0,
+            page_min.map(<[u8]>::to_vec),
+            page_max.map(<[u8]>::to_vec),
+        )?;
+        if next_cap > 0 {
+            prefix_enc.reset(next_cap);
+            suffix_enc.reset(next_cap);
+        }
+        suffixes.clear();
+        *page_rows = 0;
+        *page_prev = &[];
+        *page_min = None;
+        *page_max = None;
+        Ok(())
+    };
 
     for (data, offsets) in arenas {
         let n = offsets.len().saturating_sub(1);
-        if n == 0 {
-            continue;
-        }
-        // Track chunk min/max across arena endpoints (and record peaks/valleys if unsorted).
-        let first = &data[offsets[0] as usize..offsets[1] as usize];
-        let last = &data[offsets[n - 1] as usize..offsets[n] as usize];
-        if min_key.is_none_or(|m| first < m) {
-            min_key = Some(first);
-        }
-        if max_key.is_none_or(|m| last > m) {
-            max_key = Some(last);
-        }
         for i in 0..n {
             let s = offsets[i] as usize;
             let e = offsets[i + 1] as usize;
             let cur = &data[s..e];
-            // If an input page is ever non-monotonic (`cur < prev`), `prev` is a
-            // local maximum and `cur` is a local minimum.
-            if cur < prev {
-                sorted_asc = false;
-                if min_key.is_none_or(|m| cur < m) {
-                    min_key = Some(cur);
-                }
-                if max_key.is_none_or(|m| prev > m) {
-                    max_key = Some(prev);
+            let pfx = common_prefix_len(page_prev, cur);
+            // Derive ascending-order check from the already-computed `pfx` when
+            // within the same page (0 extra `memcmp` calls per row!).
+            if sorted_asc && has_prev_global {
+                let lt_prev = if page_rows > 0 {
+                    if pfx < cur.len() && pfx < page_prev.len() {
+                        cur[pfx] < page_prev[pfx]
+                    } else {
+                        cur.len() < page_prev.len()
+                    }
+                } else {
+                    crate::utils::bytes_cmp_fast(cur, prev_global) == std::cmp::Ordering::Less
+                };
+                if lt_prev {
+                    sorted_asc = false;
                 }
             }
-            let pfx = common_prefix_len(prev, cur);
+            if sorted_asc {
+                if !has_prev_global {
+                    min_key = Some(cur);
+                }
+                max_key = Some(cur);
+                if page_rows == 0 {
+                    page_min = Some(cur);
+                }
+                page_max = Some(cur);
+            } else {
+                if min_key.is_none_or(|m| {
+                    crate::utils::bytes_cmp_fast(cur, m) == std::cmp::Ordering::Less
+                }) {
+                    min_key = Some(cur);
+                }
+                if max_key.is_none_or(|m| {
+                    crate::utils::bytes_cmp_fast(cur, m) == std::cmp::Ordering::Greater
+                }) {
+                    max_key = Some(cur);
+                }
+                if page_min.is_none_or(|m| {
+                    crate::utils::bytes_cmp_fast(cur, m) == std::cmp::Ordering::Less
+                }) {
+                    page_min = Some(cur);
+                }
+                if page_max.is_none_or(|m| {
+                    crate::utils::bytes_cmp_fast(cur, m) == std::cmp::Ordering::Greater
+                }) {
+                    page_max = Some(cur);
+                }
+            }
             let sfx = cur.len() - pfx;
             prefix_enc.put(pfx as i32);
             suffix_enc.put(sfx as i32);
             suffixes.extend_from_slice(&cur[pfx..]);
-            prev = cur;
+            page_prev = cur;
+            prev_global = cur;
+            has_prev_global = true;
+            page_rows += 1;
+            remaining_rows -= 1;
+
+            if page_rows == PAGE_INDEX_ROWS {
+                page_cap = remaining_rows.min(PAGE_INDEX_ROWS);
+                flush_page(
+                    &mut builder,
+                    &mut prefix_enc,
+                    &mut suffix_enc,
+                    &mut suffixes,
+                    &mut page_rows,
+                    &mut page_prev,
+                    &mut page_min,
+                    &mut page_max,
+                    page_cap,
+                )?;
+            }
         }
     }
 
-    let mut pfx_lens = prefix_enc.finish();
-    let sfx_lens = suffix_enc.finish();
-    let uncomp_len = pfx_lens.len() + sfx_lens.len() + suffixes.len();
-    let uncomp_i32 =
-        i32::try_from(uncomp_len).map_err(|_| "Parquet data page exceeds i32::MAX".to_string())?;
-    let rows_i32 = i32::try_from(total_rows)
-        .map_err(|_| "Parquet row group exceeds i32::MAX rows".to_string())?;
-    let stats = ColumnStats::bytes(min_key, max_key, None, 0);
-
-    // Stream the three delta segments directly into Zstd without concatenating
-    // the 3-6 MiB `suffixes` buffer into a temporary `values_raw` allocation.
-    if let Some(lvl) = compression.zstd_level
-        && uncomp_len > 0
-    {
-        let compressed =
-            LOCAL_COMPRESS_SCRATCH.with(|slot| -> Result<Option<(Vec<u8>, usize)>, String> {
-                let mut scratch = slot.borrow_mut();
-                let slices: [&[u8]; 3] = [&pfx_lens, &sfx_lens, &suffixes];
-                zstd_compress_slices_into(lvl, &slices, uncomp_len, &mut scratch)?;
-                let out = if scratch.len() < uncomp_len {
-                    let mut hdr = Vec::with_capacity(40);
-                    write_data_page_v2_header(
-                        &mut hdr,
-                        uncomp_i32,
-                        i32::try_from(scratch.len())
-                            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                        rows_i32,
-                        0,
-                        rows_i32,
-                        Encoding::DeltaByteArray,
-                        0,
-                        true,
-                    );
-                    let hdr_len = hdr.len();
-                    let mut combined = Vec::with_capacity(hdr_len + scratch.len());
-                    combined.extend_from_slice(&hdr);
-                    combined.extend_from_slice(&scratch);
-                    Some((combined, hdr_len))
-                } else {
-                    None
-                };
-                if scratch.capacity() > MAX_LOCAL_COMPRESS_SCRATCH_CAP {
-                    scratch.clear();
-                    scratch.shrink_to(4 * 1024 * 1024);
-                }
-                Ok(out)
-            })?;
-        if let Some((combined, hdr_len)) = compressed {
-            let total_compressed_size = combined.len();
-            let total_uncompressed_size = hdr_len + uncomp_len;
-            return Ok((
-                EncodedColumnChunk {
-                    prefix: combined,
-                    body: ChunkBody::Empty,
-                    meta: ColumnChunkMeta {
-                        col,
-                        codec: compression.codec,
-                        encodings: vec![Encoding::DeltaByteArray],
-                        encoding_stats: vec![PageEncodingStat {
-                            page_type: PageType::DataPageV2,
-                            encoding: Encoding::DeltaByteArray,
-                            count: 1,
-                        }],
-                        num_values: total_rows as i64,
-                        total_uncompressed_size: total_uncompressed_size as i64,
-                        total_compressed_size: total_compressed_size as i64,
-                        rel_data_page_offset: 0,
-                        rel_dict_page_offset: None,
-                        statistics: Some(stats),
-                        unencoded_byte_array_data_bytes: Some(total_key_bytes as i64),
-                    },
-                },
-                sorted_asc,
-            ));
-        }
-    }
-
-    pfx_lens.reserve(sfx_lens.len() + suffixes.len());
-    pfx_lens.extend_from_slice(&sfx_lens);
-    pfx_lens.extend_from_slice(&suffixes);
-
-    finalize_column_chunk(
-        col,
-        CompressionConfig::UNCOMPRESSED,
-        None,
-        Vec::new(),
-        pfx_lens,
-        Encoding::DeltaByteArray,
-        total_rows,
+    flush_page(
+        &mut builder,
+        &mut prefix_enc,
+        &mut suffix_enc,
+        &mut suffixes,
+        &mut page_rows,
+        &mut page_prev,
+        &mut page_min,
+        &mut page_max,
         0,
-        Some(stats),
-        Some(total_key_bytes as i64),
-    )
-    .map(|chunk| (chunk, sorted_asc))
+    )?;
+
+    let stats = ColumnStats::bytes(min_key, max_key, None, 0);
+    let boundary_order = if sorted_asc {
+        BoundaryOrder::Ascending
+    } else {
+        BoundaryOrder::Unordered
+    };
+    Ok((
+        builder.finish(Some(stats), Some(total_key_bytes as i64), boundary_order),
+        sorted_asc,
+    ))
 }
 
-/// Encode `size` (`INT64`, `UInt64`, `REQUIRED`, `DELTA_BINARY_PACKED`).
+/// Monomorphized paged `DELTA_BINARY_PACKED` encoder for required/optional
+/// signed (`i64`) and unsigned (`u64`) columns with exact Page Index metadata.
+struct PagedDeltaI64Writer<const UNSIGNED: bool, const OPTIONAL: bool> {
+    builder: MultiPageBuilder,
+    remaining: usize,
+    total_rows: usize,
+    page_rows: usize,
+    page_nulls: usize,
+    total_nulls: usize,
+    track_nulls: bool,
+    pmin: i64,
+    pmax: i64,
+    min_v: i64,
+    max_v: i64,
+    def: RleU8Encoder,
+    enc: DeltaI64Encoder,
+}
+
+impl<const UNSIGNED: bool, const OPTIONAL: bool> PagedDeltaI64Writer<UNSIGNED, OPTIONAL> {
+    #[inline]
+    const fn init_min() -> i64 {
+        if UNSIGNED { u64::MAX as i64 } else { i64::MAX }
+    }
+
+    #[inline]
+    const fn init_max() -> i64 {
+        if UNSIGNED { 0 } else { i64::MIN }
+    }
+
+    #[inline]
+    fn cmp_lt(a: i64, b: i64) -> bool {
+        if UNSIGNED {
+            (a as u64) < (b as u64)
+        } else {
+            a < b
+        }
+    }
+
+    #[inline]
+    fn cmp_gt(a: i64, b: i64) -> bool {
+        if UNSIGNED {
+            (a as u64) > (b as u64)
+        } else {
+            a > b
+        }
+    }
+
+    fn new(
+        col: &'static ColumnSpec,
+        compression: CompressionConfig,
+        total_rows: usize,
+        track_nulls: bool,
+    ) -> Self {
+        let est_pages = total_rows.div_ceil(PAGE_INDEX_ROWS).max(1);
+        let init_cap = total_rows.min(PAGE_INDEX_ROWS);
+        Self {
+            builder: MultiPageBuilder::new(
+                col,
+                compression,
+                Encoding::DeltaBinaryPacked,
+                total_rows * 2 + 128 * est_pages,
+                est_pages,
+            ),
+            remaining: total_rows,
+            total_rows,
+            page_rows: 0,
+            page_nulls: 0,
+            total_nulls: 0,
+            track_nulls: OPTIONAL && track_nulls,
+            pmin: Self::init_min(),
+            pmax: Self::init_max(),
+            min_v: Self::init_min(),
+            max_v: Self::init_max(),
+            def: RleU8Encoder::new(1, if OPTIONAL && track_nulls { 64 } else { 0 }),
+            enc: DeltaI64Encoder::new(init_cap),
+        }
+    }
+
+    #[inline(always)]
+    fn push_value(&mut self, v: i64) -> Result<(), String> {
+        if OPTIONAL && self.track_nulls {
+            self.def.put(1);
+        }
+        if Self::cmp_lt(v, self.min_v) {
+            self.min_v = v;
+        }
+        if Self::cmp_gt(v, self.max_v) {
+            self.max_v = v;
+        }
+        if Self::cmp_lt(v, self.pmin) {
+            self.pmin = v;
+        }
+        if Self::cmp_gt(v, self.pmax) {
+            self.pmax = v;
+        }
+        self.enc.put(v);
+        self.page_rows += 1;
+        self.remaining -= 1;
+        if self.page_rows == PAGE_INDEX_ROWS {
+            self.flush_page(self.remaining.min(PAGE_INDEX_ROWS))?;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_null(&mut self) -> Result<(), String> {
+        self.def.put(0);
+        self.page_nulls += 1;
+        self.total_nulls += 1;
+        self.page_rows += 1;
+        self.remaining -= 1;
+        if self.page_rows == PAGE_INDEX_ROWS {
+            self.flush_page(self.remaining.min(PAGE_INDEX_ROWS))?;
+        }
+        Ok(())
+    }
+
+    fn push_u64_slice(&mut self, mut slice: &[u64]) -> Result<(), String> {
+        while !slice.is_empty() {
+            let take = (PAGE_INDEX_ROWS - self.page_rows).min(slice.len());
+            let (chunk, rest) = slice.split_at(take);
+            slice = rest;
+            let mut pmin = self.pmin as u64;
+            let mut pmax = self.pmax as u64;
+            for &v in chunk {
+                if v < pmin {
+                    pmin = v;
+                }
+                if v > pmax {
+                    pmax = v;
+                }
+                self.enc.put(v as i64);
+            }
+            self.pmin = pmin as i64;
+            self.pmax = pmax as i64;
+            if pmin < (self.min_v as u64) {
+                self.min_v = pmin as i64;
+            }
+            if pmax > (self.max_v as u64) {
+                self.max_v = pmax as i64;
+            }
+            self.page_rows += take;
+            self.remaining -= take;
+            if self.page_rows == PAGE_INDEX_ROWS {
+                self.flush_page(self.remaining.min(PAGE_INDEX_ROWS))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_i64_slice_non_null(&mut self, mut slice: &[i64]) -> Result<(), String> {
+        while !slice.is_empty() {
+            let take = (PAGE_INDEX_ROWS - self.page_rows).min(slice.len());
+            let (chunk, rest) = slice.split_at(take);
+            slice = rest;
+            let mut pmin = self.pmin;
+            let mut pmax = self.pmax;
+            for &v in chunk {
+                if v < pmin {
+                    pmin = v;
+                }
+                if v > pmax {
+                    pmax = v;
+                }
+                self.enc.put(v);
+            }
+            self.pmin = pmin;
+            self.pmax = pmax;
+            if pmin < self.min_v {
+                self.min_v = pmin;
+            }
+            if pmax > self.max_v {
+                self.max_v = pmax;
+            }
+            self.page_rows += take;
+            self.remaining -= take;
+            if self.page_rows == PAGE_INDEX_ROWS {
+                self.flush_page(self.remaining.min(PAGE_INDEX_ROWS))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_page(&mut self, next_cap: usize) -> Result<(), String> {
+        if self.page_rows == 0 {
+            return Ok(());
+        }
+        let has_val = self.page_nulls < self.page_rows;
+        let def_bytes = if !OPTIONAL {
+            Vec::new()
+        } else if !self.track_nulls || self.page_nulls == 0 {
+            encode_constant_def_levels(self.page_rows, 1)
+        } else if !has_val {
+            encode_constant_def_levels(self.page_rows, 0)
+        } else {
+            std::mem::replace(&mut self.def, RleU8Encoder::new(1, 64)).finish()
+        };
+        let raw_slice: &[u8] = if has_val {
+            self.enc.finish_slice()
+        } else {
+            &[]
+        };
+        let slices: [&[u8]; 1] = [raw_slice];
+        let val_slices: &[&[u8]] = if raw_slice.is_empty() { &[] } else { &slices };
+        self.builder.push_page_slices(
+            &def_bytes,
+            val_slices,
+            self.page_rows,
+            self.page_nulls,
+            has_val.then(|| self.pmin.to_le_bytes().to_vec()),
+            has_val.then(|| self.pmax.to_le_bytes().to_vec()),
+        )?;
+        if next_cap > 0 {
+            self.enc.reset(next_cap);
+        }
+        self.page_rows = 0;
+        self.page_nulls = 0;
+        self.pmin = Self::init_min();
+        self.pmax = Self::init_max();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<EncodedColumnChunk, String> {
+        self.flush_page(0)?;
+        let non_null = self.total_rows - self.total_nulls;
+        let stats = ColumnStats::i64(
+            (non_null > 0).then_some(self.min_v),
+            (non_null > 0).then_some(self.max_v),
+            self.total_nulls as i64,
+        );
+        Ok(self
+            .builder
+            .finish(Some(stats), None, BoundaryOrder::Unordered))
+    }
+}
+
+/// Encode `size` (`INT64`, `UInt64`, `REQUIRED`, `DELTA_BINARY_PACKED`) in
+/// `PAGE_INDEX_ROWS`-row pages with exact Page Index metadata.
 fn encode_u64_required_column<'a, I>(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
@@ -1093,121 +1622,65 @@ fn encode_u64_required_column<'a, I>(
 where
     I: IntoIterator<Item = &'a [u64]>,
 {
-    let mut enc = DeltaI64Encoder::new(total_rows);
-    let mut min_v = u64::MAX;
-    let mut max_v = 0u64;
-    for s in slices {
-        for &v in s {
-            if v < min_v {
-                min_v = v;
-            }
-            if v > max_v {
-                max_v = v;
-            }
-            enc.put(v as i64);
-        }
+    if total_rows == 0 {
+        return finalize_column_chunk(
+            col,
+            CompressionConfig::UNCOMPRESSED,
+            None,
+            Vec::new(),
+            DeltaI64Encoder::new(0).finish(),
+            Encoding::DeltaBinaryPacked,
+            0,
+            0,
+            Some(ColumnStats::i64(None, None, 0)),
+            None,
+        );
     }
-    let stats =
-        (total_rows > 0).then(|| ColumnStats::i64(Some(min_v as i64), Some(max_v as i64), 0));
-    finalize_column_chunk(
-        col,
-        compression,
-        None,
-        Vec::new(),
-        enc.finish(),
-        Encoding::DeltaBinaryPacked,
-        total_rows,
-        0,
-        stats,
-        None,
-    )
+    let mut w = PagedDeltaI64Writer::<true, false>::new(col, compression, total_rows, false);
+    for s in slices {
+        w.push_u64_slice(s)?;
+    }
+    w.finish()
 }
 
 /// Encode optional `last_modified` (`INT64`, `Timestamp(MILLIS, UTC)`, `DELTA_BINARY_PACKED`)
-/// for `List` / `ListVersions` pages (`LAST_MODIFIED_NULL` means NULL).
+/// for `List` / `ListVersions` pages (`LAST_MODIFIED_NULL` means NULL) in
+/// `PAGE_INDEX_ROWS`-row pages with exact Page Index metadata.
 fn encode_list_last_modified(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
     pages: &[ObjectPage],
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
+    if total_rows == 0 {
+        return encode_all_null_column(col, 0);
+    }
     let any_zero_hint = pages.iter().any(|p| p.page_hints & PAGE_HINT_ZERO_LM != 0);
-    let mut num_nulls = 0usize;
-    let (def_levels, enc_bytes, min_v, max_v) = if !any_zero_hint {
-        let mut enc = DeltaI64Encoder::new(total_rows);
-        let mut min_v = i64::MAX;
-        let mut max_v = i64::MIN;
+    if any_zero_hint
+        && !pages
+            .iter()
+            .any(|p| p.last_modified.iter().any(|&ms| ms != LAST_MODIFIED_NULL))
+    {
+        return encode_all_null_column(col, total_rows);
+    }
+    let mut w =
+        PagedDeltaI64Writer::<false, true>::new(col, compression, total_rows, any_zero_hint);
+    if !any_zero_hint {
         for p in pages {
-            for &ms in &p.last_modified {
-                if ms < min_v {
-                    min_v = ms;
-                }
-                if ms > max_v {
-                    max_v = ms;
-                }
-                enc.put(ms);
-            }
+            w.push_i64_slice_non_null(&p.last_modified)?;
         }
-        (
-            encode_constant_def_levels(total_rows, 1),
-            enc.finish(),
-            min_v,
-            max_v,
-        )
     } else {
-        let mut non_nulls = 0usize;
         for p in pages {
             for &ms in &p.last_modified {
                 if ms != LAST_MODIFIED_NULL {
-                    non_nulls += 1;
-                }
-            }
-        }
-        if non_nulls == 0 {
-            return encode_all_null_column(col, total_rows);
-        }
-        num_nulls = total_rows - non_nulls;
-        let mut def = RleU8Encoder::new(1, 32);
-        let mut enc = DeltaI64Encoder::new(non_nulls);
-        let mut min_v = i64::MAX;
-        let mut max_v = i64::MIN;
-        for p in pages {
-            for &ms in &p.last_modified {
-                if ms != LAST_MODIFIED_NULL {
-                    def.put(1);
-                    if ms < min_v {
-                        min_v = ms;
-                    }
-                    if ms > max_v {
-                        max_v = ms;
-                    }
-                    enc.put(ms);
+                    w.push_value(ms)?;
                 } else {
-                    def.put(0);
+                    w.push_null()?;
                 }
             }
         }
-        (def.finish(), enc.finish(), min_v, max_v)
-    };
-
-    let non_null = total_rows - num_nulls;
-    let stats = ColumnStats::i64(
-        (non_null > 0).then_some(min_v),
-        (non_null > 0).then_some(max_v),
-        num_nulls as i64,
-    );
-    finalize_column_chunk(
-        col,
-        compression,
-        None,
-        def_levels,
-        enc_bytes,
-        Encoding::DeltaBinaryPacked,
-        total_rows,
-        num_nulls,
-        Some(stats),
-        None,
-    )
+    }
+    w.finish()
 }
 
 /// Adaptive `FIXED_LEN_BYTE_ARRAY(16)` encoder for `etag_md5`:
@@ -1244,6 +1717,24 @@ fn encode_adaptive_md5_slices(
 
     // Fast path when all rows are present (owned contiguous 16-byte Vecs per page/batch).
     if let Some(owned_chunks) = flat_owned {
+        // Compute exact 16-byte unsigned min/max (big-endian u128 == lexicographic byte order).
+        let mut min_u = u128::MAX;
+        let mut max_u = 0u128;
+        for ch in &owned_chunks {
+            for item in ch.as_chunks::<16>().0 {
+                let v = u128::from_be_bytes(*item);
+                if v < min_u {
+                    min_u = v;
+                }
+                if v > max_u {
+                    max_u = v;
+                }
+            }
+        }
+        let min_b = min_u.to_be_bytes();
+        let max_b = max_u.to_be_bytes();
+        let md5_stats = ColumnStats::bytes(Some(&min_b), Some(&max_b), None, num_nulls as i64);
+
         // Sample up to 64 rows across chunks.
         let mut sample = [0u128; 17];
         let mut uniq = 0usize;
@@ -1283,7 +1774,7 @@ fn encode_adaptive_md5_slices(
                     Encoding::RleDictionary,
                     total_rows,
                     num_nulls,
-                    None,
+                    Some(md5_stats),
                     None,
                 );
             }
@@ -1299,11 +1790,32 @@ fn encode_adaptive_md5_slices(
             total_bytes,
             total_rows,
             num_nulls,
+            md5_stats,
         );
     }
 
     // Sparse/nullable path: consume pre-collected non-null 16-byte slices without cloning.
     let items = present_slices.unwrap_or_default();
+    let mut min_u = u128::MAX;
+    let mut max_u = 0u128;
+    for item in &items {
+        let v = u128::from_be_bytes(**item);
+        if v < min_u {
+            min_u = v;
+        }
+        if v > max_u {
+            max_u = v;
+        }
+    }
+    let min_b = min_u.to_be_bytes();
+    let max_b = max_u.to_be_bytes();
+    let md5_stats = ColumnStats::bytes(
+        (!items.is_empty()).then_some(&min_b[..]),
+        (!items.is_empty()).then_some(&max_b[..]),
+        None,
+        num_nulls as i64,
+    );
+
     let stride = (items.len() / 64).max(1);
     let mut sample = [0u128; 17];
     let mut uniq = 0usize;
@@ -1332,7 +1844,7 @@ fn encode_adaptive_md5_slices(
             Encoding::RleDictionary,
             total_rows,
             num_nulls,
-            None,
+            Some(md5_stats),
             None,
         );
     }
@@ -1351,7 +1863,7 @@ fn encode_adaptive_md5_slices(
         Encoding::Plain,
         total_rows,
         num_nulls,
-        None,
+        Some(md5_stats),
         None,
     )
 }
@@ -1363,6 +1875,7 @@ fn encode_adaptive_md5_slices(
 ///   `zstd_compress_slices_into`.
 /// - When uncompressed (high-entropy MD5s or incompressible), moves the page
 ///   `Vec<u8>`s zero-copy into `ChunkBody::Many` for vectored `writev`.
+#[allow(clippy::too_many_arguments)]
 fn finalize_plain_md5_chunks(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
@@ -1371,6 +1884,7 @@ fn finalize_plain_md5_chunks(
     val_len: usize,
     total_rows: usize,
     num_nulls: usize,
+    stats: ColumnStats,
 ) -> Result<EncodedColumnChunk, String> {
     let def_len = def_levels.len();
     let uncomp_size = def_len + val_len;
@@ -1477,6 +1991,15 @@ fn finalize_plain_md5_chunks(
         CompressionCodec::Uncompressed
     };
     debug_assert_eq!(prefix.len() + body.len(), total_compressed_size);
+    let page_index = ColumnPageIndex::single_page(
+        0,
+        i32::try_from(total_compressed_size)
+            .map_err(|_| "Parquet page size exceeds i32::MAX".to_string())?,
+        Some(&stats),
+        total_rows,
+        num_nulls,
+        BoundaryOrder::Unordered,
+    );
 
     Ok(EncodedColumnChunk {
         prefix,
@@ -1495,8 +2018,9 @@ fn finalize_plain_md5_chunks(
             total_compressed_size: total_compressed_size as i64,
             rel_data_page_offset: 0,
             rel_dict_page_offset: None,
-            statistics: None,
+            statistics: Some(stats),
             unencoded_byte_array_data_bytes: None,
+            page_index,
         },
     })
 }
@@ -1758,7 +2282,7 @@ fn encode_list_etag_md5(
 }
 
 /// Encode `etag_parts` (`INT32`, `UInt16`, `REQUIRED`, `DELTA_BINARY_PACKED`) with
-/// O(n/128) all-zero fast path.
+/// O(n/128) all-zero fast path and exact min/max statistics.
 fn encode_u16_required_column<'a, I>(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
@@ -1772,17 +2296,30 @@ where
         .clone()
         .into_iter()
         .all(|s| s.iter().all(|&v| v == 0));
-    let values_raw = if all_zero {
-        encode_delta_i32_all_zeros(total_rows)
+    let (values_raw, min_v, max_v) = if all_zero {
+        (encode_delta_i32_all_zeros(total_rows), 0u16, 0u16)
     } else {
         let mut enc = DeltaI32Encoder::new(total_rows);
+        let mut min_v = u16::MAX;
+        let mut max_v = 0u16;
         for s in slices {
             for &v in s {
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
                 enc.put(i32::from(v));
             }
         }
-        enc.finish()
+        (enc.finish(), min_v, max_v)
     };
+    let stats = ColumnStats::i32(
+        (total_rows > 0).then_some(i32::from(min_v)),
+        (total_rows > 0).then_some(i32::from(max_v)),
+        0,
+    );
     finalize_column_chunk(
         col,
         compression,
@@ -1792,13 +2329,13 @@ where
         Encoding::DeltaBinaryPacked,
         total_rows,
         0,
-        None,
+        Some(stats),
         None,
     )
 }
 
 /// Encode a sparse nullable UTF-8 column (`etag_other`, `version_id`) directly from
-/// `Option<&SparseStringArena>` per page/batch (O(1) when all null).
+/// `Option<&SparseStringArena>` per page/batch (O(1) when all null) with exact statistics.
 fn encode_sparse_string_column<'a, I>(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
@@ -1823,6 +2360,9 @@ where
     let mut def = RleU8Encoder::new(1, 64);
     let mut values = Vec::with_capacity(values_bytes);
     let mut num_nulls = 0usize;
+    let mut min_b: Option<&[u8]> = None;
+    let mut max_b: Option<&[u8]> = None;
+    let mut unencoded_bytes = 0usize;
     for (n, arena) in arenas {
         let Some(arena) = arena.filter(|a| !a.is_empty()) else {
             def.put_run(0, n);
@@ -1839,6 +2379,13 @@ where
             }
             def.put(1);
             let slice = &arena.data[s as usize..e as usize];
+            if min_b.is_none_or(|m| slice < m) {
+                min_b = Some(slice);
+            }
+            if max_b.is_none_or(|m| slice > m) {
+                max_b = Some(slice);
+            }
+            unencoded_bytes += slice.len();
             values.extend_from_slice(&(slice.len() as u32).to_le_bytes());
             values.extend_from_slice(slice);
             cur = r + 1;
@@ -1849,6 +2396,7 @@ where
             num_nulls += gap;
         }
     }
+    let stats = ColumnStats::bytes(min_b, max_b, None, num_nulls as i64);
     finalize_column_chunk(
         col,
         compression,
@@ -1858,8 +2406,8 @@ where
         Encoding::Plain,
         total_rows,
         num_nulls,
-        None,
-        None,
+        Some(stats),
+        Some(unencoded_bytes as i64),
     )
 }
 
@@ -2128,6 +2676,9 @@ fn encode_diff_side_u64(
     is_left: bool,
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
+    if total_rows == 0 {
+        return encode_all_null_column(col, 0);
+    }
     let absent_status = if is_left {
         DIFF_STATUS_RIGHT_ONLY
     } else {
@@ -2139,88 +2690,25 @@ fn encode_diff_side_u64(
         DIFF_HINT_RIGHT_ABSENT
     };
     let any_absent = batches.iter().any(|b| b.hints & absent_hint != 0);
-
-    if !any_absent {
-        let mut enc = DeltaI64Encoder::new(total_rows);
-        let mut min_v = u64::MAX;
-        let mut max_v = 0u64;
-        for b in batches {
-            let sizes = if is_left { &b.left_size } else { &b.right_size };
-            for &v in sizes {
-                if v < min_v {
-                    min_v = v;
-                }
-                if v > max_v {
-                    max_v = v;
-                }
-                enc.put(v as i64);
-            }
-        }
-        let stats = ColumnStats::i64(
-            (total_rows > 0).then_some(min_v as i64),
-            (total_rows > 0).then_some(max_v as i64),
-            0,
-        );
-        return finalize_column_chunk(
-            col,
-            compression,
-            None,
-            encode_constant_def_levels(total_rows, 1),
-            enc.finish(),
-            Encoding::DeltaBinaryPacked,
-            total_rows,
-            0,
-            Some(stats),
-            None,
-        );
-    }
-
-    let mut non_null = 0usize;
-    for b in batches {
-        for &st in &b.status {
-            if st != absent_status {
-                non_null += 1;
-            }
-        }
-    }
-    if non_null == 0 {
+    if any_absent
+        && !batches
+            .iter()
+            .any(|b| b.status.iter().any(|&st| st != absent_status))
+    {
         return encode_all_null_column(col, total_rows);
     }
-    let num_nulls = total_rows - non_null;
-    let mut def = RleU8Encoder::new(1, 64);
-    let mut enc = DeltaI64Encoder::new(non_null);
-    let mut min_v = u64::MAX;
-    let mut max_v = 0u64;
+    let mut w = PagedDeltaI64Writer::<true, true>::new(col, compression, total_rows, any_absent);
     for b in batches {
         let sizes = if is_left { &b.left_size } else { &b.right_size };
         for (&st, &v) in b.status.iter().zip(sizes.iter()) {
-            if st != absent_status {
-                def.put(1);
-                if v < min_v {
-                    min_v = v;
-                }
-                if v > max_v {
-                    max_v = v;
-                }
-                enc.put(v as i64);
+            if !any_absent || st != absent_status {
+                w.push_value(v as i64)?;
             } else {
-                def.put(0);
+                w.push_null()?;
             }
         }
     }
-    let stats = ColumnStats::i64(Some(min_v as i64), Some(max_v as i64), num_nulls as i64);
-    finalize_column_chunk(
-        col,
-        compression,
-        None,
-        def.finish(),
-        enc.finish(),
-        Encoding::DeltaBinaryPacked,
-        total_rows,
-        num_nulls,
-        Some(stats),
-        None,
-    )
+    w.finish()
 }
 
 fn encode_diff_side_lm(
@@ -2230,6 +2718,9 @@ fn encode_diff_side_lm(
     is_left: bool,
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
+    if total_rows == 0 {
+        return encode_all_null_column(col, 0);
+    }
     let absent_status = if is_left {
         DIFF_STATUS_RIGHT_ONLY
     } else {
@@ -2241,67 +2732,22 @@ fn encode_diff_side_lm(
         DIFF_HINT_RIGHT_ABSENT | DIFF_HINT_RIGHT_ZERO_LM
     };
     let any_null = batches.iter().any(|b| b.hints & null_hint != 0);
-
-    if !any_null {
-        let mut enc = DeltaI64Encoder::new(total_rows);
-        let mut min_v = i64::MAX;
-        let mut max_v = i64::MIN;
-        for b in batches {
+    if any_null
+        && !batches.iter().any(|b| {
             let lms = if is_left {
                 &b.left_last_modified
             } else {
                 &b.right_last_modified
             };
-            for &ms in lms {
-                if ms < min_v {
-                    min_v = ms;
-                }
-                if ms > max_v {
-                    max_v = ms;
-                }
-                enc.put(ms);
-            }
-        }
-        let stats = ColumnStats::i64(
-            (total_rows > 0).then_some(min_v),
-            (total_rows > 0).then_some(max_v),
-            0,
-        );
-        return finalize_column_chunk(
-            col,
-            compression,
-            None,
-            encode_constant_def_levels(total_rows, 1),
-            enc.finish(),
-            Encoding::DeltaBinaryPacked,
-            total_rows,
-            0,
-            Some(stats),
-            None,
-        );
-    }
-
-    let mut non_null = 0usize;
-    for b in batches {
-        let lms = if is_left {
-            &b.left_last_modified
-        } else {
-            &b.right_last_modified
-        };
-        for (&st, &ms) in b.status.iter().zip(lms.iter()) {
-            if st != absent_status && ms != LAST_MODIFIED_NULL {
-                non_null += 1;
-            }
-        }
-    }
-    if non_null == 0 {
+            b.status
+                .iter()
+                .zip(lms.iter())
+                .any(|(&st, &ms)| st != absent_status && ms != LAST_MODIFIED_NULL)
+        })
+    {
         return encode_all_null_column(col, total_rows);
     }
-    let num_nulls = total_rows - non_null;
-    let mut def = RleU8Encoder::new(1, 64);
-    let mut enc = DeltaI64Encoder::new(non_null);
-    let mut min_v = i64::MAX;
-    let mut max_v = i64::MIN;
+    let mut w = PagedDeltaI64Writer::<false, true>::new(col, compression, total_rows, any_null);
     for b in batches {
         let lms = if is_left {
             &b.left_last_modified
@@ -2309,33 +2755,14 @@ fn encode_diff_side_lm(
             &b.right_last_modified
         };
         for (&st, &ms) in b.status.iter().zip(lms.iter()) {
-            if st != absent_status && ms != LAST_MODIFIED_NULL {
-                def.put(1);
-                if ms < min_v {
-                    min_v = ms;
-                }
-                if ms > max_v {
-                    max_v = ms;
-                }
-                enc.put(ms);
+            if !any_null || (st != absent_status && ms != LAST_MODIFIED_NULL) {
+                w.push_value(ms)?;
             } else {
-                def.put(0);
+                w.push_null()?;
             }
         }
     }
-    let stats = ColumnStats::i64(Some(min_v), Some(max_v), num_nulls as i64);
-    finalize_column_chunk(
-        col,
-        compression,
-        None,
-        def.finish(),
-        enc.finish(),
-        Encoding::DeltaBinaryPacked,
-        total_rows,
-        num_nulls,
-        Some(stats),
-        None,
-    )
+    w.finish()
 }
 
 fn encode_diff_side_md5(
@@ -2473,10 +2900,12 @@ fn encode_diff_side_parts(
             };
             p.iter().all(|&v| v == 0)
         });
-        let values_raw = if all_zero {
-            encode_delta_i32_all_zeros(total_rows)
+        let (values_raw, min_v, max_v) = if all_zero {
+            (encode_delta_i32_all_zeros(total_rows), 0u16, 0u16)
         } else {
             let mut enc = DeltaI32Encoder::new(total_rows);
+            let mut min_v = u16::MAX;
+            let mut max_v = 0u16;
             for b in batches {
                 let p = if is_left {
                     &b.left_etag_parts
@@ -2484,11 +2913,22 @@ fn encode_diff_side_parts(
                     &b.right_etag_parts
                 };
                 for &v in p {
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
                     enc.put(i32::from(v));
                 }
             }
-            enc.finish()
+            (enc.finish(), min_v, max_v)
         };
+        let stats = ColumnStats::i32(
+            (total_rows > 0).then_some(i32::from(min_v)),
+            (total_rows > 0).then_some(i32::from(max_v)),
+            0,
+        );
         return finalize_column_chunk(
             col,
             compression,
@@ -2498,7 +2938,7 @@ fn encode_diff_side_parts(
             Encoding::DeltaBinaryPacked,
             total_rows,
             0,
-            None,
+            Some(stats),
             None,
         );
     }
@@ -2525,15 +2965,17 @@ fn encode_diff_side_parts(
     }
     let num_nulls = total_rows - non_null;
     let mut def = RleU8Encoder::new(1, 64);
-    let values_raw = if all_zero {
+    let (values_raw, min_v, max_v) = if all_zero {
         for b in batches {
             for &st in &b.status {
                 def.put(u8::from(st != absent_status));
             }
         }
-        encode_delta_i32_all_zeros(non_null)
+        (encode_delta_i32_all_zeros(non_null), 0u16, 0u16)
     } else {
         let mut enc = DeltaI32Encoder::new(non_null);
+        let mut min_v = u16::MAX;
+        let mut max_v = 0u16;
         for b in batches {
             let p = if is_left {
                 &b.left_etag_parts
@@ -2543,14 +2985,25 @@ fn encode_diff_side_parts(
             for (&st, &v) in b.status.iter().zip(p.iter()) {
                 if st != absent_status {
                     def.put(1);
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
                     enc.put(i32::from(v));
                 } else {
                     def.put(0);
                 }
             }
         }
-        enc.finish()
+        (enc.finish(), min_v, max_v)
     };
+    let stats = ColumnStats::i32(
+        Some(i32::from(min_v)),
+        Some(i32::from(max_v)),
+        num_nulls as i64,
+    );
     finalize_column_chunk(
         col,
         compression,
@@ -2560,7 +3013,7 @@ fn encode_diff_side_parts(
         Encoding::DeltaBinaryPacked,
         total_rows,
         num_nulls,
-        None,
+        Some(stats),
         None,
     )
 }

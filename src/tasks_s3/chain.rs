@@ -1,22 +1,17 @@
 //! One segment's ListObjectsV2 continuation chain, run to completion with
 //! retry.
 
+use super::S3TaskContext;
 use super::split::SegmentControl;
 use super::transport_error::{TracedRequest, handle_s3_error, write_trace};
 use crate::core;
-use crate::core::{ObjectPage, S3TaskContext};
+use crate::core::ObjectPage;
 use crate::error::*;
 use crate::s3::{ListObjectsV2Request, ListVersionsRequest, S3Error};
 use crate::trace::S3CompatEvent;
 use log::{debug, error, warn};
 use std::time::Duration;
 use tokio::time::Instant;
-
-/// Largest exponent applied to `initial_backoff_secs` between consecutive
-/// retries of one segment.
-const RETRY_BACKOFF_MAX_SHIFT: u32 = 5;
-/// Ceiling on a single inter-retry pause.
-const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(30);
 
 // ── Run one segment to completion (with retry) ─────────────
 
@@ -261,70 +256,7 @@ pub(super) async fn quit_signalled(ctx: &S3TaskContext) {
 /// view of a segment that is still nominally alive.
 /// Per-thread xorshift64* jitter source seeded from `RandomState` (zero
 /// cross-core atomic contention, unique sequence per worker thread).
-fn jitter_u64() -> u64 {
-    use std::cell::Cell;
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-
-    thread_local! {
-        static RNG: Cell<u64> = Cell::new({
-            let mut h = RandomState::new().build_hasher();
-            h.write_u64(0x9E37_79B9_7F4A_7C15);
-            let s = h.finish();
-            if s == 0 { 0x9E37_79B9_7F4A_7C15 } else { s }
-        });
-    }
-    RNG.with(|cell| {
-        let mut x = cell.get();
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        cell.set(x);
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    })
-}
-
-/// Equal-jitter scaling of a backoff ceiling `cap`: uniform in `[cap / 2, cap]`.
-/// Keeps a meaningful minimum pause while spreading concurrent segments across
-/// the window so throttled retries never land in synchronized waves.
-fn apply_equal_jitter(cap: Duration) -> Duration {
-    let cap_ms = cap.as_millis() as u64;
-    if cap_ms <= 1 {
-        return cap;
-    }
-    let half = cap_ms / 2;
-    let span = cap_ms - half + 1;
-    Duration::from_millis(half + (jitter_u64() % span))
-}
-
-/// Deterministic exponential backoff ceiling before jitter.
-pub(crate) fn retry_backoff_cap(initial_backoff_secs: u64, attempt: u32) -> Duration {
-    if attempt == 0 || initial_backoff_secs == 0 {
-        return Duration::ZERO;
-    }
-    let factor = 1u64 << attempt.min(RETRY_BACKOFF_MAX_SHIFT);
-    Duration::from_secs(initial_backoff_secs.saturating_mul(factor)).min(RETRY_BACKOFF_CAP)
-}
-
-pub(crate) fn retry_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
-    apply_equal_jitter(retry_backoff_cap(initial_backoff_secs, attempt))
-}
-
-/// Pause before retrying a throttled page: 100 ms doubling floor with upward
-/// jitter `[base, min(base * 1.5, RETRY_BACKOFF_CAP)]` so concurrent segments
-/// desynchronize without ever retrying sooner than the back-pressure floor.
-pub(crate) fn throttle_backoff(initial_backoff_secs: u64, attempt: u32) -> Duration {
-    if attempt == 0 || initial_backoff_secs == 0 {
-        return Duration::ZERO;
-    }
-    let factor = 1u64 << (attempt - 1).min(RETRY_BACKOFF_MAX_SHIFT);
-    let base = Duration::from_millis(100u64.saturating_mul(factor))
-        .min(retry_backoff_cap(initial_backoff_secs, attempt));
-    let base_ms = base.as_millis() as u64;
-    let extra = (base_ms / 2).max(1);
-    let jittered = Duration::from_millis(base_ms.saturating_add(jitter_u64() % (extra + 1)));
-    jittered.min(RETRY_BACKOFF_CAP)
-}
+use crate::window::{retry_backoff, throttle_backoff};
 
 /// Enforce S3 Express `delimiter="/"` ownership & strict prefix monotonicity:
 /// - Keys not starting with `req_prefix` violate the listing contract.

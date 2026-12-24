@@ -383,7 +383,10 @@ fn main() {
                     } else {
                         data_map_task_list_streaming_with_wal(
                             ctx,
-                            PartSink::Dir(path),
+                            PartSink::Dir {
+                                dir: path,
+                                run_tag: "bench001".to_string(),
+                            },
                             0,
                             OutputConfig::default(),
                             None,
@@ -471,7 +474,10 @@ fn main() {
                 data_map_task_diff_streaming_with_wal(
                     g_state.clone(),
                     ranges,
-                    Some(PartSink::Dir(out.path().to_path_buf())),
+                    Some(PartSink::Dir {
+                        dir: out.path().to_path_buf(),
+                        run_tag: "bench001".to_string(),
+                    }),
                     OutputConfig::default(),
                     DiffOptions::default(),
                     0,

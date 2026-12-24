@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::core::{DiffColumnBatch, ObjectPage};
 pub use crate::parquet_thrift::Layout;
-use crate::parquet_thrift::{PARQUET_MAGIC, WrittenColumnChunk, WrittenRowGroup, serialize_footer};
+use crate::parquet_thrift::{
+    PARQUET_MAGIC, WrittenColumnChunk, WrittenRowGroup, serialize_column_index, serialize_footer,
+    serialize_offset_index,
+};
 use crate::parquet_v2::{
     CompressionConfig, EncodedRowGroup, encode_diff_row_group, encode_list_row_group,
 };
@@ -308,9 +311,14 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
             chunk.body.push_into(&mut write_bufs);
             self.file_offset += len;
             written_cols.push(WrittenColumnChunk {
+                chunk_base_offset: col_base,
                 file_offset,
                 data_page_offset,
                 dict_page_offset,
+                offset_index_offset: None,
+                offset_index_length: None,
+                column_index_offset: None,
+                column_index_length: None,
                 meta: chunk.meta,
             });
         }
@@ -342,11 +350,47 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
         self.ensure_header()
             .await
             .map_err(|e| e.replace("write error", "close error"))?;
+
+        // Emit Parquet Page Index (ColumnIndex + OffsetIndex) right before the footer.
+        let mut page_index_buf = Vec::new();
+        for rg in &mut self.row_groups {
+            for col in &mut rg.columns {
+                if let Some(ref idx) = col.meta.page_index
+                    && !idx.pages.is_empty()
+                {
+                    let ci = serialize_column_index(idx);
+                    let ci_off = self.file_offset;
+                    let ci_len = i32::try_from(ci.len())
+                        .map_err(|_| "Parquet ColumnIndex exceeds i32::MAX".to_string())?;
+                    page_index_buf.extend_from_slice(&ci);
+                    self.file_offset += ci.len() as i64;
+                    col.column_index_offset = Some(ci_off);
+                    col.column_index_length = Some(ci_len);
+
+                    let oi = serialize_offset_index(col.chunk_base_offset, idx);
+                    let oi_off = self.file_offset;
+                    let oi_len = i32::try_from(oi.len())
+                        .map_err(|_| "Parquet OffsetIndex exceeds i32::MAX".to_string())?;
+                    page_index_buf.extend_from_slice(&oi);
+                    self.file_offset += oi.len() as i64;
+                    col.offset_index_offset = Some(oi_off);
+                    col.offset_index_length = Some(oi_len);
+                }
+            }
+        }
+
         let footer = serialize_footer(self.layout, self.total_rows, &self.row_groups);
-        self.out
-            .write(Bytes::from(footer))
-            .await
-            .map_err(|e| format!("Parquet close error: {}", e))?;
+        if page_index_buf.is_empty() {
+            self.out
+                .write(Bytes::from(footer))
+                .await
+                .map_err(|e| format!("Parquet close error: {}", e))?;
+        } else {
+            self.out
+                .write_chunks(vec![Bytes::from(page_index_buf), Bytes::from(footer)])
+                .await
+                .map_err(|e| format!("Parquet close error: {}", e))?;
+        }
         self.out
             .complete()
             .await

@@ -733,7 +733,7 @@ fn test_diff_head_blocking_concentrates_split_budget_on_merge_head_at_page_one()
         SplitProbePolicy {
             in_key_order: true,
             deep_tail: false,
-            allow_network_probes: true,
+            network_probe_budget: 64,
             priority_head: Some(0),
             head_blocking: false,
         },
@@ -749,7 +749,7 @@ fn test_diff_head_blocking_concentrates_split_budget_on_merge_head_at_page_one()
         SplitProbePolicy {
             in_key_order: true,
             deep_tail: false,
-            allow_network_probes: true,
+            network_probe_budget: 64,
             priority_head: Some(0),
             head_blocking: true,
         },
@@ -766,7 +766,7 @@ fn test_diff_head_blocking_concentrates_split_budget_on_merge_head_at_page_one()
         SplitProbePolicy {
             in_key_order: true,
             deep_tail: false,
-            allow_network_probes: true,
+            network_probe_budget: 64,
             priority_head: Some(0),
             head_blocking: true,
         },
@@ -782,7 +782,7 @@ fn test_diff_head_blocking_concentrates_split_budget_on_merge_head_at_page_one()
         SplitProbePolicy {
             in_key_order: true,
             deep_tail: false,
-            allow_network_probes: true,
+            network_probe_budget: 64,
             priority_head: Some(0),
             head_blocking: true,
         },

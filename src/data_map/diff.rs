@@ -6,12 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::TOP_PREFIXES;
-use super::prefix_stats::{PrefixRunFolder, PrefixStats};
 use crate::config::OutputConfig;
 use crate::core::{
     self, DIFF_STATUS_CHANGED, DIFF_STATUS_LEFT_ONLY, DIFF_STATUS_RIGHT_ONLY, DiffColumnBatch,
     ObjectPage,
 };
+use crate::core::{PrefixRunFolder, PrefixStats};
 use crate::s3_output::PartSink;
 use crate::segment_order::SegmentOrder;
 
@@ -658,9 +658,9 @@ fn merge_same_prefix_fast_md5_slice<const USE_LCP: bool>(
         let lk = left.key(*li);
         let rk = right.key(*ri);
         let ord = if USE_LCP {
-            lk.as_bytes()[lcp..].cmp(&rk.as_bytes()[lcp..])
+            crate::utils::bytes_cmp_fast(&lk.as_bytes()[lcp..], &rk.as_bytes()[lcp..])
         } else {
-            lk.cmp(rk)
+            crate::utils::bytes_cmp_fast(lk.as_bytes(), rk.as_bytes())
         };
         match ord {
             std::cmp::Ordering::Less => {
@@ -826,9 +826,9 @@ fn merge_unaligned_page(
                 relative(right.key(*ri), strip.1)
             };
             let ord = if page_lcp > 0 {
-                lk.as_bytes()[page_lcp..].cmp(&rk.as_bytes()[page_lcp..])
+                crate::utils::bytes_cmp_fast(&lk.as_bytes()[page_lcp..], &rk.as_bytes()[page_lcp..])
             } else {
-                lk.cmp(rk)
+                crate::utils::bytes_cmp_fast(lk.as_bytes(), rk.as_bytes())
             };
             match ord {
                 std::cmp::Ordering::Less => {
@@ -1173,6 +1173,9 @@ pub struct DiffMergeOutcome {
     pub received_objects: usize,
     pub bytes_total: u64,
     pub(super) prefix_stats: PrefixStats,
+    /// Unrotated final open Parquet part's exact delta metadata (`min_key`/`max_key`,
+    /// delta `diff`, `data_bytes`, `prefix_sketch`).
+    pub(super) open_part: core::OutputPart,
 }
 
 /// Settles a changed pair by its stored checksums, given the key relative
@@ -1463,55 +1466,77 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
         &mut self,
         after: &str,
         covered_equal: usize,
-        run_totals: crate::checkpoint::WalTotals,
-        run_prefix_stats: &[crate::core::PrefixSketchEntry],
+        mut chunk: crate::checkpoint::CommittedChunk,
         force_sparse: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let Self::Rotating(r) = self else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(rows) = r.writer.as_ref().map(|p| p.total_rows()) else {
-            return Ok(());
+            return Ok(false);
         };
         if !force_sparse && rows < r.rotate_rows {
-            return Ok(());
+            return Ok(false);
         }
         if r.wal.is_some() && after <= r.last_wal_after.as_str() {
-            return Ok(());
+            return Ok(false);
         }
         if rows == 0 {
             if let Some(wal) = &r.wal {
-                let wal = Arc::clone(wal);
-                let after_owned = after.to_string();
-                let prefix_owned = run_prefix_stats.to_vec();
-                tokio::task::spawn_blocking(move || {
-                    wal.commit_diff_progress_with_totals(&after_owned, run_totals, &prefix_owned)
-                })
-                .await
-                .map_err(|e| format!("WAL commit task failed: {}", e))??;
+                chunk.part_name.clear();
+                chunk.rows = 0;
+                chunk.file_bytes = 0;
+                if let Some(s3_out) = r.sink.s3() {
+                    let cp = wal.record_s3_diff_chunk(chunk, after);
+                    s3_out.put_checkpoint(&cp).await?;
+                } else {
+                    let wal = Arc::clone(wal);
+                    let after_owned = after.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        wal.commit_diff_progress(chunk, &after_owned)
+                    })
+                    .await
+                    .map_err(|e| format!("ledger commit task failed: {}", e))??;
+                }
                 r.last_wal_after.clear();
                 r.last_wal_after.push_str(after);
                 r.last_wal_equal = covered_equal;
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
         let finished_part = *r.current_part;
         let closing = r.writer.take().expect("open diff parquet writer");
         closing.close().await?;
+        chunk.part_index = finished_part;
+        chunk.rows = rows;
+        let part_meta = core::OutputPart {
+            index: finished_part,
+            rows,
+            objects: chunk.objects,
+            folders: 0,
+            data_bytes: chunk.data_bytes,
+            min_key: chunk.min_key.clone(),
+            max_key: chunk.max_key.clone(),
+            diff: chunk.diff,
+            prefix_sketch: chunk.prefix_sketch.clone(),
+        };
         let next_part = if let Some(wal) = &r.wal {
-            let wal = Arc::clone(wal);
-            let after_owned = after.to_string();
-            let prefix_owned = run_prefix_stats.to_vec();
-            tokio::task::spawn_blocking(move || {
-                wal.publish_diff_part_and_commit_with_totals(
-                    finished_part,
-                    &after_owned,
-                    run_totals,
-                    &prefix_owned,
-                )
-            })
-            .await
-            .map_err(|e| format!("WAL commit task failed: {}", e))??;
+            if let Some(s3_out) = r.sink.s3() {
+                let (part_name, file_bytes) = s3_out.commit_single_part(finished_part).await?;
+                chunk.part_name = part_name;
+                chunk.file_bytes = file_bytes;
+                let cp = wal.record_s3_diff_chunk(chunk, after);
+                s3_out.put_checkpoint(&cp).await?;
+            } else {
+                let wal = Arc::clone(wal);
+                let after_owned = after.to_string();
+                tokio::task::spawn_blocking(move || {
+                    wal.publish_diff_part_and_commit(chunk, &after_owned)
+                })
+                .await
+                .map_err(|e| format!("ledger commit task failed: {}", e))??;
+            }
             r.last_wal_after.clear();
             r.last_wal_after.push_str(after);
             r.last_wal_equal = covered_equal;
@@ -1519,14 +1544,44 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
         } else {
             finished_part + 1
         };
-        r.committed_parts.push(core::OutputPart {
-            index: finished_part,
-            rows,
-        });
+        r.committed_parts.push(part_meta);
         *r.current_part = next_part;
         let writer = r.sink.open(next_part).await?;
         *r.writer = Some(open_diff_parquet(writer, &r.output_config));
-        Ok(())
+        Ok(true)
+    }
+}
+
+fn build_diff_chunk(
+    part_written: &DiffTally,
+    delta_equal: usize,
+    part_verified_equal: usize,
+    part_unverified: usize,
+    part_prefix_stats: &PrefixStats,
+    min_key: Option<String>,
+    max_key: Option<String>,
+) -> crate::checkpoint::CommittedChunk {
+    crate::checkpoint::CommittedChunk {
+        chunk_id: 0,
+        part_index: 0,
+        part_name: String::new(),
+        rows: 0,
+        file_bytes: 0,
+        objects: part_written.plus + part_written.minus + part_written.astrisk + delta_equal,
+        folders: 0,
+        data_bytes: part_prefix_stats.total_bytes,
+        min_key,
+        max_key,
+        diff: core::DiffCounts {
+            left_only: part_written.plus,
+            right_only: part_written.minus,
+            changed: part_written.astrisk,
+            equal: delta_equal,
+            verified_equal: part_verified_equal,
+            unverified: part_unverified,
+        },
+        prefix_sketch: part_prefix_stats.snapshot(),
+        crc32: 0,
     }
 }
 
@@ -1601,13 +1656,21 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
     };
 
     let mut write_error: Option<String> = None;
-    let mut prefix_stats = PrefixStats::default();
+    let mut committed_prefix_stats = PrefixStats::default();
+    let mut part_prefix_stats = PrefixStats::default();
     let mut prefix_run = PrefixRunFolder::default();
     let (mut rows, mut verified_equal, mut unverified) = (0usize, 0usize, 0usize);
     let mut written = DiffTally::default();
+    // Per-part delta tracking (reset on each durable rotation so every
+    // CommittedChunk carries ONLY its own immutable slice).
+    let mut part_written = DiffTally::default();
+    let mut part_verified_equal = 0usize;
+    let mut part_unverified = 0usize;
+    let mut committed_equal_base = 0usize;
+    let mut part_min_key: Option<String> = None;
+    let mut part_max_key: Option<String> = None;
     let verifying = options.verifier.is_some();
     let writer = async {
-        // Pin a single `aborted_signal` across the whole writer loop.
         let abort_fut = aborted_signal(&*writer_aborted, writer_notify.as_ref());
         tokio::pin!(abort_fut);
         loop {
@@ -1650,54 +1713,77 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
                 write_error = Some(DIFF_ABORTED.to_string());
                 break;
             };
-            // `started.settle()` can return in microseconds when a HeadObject
-            // task hits a fatal error or sees `quit_signalled()` — beating the
-            // 50 ms `aborted_signal` timer. Never write unverified aborted
-            // pairs as `changed` or advance `DiffProgress::resume_after()` past them!
             if writer_aborted() {
                 write_error = Some(DIFF_ABORTED.to_string());
                 break;
             }
             verified_equal += proven;
             unverified += unsettled;
+            part_verified_equal += proven;
+            part_unverified += unsettled;
             let n = batch.len();
             if n == 0 {
                 if let Some(progress) = &progress {
                     progress.finished_batch();
                     let (after, covered_equal) = progress.resume_snapshot();
                     if parquet.needs_sparse_wal_checkpoint(covered_equal) {
-                        prefix_run.flush(&mut prefix_stats);
-                        let equal = covered_equal + verified_equal;
-                        let run_totals = crate::checkpoint::WalTotals {
-                            objects: written.plus + written.minus + written.astrisk + equal,
-                            folders: 0,
-                            bytes: prefix_stats.total_bytes,
-                            left_only: written.plus,
-                            right_only: written.minus,
-                            changed: written.astrisk,
-                            equal,
-                            verified_equal,
-                            unverified,
-                        };
-                        let prefix_snap = prefix_stats.snapshot();
-                        if let Err(e) = parquet
-                            .maybe_rotate(&after, covered_equal, run_totals, &prefix_snap, true)
+                        prefix_run.flush(&mut part_prefix_stats);
+                        let delta_equal = covered_equal
+                            .saturating_sub(committed_equal_base)
+                            .saturating_add(part_verified_equal);
+                        let chunk = build_diff_chunk(
+                            &part_written,
+                            delta_equal,
+                            part_verified_equal,
+                            part_unverified,
+                            &part_prefix_stats,
+                            part_min_key.clone(),
+                            part_max_key.clone(),
+                        );
+                        match parquet
+                            .maybe_rotate(&after, covered_equal, chunk, true)
                             .await
                         {
-                            write_error = Some(e);
-                            break;
+                            Ok(true) => {
+                                committed_prefix_stats
+                                    .merge(std::mem::take(&mut part_prefix_stats));
+                                part_written = DiffTally::default();
+                                part_verified_equal = 0;
+                                part_unverified = 0;
+                                committed_equal_base = covered_equal;
+                                part_min_key = None;
+                                part_max_key = None;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                write_error = Some(e);
+                                break;
+                            }
                         }
                     }
                 }
                 continue;
             }
+            if part_min_key.is_none() {
+                part_min_key = Some(batch.key(0).to_string());
+            }
+            part_max_key = Some(batch.key(n - 1).to_string());
             for i in 0..n {
                 let size = batch.row_size_at(i);
-                prefix_run.add(&mut prefix_stats, core::key_prefix(batch.key(i)), size);
+                prefix_run.add(&mut part_prefix_stats, core::key_prefix(batch.key(i)), size);
                 match batch.status_at(i) {
-                    DIFF_STATUS_LEFT_ONLY => written.plus += 1,
-                    DIFF_STATUS_RIGHT_ONLY => written.minus += 1,
-                    _ => written.astrisk += 1,
+                    DIFF_STATUS_LEFT_ONLY => {
+                        written.plus += 1;
+                        part_written.plus += 1;
+                    }
+                    DIFF_STATUS_RIGHT_ONLY => {
+                        written.minus += 1;
+                        part_written.minus += 1;
+                    }
+                    _ => {
+                        written.astrisk += 1;
+                        part_written.astrisk += 1;
+                    }
                 }
             }
             rows += n;
@@ -1729,54 +1815,86 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
             let needs_rotate = parquet.needs_rotate();
             let needs_sparse = !needs_rotate && parquet.needs_sparse_wal_checkpoint(covered_equal);
             if needs_rotate || needs_sparse {
-                prefix_run.flush(&mut prefix_stats);
-                let equal = covered_equal + verified_equal;
-                let run_totals = crate::checkpoint::WalTotals {
-                    objects: written.plus + written.minus + written.astrisk + equal,
-                    folders: 0,
-                    bytes: prefix_stats.total_bytes,
-                    left_only: written.plus,
-                    right_only: written.minus,
-                    changed: written.astrisk,
-                    equal,
-                    verified_equal,
-                    unverified,
-                };
-                let prefix_snap = prefix_stats.snapshot();
-                if let Err(e) = parquet
-                    .maybe_rotate(
-                        &after,
-                        covered_equal,
-                        run_totals,
-                        &prefix_snap,
-                        needs_sparse,
-                    )
+                prefix_run.flush(&mut part_prefix_stats);
+                let delta_equal = covered_equal
+                    .saturating_sub(committed_equal_base)
+                    .saturating_add(part_verified_equal);
+                let chunk = build_diff_chunk(
+                    &part_written,
+                    delta_equal,
+                    part_verified_equal,
+                    part_unverified,
+                    &part_prefix_stats,
+                    part_min_key.clone(),
+                    part_max_key.clone(),
+                );
+                match parquet
+                    .maybe_rotate(&after, covered_equal, chunk, needs_sparse)
                     .await
                 {
-                    write_error = Some(e);
-                    break;
+                    Ok(true) => {
+                        committed_prefix_stats.merge(std::mem::take(&mut part_prefix_stats));
+                        part_written = DiffTally::default();
+                        part_verified_equal = 0;
+                        part_unverified = 0;
+                        committed_equal_base = covered_equal;
+                        part_min_key = None;
+                        part_max_key = None;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        write_error = Some(e);
+                        break;
+                    }
                 }
             }
         }
         drop(source);
     };
     tokio::join!(issuer, writer);
-    prefix_run.flush(&mut prefix_stats);
+    prefix_run.flush(&mut part_prefix_stats);
 
     if let Some(e) = write_error {
         if let Some(progress) = progress.as_ref().filter(|_| e == DIFF_ABORTED) {
-            let bytes_total = prefix_stats.total_bytes;
+            let (_, covered_equal) = progress.resume_snapshot();
+            let delta_equal = covered_equal
+                .saturating_sub(committed_equal_base)
+                .saturating_add(part_verified_equal);
+            let open_part = core::OutputPart {
+                index: 0,
+                rows: part_written.plus + part_written.minus + part_written.astrisk,
+                objects: part_written.plus
+                    + part_written.minus
+                    + part_written.astrisk
+                    + delta_equal,
+                folders: 0,
+                data_bytes: part_prefix_stats.total_bytes,
+                min_key: part_min_key.take(),
+                max_key: part_max_key.take(),
+                diff: core::DiffCounts {
+                    left_only: part_written.plus,
+                    right_only: part_written.minus,
+                    changed: part_written.astrisk,
+                    equal: delta_equal,
+                    verified_equal: part_verified_equal,
+                    unverified: part_unverified,
+                },
+                prefix_sketch: part_prefix_stats.snapshot(),
+            };
+            committed_prefix_stats.merge(part_prefix_stats);
+            let bytes_total = committed_prefix_stats.total_bytes;
             *progress.partial.lock().unwrap() = Some(DiffMergeOutcome {
                 rows,
                 plus: written.plus,
                 minus: written.minus,
                 astrisk: written.astrisk,
-                equal: 0,
+                equal: covered_equal + verified_equal,
                 verified_equal,
                 unverified,
                 received_objects: 0,
                 bytes_total,
-                prefix_stats: std::mem::take(&mut prefix_stats),
+                prefix_stats: committed_prefix_stats,
+                open_part,
             });
         }
         merge_task.abort();
@@ -1787,18 +1905,42 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
         .await
         .map_err(|e| format!("diff merge task failed: {}", e))?;
     let tally = merged?;
-    let bytes_total = prefix_stats.total_bytes;
+    let total_equal = tally.equal + verified_equal;
+    let delta_equal = total_equal
+        .saturating_sub(committed_equal_base)
+        .saturating_sub(verified_equal.saturating_sub(part_verified_equal));
+    let open_part = core::OutputPart {
+        index: 0,
+        rows: part_written.plus + part_written.minus + part_written.astrisk,
+        objects: part_written.plus + part_written.minus + part_written.astrisk + delta_equal,
+        folders: 0,
+        data_bytes: part_prefix_stats.total_bytes,
+        min_key: part_min_key,
+        max_key: part_max_key,
+        diff: core::DiffCounts {
+            left_only: part_written.plus,
+            right_only: part_written.minus,
+            changed: part_written.astrisk,
+            equal: delta_equal,
+            verified_equal: part_verified_equal,
+            unverified: part_unverified,
+        },
+        prefix_sketch: part_prefix_stats.snapshot(),
+    };
+    committed_prefix_stats.merge(part_prefix_stats);
+    let bytes_total = committed_prefix_stats.total_bytes;
     Ok(DiffMergeOutcome {
         rows,
         plus: tally.plus,
         minus: tally.minus,
         astrisk: tally.astrisk - verified_equal,
-        equal: tally.equal + verified_equal,
+        equal: total_equal,
         verified_equal,
         unverified,
         received_objects: tally.received_objects,
         bytes_total,
-        prefix_stats,
+        prefix_stats: committed_prefix_stats,
+        open_part,
     })
 }
 
@@ -1813,7 +1955,6 @@ fn diff_data_summary(
         bytes: outcome.bytes_total,
         rows_written,
         top_prefixes: outcome.prefix_stats.top_prefixes(TOP_PREFIXES),
-        prefix_sketch: outcome.prefix_stats.snapshot(),
         parts,
         diff: Some(core::DiffCounts {
             left_only: outcome.plus,
@@ -1834,7 +1975,7 @@ async fn finalize_stopped_diff(
     current_part: usize,
     mut committed_parts: Vec<core::OutputPart>,
     committed_rows: usize,
-    partial: DiffMergeOutcome,
+    mut partial: DiffMergeOutcome,
     after: String,
     resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
 ) {
@@ -1857,10 +1998,17 @@ async fn finalize_stopped_diff(
                 sink.discard(current_part).await;
             }
             if kept {
-                committed_parts.push(core::OutputPart {
-                    index: current_part,
-                    rows,
-                });
+                let mut part_meta = std::mem::take(&mut partial.open_part);
+                part_meta.index = current_part;
+                part_meta.rows = rows;
+                committed_parts.push(part_meta);
+            } else if partial.open_part.objects > 0 {
+                // Zero-row equal-only tail delta: preserve via zero-row OutputPart
+                // so the finalizer can persist a zero-row progress chunk in `_checkpoint`.
+                let mut part_meta = std::mem::take(&mut partial.open_part);
+                part_meta.index = current_part;
+                part_meta.rows = 0;
+                committed_parts.push(part_meta);
             }
             g_state.record_data(diff_data_summary(
                 &partial,
@@ -1885,8 +2033,8 @@ async fn finalize_stopped_diff(
 
 /// The diff data map: merge both sides and write the differing keys to
 /// Parquet parts of `sink` (uncommitted until the run commits them), or only
-/// count them when `sink` is `None`. Optionally rotates and durably WAL-commits
-/// closed parts mid-run via `wal` on local `-o DIR` runs.
+/// count them when `sink` is `None`. Rotates and commits immutable ledger
+/// chunks mid-run via `wal` on both local `-o DIR` and S3 `-o s3://` runs.
 #[allow(clippy::too_many_arguments)]
 pub async fn data_map_task_diff_streaming_with_wal(
     g_state: core::GlobalState,
@@ -1976,7 +2124,7 @@ pub async fn data_map_task_diff_streaming_with_wal(
             if e.contains(DIFF_ORDER_VIOLATION) {
                 g_state.record_fatal_kind(crate::error::ErrorKind::InconsistentListing, e);
                 g_state.quit();
-            } else if !g_state.is_quit() || (e != DIFF_ABORTED && !is_s3_sink) {
+            } else if !g_state.is_quit() || (e != DIFF_ABORTED && !(is_s3_sink && wal.is_none())) {
                 g_state.note_output_error(format!("diff merge failed: {}", e));
                 output_ok = false;
             } else if let Some(progress) = &progress {
@@ -2035,14 +2183,14 @@ pub async fn data_map_task_diff_streaming_with_wal(
         sink.discard(current_part).await;
     }
 
-    if let Some(outcome) = outcome {
+    if let Some(mut outcome) = outcome {
         let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
         let mut all_parts = committed_parts;
         if sink.is_some() && output_ok {
-            all_parts.push(core::OutputPart {
-                index: current_part,
-                rows: open_rows,
-            });
+            let mut part_meta = std::mem::take(&mut outcome.open_part);
+            part_meta.index = current_part;
+            part_meta.rows = open_rows;
+            all_parts.push(part_meta);
         }
         g_state.record_data(diff_data_summary(
             &outcome,

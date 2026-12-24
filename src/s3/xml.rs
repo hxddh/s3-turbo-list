@@ -2339,7 +2339,10 @@ impl XmlSink for ListV2Sink {
                         let n = self.objects.len();
                         if self.strictly_sorted
                             && n >= 2
-                            && self.objects.key(n - 1) <= self.objects.key(n - 2)
+                            && crate::utils::bytes_cmp_fast(
+                                self.objects.key(n - 1).as_bytes(),
+                                self.objects.key(n - 2).as_bytes(),
+                            ) != std::cmp::Ordering::Greater
                         {
                             self.strictly_sorted = false;
                         }

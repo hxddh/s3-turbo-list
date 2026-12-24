@@ -19,9 +19,9 @@ cargo test
 | `src/tasks_s3/` | Listing & range-aligned diff reactor (`reactor.rs`), continuation chains (`chain.rs`), adaptive splitting (`split.rs`), error mapping (`transport_error.rs`). |
 | `src/startup.rs`, `auto_hints.rs`, `flat_cut.rs` | Startup structural discovery, synthetic flat scale cuts, and wave bisection. |
 | `src/window.rs`, `hedge.rs`, `probe.rs` | Per-side adaptive congestion window and tail-latency hedging. |
-| `src/parquet_v2.rs`, `time_util.rs`, `utils.rs` | Direct native Parquet v2 encoder (zero Arrow runtime deps) and zero-dep UTC/RFC 3339 calendar utilities. |
-| `src/data_map/`, `segment_order.rs`, `s3_output.rs` | Parquet/NDJSON pipelines, vectorized diff merge, zero-alloc `PrefixStats`, S3 multipart output. |
-| `src/checkpoint.rs` | Single-file CRC32-framed crash-recovery WAL (`_checkpoint.wal`). |
+| `src/parquet_v2.rs`, `time_util.rs`, `utils.rs` | Direct native Parquet v2 encoder with Page Indexes (zero Arrow runtime deps), runtime AVX2/NEON SIMD helpers, and zero-dep UTC/RFC 3339 calendar utilities. |
+| `src/data_map/`, `segment_order.rs`, `s3_output.rs` | Parquet/NDJSON pipelines, vectorized diff merge, S3 Run-Tag multipart output with atomic `_manifest.json`. |
+| `src/checkpoint.rs` | Immutable CRC32-framed chunk ledger (`_checkpoint`, `s3tl.ledger/5`) for local and S3 `--resume`. |
 
 ## Test Suites
 

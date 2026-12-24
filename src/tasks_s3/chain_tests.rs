@@ -1,6 +1,7 @@
 use super::*;
 use crate::core::{ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST};
 use crate::s3::xml::url_decode_key;
+use crate::window::{RETRY_BACKOFF_CAP, retry_backoff_cap};
 
 fn rows(keys: &[&str]) -> ObjectPage {
     let mut page = ObjectPage::with_capacity(keys.len(), keys.iter().map(|k| k.len()).sum());

@@ -713,3 +713,231 @@ async fn list_and_diff_emit_honest_sorting_columns_statistics_and_logical_types(
         }])
     );
 }
+
+#[tokio::test]
+async fn parquet_v5_page_index_and_all_column_statistics_verified_by_arrow_reader() {
+    use parquet::basic::BoundaryOrder as ParquetBoundaryOrder;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    use parquet::file::page_index::column_index::ColumnIndexMetaData;
+
+    // Build 40,000 rows (> 2 × PAGE_INDEX_ROWS = 32,768 -> 3 pages on key/size/lm)
+    // with varied sizes, timestamps, MD5s, multipart counts, etag_other, and storage classes.
+    let total_rows = 40_000usize;
+    let mut list_buf = Vec::new();
+    let mut w = default_parquet_writer(&mut list_buf, Layout::List);
+    for chunk_start in (0..total_rows).step_by(1_000) {
+        let mut page = ObjectPage::with_capacity(1_000, 32_000);
+        for i in chunk_start..(chunk_start + 1_000).min(total_rows) {
+            let key = format!("lake/dt=2026-01-{:02}/obj-{i:06}.parquet", (i % 28) + 1);
+            let mut md5 = [0u8; 16];
+            md5[0] = ((i >> 8) & 0xFF) as u8;
+            md5[1] = (i & 0xFF) as u8;
+            md5[15] = 0x5A;
+            let parts = if i % 100 == 0 { 4u16 } else { 0u16 };
+            let etag_other = (i % 500 == 0).then(|| format!("custom-etag-{i}"));
+            let lm = if i % 250 == 0 {
+                LAST_MODIFIED_NULL
+            } else {
+                1_700_000_000_000 + (i as i64) * 1_000
+            };
+            page.push_columns_with_md5(
+                &key,
+                (i as u64 + 1) * 1024,
+                lm,
+                md5,
+                parts,
+                true,
+                storage_class_code("STANDARD"),
+                0,
+                etag_other.as_deref(),
+                None,
+            );
+        }
+        w.write_list_page(page).await.unwrap();
+    }
+    w.close().await.unwrap();
+
+    let raw = Bytes::from(list_buf);
+    // Verify Arrow ParquetMetaDataReader parses ColumnIndex + OffsetIndex natively!
+    let meta = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Required)
+        .parse_and_finish(&raw)
+        .expect("Arrow reader must parse v5 Parquet metadata + Page Index");
+
+    assert_eq!(
+        meta.file_metadata().created_by(),
+        Some("s3tl version 5.0.0")
+    );
+    let kv = meta.file_metadata().key_value_metadata().unwrap();
+    assert!(
+        kv.iter()
+            .any(|e| e.key == "s3tl.schema" && e.value.as_deref() == Some("s3tl.list/3")),
+        "expected s3tl.list/3 schema tag, got {kv:?}"
+    );
+
+    let rg = meta.row_group(0);
+    assert_eq!(rg.num_rows(), total_rows as i64);
+
+    // Every single column in the Row Group MUST carry Statistics and Page Index offsets!
+    for col_idx in 0..rg.num_columns() {
+        let col = rg.column(col_idx);
+        assert!(
+            col.statistics().is_some(),
+            "column {col_idx} ({}) missing Statistics",
+            col.column_descr().name()
+        );
+        assert!(
+            col.column_index_offset().is_some() && col.column_index_length().is_some(),
+            "column {col_idx} ({}) missing column_index_offset",
+            col.column_descr().name()
+        );
+        assert!(
+            col.offset_index_offset().is_some() && col.offset_index_length().is_some(),
+            "column {col_idx} ({}) missing offset_index_offset",
+            col.column_descr().name()
+        );
+    }
+
+    let page_index = meta.page_index().expect("parsed Page Index");
+    assert!(page_index.has_column_indexes());
+    assert!(page_index.has_offset_indexes());
+    let expected_pages = total_rows.div_ceil(PAGE_INDEX_ROWS);
+    assert!(expected_pages >= 3);
+
+    // Verify key (col 0), size (col 1), last_modified (col 2) have multi-page indexes.
+    for col_idx in [0usize, 1, 2] {
+        let off = page_index
+            .offset_index(0, col_idx)
+            .expect("offset index for col");
+        assert_eq!(
+            off.page_locations().len(),
+            expected_pages,
+            "col {col_idx} should have {expected_pages} pages"
+        );
+        assert_eq!(off.page_locations()[0].first_row_index, 0);
+        assert_eq!(
+            off.page_locations()[1].first_row_index,
+            PAGE_INDEX_ROWS as i64
+        );
+    }
+
+    match page_index.column_index(0, 0).expect("key column index") {
+        ColumnIndexMetaData::BYTE_ARRAY(idx) => {
+            assert_eq!(idx.num_pages(), expected_pages as u64);
+        }
+        other => panic!("expected BYTE_ARRAY ColumnIndex for key, got {other:?}"),
+    }
+
+    // Also verify strictly sorted keys produce BoundaryOrder::ASCENDING!
+    let mut sorted_buf = Vec::new();
+    let mut sw = default_parquet_writer(&mut sorted_buf, Layout::List);
+    for chunk_start in (0..20_000usize).step_by(1_000) {
+        let mut page = ObjectPage::with_capacity(1_000, 20_000);
+        for i in chunk_start..chunk_start + 1_000 {
+            let key = format!("k/{i:08}");
+            page.push_columns_with_md5(
+                &key,
+                i as u64,
+                1_700_000_000_000 + i as i64,
+                [0x11; 16],
+                0,
+                true,
+                storage_class_code("STANDARD"),
+                0,
+                None,
+                None,
+            );
+        }
+        sw.write_list_page(page).await.unwrap();
+    }
+    sw.close().await.unwrap();
+    let sorted_raw = Bytes::from(sorted_buf);
+    let smeta = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Required)
+        .parse_and_finish(&sorted_raw)
+        .unwrap();
+    let key_ci = smeta
+        .page_index()
+        .expect("sorted page index")
+        .column_index(0, 0)
+        .expect("sorted key column index");
+    assert_eq!(
+        key_ci.get_boundary_order(),
+        Some(ParquetBoundaryOrder::ASCENDING)
+    );
+    match key_ci {
+        ColumnIndexMetaData::BYTE_ARRAY(idx) => {
+            assert_eq!(idx.num_pages(), 2);
+            assert_eq!(idx.min_value(0), Some(b"k/00000000".as_slice()));
+            assert_eq!(idx.max_value(0), Some(b"k/00016383".as_slice()));
+            assert_eq!(idx.min_value(1), Some(b"k/00016384".as_slice()));
+            assert_eq!(idx.max_value(1), Some(b"k/00019999".as_slice()));
+        }
+        other => panic!("expected BYTE_ARRAY ColumnIndex, got {other:?}"),
+    }
+
+    // Verify full data readback of multi-page file matches every row!
+    let reader = SerializedFileReader::new(sorted_raw).unwrap();
+    let mut count = 0usize;
+    for row_res in reader.get_row_iter(None).unwrap() {
+        let row = row_res.unwrap();
+        assert_eq!(row.get_string(0).unwrap(), &format!("k/{count:08}"));
+        assert_eq!(row.get_ulong(1).unwrap(), count as u64);
+        count += 1;
+    }
+    assert_eq!(count, 20_000);
+
+    // Verify Diff layout also has Statistics + Page Index on ALL 12 columns.
+    let mut lp = ObjectPage::with_capacity(2, 32);
+    let mut rp = ObjectPage::with_capacity(2, 32);
+    lp.push_columns_with_md5(
+        "a",
+        10,
+        1_700_000_000_000,
+        [1; 16],
+        2,
+        true,
+        1,
+        0,
+        Some("lo"),
+        None,
+    );
+    rp.push_columns_with_md5(
+        "b",
+        20,
+        1_700_000_000_001,
+        [2; 16],
+        3,
+        true,
+        1,
+        0,
+        Some("ro"),
+        None,
+    );
+    let mut diff = DiffColumnBatch::with_capacity_for(2, 32, true);
+    diff.push_left_only(&lp, 0, "a");
+    diff.push_right_only(&rp, 0, "b");
+    let mut diff_buf = Vec::new();
+    let mut dw = default_parquet_writer(&mut diff_buf, Layout::Diff);
+    dw.write_diff_batch(diff).await.unwrap();
+    dw.close().await.unwrap();
+    let diff_raw = Bytes::from(diff_buf);
+    let dmeta = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Required)
+        .parse_and_finish(&diff_raw)
+        .unwrap();
+    let drg = dmeta.row_group(0);
+    for col_idx in 0..drg.num_columns() {
+        let col = drg.column(col_idx);
+        assert!(
+            col.statistics().is_some(),
+            "diff col {col_idx} ({}) missing statistics",
+            col.column_descr().name()
+        );
+        assert!(
+            col.column_index_offset().is_some() && col.offset_index_offset().is_some(),
+            "diff col {col_idx} ({}) missing Page Index",
+            col.column_descr().name()
+        );
+    }
+}

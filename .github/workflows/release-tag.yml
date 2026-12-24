@@ -100,17 +100,28 @@ jobs:
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi
 
-      - name: Verify main CI passed for target commit
-        if: env.SKIP != '1' && github.event_name != 'workflow_run'
+      - name: Verify main CI passed for target commit (all jobs green)
+        if: env.SKIP != '1'
         run: |
-          PASSED="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${TARGET}&event=push&status=completed" \
-            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')"
-          if [ "${PASSED:-0}" -lt 1 ]; then
+          RUN_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${TARGET}&event=push&status=completed&per_page=20")"
+          RUN_ID="$(printf '%s' "$RUN_JSON" | jq -r '(.workflow_runs | sort_by(.run_number) | last) | if . and .conclusion == "success" then .id else empty end')"
+          OK=0
+          if [ -n "$RUN_ID" ]; then
+            JOBS_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+            TOTAL_JOBS="$(printf '%s' "$JOBS_JSON" | jq '.jobs | length')"
+            BAD_JOBS="$(printf '%s' "$JOBS_JSON" | jq '[.jobs[] | select(.status != "completed" or .conclusion != "success")] | length')"
+            if [ "${TOTAL_JOBS:-0}" -ge 3 ] && [ "${BAD_JOBS:-1}" -eq 0 ]; then
+              OK=1
+            else
+              echo "Latest CI run ${RUN_ID} for ${TARGET} has total=${TOTAL_JOBS}, non-success=${BAD_JOBS}"
+            fi
+          fi
+          if [ "$OK" -ne 1 ]; then
             if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              echo "::error::Main CI has not passed for ${TARGET} yet — wait for CI to finish before tagging"
+              echo "::error::Latest main CI run for ${TARGET} has not passed all jobs — refusing to tag"
               exit 1
             fi
-            echo "Main CI has not passed for ${TARGET} yet — skipping scheduled tag"
+            echo "Latest main CI run for ${TARGET} has not passed all jobs — skipping"
             echo "SKIP=1" >> "$GITHUB_ENV"
           fi
         env:

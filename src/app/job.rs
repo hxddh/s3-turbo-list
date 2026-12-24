@@ -70,9 +70,13 @@ pub struct Job {
     pub max_keys: Option<i32>,
     pub no_auto_hints: bool,
     pub trace: Option<String>,
+    /// Unique 8-hex-char run tag (inherited from checkpoint when resuming).
+    pub run_tag: String,
+    /// Whether `--resume` was passed on the command line.
+    pub resume_requested: bool,
     /// The checkpoint a `--resume` continues.
     pub resume_from: Option<Checkpoint>,
-    /// `--resume` into a dataset that already finished: its `_result.json`,
+    /// `--resume` into a dataset that already finished: its `_manifest.json`,
     /// reported again instead of listing (a retried resume is idempotent).
     pub already_complete: Option<String>,
     /// Index of the first part file this run writes.
@@ -87,7 +91,7 @@ pub struct Job {
     /// `--no-sign-request`: skip AWS credentials and send unsigned requests.
     pub no_sign_request: bool,
     /// Advisory exclusive lock on `DIR/._s3tl.lock` held for the lifetime of a
-    /// local `-o DIR` run (released and removed after `_result.json` is written).
+    /// local `-o DIR` run (released and removed after `_manifest.json` is written).
     pub dir_lock: Option<crate::checkpoint::DirLock>,
 }
 
@@ -156,32 +160,123 @@ impl Job {
         self.mode == RunMode::List && self.base_partitioning() == Partitioning::DirectoryTree
     }
 
+    /// Glob matching all committed Parquet part files for this output.
+    pub fn output_glob(&self) -> Option<String> {
+        match &self.output {
+            Output::Dir(dir) => Some(dir.join("part-*.parquet").display().to_string()),
+            Output::S3(spec) => Some(format!("{}part-*.parquet", s3_output_url(&spec.url))),
+            Output::None | Output::Stdout => None,
+        }
+    }
+
+    /// Self-describing output schema for this job's dataset.
+    pub fn output_schema(&self) -> Vec<super::result::SchemaColumn> {
+        super::result::output_schema_for(self.mode == RunMode::BiDir, self.versions)
+    }
+
+    /// Construct a ready-to-run shell command with `--resume` for this job.
+    pub fn resume_command_string(&self) -> String {
+        let mut parts = vec!["s3tl".to_string()];
+        if self.mode == RunMode::BiDir {
+            parts.push("diff".to_string());
+            parts.push(self.source.url.url());
+            if let Some(target) = &self.target {
+                parts.push(target.url.url());
+            }
+            match self.compare {
+                crate::core::CompareMode::Etag => {}
+                crate::core::CompareMode::Size => {
+                    parts.push("--compare".to_string());
+                    parts.push("size".to_string());
+                }
+                crate::core::CompareMode::Checksum => {
+                    parts.push("--compare".to_string());
+                    parts.push("checksum".to_string());
+                }
+            }
+            if let Some(target) = &self.target
+                && target.endpoint != self.source.endpoint
+                && let Some(ep) = &target.endpoint
+            {
+                parts.push("--target-endpoint-url".to_string());
+                parts.push(crate::redact::redact_url(ep));
+            }
+        } else {
+            parts.push("list".to_string());
+            parts.push(self.source.url.url());
+            if !self.delimiter.is_empty() {
+                parts.push("--delimiter".to_string());
+                parts.push(self.delimiter.clone());
+            }
+            if self.versions {
+                parts.push("--versions".to_string());
+            }
+        }
+        match &self.output {
+            Output::Dir(dir) => {
+                parts.push("-o".to_string());
+                parts.push(dir.display().to_string());
+            }
+            Output::S3(spec) => {
+                parts.push("-o".to_string());
+                parts.push(s3_output_url(&spec.url));
+            }
+            Output::None | Output::Stdout => {}
+        }
+        if let Some(ep) = &self.source.endpoint {
+            parts.push("--endpoint-url".to_string());
+            parts.push(crate::redact::redact_url(ep));
+        }
+        if let Some(region) = &self.source.region {
+            parts.push("--region".to_string());
+            parts.push(region.clone());
+        }
+        if let Some(mk) = self.max_keys {
+            parts.push("--max-keys".to_string());
+            parts.push(mk.to_string());
+        }
+        if self.no_sign_request {
+            parts.push("--no-sign-request".to_string());
+        }
+        parts.push("--resume".to_string());
+        parts.join(" ")
+    }
+
     /// The output section of the result as known before the run.
     pub fn output_info(&self) -> OutputInfo {
+        let schema = Some(self.output_schema());
         match &self.output {
             Output::None => OutputInfo {
                 format: "none",
                 path: None,
+                glob: None,
                 files: Vec::new(),
                 rows: 0,
+                schema,
             },
             Output::Stdout => OutputInfo {
                 format: "ndjson",
                 path: Some("-".to_string()),
+                glob: None,
                 files: Vec::new(),
                 rows: 0,
+                schema,
             },
             Output::S3(spec) => OutputInfo {
                 format: "parquet",
                 path: Some(s3_output_url(&spec.url)),
+                glob: self.output_glob(),
                 files: Vec::new(),
                 rows: 0,
+                schema,
             },
             Output::Dir(dir) => OutputInfo {
                 format: "parquet",
                 path: Some(dir.display().to_string()),
+                glob: self.output_glob(),
                 files: committed_parts(dir),
                 rows: 0,
+                schema,
             },
         }
     }
@@ -421,27 +516,25 @@ pub fn side_for_check(url: Option<S3Url>, cli: &Cli) -> Result<SideSpec, Failure
 
 /// Committed part files of a dataset directory, in index order.
 pub fn committed_parts(dir: &Path) -> Vec<FileInfo> {
-    let mut parts: Vec<(usize, PathBuf)> = std::fs::read_dir(dir)
+    let mut parts: Vec<(usize, String, PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let index = name
-                .strip_prefix("part-")?
-                .strip_suffix(".parquet")?
-                .parse::<usize>()
-                .ok()?;
-            Some((index, entry.path()))
+            let (_tag, index) = crate::checkpoint::parse_part_file_name(&name)?;
+            Some((index, name, entry.path()))
         })
         .collect();
     parts.sort();
     parts
         .into_iter()
-        .map(|(_, path)| FileInfo {
+        .map(|(_, _, path)| FileInfo {
             rows: parquet_rows(&path),
             bytes: std::fs::metadata(&path).map_or(0, |m| m.len()),
             path: path.display().to_string(),
+            min_key: None,
+            max_key: None,
         })
         .collect()
 }
@@ -451,30 +544,9 @@ fn parquet_rows(path: &Path) -> usize {
     crate::parquet_output::read_parquet_num_rows(path)
 }
 
-fn next_part_index(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .into_string()
-                .ok()?
-                .strip_prefix("part-")?
-                .strip_suffix(".parquet")?
-                .parse::<usize>()
-                .ok()
-        })
-        .max()
-        .map_or(0, |max| max + 1)
-}
-
 /// Whether `name` is an uncommitted hidden temp file created by `s3tl`.
 pub(crate) fn is_s3tl_temp_file(name: &str) -> bool {
-    (name.starts_with(".part-") && name.ends_with(".parquet.tmp"))
-        || name == "._checkpoint.wal.tmp"
-        || name == "._result.json.tmp"
+    crate::checkpoint::is_temp_control_file(name)
 }
 
 /// Remove temp part/WAL/result files a crashed run left behind (never committed).
@@ -668,36 +740,53 @@ pub(super) fn check_trace_path(path: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// What `--resume` finds in a directory without a checkpoint.
-enum Finished {
-    /// No finished dataset (`_result.json` missing, unreadable, or not `ok: true`).
-    No,
-    /// A finished listing/diff of this run's source with matching options:
-    /// its `_result.json`, reported again.
+/// Outcome of matching a stored `_manifest.json` against the current job's fingerprint.
+pub(super) enum ManifestMatch {
+    /// Missing, unreadable, or not `ok: true`.
+    Missing,
+    /// Completed dataset with identical fingerprint (`resume_state = "already_completed"`).
     Same(String),
-    /// A finished dataset of something else: what differs.
+    /// Completed dataset belonging to a different run (lists differing fields).
     Other(Vec<String>),
 }
 
-/// Whether `dir` holds a finished (`ok: true`) dataset matching this run's
-/// bucket, prefix, endpoint, delimiter, `--versions`, and `--compare`.
-fn finished_dataset(dir: &Path, job: &Job) -> Finished {
-    let Some(text) = std::fs::read_to_string(dir.join("_result.json")).ok() else {
-        return Finished::No;
+/// Match raw `_manifest.json` text against `expected` (shared between local `-o DIR`
+/// and S3 `-o s3://` idempotent `--resume` preflight).
+pub(super) fn check_manifest_matches(
+    text: &str,
+    expected: &CheckpointIdentity,
+    job: &Job,
+) -> ManifestMatch {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return ManifestMatch::Missing;
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Finished::No;
-    };
+    if value["ok"] != true {
+        return ManifestMatch::Missing;
+    }
+    // Prefer exact lossless `CheckpointIdentity` embedded inside `_manifest.json`.
+    if let Some(stored_id_val) = value.get("identity")
+        && let Ok(stored_id) = serde_json::from_value::<CheckpointIdentity>(stored_id_val.clone())
+    {
+        let diff = stored_id.differences(expected);
+        return if diff.is_empty() {
+            ManifestMatch::Same(text.trim_end().to_string())
+        } else {
+            ManifestMatch::Other(
+                diff.into_iter()
+                    .map(|(f, v)| format!("{} ({})", f, v))
+                    .collect(),
+            )
+        };
+    }
+
+    // Fallback: match against top-level `command`, `source`, `target`, `versions`, `compare`.
     let command = if job.mode == RunMode::BiDir {
         "diff"
     } else {
         "list"
     };
-    if value["ok"] != true {
-        return Finished::No;
-    }
     if value["command"] != command {
-        return Finished::Other(vec![format!(
+        return ManifestMatch::Other(vec![format!(
             "command: dataset {}, this run {:?}",
             value["command"], command
         )]);
@@ -758,9 +847,9 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
             format!("{:?}", current_compare),
         );
         return if differ.is_empty() {
-            Finished::Same(text.trim_end().to_string())
+            ManifestMatch::Same(text.trim_end().to_string())
         } else {
-            Finished::Other(differ)
+            ManifestMatch::Other(differ)
         };
     }
     let source = &value["source"];
@@ -783,10 +872,17 @@ fn finished_dataset(dir: &Path, job: &Job) -> Finished {
         job.versions.to_string(),
     );
     if differ.is_empty() {
-        Finished::Same(text.trim_end().to_string())
+        ManifestMatch::Same(text.trim_end().to_string())
     } else {
-        Finished::Other(differ)
+        ManifestMatch::Other(differ)
     }
+}
+
+fn finished_dataset(dir: &Path, job: &Job) -> ManifestMatch {
+    let Ok(text) = std::fs::read_to_string(dir.join(crate::checkpoint::MANIFEST_FILE)) else {
+        return ManifestMatch::Missing;
+    };
+    check_manifest_matches(&text, &job.identity(), job)
 }
 
 pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
@@ -906,6 +1002,8 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         max_keys: g.max_keys,
         no_auto_hints: g.no_auto_hints,
         trace: g.trace.clone(),
+        run_tag: crate::checkpoint::generate_run_tag(),
+        resume_requested: resume,
         resume_from: None,
         already_complete: None,
         first_part: 0,
@@ -920,93 +1018,167 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
     }
 
     if resume {
-        let Some(dir) = job.output.dir().map(Path::to_path_buf) else {
-            return Err(Failure::usage(
-                "usage.resume_needs_output",
-                "--resume continues a local Parquet dataset: pass -o with the interrupted \
-                 run's directory (an S3 output is not resumable)",
-            )
-            .hint("add -o DIR, the directory of the run to continue"));
-        };
-        if !cli.global.dry_run
-            && (dir.join(crate::checkpoint::DIR_LOCK_FILE).exists()
-                || Checkpoint::path(&dir).exists())
-        {
-            job.dir_lock = Some(acquire_dir_lock(&dir)?);
-        }
-        // A dataset that finished (its result says so, and no checkpoint is
-        // left) has nothing to resume: report its result again.
-        if !Checkpoint::path(&dir).exists() {
-            match finished_dataset(&dir, &job) {
-                Finished::Same(stored) => {
-                    if let Some(lock) = job.dir_lock.take() {
-                        lock.release_and_remove();
+        match &job.output {
+            Output::None | Output::Stdout => {
+                return Err(Failure::usage(
+                    "usage.resume_needs_output",
+                    "--resume requires a Parquet output destination (-o DIR or -o s3://BUCKET/PREFIX/)",
+                )
+                .hint("pass -o DIR or -o s3://BUCKET/PREFIX/"));
+            }
+            Output::S3(_) => {
+                // Async Fail-Closed S3 `--resume` preflight runs inside `run::execute`.
+                return Ok(job);
+            }
+            Output::Dir(dir) => {
+                let dir = dir.clone();
+                if dir.is_file() {
+                    return Err(Failure::usage(
+                        "usage.output_not_a_directory",
+                        format!("output '{}' exists and is not a directory", dir.display()),
+                    )
+                    .hint("pass a directory path"));
+                }
+                if !cli.global.dry_run && dir.is_dir() {
+                    job.dir_lock = Some(acquire_dir_lock(&dir)?);
+                }
+
+                // 1. Existing `_checkpoint` -> resume remaining spans inheriting `run_tag`.
+                if Checkpoint::path(&dir).exists() {
+                    let checkpoint = match Checkpoint::load(&dir, &job.identity()) {
+                        Ok(cp) => cp,
+                        Err(e) => {
+                            if let Some(lock) = job.dir_lock.take() {
+                                lock.release_and_remove();
+                            }
+                            return Err(match e {
+                                CheckpointError::Mismatch(_) => Failure::usage(
+                                    "usage.checkpoint_mismatch",
+                                    format!("'{}': {}", dir.display(), e),
+                                )
+                                .hint("resume with the same S3 URL, endpoint and options as the interrupted run"),
+                                CheckpointError::Unreadable(_) | CheckpointError::Missing => {
+                                    Failure::usage(
+                                        "usage.checkpoint_unreadable",
+                                        format!("'{}': {}", dir.display(), e),
+                                    )
+                                    .hint("the checkpoint is damaged: write to a new directory")
+                                }
+                            });
+                        }
+                    };
+                    if !cli.global.dry_run {
+                        remove_stale_temp_parts(&dir);
+                        if let Err(e) = checkpoint.remove_unaccounted_parts(&dir) {
+                            if let Some(lock) = job.dir_lock.take() {
+                                lock.release_and_remove();
+                            }
+                            return Err(Failure::output(format!(
+                                "cannot clean unaccounted output files in '{}': {}",
+                                dir.display(),
+                                e
+                            )));
+                        }
                     }
-                    job.already_complete = Some(stored);
+                    job.run_tag = checkpoint.run_tag.clone();
+                    job.first_part = checkpoint.fold().next_part_index;
+                    job.resume_from = Some(checkpoint);
                     return Ok(job);
                 }
-                Finished::Other(differ) => {
-                    if let Some(lock) = job.dir_lock.take() {
-                        lock.release_and_remove();
+
+                // 2. Existing `_manifest.json` -> idempotent `already_completed` or fingerprint mismatch.
+                if dir.join(crate::checkpoint::MANIFEST_FILE).exists() {
+                    match finished_dataset(&dir, &job) {
+                        ManifestMatch::Same(stored) => {
+                            if let Some(lock) = job.dir_lock.take() {
+                                lock.release_and_remove();
+                            }
+                            job.already_complete = Some(stored);
+                            return Ok(job);
+                        }
+                        ManifestMatch::Other(differ) => {
+                            if let Some(lock) = job.dir_lock.take() {
+                                lock.release_and_remove();
+                            }
+                            return Err(Failure::usage(
+                                "usage.checkpoint_mismatch",
+                                format!(
+                                    "'{}' holds a completed dataset of a different run ({})",
+                                    dir.display(),
+                                    differ.join("; ")
+                                ),
+                            )
+                            .hint("use a new output directory or pass matching source/options"));
+                        }
+                        ManifestMatch::Missing => {
+                            if let Some(lock) = job.dir_lock.take() {
+                                lock.release_and_remove();
+                            }
+                            return Err(Failure::usage(
+                                "usage.checkpoint_unreadable",
+                                format!(
+                                    "'{}' contains an unreadable or incomplete {}",
+                                    dir.display(),
+                                    crate::checkpoint::MANIFEST_FILE
+                                ),
+                            )
+                            .hint("write to a new output directory"));
+                        }
                     }
-                    return Err(Failure::usage(
-                        "usage.no_checkpoint",
-                        format!(
-                            "'{}' holds a finished listing of something else, not one to \
-                             resume ({})",
+                }
+
+                // 3. Absent, empty, or orphan-temp-only -> 100% idempotent fresh start!
+                match dir_has_non_lock_entries(&dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        job.creates_dir = true;
+                        return Ok(job);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                        if let Some(lock) = job.dir_lock.take() {
+                            lock.release_and_remove();
+                        }
+                        return Err(Failure::usage(
+                            "usage.output_not_a_directory",
+                            format!(
+                                "output '{}' cannot be created: a parent path is not a directory",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                    Err(e) => {
+                        if let Some(lock) = job.dir_lock.take() {
+                            lock.release_and_remove();
+                        }
+                        return Err(Failure::output(format!(
+                            "cannot read output directory '{}': {}",
                             dir.display(),
-                            differ.join("; ")
-                        ),
-                    )
-                    .hint("drop --resume and write to a new directory"));
+                            e
+                        )));
+                    }
+                    Ok(false) => {
+                        if !cli.global.dry_run {
+                            remove_stale_temp_parts(&dir);
+                        }
+                        return Ok(job);
+                    }
+                    Ok(true) => {
+                        if let Some(lock) = job.dir_lock.take() {
+                            lock.release_and_remove();
+                        }
+                        return Err(Failure::usage(
+                            "usage.output_not_empty",
+                            format!(
+                                "output directory '{}' is not empty and has no {} or {}",
+                                dir.display(),
+                                crate::checkpoint::CHECKPOINT_FILE,
+                                crate::checkpoint::MANIFEST_FILE
+                            ),
+                        )
+                        .hint("write to a new directory or remove unrelated files"));
+                    }
                 }
-                Finished::No => {}
             }
         }
-        let checkpoint = match Checkpoint::load(&dir, &job.identity()) {
-            Ok(cp) => cp,
-            Err(e) => {
-                if let Some(lock) = job.dir_lock.take() {
-                    lock.release_and_remove();
-                }
-                return Err(match e {
-                    CheckpointError::Missing => Failure::usage(
-                        "usage.no_checkpoint",
-                        format!("'{}' has no checkpoint to resume", dir.display()),
-                    )
-                    .hint(
-                        "the run there never wrote a checkpoint; drop --resume and use a new directory",
-                    ),
-                    CheckpointError::Mismatch(_) => Failure::usage(
-                        "usage.checkpoint_mismatch",
-                        format!("'{}': {}", dir.display(), e),
-                    )
-                    .hint(
-                        "resume with the same S3 URL, endpoint and options as the interrupted run",
-                    ),
-                    CheckpointError::Unreadable(_) => Failure::usage(
-                        "usage.checkpoint_unreadable",
-                        format!("'{}': {}", dir.display(), e),
-                    )
-                    .hint("the checkpoint is damaged: list again into a new directory"),
-                });
-            }
-        };
-        if !cli.global.dry_run {
-            remove_stale_temp_parts(&dir);
-            if let Err(e) = checkpoint.remove_unaccounted_parts(&dir) {
-                if let Some(lock) = job.dir_lock.take() {
-                    lock.release_and_remove();
-                }
-                return Err(Failure::output(format!(
-                    "cannot clean unaccounted output files in '{}': {}",
-                    dir.display(),
-                    e
-                )));
-            }
-        }
-        job.first_part = next_part_index(&dir);
-        job.resume_from = Some(checkpoint);
     } else if let Some(dir) = job.output.dir().map(Path::to_path_buf) {
         let has_existing_dir = dir.is_dir();
         let probed_lock = if !cli.global.dry_run

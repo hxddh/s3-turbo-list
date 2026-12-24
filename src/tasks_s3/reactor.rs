@@ -4,6 +4,7 @@
 //! and merges them, its differing rows linked into a `RangeOrder` so the
 //! writer reads them in key order.
 
+use super::S3TaskContext;
 use super::chain::{
     ExpressSeed, deliver_express_probe_batch, fetch_express_probe_page, flat_list_run_to_complete,
 };
@@ -14,7 +15,7 @@ use super::split::{
 };
 use super::{JoinFailure, classify_join_failure};
 use crate::core;
-use crate::core::{KeySpaceHints, S3TaskContext};
+use crate::core::KeySpaceHints;
 use crate::segment_order::SealOnDrop;
 use log::{error, info};
 use std::collections::{HashMap, HashSet};
@@ -1041,17 +1042,6 @@ impl<'a> ReactorState<'a> {
                 self.right_probes_at_start = Some(p.right.window.stats().probes);
             }
         }
-        let within_left_budget = self.probes_at_start.is_none_or(|start| {
-            let stats = window.stats();
-            stats.probes.saturating_sub(start) <= (2 * cap as u64).max(64) + stats.list_requests / 8
-        });
-        let within_right_budget = self.pairs.as_ref().is_some_and(|p| {
-            self.right_probes_at_start.is_none_or(|start| {
-                let stats = p.right.window.stats();
-                stats.probes.saturating_sub(start)
-                    <= (2 * cap as u64).max(64) + stats.list_requests / 8
-            })
-        });
         let set_len = self.set.len();
         let active = self.busy();
         let waiting_count = if self.in_key_order {
@@ -1060,6 +1050,40 @@ impl<'a> ReactorState<'a> {
             0
         };
         let head_blocking = self.in_key_order && waiting_count > 0;
+        let in_flight_left = self.controls.values().filter(|c| c.is_splitting()).count();
+        let in_flight_right = self
+            .controls
+            .values()
+            .filter(|c| c.is_right_splitting())
+            .count();
+        let compute_budget =
+            |start: Option<u64>, stats: &crate::window::WindowStats, inflight: usize| -> usize {
+                let Some(start) = start else {
+                    return 0;
+                };
+                let total_cap = 10 + (stats.list_requests * 25) / 100;
+                let runtime_cap = (cap as u64 / 2).clamp(10, 32) + stats.list_requests / 5;
+                let rem_total = total_cap.saturating_sub(stats.probes);
+                let rem_runtime = runtime_cap.saturating_sub(stats.probes.saturating_sub(start));
+                let budget = (rem_total.min(rem_runtime) as usize)
+                    .saturating_sub(inflight.saturating_mul(12));
+                // In diff mode, never starve a blocking `merge_head` of a split probe
+                // when no split probe is currently in flight on that side.
+                if head_blocking && inflight == 0 {
+                    budget.max(12)
+                } else {
+                    budget
+                }
+            };
+        let left_probe_budget =
+            compute_budget(self.probes_at_start, &window.stats(), in_flight_left);
+        let right_probe_budget = self.pairs.as_ref().map_or(0, |p| {
+            compute_budget(
+                self.right_probes_at_start,
+                &p.right.window.stats(),
+                in_flight_right,
+            )
+        });
         let effective_max_spawned = if head_blocking {
             self.hol_max_spawned
         } else {
@@ -1116,14 +1140,14 @@ impl<'a> ReactorState<'a> {
         let left_policy = SplitProbePolicy {
             in_key_order: self.in_key_order,
             deep_tail,
-            allow_network_probes: within_left_budget,
+            network_probe_budget: left_probe_budget,
             priority_head: head_id,
             head_blocking,
         };
         let right_policy = SplitProbePolicy {
             in_key_order: true,
             deep_tail,
-            allow_network_probes: within_right_budget,
+            network_probe_budget: right_probe_budget,
             priority_head: head_id,
             head_blocking,
         };

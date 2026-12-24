@@ -46,19 +46,22 @@ fn fresh_dir_rules() {
 }
 
 #[test]
-fn part_indexes_continue_after_committed_parts() {
+fn stale_temp_parts_cleaned_and_committed_parts_preserved() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(next_part_index(dir.path()), 0);
-    std::fs::write(dir.path().join("part-00000.parquet"), "").unwrap();
-    std::fs::write(dir.path().join("part-00003.parquet"), "").unwrap();
-    std::fs::write(dir.path().join(".part-00009.parquet.tmp"), "").unwrap();
-    std::fs::write(dir.path().join("._checkpoint.wal.tmp"), "").unwrap();
-    std::fs::write(dir.path().join("._result.json.tmp"), "").unwrap();
-    assert_eq!(next_part_index(dir.path()), 4);
+    assert!(committed_parts(dir.path()).is_empty());
+    std::fs::write(dir.path().join("part-a1b2c3d4-00000.parquet"), "").unwrap();
+    std::fs::write(dir.path().join("part-a1b2c3d4-00003.parquet"), "").unwrap();
+    std::fs::write(dir.path().join("._part-a1b2c3d4-00009.parquet.tmp"), "").unwrap();
+    std::fs::write(dir.path().join("._checkpoint.tmp"), "").unwrap();
+    std::fs::write(dir.path().join("._manifest.json.tmp"), "").unwrap();
     remove_stale_temp_parts(dir.path());
-    assert!(!dir.path().join(".part-00009.parquet.tmp").exists());
-    assert!(!dir.path().join("._checkpoint.wal.tmp").exists());
-    assert!(!dir.path().join("._result.json.tmp").exists());
+    assert!(
+        !dir.path()
+            .join("._part-a1b2c3d4-00009.parquet.tmp")
+            .exists()
+    );
+    assert!(!dir.path().join("._checkpoint.tmp").exists());
+    assert!(!dir.path().join("._manifest.json.tmp").exists());
     assert_eq!(committed_parts(dir.path()).len(), 2);
 }
 

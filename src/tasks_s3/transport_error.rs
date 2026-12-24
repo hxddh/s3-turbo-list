@@ -1,6 +1,6 @@
 //! S3 error classification and compat-trace events for a segment's requests.
 
-use crate::core::S3TaskContext;
+use super::S3TaskContext;
 use crate::error::*;
 use crate::s3::S3Error;
 use crate::trace::S3CompatEvent;

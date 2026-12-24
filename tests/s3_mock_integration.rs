@@ -2,7 +2,7 @@
 //! mock (127.0.0.1 only; nothing here contacts a real endpoint).
 //!
 //! Each test drives the engine through the 1.0 command line and asserts on
-//! the result document (`s3tl.result/1`), the Parquet dataset directory, the
+//! the result document (`s3tl.result/2`), the Parquet dataset directory, the
 //! NDJSON rows, the checkpoint and the requests the mock saw.
 
 mod common;
@@ -41,7 +41,7 @@ struct RecordedRequest {
 struct MockResponse {
     status: u16,
     reason: &'static str,
-    body: String,
+    body: Vec<u8>,
     drop_connection: bool,
     /// Extra response headers (e.g. a HeadObject's checksums).
     headers: Vec<(String, String)>,
@@ -49,6 +49,16 @@ struct MockResponse {
 
 impl MockResponse {
     fn ok_xml(body: String) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            body: body.into_bytes(),
+            drop_connection: false,
+            headers: Vec::new(),
+        }
+    }
+
+    fn ok_bytes(body: Vec<u8>) -> Self {
         Self {
             status: 200,
             reason: "OK",
@@ -74,7 +84,7 @@ impl MockResponse {
         Self {
             status: 0,
             reason: "",
-            body: String::new(),
+            body: Vec::new(),
             drop_connection: true,
             headers: Vec::new(),
         }
@@ -91,7 +101,8 @@ impl MockResponse {
             body: format!(
                 r#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>{}</Code><Message>{}</Message><RequestId>mock-request</RequestId></Error>"#,
                 code, message
-            ),
+            )
+            .into_bytes(),
             drop_connection: false,
             headers: Vec::new(),
         }
@@ -324,7 +335,7 @@ fn read_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
 }
 
 fn write_response(stream: &mut TcpStream, response: MockResponse) {
-    let body = response.body.as_bytes();
+    let body = &response.body;
     let extra: String = response
         .headers
         .iter()
@@ -807,21 +818,19 @@ fn ndjson_keys(stdout: &str) -> Vec<String> {
 
 /// Committed part files of a dataset directory, in index order.
 fn part_files(dir: &Path) -> Vec<PathBuf> {
-    let mut parts: Vec<(usize, PathBuf)> = std::fs::read_dir(dir)
+    let mut parts: Vec<(usize, String, PathBuf)> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
-            let index = name
-                .strip_prefix("part-")?
-                .strip_suffix(".parquet")?
-                .parse()
-                .ok()?;
-            Some((index, entry.path()))
+            let stem = name.strip_prefix("part-")?.strip_suffix(".parquet")?;
+            let (_tag, idx_str) = stem.rsplit_once('-')?;
+            let index = idx_str.parse::<usize>().ok()?;
+            Some((index, name, entry.path()))
         })
         .collect();
     parts.sort();
-    parts.into_iter().map(|(_, path)| path).collect()
+    parts.into_iter().map(|(_, _, path)| path).collect()
 }
 
 /// Every record batch of the dataset, parts in index order.
@@ -964,13 +973,16 @@ fn schema_tag(part: &Path) -> Option<String> {
         .and_then(|kv| kv.value.clone())
 }
 
-/// Hidden temp parts (`.part-NNNNN.parquet.tmp`) left in a directory.
+/// Hidden temp parts (`._part-<run_tag>-NNNNN.parquet.tmp`) left in a directory.
 fn temp_parts(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .filter(|name| name.starts_with(".part-") && name.ends_with(".tmp"))
+                .filter(|name| {
+                    (name.starts_with("._part-") || name.starts_with(".part-"))
+                        && name.ends_with(".tmp")
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -979,10 +991,10 @@ fn temp_parts(dir: &Path) -> Vec<String> {
 // ── Checkpoints ─────────────────────────────────────────────
 
 fn checkpoint_path(dir: &Path) -> PathBuf {
-    dir.join("_checkpoint.wal")
+    dir.join("_checkpoint")
 }
 
-/// Write `DIR/_checkpoint.wal` as an interrupted `list` run of
+/// Write `DIR/_checkpoint` as an interrupted `list` run of
 /// `s3://<bucket>/<prefix>` against `endpoint` would have left it.
 fn write_checkpoint(
     dir: &Path,
@@ -1003,6 +1015,7 @@ fn write_checkpoint(
         })
         .collect();
     let cp = s3tl::Checkpoint::new(
+        "a1b2c3d4".to_string(),
         s3tl::CheckpointIdentity {
             bucket: bucket.to_string(),
             prefix: prefix.to_string(),
@@ -1013,6 +1026,7 @@ fn write_checkpoint(
             target: None,
             compare: None,
         },
+        Vec::new(),
         remaining,
     );
     cp.save(dir).unwrap();
@@ -1021,7 +1035,7 @@ fn write_checkpoint(
 /// The `start_after` of each range a checkpoint left to list.
 fn checkpoint_remaining_starts(dir: &Path) -> Option<Vec<String>> {
     let bytes = std::fs::read(checkpoint_path(dir)).ok()?;
-    if bytes.len() < 8 || &bytes[..8] != b"S3TLWAL3" {
+    if bytes.len() < 8 || &bytes[..8] != b"S3TLLDG5" {
         return None;
     }
     let mut pos = 8usize;
@@ -1034,7 +1048,7 @@ fn checkpoint_remaining_starts(dir: &Path) -> Option<Vec<String>> {
         }
         let val: Value = serde_json::from_slice(&bytes[pos + 8..end]).ok()?;
         match val["type"].as_str() {
-            Some("header") => assert_eq!(val["schema"], "s3tl.wal/3"),
+            Some("header") => assert_eq!(val["schema"], "s3tl.ledger/5"),
             Some("commit") => {
                 latest = val["remaining"].as_array().map(|items| {
                     items
@@ -1050,10 +1064,10 @@ fn checkpoint_remaining_starts(dir: &Path) -> Option<Vec<String>> {
     latest
 }
 
-/// Read the JSON header frame from `DIR/_checkpoint.wal`.
+/// Read the JSON header frame from `DIR/_checkpoint`.
 fn checkpoint_header(dir: &Path) -> Value {
     let bytes = std::fs::read(checkpoint_path(dir)).unwrap();
-    assert!(bytes.len() >= 16 && &bytes[..8] == b"S3TLWAL3");
+    assert!(bytes.len() >= 16 && &bytes[..8] == b"S3TLLDG5");
     let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     serde_json::from_slice(&bytes[16..16 + len]).unwrap()
 }
@@ -2080,7 +2094,7 @@ fn local_mock_empty_listing_still_commits_one_readable_part() {
     let parts = part_files(&out);
     assert_eq!(parts.len(), 1, "{:?}", parts);
     assert!(dataset_keys(&out).is_empty());
-    assert_eq!(schema_tag(&parts[0]).as_deref(), Some("s3tl.list/2"));
+    assert_eq!(schema_tag(&parts[0]).as_deref(), Some("s3tl.list/3"));
     assert_eq!(result["output"]["files"][0]["rows"], 0);
 }
 
@@ -2103,9 +2117,13 @@ fn local_mock_dataset_matches_its_result_document() {
     let result = ok_result(code, &stdout, &stderr);
     let out = dir.path().join("out");
 
-    // The same document is kept next to the data.
-    let copy: Value =
-        serde_json::from_str(&std::fs::read_to_string(out.join("_result.json")).unwrap()).unwrap();
+    // The same document (plus manifest-only `run_tag` & `identity`) is kept next to the data.
+    let mut copy: Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("_manifest.json")).unwrap())
+            .unwrap();
+    let copy_obj = copy.as_object_mut().unwrap();
+    assert!(copy_obj.remove("run_tag").is_some());
+    assert!(copy_obj.remove("identity").is_some());
     assert_eq!(copy, result);
 
     assert_eq!(result["output"]["format"], "parquet");
@@ -2124,7 +2142,7 @@ fn local_mock_dataset_matches_its_result_document() {
             file["bytes"].as_u64().unwrap(),
             std::fs::metadata(part).unwrap().len()
         );
-        assert_eq!(schema_tag(part).as_deref(), Some("s3tl.list/2"));
+        assert_eq!(schema_tag(part).as_deref(), Some("s3tl.list/3"));
     }
     let rows: u64 = files.iter().map(|f| f["rows"].as_u64().unwrap()).sum();
     assert_eq!(rows, 2500);
@@ -3354,7 +3372,7 @@ fn local_mock_check_result_and_trace_carry_the_contract_fields() {
     );
     let (code, stdout, stderr) = run_cli(&args, dir.path());
     let result = failed_result(code, &stdout, &stderr, 3, "endpoint.unsupported");
-    assert_eq!(result["schema"], "s3tl.result/1");
+    assert_eq!(result["schema"], "s3tl.result/2");
     assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(result["status"], "failed");
     assert_eq!(result["warnings"], json!([]));
@@ -3514,7 +3532,7 @@ fn local_mock_trace_check_and_results_redact_endpoint_userinfo() {
         "{}",
         result
     );
-    let saved = std::fs::read_to_string(out.join("_result.json")).unwrap();
+    let saved = std::fs::read_to_string(out.join("_manifest.json")).unwrap();
     let list_trace_text = std::fs::read_to_string(&list_trace).unwrap();
     assert!(!list_trace_text.is_empty());
     for text in [&stdout, &stderr, &saved, &list_trace_text] {
@@ -3695,21 +3713,65 @@ fn local_mock_resume_lists_only_the_checkpoint_ranges_into_the_same_dataset() {
 
     let out = dir.path().join("out");
     std::fs::create_dir(&out).unwrap();
-    std::fs::copy(
-        seed_out.join("part-00000.parquet"),
-        out.join("part-00000.parquet"),
+    let seed_part = part_files(&seed_out)[0].clone();
+    let seed_part_name = seed_part
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let seed_tag = seed_part_name
+        .strip_prefix("part-")
+        .unwrap()
+        .split('-')
+        .next()
+        .unwrap()
+        .to_string();
+    let seed_bytes = std::fs::metadata(&seed_part).unwrap().len();
+    std::fs::copy(&seed_part, out.join(&seed_part_name)).unwrap();
+    // A temp part a crashed run left behind is never committed.
+    std::fs::write(
+        out.join(format!("._part-{seed_tag}-00007.parquet.tmp")),
+        b"garbage",
     )
     .unwrap();
-    // A temp part a crashed run left behind is never committed.
-    std::fs::write(out.join(".part-00007.parquet.tmp"), b"garbage").unwrap();
-    write_checkpoint(
-        &out,
-        "mock-bucket",
-        "",
-        &server.endpoint(),
-        "",
-        &[("m/", None)],
+    let cp = s3tl::Checkpoint::new(
+        seed_tag.clone(),
+        s3tl::CheckpointIdentity {
+            bucket: "mock-bucket".to_string(),
+            prefix: String::new(),
+            endpoint_url: Some(server.endpoint()),
+            delimiter: String::new(),
+            max_keys: None,
+            versions: false,
+            target: None,
+            compare: None,
+        },
+        vec![
+            s3tl::CommittedChunk {
+                chunk_id: 1,
+                part_index: 0,
+                part_name: seed_part_name.clone(),
+                rows: 1,
+                file_bytes: seed_bytes,
+                objects: 1,
+                folders: 0,
+                data_bytes: 0,
+                min_key: Some("a.txt".into()),
+                max_key: Some("a.txt".into()),
+                diff: Default::default(),
+                prefix_sketch: Vec::new(),
+                crc32: 0,
+            }
+            .seal(),
+        ],
+        vec![s3tl::ResumeRange {
+            start_after: "m/".to_string(),
+            end: None,
+            prefix: None,
+            end_exclusive: false,
+        }],
     );
+    cp.save(&out).unwrap();
 
     let args = cli(
         &server,
@@ -3729,26 +3791,37 @@ fn local_mock_resume_lists_only_the_checkpoint_ranges_into_the_same_dataset() {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(parts, vec!["part-00000.parquet", "part-00001.parquet"]);
+    assert_eq!(
+        parts,
+        vec![
+            format!("part-{seed_tag}-00000.parquet"),
+            format!("part-{seed_tag}-00001.parquet")
+        ]
+    );
     assert!(temp_parts(&out).is_empty(), "{:?}", temp_parts(&out));
-    assert_eq!(result["output"]["rows"], 1, "rows this run wrote");
+    assert_eq!(
+        result["output"]["rows"], 2,
+        "cumulative rows across dataset"
+    );
     assert_eq!(result["output"]["files"].as_array().unwrap().len(), 2);
     assert_eq!(result["resume"]["resumed"], true);
     assert_eq!(result["resume"]["checkpoint"], Value::Null);
     assert_eq!(result["resume"]["remaining_ranges"], 0);
+    assert_eq!(result["resume_state"], "resumed");
 
     // Nothing is left to resume: a completed resume must not leave a
     // checkpoint that a later --resume would trust and skip ranges by.
     assert!(!checkpoint_path(&out).exists());
-    // Resuming again reports the finished dataset's result and lists
-    // nothing (since 1.6; it used to fail with usage.no_checkpoint).
+    // Resuming again reports the finished dataset's result with already_completed and lists nothing.
     let (code, stdout, stderr) = run_cli(&args, dir.path());
-    assert_eq!(ok_result(code, &stdout, &stderr)["resume"]["resumed"], true);
+    let replayed = ok_result(code, &stdout, &stderr);
+    assert_eq!(replayed["resume"]["resumed"], true);
+    assert_eq!(replayed["resume_state"], "already_completed");
     assert_eq!(server.requests().len(), 1);
 }
 
-/// A dataset that an interrupted run left: part-00000 holds `a.txt`, the
-/// checkpoint the range after "m/" (served by `server`: `z-last.txt`).
+/// A dataset that an interrupted run left: part 0 holds `a.txt`, the
+/// checkpoint holds the range after "m/" (served by `server`: `z-last.txt`).
 fn interrupted_dataset(dir: &Path, server: &MockS3Server) -> PathBuf {
     let seed = MockS3Server::start(|_request, _| {
         MockResponse::ok_xml(list_bucket_xml("", 1000, &["a.txt"], &[], false, None))
@@ -3763,19 +3836,59 @@ fn interrupted_dataset(dir: &Path, server: &MockS3Server) -> PathBuf {
     ok_result(code, &stdout, &stderr);
     let out = dir.join("out");
     std::fs::create_dir(&out).unwrap();
-    std::fs::copy(
-        seed_out.join("part-00000.parquet"),
-        out.join("part-00000.parquet"),
-    )
-    .unwrap();
-    write_checkpoint(
-        &out,
-        "mock-bucket",
-        "",
-        &server.endpoint(),
-        "",
-        &[("m/", None)],
+    let seed_part = part_files(&seed_out)[0].clone();
+    let seed_part_name = seed_part
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let seed_tag = seed_part_name
+        .strip_prefix("part-")
+        .unwrap()
+        .split('-')
+        .next()
+        .unwrap()
+        .to_string();
+    let seed_bytes = std::fs::metadata(&seed_part).unwrap().len();
+    std::fs::copy(&seed_part, out.join(&seed_part_name)).unwrap();
+    let cp = s3tl::Checkpoint::new(
+        seed_tag,
+        s3tl::CheckpointIdentity {
+            bucket: "mock-bucket".to_string(),
+            prefix: String::new(),
+            endpoint_url: Some(server.endpoint()),
+            delimiter: String::new(),
+            max_keys: None,
+            versions: false,
+            target: None,
+            compare: None,
+        },
+        vec![
+            s3tl::CommittedChunk {
+                chunk_id: 1,
+                part_index: 0,
+                part_name: seed_part_name,
+                rows: 1,
+                file_bytes: seed_bytes,
+                objects: 1,
+                folders: 0,
+                data_bytes: 0,
+                min_key: Some("a.txt".into()),
+                max_key: Some("a.txt".into()),
+                diff: Default::default(),
+                prefix_sketch: Vec::new(),
+                crc32: 0,
+            }
+            .seal(),
+        ],
+        vec![s3tl::ResumeRange {
+            start_after: "m/".to_string(),
+            end: None,
+            prefix: None,
+            end_exclusive: false,
+        }],
     );
+    cp.save(&out).unwrap();
     out
 }
 
@@ -3788,14 +3901,14 @@ fn last_range_server() -> MockS3Server {
 
 #[test]
 fn local_mock_resume_that_cannot_write_its_result_takes_its_parts_back() {
-    // The listing finishes but `_result.json` cannot be written. The
+    // The listing finishes but `_manifest.json` cannot be written. The
     // dataset must stay what the checkpoint describes (1.12 committed the
     // parts and removed the checkpoint first: complete, yet neither reading
     // as complete nor resumable).
     let server = last_range_server();
     let dir = tempfile::tempdir().unwrap();
     let out = interrupted_dataset(dir.path(), &server);
-    std::fs::create_dir(out.join("._result.json.tmp")).unwrap();
+    std::fs::create_dir(out.join("._manifest.json.tmp")).unwrap();
     let before = std::fs::read(checkpoint_path(&out)).unwrap();
     let args = cli(
         &server,
@@ -3816,7 +3929,7 @@ fn local_mock_resume_that_cannot_write_its_result_takes_its_parts_back() {
     assert_eq!(dataset_keys(&out), vec!["a.txt"]);
 
     // Fixed, the same resume completes the dataset.
-    std::fs::remove_dir(out.join("._result.json.tmp")).unwrap();
+    std::fs::remove_dir(out.join("._manifest.json.tmp")).unwrap();
     let (code, stdout, stderr) = run_cli(&args, dir.path());
     ok_result(code, &stdout, &stderr);
     assert_eq!(dataset_keys(&out), vec!["a.txt", "z-last.txt"]);
@@ -3841,15 +3954,11 @@ fn local_mock_resume_removes_a_part_its_checkpoint_does_not_account_for() {
         target: None,
         compare: None,
     };
-    let mut checkpoint = s3tl::Checkpoint::load(&out, &identity).unwrap();
-    checkpoint.parts = Some(vec!["part-00000.parquet".to_string()]);
-    checkpoint.save(&out).unwrap();
+    let checkpoint = s3tl::Checkpoint::load(&out, &identity).unwrap();
+    let part0 = checkpoint.committed_part_names()[0].clone();
+    let orphan = format!("part-{}-00001.parquet", checkpoint.run_tag);
     // The orphan (a copy of part 0 stands in for the crashed run's part).
-    std::fs::copy(
-        out.join("part-00000.parquet"),
-        out.join("part-00001.parquet"),
-    )
-    .unwrap();
+    std::fs::copy(out.join(&part0), out.join(&orphan)).unwrap();
 
     let args = cli(
         &server,
@@ -4177,7 +4286,7 @@ fn local_mock_completed_run_with_runtime_splits_leaves_no_checkpoint() {
         ),
     ] {
         let (code, stdout, stderr) = run_cli(&other, dir.path());
-        failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+        failed_result(code, &stdout, &stderr, 2, "usage.checkpoint_mismatch");
     }
     assert_eq!(server.requests().len(), requests, "nothing listed");
     // And a fresh run refuses to mix into the finished dataset.
@@ -4311,7 +4420,7 @@ fn local_mock_interrupted_then_resumed_run_lists_every_key_exactly_once() {
     assert_eq!(result["resume"]["resumed"], true);
     assert_eq!(
         result["output"]["rows"].as_u64().unwrap() as usize,
-        keys.len() - first_rows
+        keys.len()
     );
     assert!(!checkpoint_path(&out).exists());
 
@@ -4491,7 +4600,7 @@ fn local_mock_diff_lists_sides_in_parallel_segments() {
     );
     assert_eq!(
         schema_tag(&part_files(&out)[0]).as_deref(),
-        Some("s3tl.diff/2")
+        Some("s3tl.diff/3")
     );
 
     let requests = server.requests();
@@ -4832,7 +4941,7 @@ fn local_mock_interrupted_then_resumed_diff_writes_every_differing_key_once() {
     assert!(!checkpoint_path(&out).exists());
     assert_eq!(
         result["output"]["rows"].as_u64().unwrap() as usize,
-        expected.len() - first_rows,
+        expected.len(),
         "{}",
         result
     );
@@ -4925,9 +5034,10 @@ fn local_mock_diff_whose_side_fails_part_way_keeps_its_progress_for_resume() {
     resume.push("--resume".to_string());
     let (code, stdout, stderr) = run_cli(&resume, dir.path());
     let result = ok_result(code, &stdout, &stderr);
+    let _ = first_rows;
     assert_eq!(
         result["output"]["rows"].as_u64().unwrap() as usize,
-        expected.len() - first_rows
+        expected.len()
     );
     assert_eq!(dataset_keys(&out), expected);
     assert!(!checkpoint_path(&out).exists());
@@ -5424,7 +5534,7 @@ fn local_mock_versions_partitioned_dataset_has_the_versions_schema() {
     assert_eq!(result["output"]["rows"], 7);
     assert_eq!(
         schema_tag(&part_files(&out)[0]).as_deref(),
-        Some("s3tl.list-versions/2")
+        Some("s3tl.list-versions/3")
     );
     let keys = dataset_keys(&out);
     let ids: Vec<String> = dataset_strings(&out, "version_id")
@@ -5480,7 +5590,7 @@ struct MockStore {
     uploads: BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>,
     next_upload: usize,
     aborted: usize,
-    /// How `PUT _result.json` behaves: 0 stores it, 1 fails without
+    /// How `PUT _manifest.json` behaves: 0 stores it, 1 fails without
     /// storing it, 2 stores it and still fails (a lost response).
     result_put: u8,
     /// Number of initial `UploadPart` requests to reject with 503 SlowDown.
@@ -5502,6 +5612,12 @@ fn store_server(
         let mut store = store.lock().unwrap();
         match request.method.as_str() {
             "GET" => {
+                if !key.is_empty() && !request.query.contains_key("list-type") {
+                    return match store.objects.get(&key) {
+                        Some(body) => MockResponse::ok_bytes(body.clone()),
+                        None => MockResponse::error(404, "NoSuchKey", "no such key"),
+                    };
+                }
                 let prefix = query(&request, "prefix").unwrap_or("");
                 if prefix.starts_with("src/") {
                     return MockResponse::ok_xml(emulated_list(&keys, &request.query));
@@ -5567,7 +5683,16 @@ fn store_server(
                 false => MockResponse::error(404, "NotFound", "no such key"),
             },
             "PUT" => {
-                let marker = key.ends_with("_result.json");
+                let marker = key.ends_with("_manifest.json");
+                if request.headers.get("if-none-match").map(String::as_str) == Some("*")
+                    && store.objects.contains_key(&key)
+                {
+                    return MockResponse::error(
+                        412,
+                        "PreconditionFailed",
+                        "At least one of the pre-conditions you specified did not hold",
+                    );
+                }
                 if marker && store.result_put == 1 {
                     return MockResponse::error(500, "InternalError", "put failed");
                 }
@@ -5649,11 +5774,11 @@ fn local_mock_s3_output_commits_parts_and_result_last() {
     }
     keys.sort();
     assert_eq!(keys, source_keys());
-    let stored: Value = serde_json::from_slice(&store.objects["out/run1/_result.json"]).unwrap();
+    let stored: Value = serde_json::from_slice(&store.objects["out/run1/_manifest.json"]).unwrap();
     assert_eq!(stored["ok"], true);
     assert_eq!(stored["output"]["rows"], 50);
     // Small part uses the 1-RTT PutObject fast path (zero multipart
-    // round-trips) and `_result.json` is still written last.
+    // round-trips) and `_manifest.json` is still written last.
     let requests = server.requests();
     assert!(
         !requests
@@ -5663,7 +5788,7 @@ fn local_mock_s3_output_commits_parts_and_result_last() {
     );
     let last_result_put = requests
         .iter()
-        .rposition(|r| r.method == "PUT" && r.path.ends_with("_result.json"))
+        .rposition(|r| r.method == "PUT" && r.path.ends_with("_manifest.json"))
         .unwrap();
     let last_part_put = requests
         .iter()
@@ -5753,11 +5878,302 @@ fn local_mock_s3_output_failed_commit_leaves_nothing() {
 }
 
 #[test]
-fn s3_output_is_not_resumable() {
+fn local_mock_s3_output_idempotent_resume_and_3way_concurrent_race() {
+    let store = Arc::new(Mutex::new(MockStore::default()));
+    let keys: Vec<String> = (0..60).map(|i| format!("src/key-{:04}", i)).collect();
+    let server = store_server(Arc::clone(&store), keys.clone(), false);
     let dir = tempfile::tempdir().unwrap();
-    let args = strings(&["list", "s3://b/p", "-o", "s3://b/out/", "--resume"]);
-    let (code, stdout, stderr) = run_cli(&args, dir.path());
-    failed_result(code, &stdout, &stderr, 2, "usage.resume_needs_output");
+    let base_args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/src/",
+            "-o",
+            "s3://mock-bucket/out/run1/",
+            "--no-auto-hints",
+            "--resume",
+        ],
+    );
+
+    // 1. Idempotent --resume on an empty S3 prefix starts fresh and completes.
+    let (code, stdout, stderr) = run_cli(&base_args, dir.path());
+    let r1 = ok_result(code, &stdout, &stderr);
+    assert_eq!(r1["resume_state"], "fresh");
+    assert_eq!(r1["stats"]["objects"], 60);
+    assert_eq!(r1["output"]["rows"], 60);
+    assert!(
+        r1["output"]["glob"]
+            .as_str()
+            .unwrap()
+            .ends_with("part-*.parquet")
+    );
+    let reqs_after_first = server
+        .requests()
+        .iter()
+        .filter(|r| query(r, "prefix").unwrap_or("").starts_with("src/"))
+        .count();
+    assert!(reqs_after_first >= 1);
+
+    // 2. Repeating the exact same --resume on completed S3 prefix returns
+    //    `already_completed` with ZERO source-bucket requests!
+    let (code2, stdout2, stderr2) = run_cli(&base_args, dir.path());
+    let r2 = ok_result(code2, &stdout2, &stderr2);
+    assert_eq!(r2["resume_state"], "already_completed");
+    assert_eq!(r2["stats"]["objects"], 60);
+    let reqs_after_replay = server
+        .requests()
+        .iter()
+        .filter(|r| query(r, "prefix").unwrap_or("").starts_with("src/"))
+        .count();
+    assert_eq!(
+        reqs_after_replay, reqs_after_first,
+        "already_completed S3 --resume must issue 0 source requests"
+    );
+
+    // 3. Mismatched --resume against the completed S3 prefix fails with usage.checkpoint_mismatch.
+    let mismatch_args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/src/",
+            "--delimiter",
+            "/",
+            "-o",
+            "s3://mock-bucket/out/run1/",
+            "--resume",
+        ],
+    );
+    let (code3, stdout3, stderr3) = run_cli(&mismatch_args, dir.path());
+    failed_result(code3, &stdout3, &stderr3, 2, "usage.checkpoint_mismatch");
+
+    // 4. 3-way concurrent `-o s3://` race onto the same empty prefix:
+    //    exactly 1 wins (`_manifest.json`), 2 lose on 412/preflight, ZERO part overwrites,
+    //    and losers delete ONLY their own `part-<loser_tag>-*` files without touching winner!
+    let race_store = Arc::new(Mutex::new(MockStore::default()));
+    let race_server = store_server(Arc::clone(&race_store), keys.clone(), false);
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let args = cli(
+            &race_server,
+            "list",
+            &[
+                "s3://mock-bucket/src/",
+                "-o",
+                "s3://mock-bucket/race/",
+                "--no-auto-hints",
+            ],
+        );
+        let cwd = dir.path().to_path_buf();
+        handles.push(thread::spawn(move || run_cli(&args, &cwd)));
+    }
+    let outcomes: Vec<(i32, String, String)> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let winners: Vec<&(i32, String, String)> =
+        outcomes.iter().filter(|(c, _, _)| *c == 0).collect();
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly 1 of 3 concurrent S3 writers must win: {outcomes:?}"
+    );
+    let win_res = ok_result(winners[0].0, &winners[0].1, &winners[0].2);
+    assert_eq!(win_res["stats"]["objects"], 60);
+    let st = race_store.lock().unwrap();
+    assert!(st.objects.contains_key("race/_manifest.json"));
+    let remaining_parts: Vec<&String> = st
+        .objects
+        .keys()
+        .filter(|k| k.starts_with("race/part-") && k.ends_with(".parquet"))
+        .collect();
+    assert_eq!(
+        remaining_parts.len(),
+        1,
+        "losers must clean up their own run_tag parts and leave only winner's part: {remaining_parts:?}"
+    );
+    let win_keys = parquet_keys(&st.objects[remaining_parts[0]]);
+    assert_eq!(win_keys, keys);
+}
+
+#[test]
+fn local_mock_s3_output_midrun_resume_fail_closed_403_and_nontty_progress() {
+    // 1. Mid-run source 503 on `-o s3://` persists `out/_checkpoint` + part 0,
+    //    then `--resume` completes the dataset, removes `_checkpoint`, and writes `_manifest.json`.
+    let keys: Vec<String> = (0..120).map(|i| format!("src/k{:04}", i)).collect();
+    let store = Arc::new(Mutex::new(MockStore::default()));
+    let fail_after_page1 = Arc::new(AtomicBool::new(true));
+    let keys_srv = keys.clone();
+    let store_srv = Arc::clone(&store);
+    let fail_srv = Arc::clone(&fail_after_page1);
+    let server = MockS3Server::start(move |request, _seq| {
+        let key = request
+            .path
+            .trim_start_matches('/')
+            .split_once('/')
+            .map(|(_, k)| percent_decode(k))
+            .unwrap_or_default();
+        let mut st = store_srv.lock().unwrap();
+        match request.method.as_str() {
+            "GET" => {
+                if !key.is_empty() && !request.query.contains_key("list-type") {
+                    return match st.objects.get(&key) {
+                        Some(body) => MockResponse::ok_bytes(body.clone()),
+                        None => MockResponse::error(404, "NoSuchKey", "no such key"),
+                    };
+                }
+                let prefix = query(&request, "prefix").unwrap_or("");
+                if prefix.starts_with("src/") {
+                    if fail_srv.load(Ordering::SeqCst)
+                        && (query(&request, "continuation-token").is_some()
+                            || query(&request, "start-after").is_some())
+                    {
+                        return MockResponse::error(503, "SlowDown", "transient stop");
+                    }
+                    return MockResponse::ok_xml(emulated_list(&keys_srv, &request.query));
+                }
+                let existing: Vec<String> = st
+                    .objects
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                MockResponse::ok_xml(emulated_list(&existing, &request.query))
+            }
+            "HEAD" => match st.objects.contains_key(&key) {
+                true => MockResponse::empty_ok(),
+                false => MockResponse::error(404, "NotFound", "no such key"),
+            },
+            "PUT" => {
+                if request.headers.get("if-none-match").map(String::as_str) == Some("*")
+                    && st.objects.contains_key(&key)
+                {
+                    return MockResponse::error(412, "PreconditionFailed", "exists");
+                }
+                st.objects.insert(key, request.body.clone());
+                MockResponse::empty_ok()
+            }
+            "DELETE" => {
+                st.objects.remove(&key);
+                MockResponse::empty_ok()
+            }
+            other => panic!("unexpected {other} {}", request.path),
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let trace_path = dir.path().join("trace.jsonl");
+    let args = cli(
+        &server,
+        "list",
+        &[
+            "s3://mock-bucket/src/",
+            "--max-keys",
+            "50",
+            "--no-auto-hints",
+            "-o",
+            "s3://mock-bucket/out/",
+            "--trace",
+            trace_path.to_str().unwrap(),
+        ],
+    );
+    let (c1, out1, err1) = run_cli_with_env(&args, dir.path(), &[("S3TL_MAX_ATTEMPTS", "1")]);
+    assert_ne!(c1, 0, "expected mid-run failure: {out1}\n{err1}");
+    // Non-TTY stderr must emit 0 ANSI escape bytes.
+    assert!(
+        !err1.contains('\x1b'),
+        "non-TTY stderr must never emit ANSI escapes: {err1:?}"
+    );
+    let r1 = result_of(&out1);
+    assert!(
+        r1["resume"]["checkpoint"]
+            .as_str()
+            .is_some_and(|c| c.ends_with("/_checkpoint")),
+        "mid-run S3 failure must persist _checkpoint: {r1}"
+    );
+    assert!(
+        r1["resume_command"]
+            .as_str()
+            .is_some_and(|c| c.contains("--resume")),
+        "mid-run S3 failure must emit resume_command: {r1}"
+    );
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key("out/_checkpoint")
+    );
+    assert!(
+        !store
+            .lock()
+            .unwrap()
+            .objects
+            .contains_key("out/_manifest.json")
+    );
+
+    fail_after_page1.store(false, Ordering::SeqCst);
+    let mut resume_args = args.clone();
+    resume_args.push("--resume".into());
+    let (c2, out2, err2) = run_cli(&resume_args, dir.path());
+    let r2 = ok_result(c2, &out2, &err2);
+    assert!(!err2.contains('\x1b'));
+    assert_eq!(r2["resume_state"], "resumed");
+    assert_eq!(r2["stats"]["objects"], 120);
+    assert_eq!(r2["output"]["rows"], 120);
+    let st = store.lock().unwrap();
+    assert!(!st.objects.contains_key("out/_checkpoint"));
+    assert!(st.objects.contains_key("out/_manifest.json"));
+    let mut got_keys = Vec::new();
+    for (k, v) in &st.objects {
+        if k.starts_with("out/part-") && k.ends_with(".parquet") {
+            got_keys.extend(parquet_keys(v));
+        }
+    }
+    got_keys.sort();
+    assert_eq!(got_keys, keys);
+
+    // 2. Fail-Closed S3 preflight on write-only bucket (403 on ListObjectsV2):
+    //    when HEAD _manifest.json & HEAD _checkpoint both return 404 -> succeeds;
+    //    when HEAD _manifest.json returns 200 -> rejects usage.output_not_empty!
+    let wo_store = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+    let wo_srv_store = Arc::clone(&wo_store);
+    let wo_server = MockS3Server::start(move |request, _seq| {
+        let key = request
+            .path
+            .trim_start_matches('/')
+            .split_once('/')
+            .map(|(_, k)| percent_decode(k))
+            .unwrap_or_default();
+        let prefix = query(&request, "prefix").unwrap_or("");
+        let mut st = wo_srv_store.lock().unwrap();
+        match request.method.as_str() {
+            "GET" if prefix.starts_with("src/") => {
+                MockResponse::ok_xml(list_bucket_xml("src/", 1000, &["src/a"], &[], false, None))
+            }
+            "GET" => MockResponse::error(403, "AccessDenied", "no ListBucket on output"),
+            "HEAD" => match st.contains_key(&key) {
+                true => MockResponse::empty_ok(),
+                false => MockResponse::error(404, "NotFound", "missing"),
+            },
+            "PUT" => {
+                st.insert(key, request.body.clone());
+                MockResponse::empty_ok()
+            }
+            _ => MockResponse::empty_ok(),
+        }
+    });
+    let wo_args = cli(
+        &wo_server,
+        "list",
+        &[
+            "s3://mock-bucket/src/",
+            "--no-auto-hints",
+            "-o",
+            "s3://mock-bucket/wo/",
+        ],
+    );
+    let (cw1, ow1, ew1) = run_cli(&wo_args, dir.path());
+    ok_result(cw1, &ow1, &ew1);
+    let (cw2, ow2, ew2) = run_cli(&wo_args, dir.path());
+    failed_result(cw2, &ow2, &ew2, 2, "usage.output_not_empty");
 }
 
 #[test]
@@ -5843,7 +6259,7 @@ fn local_mock_s3_output_stored_result_marker_with_a_lost_response_commits() {
     let (code, stdout, stderr) = run_cli(&args, dir.path());
     ok_result(code, &stdout, &stderr);
     let store = store.lock().unwrap();
-    assert!(store.objects.contains_key("out/_result.json"));
+    assert!(store.objects.contains_key("out/_manifest.json"));
     assert!(store.objects.keys().any(|k| k.ends_with(".parquet")));
 }
 
@@ -5871,7 +6287,7 @@ fn local_mock_s3_output_retries_transient_upload_part_503() {
     ok_result(code, &stdout, &stderr);
     let store = store.lock().unwrap();
     assert_eq!(store.fail_upload_parts, 0, "expected injected 503s to fire");
-    assert!(store.objects.contains_key("out/_result.json"));
+    assert!(store.objects.contains_key("out/_manifest.json"));
     let part = store
         .objects
         .iter()
@@ -6169,7 +6585,7 @@ fn switchable_server(
 fn local_mock_failed_resume_reports_the_checkpoint_it_leaves() {
     // A resume that fails before listing anything (exit 4, then exit 3)
     // keeps the earlier checkpoint on disk: its result, stdout and
-    // `_result.json` alike, must say so, with the --resume hint, so the
+    // `_manifest.json` alike, must say so, with the --resume hint, so the
     // agent-usage recipe resumes instead of starting over into
     // `usage.output_not_empty`.
     let healthy = Arc::new(AtomicBool::new(false));
@@ -6203,10 +6619,16 @@ fn local_mock_failed_resume_reports_the_checkpoint_it_leaves() {
         assert_eq!(result["resume"]["remaining_ranges"], 1);
         let hint = result["error"]["hint"].as_str().unwrap();
         assert!(hint.contains("--resume (1 key range(s) left)"), "{}", hint);
-        let stored: Value =
-            serde_json::from_str(&std::fs::read_to_string(out.join("_result.json")).unwrap())
-                .unwrap();
-        assert_eq!(stored["resume"], result["resume"]);
+        assert!(
+            result["resume_command"]
+                .as_str()
+                .is_some_and(|c| c.contains("--resume")),
+            "failed resumable run must populate resume_command: {result}"
+        );
+        assert!(
+            !out.join("_manifest.json").exists(),
+            "failed resumable run must not write _manifest.json"
+        );
         assert_eq!(
             checkpoint_remaining_starts(&out),
             Some(vec!["m/".to_string()])
@@ -6319,10 +6741,11 @@ fn local_mock_delimiter_listing_of_only_folders_keeps_its_progress() {
     assert!(!checkpoint_path(&out).exists());
 }
 
-/// Rewrite `DIR/_result.json` as 1.6.0 wrote it: no `source.delimiter`.
+/// Rewrite `DIR/_manifest.json` as an incomplete manifest missing `identity` & `source.delimiter`.
 fn strip_recorded_delimiter(out: &Path) {
-    let path = out.join("_result.json");
+    let path = out.join("_manifest.json");
     let mut value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("identity");
     value["source"].as_object_mut().unwrap().remove("delimiter");
     std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
 }
@@ -6347,7 +6770,7 @@ fn local_mock_resume_replays_only_a_finished_dataset_of_the_same_listing() {
 
     // A recursive --resume is not that listing: refused, nothing listed.
     let (code, stdout, stderr) = run(&shallow, &["--resume"]);
-    let refused = failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+    let refused = failed_result(code, &stdout, &stderr, 2, "usage.checkpoint_mismatch");
     let message = refused["error"]["message"].as_str().unwrap();
     assert!(message.contains("delimiter"), "{}", message);
     // The same listing is replayed (exit 0); a dry run plans it.
@@ -6360,25 +6783,24 @@ fn local_mock_resume_replays_only_a_finished_dataset_of_the_same_listing() {
     assert_eq!(planned["plan"]["already_complete"], true);
     assert_eq!(server.requests().len(), requests, "nothing listed");
 
-    // A `_result.json` missing `source.delimiter` is never replayed in v3.0.0
-    // (strict identity match, no pre-1.6 legacy inference).
+    // A `_manifest.json` missing `identity` / `source.delimiter` is never replayed.
     strip_recorded_delimiter(&shallow);
     let (code, stdout, stderr) = run(&shallow, &["--resume"]);
-    failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+    failed_result(code, &stdout, &stderr, 2, "usage.checkpoint_mismatch");
     let deep = dir.path().join("deep");
     let (code, stdout, stderr) = run(&deep, &[]);
     ok_result(code, &stdout, &stderr);
     // Matching recursive resume replays; mismatched `--versions` or stripped
-    // `delimiter` is rejected.
+    // `identity` / `delimiter` is rejected.
     let (code, stdout, stderr) = run(&deep, &["--resume"]);
     assert_eq!(ok_result(code, &stdout, &stderr)["stats"]["objects"], 4);
     let (code, stdout, stderr) = run(&deep, &["--versions", "--resume"]);
-    failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+    failed_result(code, &stdout, &stderr, 2, "usage.checkpoint_mismatch");
     strip_recorded_delimiter(&deep);
     let (code, stdout, stderr) = run(&deep, &["--resume"]);
-    failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+    failed_result(code, &stdout, &stderr, 2, "usage.checkpoint_mismatch");
     let (code, stdout, stderr) = run(&deep, &["--delimiter", "/", "--resume"]);
-    failed_result(code, &stdout, &stderr, 2, "usage.no_checkpoint");
+    failed_result(code, &stdout, &stderr, 2, "usage.checkpoint_mismatch");
 }
 
 /// One version (or delete marker) of a generated bucket.
@@ -7384,7 +7806,7 @@ fn local_mock_probes_read_a_bare_429_as_throttling() {
                 return MockResponse {
                     status: 429,
                     reason: "Too Many Requests",
-                    body: String::new(),
+                    body: Vec::new(),
                     drop_connection: false,
                     headers: Vec::new(),
                 };
@@ -7731,7 +8153,7 @@ fn local_mock_check_fails_when_pagination_token_is_missing() {
 fn local_mock_s3_output_fails_on_http_200_namespaced_complete_multipart_error() {
     // End-to-end `-o s3://` test: CompleteMultipartUpload returns HTTP 200 OK
     // with a namespaced `<Error xmlns="...">` XML body. `s3tl` must detect it,
-    // fail with exit 5 (`output.write_failed`), and NOT write `_result.json`.
+    // fail with exit 5 (`output.write_failed`), and NOT write `_manifest.json`.
     let keys: Vec<String> = (0..2_000).map(|i| format!("src/k{:05}", i)).collect();
     let wrote_result = Arc::new(AtomicBool::new(false));
     let wrote_result_srv = Arc::clone(&wrote_result);
@@ -7760,7 +8182,7 @@ fn local_mock_s3_output_fails_on_http_200_namespaced_complete_multipart_error() 
                 .to_string(),
         ),
         "PUT" => {
-            if request.path.ends_with("_result.json") {
+            if request.path.ends_with("_manifest.json") {
                 wrote_result_srv.store(true, Ordering::SeqCst);
             }
             MockResponse::empty_ok()
@@ -7799,7 +8221,7 @@ fn local_mock_s3_output_fails_on_http_200_namespaced_complete_multipart_error() 
     );
     assert!(
         !wrote_result.load(Ordering::SeqCst),
-        "_result.json must never be written when CompleteMultipartUpload returns HTTP-200 <Error>"
+        "_manifest.json must never be written when CompleteMultipartUpload returns HTTP-200 <Error>"
     );
 }
 
@@ -7860,7 +8282,7 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
         .spawn()
         .expect("spawn s3tl list");
 
-    let wal_path = out.join("_checkpoint.wal");
+    let wal_path = out.join("_checkpoint");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut saw_midrun_wal = false;
     while std::time::Instant::now() < deadline {
@@ -7879,16 +8301,13 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
     release_tail.store(true, Ordering::Relaxed);
     assert!(
         saw_midrun_wal,
-        "expected mid-run `_checkpoint.wal` commit before listing completed"
+        "expected mid-run `_checkpoint` commit before listing completed"
     );
 
+    assert!(wal_path.exists(), "_checkpoint must exist after SIGKILL");
     assert!(
-        wal_path.exists(),
-        "_checkpoint.wal must exist after SIGKILL"
-    );
-    assert!(
-        !out.join("_result.json").exists(),
-        "_result.json must not exist after SIGKILL"
+        !out.join("_manifest.json").exists(),
+        "_manifest.json must not exist after SIGKILL"
     );
     let pre_resume_parts = part_files(&out);
     assert!(
@@ -7906,7 +8325,7 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
         f.write_all(b"\xff\x00\x00\x00\xde\xad\xbe\xef{\"type\":\"commit\",\"torn")
             .unwrap();
     }
-    std::fs::write(out.join(".part-99999.parquet.tmp"), b"torn-tmp").unwrap();
+    std::fs::write(out.join("._part-a1b2c3d4-99999.parquet.tmp"), b"torn-tmp").unwrap();
 
     // Resume from the mid-run WAL to completion.
     let mut resume_args = args.clone();
@@ -7915,10 +8334,7 @@ fn local_mock_list_midrun_wal_sigkill_resume_is_exact() {
         run_cli_with_env(&resume_args, dir.path(), &[("S3TL_WAL_PART_ROWS", "300")]);
     let result = ok_result(code, &stdout, &stderr);
     assert_eq!(result["resume"]["resumed"], true);
-    assert!(
-        !wal_path.exists(),
-        "_checkpoint.wal must be removed on success"
-    );
+    assert!(!wal_path.exists(), "_checkpoint must be removed on success");
     assert!(
         temp_parts(&out).is_empty(),
         "orphaned .tmp parts must be cleaned up on resume"
@@ -8069,7 +8485,7 @@ fn local_mock_diff_midrun_wal_sigkill_resume_is_exact() {
         .spawn()
         .expect("spawn s3tl diff");
 
-    let wal_path = out.join("_checkpoint.wal");
+    let wal_path = out.join("_checkpoint");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut saw_midrun_wal = false;
     while std::time::Instant::now() < deadline {
@@ -8087,7 +8503,7 @@ fn local_mock_diff_midrun_wal_sigkill_resume_is_exact() {
     release_tail.store(true, Ordering::Relaxed);
     assert!(
         saw_midrun_wal,
-        "expected mid-run `_checkpoint.wal` commit during diff before completion"
+        "expected mid-run `_checkpoint` commit during diff before completion"
     );
 
     assert!(wal_path.exists());
@@ -8385,8 +8801,8 @@ fn local_mock_diff_s3_output_commits_cleanly_without_self_abort() {
     );
     let objects = stored.lock().unwrap();
     assert!(
-        objects.contains_key("/out-bkt/diff-out/_result.json"),
-        "expected _result.json to be committed to S3: keys={:?}",
+        objects.contains_key("/out-bkt/diff-out/_manifest.json"),
+        "expected _manifest.json to be committed to S3: keys={:?}",
         objects.keys().collect::<Vec<_>>()
     );
 }
@@ -8441,7 +8857,7 @@ fn local_mock_check_rejects_empty_or_ignored_pagination_token_and_407_proxy() {
     let proxy_srv = MockS3Server::start(|_, _| MockResponse {
         status: 407,
         reason: "Proxy Authentication Required",
-        body: String::new(),
+        body: Vec::new(),
         drop_connection: false,
         headers: vec![("Proxy-Authenticate".into(), "Basic realm=\"p\"".into())],
     });
@@ -8627,7 +9043,7 @@ fn local_mock_diff_resume_rejects_finished_list_dataset() {
     let (code2, stdout2, _stderr2) = run_cli(&diff_args, dir.path());
     assert_eq!(code2, 2, "stdout={stdout2}");
     let result2: Value = serde_json::from_str(&stdout2).expect("valid error JSON");
-    assert_eq!(result2["error"]["code"], "usage.no_checkpoint");
+    assert_eq!(result2["error"]["code"], "usage.checkpoint_mismatch");
 }
 
 #[test]
@@ -9146,12 +9562,12 @@ fn local_mock_resume_reports_cumulative_stats_and_diff_counts() {
         "resumed list stats.objects must be cumulative across runs: {res2}"
     );
     assert_eq!(
-        res2["output"]["rows"], 4,
-        "output.rows remains per-run rows written: {res2}"
+        res2["output"]["rows"], 6,
+        "output.rows is cumulative across committed chunks: {res2}"
     );
     assert_eq!(dataset_keys(&out), keys);
     let stored: Value =
-        serde_json::from_slice(&std::fs::read(out.join("_result.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(out.join("_manifest.json")).unwrap()).unwrap();
     assert_eq!(stored["stats"]["objects"], 6);
 }
 
@@ -9457,7 +9873,7 @@ fn local_mock_diff_checksum_resume_all_verified_equal_no_dupes_and_preserves_equ
                 status: 200,
                 reason: "OK",
                 headers,
-                body: String::new(),
+                body: Vec::new(),
                 drop_connection: false,
             };
         }
@@ -9629,7 +10045,7 @@ fn local_mock_check_bare_http_505_503_and_page2_looping_token() {
     let srv_505 = MockS3Server::start(|_req, _seq| MockResponse {
         status: 505,
         reason: "HTTP Version Not Supported",
-        body: "HTTP version not supported".to_string(),
+        body: b"HTTP version not supported".to_vec(),
         drop_connection: false,
         headers: Vec::new(),
     });
@@ -9642,7 +10058,7 @@ fn local_mock_check_bare_http_505_503_and_page2_looping_token() {
     let srv_503 = MockS3Server::start(|_req, _seq| MockResponse {
         status: 503,
         reason: "Service Unavailable",
-        body: "slow down".to_string(),
+        body: b"slow down".to_vec(),
         drop_connection: false,
         headers: Vec::new(),
     });
@@ -9723,7 +10139,7 @@ fn local_mock_completed_resume_at_sign_in_base_path_does_not_collide() {
         "--resume".to_string(),
     ];
     let (c3, out3, err3) = run_cli(&other_args, dir.path());
-    failed_result(c3, &out3, &err3, 2, "usage.no_checkpoint");
+    failed_result(c3, &out3, &err3, 2, "usage.checkpoint_mismatch");
 }
 
 #[test]
@@ -9827,7 +10243,7 @@ fn local_mock_ndjson_stderr_write_failure_exits_5_without_panic() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         code, 5,
-        "expected exit 5 when required s3tl.result/1 JSON cannot be written to stderr in -o - mode, got {code}"
+        "expected exit 5 when required s3tl.result/2 JSON cannot be written to stderr in -o - mode, got {code}"
     );
     let rows: Vec<serde_json::Value> = stdout
         .lines()
@@ -10155,7 +10571,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
         let right_arc = Arc::new(right_objs);
         // Deterministic key threshold + barrier on the interrupted side:
         // - part-rotating runs (`list`, `dense` diff, `checksum/sparse` diff)
-        //   yield until `_checkpoint.wal` grows past `prev_wal_len` before 503;
+        //   yield until `_checkpoint` grows past `prev_wal_len` before 503;
         // - `checksum/all_equal` diffs yield until `min_heads` HeadObjects run
         //   (well into Batch 2 after Batch 1's 2,048 HEADs);
         // - `size/sparse` diffs return 503 immediately and commit on shutdown.
@@ -10316,12 +10732,13 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
         let res_res = final_res.expect("oracle2 resumed run must complete");
         let res_rows = read_dataset_rows(&res_dir);
 
-        // 3) Exact equivalence assertions on `_result.json` stats, diff counts, and Parquet rows.
-        let base_disk: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(base_dir.join("_result.json")).unwrap())
-                .unwrap();
+        // 3) Exact equivalence assertions on `_manifest.json` stats, diff counts, and Parquet rows.
+        let base_disk: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(base_dir.join("_manifest.json")).unwrap(),
+        )
+        .unwrap();
         let res_disk: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(res_dir.join("_result.json")).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(res_dir.join("_manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(base_res["stats"]["objects"], base_disk["stats"]["objects"]);
 
@@ -10351,7 +10768,7 @@ fn oracle2_interrupt_resume_equivalence_across_list_and_diff_modes() {
         );
         assert!(
             !checkpoint_path(&res_dir).exists(),
-            "completed resumed dataset must remove _checkpoint.wal"
+            "completed resumed dataset must remove _checkpoint"
         );
     }
 }
@@ -10621,9 +11038,10 @@ fn oracle2_auto_hints_split_and_versions_interrupt_resume_equivalence() {
         let (code, stdout, stderr) =
             run_cli_with_env(&make_args(&base_dir, false), dir.path(), &fast_env);
         let _base_res = ok_result(code, &stdout, &stderr);
-        let base_disk: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(base_dir.join("_result.json")).unwrap())
-                .unwrap();
+        let base_disk: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(base_dir.join("_manifest.json")).unwrap(),
+        )
+        .unwrap();
         let base_rows = read_sorted_list_rows(&base_dir, false);
         assert_eq!(
             base_rows.len(),
@@ -10656,7 +11074,7 @@ fn oracle2_auto_hints_split_and_versions_interrupt_resume_equivalence() {
         assert!(completed, "{label} resumed run must complete");
 
         let res_disk: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(res_dir.join("_result.json")).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(res_dir.join("_manifest.json")).unwrap())
                 .unwrap();
         let res_rows = read_sorted_list_rows(&res_dir, false);
         assert_eq!(
@@ -10763,7 +11181,7 @@ fn oracle2_auto_hints_split_and_versions_interrupt_resume_equivalence() {
         run_cli_with_env(&make_ver_args(&base_dir, false), dir.path(), &fast_env);
     let _base_ver = ok_result(code, &stdout, &stderr);
     let base_ver_disk: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(base_dir.join("_result.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(base_dir.join("_manifest.json")).unwrap())
             .unwrap();
     let base_ver_rows = read_sorted_list_rows(&base_dir, true);
     assert_eq!(base_ver_rows.len(), ver_arc.len());
@@ -10798,7 +11216,7 @@ fn oracle2_auto_hints_split_and_versions_interrupt_resume_equivalence() {
     assert!(completed, "list --versions resumed run must complete");
 
     let res_ver_disk: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(res_dir.join("_result.json")).unwrap())
+        serde_json::from_str(&std::fs::read_to_string(res_dir.join("_manifest.json")).unwrap())
             .unwrap();
     let res_ver_rows = read_sorted_list_rows(&res_dir, true);
     assert_eq!(
@@ -11761,8 +12179,8 @@ fn local_mock_s3_express_directory_bucket_session_unordered_list_parquet_and_gua
         assert_eq!(modes[0].1, "ReadOnly");
     }
 
-    let part_path = out_dir.join("part-00000.parquet");
-    let pq_bytes = std::fs::read(&part_path).expect("read part-00000.parquet");
+    let part_path = part_files(&out_dir)[0].clone();
+    let pq_bytes = std::fs::read(&part_path).expect("read committed part");
     let reader = SerializedFileReader::new(bytes::Bytes::from(pq_bytes)).unwrap();
     assert_eq!(reader.metadata().file_metadata().num_rows(), 5);
     assert_eq!(
@@ -12578,7 +12996,7 @@ fn local_mock_slow_credential_process_exceeding_s3_timeout_succeeds_in_list_and_
 fn local_mock_sparse_diff_sigkill_preserves_wal_and_resumes_exact() {
     // Regression for P1-2: a sparse diff (5,000 equal keys + 2 differing keys across
     // 6 pages) with `S3TL_WAL_PART_ROWS=100` must durably flush WAL progress during
-    // equal-key traversal so `SIGKILL` leaves a valid `_checkpoint.wal` and `--resume`
+    // equal-key traversal so `SIGKILL` leaves a valid `_checkpoint` and `--resume`
     // finishes with exact diff keys and cumulative counts.
     let mut left_keys = Vec::with_capacity(5002);
     let mut right_keys = Vec::with_capacity(5002);
@@ -12643,7 +13061,7 @@ fn local_mock_sparse_diff_sigkill_preserves_wal_and_resumes_exact() {
         .spawn()
         .unwrap();
 
-    // Wait for `_checkpoint.wal` to appear durably during equal-key traversal.
+    // Wait for `_checkpoint` to appear durably during equal-key traversal.
     let wal_path = checkpoint_path(&out);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
@@ -12654,7 +13072,7 @@ fn local_mock_sparse_diff_sigkill_preserves_wal_and_resumes_exact() {
     }
     assert!(
         wal_path.exists(),
-        "sparse diff must persist _checkpoint.wal before SIGKILL"
+        "sparse diff must persist _checkpoint before SIGKILL"
     );
 
     // Send hard SIGKILL, release gate, and verify `--resume` completes cleanly.
@@ -12715,7 +13133,7 @@ fn local_mock_sparse_diff_sigkill_preserves_wal_and_resumes_exact() {
     }
     assert!(
         wal_zero.exists(),
-        "zero-diff must persist _checkpoint.wal before SIGKILL"
+        "zero-diff must persist _checkpoint before SIGKILL"
     );
     let _ = child_zero.kill();
     let _ = child_zero.wait();
@@ -13065,8 +13483,8 @@ fn s3_express_directory_tree_concurrent_listing_and_crash_safe_resume() {
         "non-resumable single-chain S3 Express failure must not leave a dead-end checkpoint: {r3}"
     );
     assert!(
-        !flat_dir.join("_checkpoint.wal").exists(),
-        "_checkpoint.wal must not exist for single-chain S3 Express failure"
+        !flat_dir.join("_checkpoint").exists(),
+        "_checkpoint must not exist for single-chain S3 Express failure"
     );
 }
 
@@ -13373,8 +13791,8 @@ fn local_mock_express_tainted_spill_resume_exact_stats_and_cumulative_top_prefix
     let r2 = ok_result(code2, &stdout2, &stderr2);
     assert_eq!(r2["stats"]["objects"], 1_100);
     assert_eq!(
-        r2["output"]["rows"], 1_000,
-        "output.rows remains per-run rows written on --resume: {r2}"
+        r2["output"]["rows"], 1_100,
+        "output.rows is cumulative across committed chunks on --resume: {r2}"
     );
     let got = sorted(dataset_keys(&out));
     assert_eq!(got, expected);
@@ -13405,7 +13823,7 @@ fn local_mock_head_bucket_vendor_404_keeps_virtual_hosted_while_ingress_404_requ
                     ("cf-ray".to_string(), "8abc123-SJC".to_string()),
                     ("server".to_string(), "cloudflare".to_string()),
                 ],
-                body: String::new(),
+                body: Vec::new(),
                 drop_connection: false,
             };
         }
@@ -13422,8 +13840,8 @@ fn local_mock_head_bucket_vendor_404_keeps_virtual_hosted_while_ingress_404_requ
 
 #[test]
 fn local_mock_s3_output_if_none_match_conflict_and_rollback_403_warning() {
-    // 1. If-None-Match: * returns 412 PreconditionFailed on `_result.json`:
-    //    run must fail non-zero and MUST NOT delete the winning `_result.json`.
+    // 1. If-None-Match: * returns 412 PreconditionFailed on `_manifest.json`:
+    //    run must fail non-zero and MUST NOT delete the winning `_manifest.json`.
     let deleted_keys = Arc::new(Mutex::new(Vec::<String>::new()));
     let del_srv = Arc::clone(&deleted_keys);
     let server1 = MockS3Server::start(move |request, _| {
@@ -13433,7 +13851,7 @@ fn local_mock_s3_output_if_none_match_conflict_and_rollback_403_warning() {
                     return MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None));
                 }
                 "PUT" => {
-                    if request.path.ends_with("/_result.json")
+                    if request.path.ends_with("/_manifest.json")
                         && request.headers.get("if-none-match").map(String::as_str) == Some("*")
                     {
                         return MockResponse::error(
@@ -13468,7 +13886,7 @@ fn local_mock_s3_output_if_none_match_conflict_and_rollback_403_warning() {
     let (code1, stdout1, stderr1) = run_cli(&args1, dir.path());
     assert_ne!(
         code1, 0,
-        "412 conflict on _result.json must fail: {stdout1}"
+        "412 conflict on _manifest.json must fail: {stdout1}"
     );
     let r1: Value = serde_json::from_str(&stdout1)
         .unwrap_or_else(|e| panic!("invalid json: {e}\nstdout={stdout1}\nstderr={stderr1}"));
@@ -13478,8 +13896,8 @@ fn local_mock_s3_output_if_none_match_conflict_and_rollback_403_warning() {
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p.ends_with("/_result.json")),
-        "412 conflict must NEVER delete the winning writer's _result.json: {:?}",
+            .any(|p| p.ends_with("/_manifest.json")),
+        "412 conflict must NEVER delete the winning writer's _manifest.json: {:?}",
         deleted_keys.lock().unwrap()
     );
 
@@ -13492,11 +13910,11 @@ fn local_mock_s3_output_if_none_match_conflict_and_rollback_403_warning() {
                     return MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None));
                 }
                 "PUT" => {
-                    if request.path.ends_with("/_result.json") {
+                    if request.path.ends_with("/_manifest.json") {
                         return MockResponse::error(
                             403,
                             "AccessDenied",
-                            "cannot write _result.json",
+                            "cannot write _manifest.json",
                         );
                     }
                     return MockResponse::empty_ok().with_header("ETag", "\"etag-2\"");
@@ -13532,7 +13950,7 @@ fn local_mock_s3_output_if_none_match_conflict_and_rollback_403_warning() {
         "403 delete failure must not claim objects were removed: {msg}"
     );
     assert!(
-        msg.contains("rollback could not remove"),
+        msg.contains("rollback failed to remove"),
         "error message must report unremoved objects: {msg}"
     );
     let warnings = r2["warnings"].as_array().unwrap();
@@ -13632,8 +14050,8 @@ fn local_mock_fresh_dir_self_heals_orphan_tmp_and_unlocked_lock_but_rejects_comm
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("self-heal");
     std::fs::create_dir_all(&out).unwrap();
-    let tmp_part = out.join(".part-00000.parquet.tmp");
-    let tmp_wal = out.join("._checkpoint.wal.tmp");
+    let tmp_part = out.join("._part-a1b2c3d4-00000.parquet.tmp");
+    let tmp_wal = out.join("._checkpoint.tmp");
     let stale_lock = out.join("._s3tl.lock");
     std::fs::write(&tmp_part, b"stale").unwrap();
     std::fs::write(&tmp_wal, b"stale").unwrap();

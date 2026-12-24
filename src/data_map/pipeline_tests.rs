@@ -797,14 +797,17 @@ async fn test_list_streaming_quit_drains_buffered_batches() {
     let ctx = DataMapContext::new(rx, g_state.clone());
     crate::data_map::data_map_task_list_streaming_with_wal(
         ctx,
-        crate::s3_output::PartSink::Dir(dir.path().to_path_buf()),
+        crate::s3_output::PartSink::Dir {
+            dir: dir.path().to_path_buf(),
+            run_tag: "testtag1".to_string(),
+        },
         0,
         OutputConfig::default(),
         None,
     )
     .await;
     drop(tx);
-    let parquet_path = crate::data_map::tmp_part_path(dir.path(), 0);
+    let parquet_path = crate::data_map::tmp_part_path(dir.path(), "testtag1", 0);
 
     let std_file = std::fs::File::open(&parquet_path).unwrap();
     let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(std_file)

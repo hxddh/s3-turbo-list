@@ -6,9 +6,9 @@ use std::path::Path;
 
 /// Parquet key-value metadata key naming the schema of a file.
 pub(crate) const SCHEMA_METADATA_KEY: &str = "s3tl.schema";
-pub(crate) const LIST_SCHEMA: &str = "s3tl.list/2";
-pub(crate) const DIFF_SCHEMA: &str = "s3tl.diff/2";
-pub(crate) const LIST_VERSIONS_SCHEMA: &str = "s3tl.list-versions/2";
+pub(crate) const LIST_SCHEMA: &str = "s3tl.list/3";
+pub(crate) const DIFF_SCHEMA: &str = "s3tl.diff/3";
+pub(crate) const LIST_VERSIONS_SCHEMA: &str = "s3tl.list-versions/3";
 
 /// Which of the output schemas a writer produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +349,15 @@ impl ColumnStats {
         }
     }
 
+    pub(crate) fn i32(min: Option<i32>, max: Option<i32>, null_count: i64) -> Self {
+        Self {
+            min_value: min.map(|v| v.to_le_bytes().to_vec()),
+            max_value: max.map(|v| v.to_le_bytes().to_vec()),
+            null_count,
+            distinct_count: None,
+        }
+    }
+
     pub(crate) fn i64(min: Option<i64>, max: Option<i64>, null_count: i64) -> Self {
         Self {
             min_value: min.map(|v| v.to_le_bytes().to_vec()),
@@ -365,6 +374,70 @@ impl ColumnStats {
             null_count,
             distinct_count: None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub(crate) enum BoundaryOrder {
+    Unordered = 0,
+    Ascending = 1,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PageIndexEntry {
+    /// Offset of this DataPageV2 header relative to the start of its ColumnChunk.
+    pub(crate) rel_offset: i64,
+    /// Compressed byte length of this page (header + def_levels + payload).
+    pub(crate) compressed_size: i32,
+    /// 0-based first row index within the RowGroup.
+    pub(crate) first_row_index: i64,
+    pub(crate) null_page: bool,
+    pub(crate) min_value: Vec<u8>,
+    pub(crate) max_value: Vec<u8>,
+    pub(crate) null_count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ColumnPageIndex {
+    pub(crate) pages: Vec<PageIndexEntry>,
+    pub(crate) boundary_order: BoundaryOrder,
+}
+
+impl ColumnPageIndex {
+    pub(crate) fn single_page(
+        rel_offset: i64,
+        compressed_size: i32,
+        stats: Option<&ColumnStats>,
+        num_rows: usize,
+        num_nulls: usize,
+        boundary_order: BoundaryOrder,
+    ) -> Option<Self> {
+        if num_rows == 0 {
+            return None;
+        }
+        let null_page = num_nulls == num_rows;
+        let (min_value, max_value) = if null_page {
+            (Vec::new(), Vec::new())
+        } else {
+            let s = stats?;
+            match (&s.min_value, &s.max_value) {
+                (Some(mn), Some(mx)) => (mn.clone(), mx.clone()),
+                _ => return None,
+            }
+        };
+        Some(Self {
+            pages: vec![PageIndexEntry {
+                rel_offset,
+                compressed_size,
+                first_row_index: 0,
+                null_page,
+                min_value,
+                max_value,
+                null_count: num_nulls as i64,
+            }],
+            boundary_order,
+        })
     }
 }
 
@@ -390,13 +463,19 @@ pub(crate) struct ColumnChunkMeta {
     pub(crate) rel_dict_page_offset: Option<i64>,
     pub(crate) statistics: Option<ColumnStats>,
     pub(crate) unencoded_byte_array_data_bytes: Option<i64>,
+    pub(crate) page_index: Option<ColumnPageIndex>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct WrittenColumnChunk {
+    pub(crate) chunk_base_offset: i64,
     pub(crate) file_offset: i64,
     pub(crate) data_page_offset: i64,
     pub(crate) dict_page_offset: Option<i64>,
+    pub(crate) offset_index_offset: Option<i64>,
+    pub(crate) offset_index_length: Option<i32>,
+    pub(crate) column_index_offset: Option<i64>,
+    pub(crate) column_index_length: Option<i32>,
     pub(crate) meta: ColumnChunkMeta,
 }
 
@@ -745,7 +824,70 @@ fn write_column_chunk(w: &mut CompactWriter<'_>, chunk: &WrittenColumnChunk) {
         }
         w.struct_end();
     }
+    if let (Some(off), Some(len)) = (chunk.offset_index_offset, chunk.offset_index_length) {
+        w.field_i64(4, &mut last, off);
+        w.field_i32(5, &mut last, len);
+    }
+    if let (Some(off), Some(len)) = (chunk.column_index_offset, chunk.column_index_length) {
+        w.field_i64(6, &mut last, off);
+        w.field_i32(7, &mut last, len);
+    }
     w.struct_end();
+}
+
+/// Serialize a Parquet `ColumnIndex` struct via `TCompactProtocol`.
+pub(crate) fn serialize_column_index(idx: &ColumnPageIndex) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + idx.pages.len() * 48);
+    {
+        let mut w = CompactWriter::new(&mut out);
+        let mut last = 0i16;
+        // 1: list<bool> null_pages (Compact element type for bool in list is 2)
+        w.field_list_begin(1, &mut last, CT_BOOL_FALSE, idx.pages.len());
+        for p in &idx.pages {
+            w.out.push(u8::from(p.null_page));
+        }
+        // 2: list<binary> min_values
+        w.field_list_begin(2, &mut last, CT_BINARY, idx.pages.len());
+        for p in &idx.pages {
+            w.put_varint(p.min_value.len() as u64);
+            w.out.extend_from_slice(&p.min_value);
+        }
+        // 3: list<binary> max_values
+        w.field_list_begin(3, &mut last, CT_BINARY, idx.pages.len());
+        for p in &idx.pages {
+            w.put_varint(p.max_value.len() as u64);
+            w.out.extend_from_slice(&p.max_value);
+        }
+        // 4: BoundaryOrder boundary_order
+        w.field_i32(4, &mut last, idx.boundary_order as i32);
+        // 5: optional list<i64> null_counts
+        w.field_list_begin(5, &mut last, CT_I64, idx.pages.len());
+        for p in &idx.pages {
+            w.put_zigzag_i64(p.null_count);
+        }
+        w.struct_end();
+    }
+    out
+}
+
+/// Serialize a Parquet `OffsetIndex` struct via `TCompactProtocol`.
+pub(crate) fn serialize_offset_index(chunk_base_offset: i64, idx: &ColumnPageIndex) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + idx.pages.len() * 20);
+    {
+        let mut w = CompactWriter::new(&mut out);
+        let mut last = 0i16;
+        // 1: list<PageLocation> page_locations
+        w.field_list_begin(1, &mut last, CT_STRUCT, idx.pages.len());
+        for p in &idx.pages {
+            let mut plast = 0i16;
+            w.field_i64(1, &mut plast, chunk_base_offset + p.rel_offset);
+            w.field_i32(2, &mut plast, p.compressed_size);
+            w.field_i64(3, &mut plast, p.first_row_index);
+            w.struct_end();
+        }
+        w.struct_end();
+    }
+    out
 }
 
 fn write_row_group(w: &mut CompactWriter<'_>, rg: &WrittenRowGroup) {

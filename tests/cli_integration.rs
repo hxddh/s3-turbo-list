@@ -13,8 +13,8 @@ use std::path::Path;
 /// Where nothing listens (and nothing is ever sent).
 const ENDPOINT: &str = "http://127.0.0.1:9";
 
-/// Every top-level key of `s3tl.result/1`, always present.
-const RESULT_KEYS: [&str; 18] = [
+/// Every top-level key of `s3tl.result/2`, always present.
+const RESULT_KEYS: [&str; 20] = [
     "schema",
     "version",
     "command",
@@ -30,6 +30,8 @@ const RESULT_KEYS: [&str; 18] = [
     "stats",
     "diff",
     "resume",
+    "resume_state",
+    "resume_command",
     "plan",
     "check",
     "warnings",
@@ -71,7 +73,7 @@ fn one_result(stdout: &str) -> Value {
         assert!(object.contains_key(key), "missing key {}: {}", key, result);
     }
     assert_eq!(object.len(), RESULT_KEYS.len(), "{}", result);
-    assert_eq!(result["schema"], "s3tl.result/1");
+    assert_eq!(result["schema"], "s3tl.result/2");
     assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
     assert!(result["warnings"].is_array());
     result
@@ -147,6 +149,7 @@ fn write_checkpoint(dir: &Path, prefix: &str, ranges: &[(&str, Option<&str>)]) {
         })
         .collect();
     let cp = s3tl::Checkpoint::new(
+        "a1b2c3d4".to_string(),
         s3tl::CheckpointIdentity {
             bucket: "b".to_string(),
             prefix: prefix.to_string(),
@@ -157,6 +160,7 @@ fn write_checkpoint(dir: &Path, prefix: &str, ranges: &[(&str, Option<&str>)]) {
             target: None,
             compare: None,
         },
+        Vec::new(),
         remaining,
     );
     cp.save(dir).unwrap();
@@ -391,26 +395,52 @@ fn resume_needs_a_matching_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let e = ["--endpoint-url", ENDPOINT];
 
-    // No checkpoint: an absent directory, an empty one, a finished dataset.
+    // Idempotent --resume: absent or empty dir starts fresh (planned via --dry-run without creating dir).
     let absent = dir.path().join("absent");
     let empty = dir.path().join("empty");
     std::fs::create_dir(&empty).unwrap();
-    let finished = dir.path().join("finished");
-    std::fs::create_dir(&finished).unwrap();
-    std::fs::write(finished.join("_result.json"), b"{}").unwrap();
-    for out in [&absent, &empty, &finished] {
-        let result = usage_error(
+    for out in [&absent, &empty] {
+        let result = plan(
             &[
                 &e[..],
-                &["list", "s3://b", "-o", out.to_str().unwrap(), "--resume"],
+                &[
+                    "list",
+                    "s3://b",
+                    "-o",
+                    out.to_str().unwrap(),
+                    "--resume",
+                    "--dry-run",
+                ],
             ]
             .concat(),
             dir.path(),
-            "usage.no_checkpoint",
+            &[],
         );
-        assert!(result["error"]["hint"].is_string());
+        assert!(result["resume"].is_null(), "{}", result);
+        assert_eq!(result["resume_state"], "fresh");
     }
     assert!(!absent.exists(), "validation must not create the directory");
+
+    // A corrupt `_manifest.json` with no checkpoint is rejected.
+    let corrupt_manifest = dir.path().join("corrupt-manifest");
+    std::fs::create_dir(&corrupt_manifest).unwrap();
+    std::fs::write(corrupt_manifest.join("_manifest.json"), b"{}").unwrap();
+    let result = usage_error(
+        &[
+            &e[..],
+            &[
+                "list",
+                "s3://b",
+                "-o",
+                corrupt_manifest.to_str().unwrap(),
+                "--resume",
+            ],
+        ]
+        .concat(),
+        dir.path(),
+        "usage.checkpoint_unreadable",
+    );
+    assert!(result["error"]["hint"].is_string());
 
     // A checkpoint of another run: each identity field is compared.
     let out = dir.path().join("out");
@@ -470,7 +500,7 @@ fn resume_needs_a_matching_checkpoint() {
     // An unreadable checkpoint.
     let broken = dir.path().join("broken");
     std::fs::create_dir(&broken).unwrap();
-    std::fs::write(broken.join("_checkpoint.wal"), b"not wal").unwrap();
+    std::fs::write(broken.join("_checkpoint"), b"not ledger").unwrap();
     usage_error(
         &[
             &e[..],
@@ -482,8 +512,8 @@ fn resume_needs_a_matching_checkpoint() {
     );
     // Validation touched none of them.
     assert_eq!(
-        std::fs::read(broken.join("_checkpoint.wal")).unwrap(),
-        b"not wal"
+        std::fs::read(broken.join("_checkpoint")).unwrap(),
+        b"not ledger"
     );
 }
 
@@ -523,15 +553,15 @@ fn list_dry_run_plans_without_touching_anything() {
         })
     );
     assert_eq!(result["target"], Value::Null);
+    assert_eq!(result["output"]["format"], "parquet");
+    assert_eq!(result["output"]["path"], out.display().to_string());
     assert_eq!(
-        result["output"],
-        json!({
-            "format": "parquet",
-            "path": out.display().to_string(),
-            "files": [],
-            "rows": 0,
-        })
+        result["output"]["glob"],
+        format!("{}/part-*.parquet", out.display())
     );
+    assert_eq!(result["output"]["files"], json!([]));
+    assert_eq!(result["output"]["rows"], 0);
+    assert_eq!(result["output"]["schema"].as_array().unwrap().len(), 7);
     assert_eq!(result["resume"], Value::Null);
     assert_eq!(result["diff"], Value::Null);
     assert_eq!(result["check"], Value::Null);
@@ -694,10 +724,72 @@ fn diff_dry_run_describes_both_sides() {
 fn resume_dry_run_plans_the_checkpoint_ranges() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
-    write_checkpoint(&out, "", &[("", Some("m")), ("t", None)]);
-    std::fs::write(out.join("part-00000.parquet"), b"").unwrap();
-    std::fs::write(out.join("part-00002.parquet"), b"").unwrap();
-    std::fs::write(out.join(".part-00003.parquet.tmp"), b"").unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("part-a1b2c3d4-00000.parquet"), b"p0").unwrap();
+    std::fs::write(out.join("part-a1b2c3d4-00002.parquet"), b"p2").unwrap();
+    std::fs::write(out.join("._part-a1b2c3d4-00003.parquet.tmp"), b"").unwrap();
+    let cp = s3tl::Checkpoint::new(
+        "a1b2c3d4".to_string(),
+        s3tl::CheckpointIdentity {
+            bucket: "b".to_string(),
+            prefix: String::new(),
+            endpoint_url: Some(ENDPOINT.to_string()),
+            delimiter: String::new(),
+            max_keys: None,
+            versions: false,
+            target: None,
+            compare: None,
+        },
+        vec![
+            s3tl::CommittedChunk {
+                chunk_id: 1,
+                part_index: 0,
+                part_name: "part-a1b2c3d4-00000.parquet".into(),
+                rows: 5,
+                file_bytes: 2,
+                objects: 5,
+                folders: 0,
+                data_bytes: 50,
+                min_key: Some("a".into()),
+                max_key: Some("e".into()),
+                diff: Default::default(),
+                prefix_sketch: Vec::new(),
+                crc32: 0,
+            }
+            .seal(),
+            s3tl::CommittedChunk {
+                chunk_id: 2,
+                part_index: 2,
+                part_name: "part-a1b2c3d4-00002.parquet".into(),
+                rows: 3,
+                file_bytes: 2,
+                objects: 3,
+                folders: 0,
+                data_bytes: 30,
+                min_key: Some("m".into()),
+                max_key: Some("s".into()),
+                diff: Default::default(),
+                prefix_sketch: Vec::new(),
+                crc32: 0,
+            }
+            .seal(),
+        ],
+        vec![
+            s3tl::ResumeRange {
+                start_after: String::new(),
+                end: Some("m".to_string()),
+                prefix: None,
+                end_exclusive: false,
+            },
+            s3tl::ResumeRange {
+                start_after: "t".to_string(),
+                end: None,
+                prefix: None,
+                end_exclusive: false,
+            },
+        ],
+    );
+    cp.save(&out).unwrap();
     let result = plan(
         &[
             "--endpoint-url",
@@ -720,15 +812,27 @@ fn resume_dry_run_plans_the_checkpoint_ranges() {
         result["resume"],
         json!({
             "resumed": true,
-            "checkpoint": out.join("_checkpoint.wal").display().to_string(),
+            "checkpoint": out.join("_checkpoint").display().to_string(),
             "remaining_ranges": 2,
         })
     );
     let files = result["output"]["files"].as_array().unwrap();
     assert_eq!(files.len(), 2, "{}", result);
+    // Dry-run also exposes the output Parquet schema and glob.
+    assert!(
+        result["output"]["schema"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        result["output"]["glob"]
+            .as_str()
+            .unwrap()
+            .ends_with("part-*.parquet")
+    );
     // A dry run removes nothing, not even a stale temp part.
-    assert!(out.join(".part-00003.parquet.tmp").exists());
-    assert!(out.join("_checkpoint.wal").exists());
+    assert!(out.join("._part-a1b2c3d4-00003.parquet.tmp").exists());
+    assert!(out.join("_checkpoint").exists());
 }
 
 #[test]
@@ -826,7 +930,7 @@ fn stderr_result(args: &[&str], cwd: &Path) -> (i32, Value) {
             args, e, stderr
         )
     });
-    assert_eq!(result["schema"], "s3tl.result/1");
+    assert_eq!(result["schema"], "s3tl.result/2");
     for key in RESULT_KEYS {
         assert!(result.get(key).is_some(), "missing key {}: {}", key, result);
     }
@@ -860,7 +964,7 @@ fn stdout_stays_a_data_channel_with_dash_output_even_on_errors() {
                 args, e, stderr
             )
         });
-        assert_eq!(result["schema"], "s3tl.result/1");
+        assert_eq!(result["schema"], "s3tl.result/2");
         assert_eq!(result["exit_code"], code, "{}", result);
     }
 }
@@ -1038,7 +1142,7 @@ fn resume_rejects_non_wal_checkpoint_schema() {
         "remaining": [{"start_after": "k1", "end": null}],
         "updated_at": "2026-05-17T00:00:00Z",
     });
-    std::fs::write(out.join("_checkpoint.wal"), cp.to_string()).unwrap();
+    std::fs::write(out.join("_checkpoint"), cp.to_string()).unwrap();
     usage_error(
         &[
             "list",

@@ -157,8 +157,8 @@ pub type PartWriter = Box<dyn AsyncByteSink>;
 /// The destination of a run's Parquet parts.
 #[derive(Clone)]
 pub enum PartSink {
-    /// Hidden temp files in a dataset directory (see `tmp_part_path`).
-    Dir(PathBuf),
+    /// Hidden temp files in a dataset directory (`._part-<run_tag>-NNNNN.parquet.tmp`).
+    Dir { dir: PathBuf, run_tag: String },
     /// Multipart uploads or single-shot PutObjects under an S3 prefix.
     S3(Arc<S3Output>),
 }
@@ -167,8 +167,8 @@ impl PartSink {
     /// Start writing part `index`.
     pub async fn open(&self, index: usize) -> Result<PartWriter, String> {
         match self {
-            PartSink::Dir(dir) => {
-                let path = crate::data_map::tmp_part_path(dir, index);
+            PartSink::Dir { dir, run_tag } => {
+                let path = crate::checkpoint::tmp_part_path(dir, run_tag, index);
                 let p = path.clone();
                 let file = tokio::task::spawn_blocking(move || std::fs::File::create(&p))
                     .await
@@ -183,7 +183,7 @@ impl PartSink {
     /// Where part `index` is written, for messages.
     pub fn describe(&self, index: usize) -> String {
         match self {
-            PartSink::Dir(dir) => crate::data_map::tmp_part_path(dir, index)
+            PartSink::Dir { dir, run_tag } => crate::checkpoint::tmp_part_path(dir, run_tag, index)
                 .display()
                 .to_string(),
             PartSink::S3(out) => out.url(&out.part_key(index)),
@@ -193,11 +193,18 @@ impl PartSink {
     /// Discard part `index` of a run that will not commit it.
     pub async fn discard(&self, index: usize) {
         match self {
-            PartSink::Dir(dir) => {
-                let path = crate::data_map::tmp_part_path(dir, index);
+            PartSink::Dir { dir, run_tag } => {
+                let path = crate::checkpoint::tmp_part_path(dir, run_tag, index);
                 let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
             }
             PartSink::S3(out) => out.abort(index).await,
+        }
+    }
+
+    pub fn s3(&self) -> Option<&Arc<S3Output>> {
+        match self {
+            PartSink::S3(out) => Some(out),
+            PartSink::Dir { .. } => None,
         }
     }
 }
@@ -348,6 +355,9 @@ pub struct S3Output {
     bucket: String,
     /// Ends in `/` unless empty.
     prefix: String,
+    /// 8-hex-char run tag isolating this run's `part-<run_tag>-NNNNN.parquet`
+    /// objects from concurrent writers targeting the same prefix.
+    run_tag: std::sync::RwLock<String>,
     timeout: Duration,
     /// Timeout for uploading one multipart body (scaled above the metadata
     /// request timeout because a 16 MiB upload takes longer than a small GET).
@@ -459,9 +469,6 @@ impl S3Output {
             format!("{}/", prefix)
         };
         let timeout = Duration::from_secs(timeout_secs.max(1));
-        // Scale body-upload timeout (60s at the default 10s operation timeout,
-        // while still failing fast when tests lower `S3TL_TIMEOUT_SECS` and
-        // never clamping below an explicit high `--timeout`).
         let upload_timeout = timeout
             .saturating_mul(6)
             .min(Duration::from_secs(120))
@@ -470,6 +477,7 @@ impl S3Output {
             client,
             bucket: bucket.to_string(),
             prefix,
+            run_tag: std::sync::RwLock::new(crate::checkpoint::generate_run_tag()),
             timeout,
             upload_timeout,
             max_attempts: max_attempts.max(1),
@@ -484,6 +492,11 @@ impl S3Output {
             active_uploads: Arc::new(AtomicUsize::new(0)),
             active_uploads_done: Arc::new(Notify::new()),
         })
+    }
+
+    /// Override `run_tag` when `--resume` inherits an existing checkpoint's tag.
+    pub fn set_run_tag(&self, tag: String) {
+        *self.run_tag.write().unwrap() = tag;
     }
 
     #[inline]
@@ -784,9 +797,9 @@ impl S3Output {
                 return Err(OutputCallError::Interrupted { attempted: true });
             }
             let delay = if throttled {
-                crate::tasks_s3::throttle_backoff(self.initial_backoff_secs, attempt)
+                crate::window::throttle_backoff(self.initial_backoff_secs, attempt)
             } else {
-                crate::tasks_s3::retry_backoff(self.initial_backoff_secs, attempt)
+                crate::window::retry_backoff(self.initial_backoff_secs, attempt)
             };
             if !delay.is_zero() {
                 if policy.cancel_on_quit || policy.abort.is_some() {
@@ -816,18 +829,38 @@ impl S3Output {
         format!("s3://{}/{}", self.bucket, key)
     }
 
-    pub fn part_key(&self, index: usize) -> String {
-        format!("{}{}", self.prefix, crate::data_map::part_file_name(index))
+    pub fn part_name(&self, index: usize) -> String {
+        let tag = self.run_tag.read().unwrap();
+        crate::checkpoint::part_file_name(&tag, index)
     }
 
-    /// Whether the output prefix holds no objects. An error carries its
-    /// [`ErrorKind`] so the run reports it like a listing would.
-    pub async fn is_empty(&self) -> Result<bool, (ErrorKind, String)> {
+    pub fn part_key(&self, index: usize) -> String {
+        format!("{}{}", self.prefix, self.part_name(index))
+    }
+
+    pub fn manifest_key(&self) -> String {
+        format!("{}{}", self.prefix, crate::checkpoint::MANIFEST_FILE)
+    }
+
+    pub fn checkpoint_key(&self) -> String {
+        format!("{}{}", self.prefix, crate::checkpoint::CHECKPOINT_FILE)
+    }
+
+    pub fn url_for_name(&self, name: &str) -> String {
+        format!("s3://{}/{}{}", self.bucket, self.prefix, name)
+    }
+
+    /// List up to `max_keys` object keys under the output prefix.
+    /// Fails closed on errors so callers distinguish `403 AccessDenied` from empty prefixes.
+    pub async fn list_sample_keys(
+        &self,
+        max_keys: i32,
+    ) -> Result<Vec<String>, (ErrorKind, String)> {
         let out = self
             .retry_call(self.timeout, || async {
                 let req = ListObjectsV2Request {
                     prefix: &self.prefix,
-                    max_keys: Some(1),
+                    max_keys: Some(max_keys),
                     ..Default::default()
                 };
                 self.client.list_objects_v2(&req).await
@@ -848,7 +881,59 @@ impl S3Output {
                     (kind, message)
                 }
             })?;
-        Ok(out.page.objects.is_empty())
+        let mut keys = Vec::with_capacity(out.page.objects.len());
+        for i in 0..out.page.objects.len() {
+            keys.push(out.page.objects.key(i).to_string());
+        }
+        Ok(keys)
+    }
+
+    /// Strict `HeadObject` existence check returning `Err` on non-404 failures (Fail-Closed).
+    pub async fn head_control_object(&self, name: &str) -> Result<bool, (ErrorKind, String)> {
+        let key = format!("{}{}", self.prefix, name);
+        self.retry_call(self.timeout, || self.client.head_object_exists(&key))
+            .await
+            .map_err(|err| match err {
+                OutputCallError::Interrupted { .. } => (
+                    ErrorKind::Unknown,
+                    format!("checking {} interrupted", self.url(&key)),
+                ),
+                OutputCallError::TimedOut => (
+                    ErrorKind::ClientConnectionTimeout,
+                    format!("checking {} timed out", self.url(&key)),
+                ),
+                OutputCallError::S3 { err, .. } => {
+                    let kind = err.classify(self.has_answered());
+                    (kind, format!("cannot check {}: {}", self.url(&key), err))
+                }
+            })
+    }
+
+    /// Fetch a small control object (`_manifest.json` or `_checkpoint`), returning `Ok(None)` on 404.
+    pub async fn get_control_object(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Bytes>, (ErrorKind, String)> {
+        let key = format!("{}{}", self.prefix, name);
+        self.retry_call(self.timeout, || {
+            self.client.get_object_bytes(&key, max_bytes)
+        })
+        .await
+        .map_err(|err| match err {
+            OutputCallError::Interrupted { .. } => (
+                ErrorKind::Unknown,
+                format!("reading {} interrupted", self.url(&key)),
+            ),
+            OutputCallError::TimedOut => (
+                ErrorKind::ClientConnectionTimeout,
+                format!("reading {} timed out", self.url(&key)),
+            ),
+            OutputCallError::S3 { err, .. } => {
+                let kind = err.classify(self.has_answered());
+                (kind, format!("cannot read {}: {}", self.url(&key), err))
+            }
+        })
     }
 
     /// Open a lazy writer for part `index`. Multipart upload is only initiated
@@ -925,9 +1010,9 @@ impl S3Output {
                 return Err(msg);
             }
             let delay = if throttled {
-                crate::tasks_s3::throttle_backoff(self.initial_backoff_secs, attempt)
+                crate::window::throttle_backoff(self.initial_backoff_secs, attempt)
             } else {
-                crate::tasks_s3::retry_backoff(self.initial_backoff_secs, attempt)
+                crate::window::retry_backoff(self.initial_backoff_secs, attempt)
             };
             if !delay.is_zero() {
                 tokio::select! {
@@ -1191,138 +1276,72 @@ impl S3Output {
                     if commit_abort.0.load(Ordering::Acquire) {
                         return CommitOutcome::Skipped(upload);
                     }
-                    match upload {
-                        Upload::Small { key, body, sha256 } => {
-                            let bytes = body.len() as u64;
-                            let res = self
-                                .retry_call_with_abort(self.upload_timeout, &commit_abort, || {
-                                    self.client.put_object_with_sha256(
-                                        &key,
-                                        "application/vnd.apache.parquet",
-                                        body.clone(),
-                                        &sha256,
-                                    )
-                                })
-                                .await;
-                            match res {
-                                Ok(_) => CommitOutcome::Ok(
-                                    order,
-                                    CommittedObject {
-                                        url: self.url(&key),
-                                        rows: part.rows,
-                                        bytes,
-                                    },
-                                ),
-                                Err(OutputCallError::S3 {
-                                    err,
-                                    attempts,
-                                    ever_ambiguous,
-                                }) => {
-                                    signal_commit_failed(&commit_abort);
-                                    CommitOutcome::Err {
-                                        message: format!(
-                                            "cannot commit {}: {}",
-                                            self.url(&key),
-                                            err
-                                        ),
-                                        upload: Upload::Small { key, body, sha256 },
-                                        maybe_committed: ever_ambiguous
-                                            || commit_error_may_have_committed(&err, attempts > 1),
-                                    }
-                                }
-                                Err(OutputCallError::Interrupted { attempted }) => {
-                                    CommitOutcome::AbortedBySibling {
-                                        message: format!(
-                                            "committing {} interrupted",
-                                            self.url(&key)
-                                        ),
-                                        upload: Upload::Small { key, body, sha256 },
-                                        maybe_committed: attempted,
-                                    }
-                                }
-                                Err(OutputCallError::TimedOut) => {
-                                    signal_commit_failed(&commit_abort);
-                                    CommitOutcome::Err {
-                                        message: format!("committing {} timed out", self.url(&key)),
-                                        upload: Upload::Small { key, body, sha256 },
-                                        maybe_committed: true,
-                                    }
-                                }
-                            }
-                        }
+                    let (key, bytes, res) = match &upload {
+                        Upload::Small { key, body, sha256 } => (
+                            key.clone(),
+                            body.len() as u64,
+                            self.retry_call_with_abort(self.upload_timeout, &commit_abort, || {
+                                self.client.put_object_with_sha256(
+                                    key,
+                                    "application/vnd.apache.parquet",
+                                    body.clone(),
+                                    sha256,
+                                )
+                            })
+                            .await,
+                        ),
                         Upload::Multipart {
                             key,
                             upload_id,
                             parts: mp_parts,
                             bytes,
-                        } => {
+                        } => (
+                            key.clone(),
+                            *bytes,
                             // Use upload_timeout (60s default) because server-side
                             // CompleteMultipartUpload assembly can take >10s on large parts.
-                            let res = self
-                                .retry_call_with_abort(self.upload_timeout, &commit_abort, || {
-                                    self.client
-                                        .complete_multipart_upload(&key, &upload_id, &mp_parts)
-                                })
-                                .await;
-                            match res {
-                                Ok(_) => CommitOutcome::Ok(
-                                    order,
-                                    CommittedObject {
-                                        url: self.url(&key),
-                                        rows: part.rows,
-                                        bytes,
-                                    },
-                                ),
-                                Err(OutputCallError::S3 {
-                                    err,
-                                    attempts,
-                                    ever_ambiguous,
-                                }) => {
-                                    signal_commit_failed(&commit_abort);
-                                    CommitOutcome::Err {
-                                        message: format!(
-                                            "cannot commit {}: {}",
-                                            self.url(&key),
-                                            err
-                                        ),
-                                        upload: Upload::Multipart {
-                                            key,
-                                            upload_id,
-                                            parts: mp_parts,
-                                            bytes,
-                                        },
-                                        maybe_committed: ever_ambiguous
-                                            || commit_error_may_have_committed(&err, attempts > 1),
-                                    }
-                                }
-                                Err(OutputCallError::Interrupted { attempted }) => {
-                                    CommitOutcome::AbortedBySibling {
-                                        message: format!(
-                                            "committing {} interrupted",
-                                            self.url(&key)
-                                        ),
-                                        upload: Upload::Multipart {
-                                            key,
-                                            upload_id,
-                                            parts: mp_parts,
-                                            bytes,
-                                        },
-                                        maybe_committed: attempted,
-                                    }
-                                }
-                                Err(OutputCallError::TimedOut) => {
-                                    signal_commit_failed(&commit_abort);
-                                    CommitOutcome::Err {
-                                        message: format!("committing {} timed out", self.url(&key)),
-                                        upload: Upload::Multipart {
-                                            key,
-                                            upload_id,
-                                            parts: mp_parts,
-                                            bytes,
-                                        },
-                                        maybe_committed: true,
-                                    }
-                                }
+                            self.retry_call_with_abort(self.upload_timeout, &commit_abort, || {
+                                self.client
+                                    .complete_multipart_upload(key, upload_id, mp_parts)
+                            })
+                            .await,
+                        ),
+                    };
+                    match res {
+                        Ok(_) => CommitOutcome::Ok(
+                            order,
+                            CommittedObject {
+                                url: self.url(&key),
+                                rows: part.rows,
+                                bytes,
+                            },
+                        ),
+                        Err(OutputCallError::S3 {
+                            err,
+                            attempts,
+                            ever_ambiguous,
+                        }) => {
+                            signal_commit_failed(&commit_abort);
+                            CommitOutcome::Err {
+                                message: format!("cannot commit {}: {}", self.url(&key), err),
+                                upload,
+                                maybe_committed: ever_ambiguous
+                                    || commit_error_may_have_committed(&err, attempts > 1),
+                            }
+                        }
+                        Err(OutputCallError::Interrupted { attempted }) => {
+                            CommitOutcome::AbortedBySibling {
+                                message: format!("committing {} interrupted", self.url(&key)),
+                                upload,
+                                maybe_committed: attempted,
+                            }
+                        }
+                        Err(OutputCallError::TimedOut) => {
+                            signal_commit_failed(&commit_abort);
+                            CommitOutcome::Err {
+                                message: format!("committing {} timed out", self.url(&key)),
+                                upload,
+                                maybe_committed: true,
                             }
                         }
                     }
@@ -1392,31 +1411,139 @@ impl S3Output {
         Ok(published.into_iter().map(|(_, obj)| obj).collect())
     }
 
-    fn result_key(&self) -> String {
-        format!("{}_result.json", self.prefix)
+    /// Commit a single closed part (`part-<run_tag>-NNNNN.parquet`) mid-run for
+    /// S3 part rotation or crash-safe `--resume` checkpointing. Returns `(part_name, bytes)`.
+    pub async fn commit_single_part(&self, index: usize) -> Result<(String, u64), String> {
+        let upload = {
+            let mut guard = self.uploads.lock().unwrap();
+            let u = guard
+                .remove(&index)
+                .ok_or_else(|| format!("part {} has no staged upload", index))?;
+            if let Upload::Small { ref body, .. } = u {
+                self.release_small_buffer(body.len());
+            }
+            u
+        };
+        let part_name = self.part_name(index);
+        match upload {
+            Upload::Small { key, body, sha256 } => {
+                let bytes = body.len() as u64;
+                let res = self
+                    .retry_cleanup_call(self.upload_timeout, || {
+                        self.client.put_object_with_sha256(
+                            &key,
+                            "application/vnd.apache.parquet",
+                            body.clone(),
+                            &sha256,
+                        )
+                    })
+                    .await;
+                match res {
+                    Ok(()) => Ok((part_name, bytes)),
+                    Err(e) => Err(format!(
+                        "cannot commit {}: {}",
+                        self.url(&key),
+                        format_output_call_err(e)
+                    )),
+                }
+            }
+            Upload::Multipart {
+                key,
+                upload_id,
+                parts,
+                bytes,
+            } => {
+                let res = self
+                    .retry_cleanup_call(self.upload_timeout, || {
+                        self.client
+                            .complete_multipart_upload(&key, &upload_id, &parts)
+                    })
+                    .await;
+                match res {
+                    Ok(()) => Ok((part_name, bytes)),
+                    Err(e) => {
+                        let _ = self
+                            .abort_upload(&Upload::Multipart {
+                                key: key.clone(),
+                                upload_id,
+                                parts,
+                                bytes,
+                            })
+                            .await;
+                        Err(format!(
+                            "cannot commit {}: {}",
+                            self.url(&key),
+                            format_output_call_err(e)
+                        ))
+                    }
+                }
+            }
+        }
     }
 
-    /// Whether `_result.json` is stored (`None`: the store did not say).
-    pub async fn result_exists(&self) -> Option<bool> {
-        let key = self.result_key();
+    /// Delete ONLY the specified part filenames (`part-<run_tag>-NNNNN.parquet`)
+    /// owned by this run — never touching a concurrent winner's parts or `_manifest.json`.
+    pub async fn unpublish_part_names(&self, names: &[String]) -> UnpublishReport {
+        let objs: Vec<CommittedObject> = names
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|n| CommittedObject {
+                url: self.url_for_name(n),
+                rows: 0,
+                bytes: 0,
+            })
+            .collect();
+        self.unpublish(&objs).await
+    }
+
+    /// Persist CRC32-framed `_checkpoint` to the S3 output prefix for `--resume`.
+    pub async fn put_checkpoint(&self, cp: &crate::checkpoint::Checkpoint) -> Result<(), String> {
+        let key = self.checkpoint_key();
+        let bytes = Bytes::from(cp.serialize_bytes()?);
+        let sha = S3Client::compute_payload_sha256(&bytes).await;
+        self.retry_cleanup_call(self.timeout, || {
+            self.client.put_object_with_sha256(
+                &key,
+                "application/octet-stream",
+                bytes.clone(),
+                &sha,
+            )
+        })
+        .await
+        .map_err(|e| {
+            format!(
+                "cannot write {}: {}",
+                self.url(&key),
+                format_output_call_err(e)
+            )
+        })
+    }
+
+    /// Best-effort delete `<prefix>_checkpoint` after `_manifest.json` is published.
+    pub async fn delete_checkpoint(&self) -> Result<(), String> {
+        self.delete(&self.checkpoint_key()).await
+    }
+
+    /// Whether `_manifest.json` is stored (`None`: the store did not say).
+    pub async fn manifest_exists(&self) -> Option<bool> {
+        let key = self.manifest_key();
         match tokio::time::timeout(self.timeout, self.client.head_object_exists(&key)).await {
             Ok(Ok(exists)) => Some(exists),
             _ => None,
         }
     }
 
-    /// Remove `_result.json`, returning `Err(url)` if deletion failed.
-    pub async fn remove_result(&self) -> Result<(), String> {
-        self.delete(&self.result_key()).await
+    /// Remove `_manifest.json`, returning `Err(url)` if deletion failed.
+    pub async fn remove_manifest(&self) -> Result<(), String> {
+        self.delete(&self.manifest_key()).await
     }
 
-    /// Write `_result.json` (the last object of a committed dataset) using
-    /// conditional `If-None-Match: *` so concurrent writers targeting the same
-    /// prefix cannot silently overwrite each other. Automatically degrades to
-    /// an unconditional `PutObject` only when the endpoint returns `501
-    /// NotImplemented` and `_result.json` does not already exist.
-    pub async fn put_result(&self, body: Vec<u8>) -> Result<(), PutResultError> {
-        let key = self.result_key();
+    /// Atomically publish `_manifest.json` using conditional `If-None-Match: *`.
+    /// Returns `Ok(None)` on native conditional publish, `Ok(Some(warning))` on
+    /// `501 NotImplemented` HEAD+PUT fallback, or `Err(PutResultError::Conflict)`
+    /// when a concurrent writer already published `_manifest.json`.
+    pub async fn put_manifest(&self, body: Vec<u8>) -> Result<Option<String>, PutResultError> {
+        let key = self.manifest_key();
         let url = self.url(&key);
         let body = Bytes::from(body);
         let sha = S3Client::compute_payload_sha256(&body).await;
@@ -1431,25 +1558,43 @@ impl S3Output {
             })
             .await;
         match res {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(None),
             Err(OutputCallError::S3 {
                 err: S3Error::Service { status: 501, .. },
                 ever_ambiguous: false,
                 ..
             }) => {
                 // Legacy S3-compatible store without conditional PUT support:
-                // verify `_result.json` is absent before falling back.
-                if self.result_exists().await == Some(true) {
-                    return Err(PutResultError::Conflict(format!(
-                        "concurrent write conflict: {} already exists",
-                        url
-                    )));
+                // verify `_manifest.json` is absent via Fail-Closed HEAD before falling back.
+                match self
+                    .head_control_object(crate::checkpoint::MANIFEST_FILE)
+                    .await
+                {
+                    Ok(true) => {
+                        return Err(PutResultError::Conflict(format!(
+                            "concurrent write conflict: {} already exists",
+                            url
+                        )));
+                    }
+                    Ok(false) => {}
+                    Err((_, msg)) => {
+                        return Err(PutResultError::Failed(format!(
+                            "cannot verify absence of {} before 501 fallback: {}",
+                            url, msg
+                        )));
+                    }
                 }
                 self.retry_call(self.timeout, || {
                     self.client
                         .put_object_with_sha256(&key, "application/json", body.clone(), &sha)
                 })
                 .await
+                .map(|()| {
+                    Some(format!(
+                        "endpoint does not support conditional PutObject (If-None-Match: *); {} published via HEAD+PUT fallback",
+                        url
+                    ))
+                })
                 .map_err(|e| classify_put_result_error(&url, e))
             }
             Err(OutputCallError::S3 {
@@ -1464,6 +1609,14 @@ impl S3Output {
             ))),
             Err(e) => Err(classify_put_result_error(&url, e)),
         }
+    }
+}
+
+fn format_output_call_err(err: OutputCallError) -> String {
+    match err {
+        OutputCallError::Interrupted { .. } => "interrupted".to_string(),
+        OutputCallError::TimedOut => "timed out".to_string(),
+        OutputCallError::S3 { err, .. } => err.to_string(),
     }
 }
 
@@ -1655,16 +1808,13 @@ impl AsyncByteSink for S3PartWriter {
 
     fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            if self.out.is_quit() {
-                self.in_flight.shutdown().await;
-                return Err(format!("uploading {} interrupted", self.out.url(&self.key)));
-            }
             if self.upload_id.is_none() {
                 let body = std::mem::take(&mut self.buf).freeze();
                 if self.out.try_reserve_small_buffer(body.len()) {
                     // Entire part fit below `part_bytes` and within the small-upload
-                    // RAM cap: precompute SHA-256 off the commit critical path and
-                    // defer to 1-RTT PutObject in commit().
+                    // RAM cap: pure in-memory SHA-256 + staging (zero network I/O)
+                    // so `finish_s3` can commit for completion or S3 `--resume`
+                    // checkpointing, or discard via `abort_all()` on non-resumable error.
                     let sha256 = S3Client::compute_payload_sha256(&body).await;
                     self.bytes = body.len() as u64;
                     if let Some(Upload::Small { body: prev, .. }) =
@@ -1681,10 +1831,17 @@ impl AsyncByteSink for S3PartWriter {
                     }
                     return Ok(());
                 }
+                if self.out.is_quit() {
+                    self.in_flight.shutdown().await;
+                    return Err(format!("uploading {} interrupted", self.out.url(&self.key)));
+                }
                 // Small-upload RAM budget reached: stream this part through a
                 // single-part multipart upload so RAM stays bounded while keeping
                 // uncommitted visibility semantics identical.
                 self.upload(body).await?;
+            } else if self.out.is_quit() {
+                self.in_flight.shutdown().await;
+                return Err(format!("uploading {} interrupted", self.out.url(&self.key)));
             }
             if !self.buf.is_empty() {
                 let body = std::mem::take(&mut self.buf).freeze();

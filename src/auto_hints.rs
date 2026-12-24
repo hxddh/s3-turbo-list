@@ -692,19 +692,58 @@ where
             prev_branching_factor = bf;
         }
         let target_boundaries = target_fn();
+        // Live Segment-0 progress feedback BEFORE emitting this wave's boundaries
+        // or descending another depth: if Segment 0 has already swept a large
+        // fraction of this level in a handful of pages (e.g. a small multi-level
+        // date tree `y=2026/m=01..12/d=01..25`), cap to the remaining tail pages
+        // and stop descending immediately instead of exploding into hundreds of
+        // tiny leaf segments.
+        if let Some(hp) = head_progress {
+            let (pages, cursor) = hp.snapshot();
+            if pages >= 1 && !cursor.is_empty() && frontier.len() >= 2 {
+                let before = frontier.len();
+                frontier
+                    .retain(|p| p.as_str() >= cursor.as_str() || cursor.starts_with(p.as_str()));
+                let passed = before.saturating_sub(frontier.len());
+                if frontier.is_empty() {
+                    boundaries.retain(|b| b.as_str() > cursor.as_str());
+                    small_tree_cap = Some(2);
+                    break;
+                }
+                if passed >= 2 {
+                    let est_rem = (pages as usize)
+                        .saturating_mul(frontier.len())
+                        .div_ceil(passed)
+                        .max(1);
+                    if est_rem <= 8 {
+                        boundaries.retain(|b| b.as_str() > cursor.as_str());
+                        small_tree_cap = Some(est_rem.max(2));
+                        break;
+                    }
+                }
+            }
+        }
+        let depth0_early_stop = if target_boundaries <= 128 {
+            16.min(target_boundaries)
+        } else {
+            (target_boundaries / 2).clamp(24, 32)
+        };
         let done_here = frontier.is_empty()
             || boundaries.len() >= target_boundaries
             || (depth == 0
                 && !root_page_truncated
                 && root_page_keys == 0
-                && boundaries.len() >= (target_boundaries / 2).clamp(16, 32))
+                && boundaries.len() >= depth0_early_stop)
             || (depth + 1 >= STARTUP_DISCOVERY_MAX_DEPTH
                 && frontier.len() > STARTUP_DISCOVERY_NARROW_WIDTH)
             || depth + 1 >= STARTUP_DISCOVERY_NARROW_MAX_DEPTH;
         if done_here && flat_runs.is_empty() && tails.is_empty() {
             break;
         }
-        if boundaries.len() > emitted {
+        // Never emit a single boundary while still descending (e.g. `["y=2026/"]`):
+        // 1 boundary gives zero parallelism while prematurely truncating Segment 0's
+        // first page and starving `head_progress`.
+        if boundaries.len() >= 2 && boundaries.len() > emitted {
             emitted = boundaries.len();
             let emit_cap = if root_page_truncated && !tails.is_empty() && boundaries.len() >= 1000 {
                 (target_boundaries / 4).clamp(8, 24).min(target_boundaries)
@@ -732,7 +771,7 @@ where
     let all_exact_leaf = small_tree_cap.is_none()
         && !root_page_truncated
         && root_page_keys == 0
-        && !all_boundaries.is_empty()
+        && all_boundaries.len() >= 2
         && all_boundaries.len() <= exact_leaf_limit
         && flat_runs.is_empty()
         && tails.is_empty()

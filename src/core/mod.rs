@@ -29,6 +29,7 @@ pub fn key_prefix(key: &str) -> &str {
 
 mod diff_batch;
 mod page;
+pub(crate) mod prefix_stats;
 mod props;
 mod state;
 
@@ -45,6 +46,7 @@ pub(crate) use page::{
     PAGE_HINT_SORTED, PAGE_HINT_SUMMARY, PAGE_HINT_ZERO_LM, PAGE_HINT_ZERO_SC,
     ROW_FLAG_COMMON_PREFIX, ROW_FLAG_DELETE_MARKER, ROW_FLAG_LATEST,
 };
+pub(crate) use prefix_stats::{PrefixRunFolder, PrefixStats};
 pub use props::storage_class_code;
 pub(crate) use props::{
     KNOWN_STORAGE_CLASS_JSON, KNOWN_STORAGE_CLASSES, LAST_MODIFIED_NULL, OTHER_STORAGE_CLASS,
@@ -54,7 +56,6 @@ pub(crate) use props::{
 pub use state::{
     CompareMode, DataMapContext, DataSummary, DiffCounts, GlobalState, KeySpaceHints, KeySpacePair,
     MonContext, OutputPart, PrefixMetric, ResumeProgress, ResumeRange, RunMetricsSnapshot,
-    S3TaskContext, TaskContextParams, build_s3_client, build_s3_client_with_session_mode,
 };
 pub(crate) use state::{HeadProgress, PrefixSketchEntry, RangeSideTracker, SideByteBudget};
 

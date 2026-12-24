@@ -8,12 +8,15 @@
 //! - `chain`: one segment run to completion, with retry.
 //! - `transport_error`: S3 transport error classification and trace events.
 
-mod chain;
+pub(crate) mod chain;
+mod context;
 mod reactor;
 mod split;
 mod transport_error;
 
-pub(crate) use chain::{retry_backoff, throttle_backoff};
+pub use context::{
+    S3TaskContext, TaskContextParams, build_s3_client, build_s3_client_with_session_mode,
+};
 pub(crate) use reactor::filter_non_redundant_boundaries;
 pub use reactor::{
     DIFF_OUTPUT_BUDGET, DIFF_OUTPUT_BUDGET_BYTES, DiffRight, DiscoveryBatch, EarlyBoundaries,

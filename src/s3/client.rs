@@ -905,6 +905,45 @@ impl S3Client {
         Err(read_service_error(resp).await)
     }
 
+    /// Execute `GetObject` for small control-plane artifacts (`_manifest.json`,
+    /// `_checkpoint`), returning `Ok(None)` on 404 and enforcing `max_bytes`.
+    pub async fn get_object_bytes(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Bytes>, S3Error> {
+        let path = self.inner.endpoint.object_path(key);
+        let resp = self
+            .send_signed(Method::GET, &path, &[], &[], Bytes::new(), None)
+            .await?;
+        if resp.status.as_u16() == 404 {
+            drain_empty_body(resp.body).await;
+            return Ok(None);
+        }
+        if !resp.status.is_success() {
+            return Err(read_service_error(resp).await);
+        }
+        use http_body::Body as _;
+        let mut body = resp.body;
+        let mut out = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|e| S3Error::Transport(format_body_error(&e)))?;
+            if let Some(chunk) = frame.data_ref() {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(S3Error::UnsupportedResponse(format!(
+                        "control object '{}' exceeds {} byte limit",
+                        key, max_bytes
+                    )));
+                }
+                out.extend_from_slice(chunk);
+            }
+            if body.is_end_stream() {
+                break;
+            }
+        }
+        Ok(Some(Bytes::from(out)))
+    }
+
     /// Compute a body's SHA-256 hex digest once (offloading buffers >= 256 KiB
     /// to `spawn_blocking` so Tokio async workers never stall).
     pub async fn compute_payload_sha256(body: &Bytes) -> String {
