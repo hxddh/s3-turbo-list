@@ -610,18 +610,6 @@ async fn flat_list(
         let mut batch = shaped.batch;
         is_ended = shaped.ended;
         object_count = object_count.saturating_add(shaped.objects);
-        if page_count == 0 {
-            control.adapt_wan_min_pages(ctx.window.latency_ms());
-        }
-        control.record_page(&next_start);
-        if segment_index == 0
-            && let Some(hp) = &ctx.head_progress
-        {
-            hp.record(page_count.saturating_add(1), &next_start);
-        }
-        control.record_sample(&batch);
-        drop(shaping);
-
         let next_tok_res = if is_ended {
             Ok(None)
         } else {
@@ -635,6 +623,21 @@ async fn flat_list(
                 &mut cycle_tokens,
             )
         };
+        if matches!(next_tok_res, Ok(Some(_))) {
+            if page_count == 0 {
+                control.adapt_wan_min_pages(ctx.window.latency_ms());
+            }
+            control.record_page(&next_start);
+            control.record_sample(&batch);
+        } else {
+            control.advance_cursor_only(&next_start);
+        }
+        if segment_index == 0
+            && let Some(hp) = &ctx.head_progress
+        {
+            hp.record(page_count.saturating_add(1), &next_start);
+        }
+        drop(shaping);
         let is_final_express_page = express_dir_tree && matches!(next_tok_res, Ok(None));
         if is_final_express_page && (!batch.is_empty() || *pages_sent > 0) {
             batch.page_hints |= core::PAGE_HINT_SEG_FINAL;
@@ -1234,16 +1237,47 @@ async fn versions_list(
         if let Some(key) = batch.last_key() {
             *next_start = key.to_string();
         }
-        if page_count == 0 {
-            control.adapt_wan_min_pages(ctx.window.latency_ms());
+        let next_markers = if !ended && truncated {
+            let next_key = next_key_marker.unwrap_or_default();
+            let next_version = next_version_id_marker;
+            // Version ids have no order: within one key, a marker handed out
+            // twice is a cycle (two markers alternating would pass the
+            // pairwise check forever).
+            if next_key != *key_marker {
+                seen_versions.clear();
+            }
+            let cycled = next_version
+                .as_ref()
+                .is_some_and(|v| !seen_versions.insert(v.clone()));
+            let advance = markers_advance(
+                key_marker,
+                version_marker.as_deref(),
+                &next_key,
+                next_version.as_deref(),
+            )
+            .and(if cycled {
+                Err("handed out a version marker of this key again")
+            } else {
+                Ok(())
+            });
+            Some((next_key, next_version, advance))
+        } else {
+            None
+        };
+        if matches!(next_markers, Some((_, _, Ok(())))) {
+            if page_count == 0 {
+                control.adapt_wan_min_pages(ctx.window.latency_ms());
+            }
+            control.record_page(&seen);
+            control.record_sample(&batch);
+        } else {
+            control.advance_cursor_only(&seen);
         }
-        control.record_page(&seen);
-        control.record_sample(&batch);
         drop(shaping);
         row_count = row_count.saturating_add(batch.len());
         deliver_shaped_batch(ctx, segment_index, control, batch, next_start, false).await?;
         page_count = page_count.saturating_add(1);
-        if ended || !truncated {
+        let Some((next_key, next_version, advance)) = next_markers else {
             let final_end = control.current_end();
             emit_segment_summary(
                 ctx,
@@ -1259,29 +1293,7 @@ async fn versions_list(
                 if ended { "boundary" } else { "pagination" },
             );
             return Ok(());
-        }
-        let next_key = next_key_marker.unwrap_or_default();
-        let next_version = next_version_id_marker;
-        // Version ids have no order: within one key, a marker handed out
-        // twice is a cycle (two markers alternating would pass the
-        // pairwise check forever).
-        if next_key != *key_marker {
-            seen_versions.clear();
-        }
-        let cycled = next_version
-            .as_ref()
-            .is_some_and(|v| !seen_versions.insert(v.clone()));
-        let advance = markers_advance(
-            key_marker,
-            version_marker.as_deref(),
-            &next_key,
-            next_version.as_deref(),
-        )
-        .and(if cycled {
-            Err("handed out a version marker of this key again")
-        } else {
-            Ok(())
-        });
+        };
         if let Err(reason) = advance {
             warn!(
                 "Segment {}: ListObjectVersions {}; resuming after '{}'",

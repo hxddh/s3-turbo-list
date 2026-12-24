@@ -70,8 +70,13 @@ jobs:
 
       - name: cargo test
         run: |
-          AWS_EC2_METADATA_DISABLED=true cargo test --locked
-          AWS_EC2_METADATA_DISABLED=true cargo test --locked --features bench-internals --example bench_local
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            AWS_EC2_METADATA_DISABLED=true cargo test --locked -- --test-threads=2
+            AWS_EC2_METADATA_DISABLED=true cargo test --locked --features bench-internals --example bench_local -- --test-threads=2
+          else
+            AWS_EC2_METADATA_DISABLED=true cargo test --locked
+            AWS_EC2_METADATA_DISABLED=true cargo test --locked --features bench-internals --example bench_local
+          fi
 
   validate-msrv:
     name: Validate release MSRV (rust-version in Cargo.toml)

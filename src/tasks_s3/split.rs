@@ -632,6 +632,15 @@ impl SegmentControl {
         }
     }
 
+    /// Update the seen-key cursor without counting the page toward runtime
+    /// splitting or waking the split scheduler (used on final pages and
+    /// broken-pagination recovery so neither triggers spurious split probes).
+    pub(super) fn advance_cursor_only(&self, cursor: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.cursor.clear();
+        inner.cursor.push_str(cursor);
+    }
+
     /// Where the remaining range starts, and its end. A diff range's
     /// remaining range starts past what either side has listed: cuts
     /// behind the other side's cursor would be refused.

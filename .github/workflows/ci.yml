@@ -71,4 +71,4 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
-      - run: AWS_EC2_METADATA_DISABLED=true cargo test --locked
+      - run: AWS_EC2_METADATA_DISABLED=true cargo test --locked -- --test-threads=2
