@@ -218,10 +218,24 @@ impl ListStreamState {
         let commit_res: Result<(), String> = if let Some(s3_out) = self.sink.s3() {
             match s3_out.commit_single_part(finished_idx).await {
                 Ok((part_name, file_bytes)) => {
-                    chunk.part_name = part_name;
+                    chunk.part_name = part_name.clone();
                     chunk.file_bytes = file_bytes;
                     let cp = wal_ref.record_s3_list_chunk(chunk, &flushed_cursors, &flushed_pages);
-                    s3_out.put_checkpoint(&cp).await
+                    let recorded_cid = cp.chunks.last().map(|c| c.chunk_id);
+                    match s3_out.put_checkpoint(&cp).await {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            if let Some(cid) = recorded_cid {
+                                wal_ref.unrecord_s3_chunk(cid);
+                            }
+                            let unpub = s3_out.unpublish_part_names(&[part_name]).await;
+                            if let Some(w) = unpub.warning_message(&s3_out.root_url()) {
+                                Err(format!("{e}; {w}"))
+                            } else {
+                                Err(e)
+                            }
+                        }
+                    }
                 }
                 Err(e) => Err(e),
             }

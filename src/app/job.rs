@@ -169,12 +169,21 @@ impl Job {
         }
     }
 
-    /// Self-describing output schema for this job's dataset.
-    pub fn output_schema(&self) -> Vec<super::result::SchemaColumn> {
-        super::result::output_schema_for(self.mode == RunMode::BiDir, self.versions)
+    /// Self-describing output schema for this job's actual output format
+    /// (`Some(parquet_schema)` for `-o DIR` / `-o s3://`, `Some(ndjson_schema)`
+    /// for `-o -`, and `None` when `format == "none"`).
+    pub fn output_schema(&self) -> Option<Vec<super::result::SchemaColumn>> {
+        match self.output {
+            Output::None => None,
+            Output::Stdout => Some(super::result::output_schema_for_ndjson(self.versions)),
+            Output::Dir(_) | Output::S3(_) => Some(super::result::output_schema_for(
+                self.mode == RunMode::BiDir,
+                self.versions,
+            )),
+        }
     }
 
-    /// Construct a ready-to-run shell command with `--resume` for this job.
+    /// Construct a ready-to-run POSIX-shell-escaped command with `--resume` for this job.
     pub fn resume_command_string(&self) -> String {
         let mut parts = vec!["s3tl".to_string()];
         if self.mode == RunMode::BiDir {
@@ -239,12 +248,16 @@ impl Job {
             parts.push("--no-sign-request".to_string());
         }
         parts.push("--resume".to_string());
-        parts.join(" ")
+        parts
+            .into_iter()
+            .map(|p| shell_escape_posix(&p))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// The output section of the result as known before the run.
     pub fn output_info(&self) -> OutputInfo {
-        let schema = Some(self.output_schema());
+        let schema = self.output_schema();
         match &self.output {
             Output::None => OutputInfo {
                 format: "none",
@@ -280,6 +293,32 @@ impl Job {
             },
         }
     }
+}
+
+/// Deterministic POSIX `sh` argument escaping: leaves non-empty arguments made
+/// purely of safe ASCII characters `[A-Za-z0-9_./:@=-]` unquoted, and wraps all
+/// other arguments (spaces, quotes, `$`, backticks, glob/shell metacharacters,
+/// newlines, non-ASCII, or empty strings) in single quotes with `'` escaped as
+/// `'\''`.
+pub(crate) fn shell_escape_posix(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b'-')
+        })
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Strongly-typed startup partitioning strategy for a listing job.

@@ -1185,25 +1185,30 @@ pub(crate) async fn find_flat_cuts_erased(
 // points — enough to share a boundary budget between runs whose sizes differ
 // by orders of magnitude.
 
-/// Page spans past a run's first key probed when sizing it (one concurrent
-/// round): 2x geometric steps from 2 up to 16,384 pages. Tightening from 4x
-/// to 2x guarantees `upto <= 2 * actual_pages`, so `scale_cuts` (`2 * target`
-/// candidates) lands >= `target` real keys inside the run in a single round
-/// instead of needing a second scale round.
-const SIZE_POINTS: [u64; 14] = [
-    2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+/// Compact 4x geometric near sizing grid (5 probes covering 2..=512 pages /
+/// ~512k keys per prefix in 1 RTT) so multi-prefix buckets avoid firing 14+
+/// speculative probes per leaf.
+const SIZE_POINTS: [u64; 5] = [2, 8, 32, 128, 512];
+/// Far 4x points, probed in a second round ONLY when `512` hits in-scope
+/// (>= ~512k keys in one run): up to ~1M pages (~1B keys).
+const SIZE_FAR_POINTS: [u64; 6] = [2048, 8192, 32_768, 131_072, 524_288, 1_048_576];
+/// Tier-1 progressive dense sizing gate (5 probes spanning 2..=4096 pages):
+/// 1–3 page small flat buckets (`reached <= 2`) stop after 1 RTT and 5 probes
+/// (`1 root + 5 = 6` total) instead of firing 34 speculative probes.
+const SIZE_DENSE_TIER1: [u64; 5] = [2, 4, 16, 256, 4096];
+/// Tier-2 bracket grids at `<= 1.5x` spacing, selected from Tier-1's `reached`.
+const SIZE_DENSE_BRACKET_4_16: [u64; 3] = [6, 8, 12];
+const SIZE_DENSE_BRACKET_16_256: [u64; 7] = [24, 32, 48, 64, 96, 128, 192];
+const SIZE_DENSE_BRACKET_256_4096: [u64; 7] = [384, 512, 768, 1024, 1536, 2048, 3072];
+const SIZE_DENSE_UPPER: [u64; 12] = [
+    6144, 8192, 12_288, 16_384, 24_576, 32_768, 49_152, 65_536, 131_072, 262_144, 524_288,
+    1_048_576,
 ];
-/// Further 2x points, probed in a second round only for a run that reaches the
-/// last of `SIZE_POINTS`: up to about a million pages (a billion keys).
-const SIZE_FAR_POINTS: [u64; 6] = [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576];
-/// Single-round geometric points covering 2..=1,048,576 pages (up to ~1B keys)
-/// in one RTT for single flat runs: sparser in small ranges to avoid probe
-/// amplification on modest buckets, ~1.3x in multi-thousand-page ranges so
-/// 5M–20M key runs cover >97% in 1 RTT.
-const SIZE_DENSE_POINTS: [u64; 34] = [
-    2, 4, 8, 16, 24, 36, 52, 72, 100, 140, 200, 280, 400, 560, 780, 1080, 1500, 2100, 2900, 4000,
-    4900, 6400, 8320, 10_800, 14_000, 18_200, 23_700, 30_800, 40_000, 65_536, 131_072, 262_144,
-    524_288, 1_048_576,
+/// Full ascending dense checkpoint schedule (union of Tier-1 and all Tier-2 grids).
+const SIZE_DENSE_ALL: [u64; 34] = [
+    2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072,
+    4096, 6144, 8192, 12_288, 16_384, 24_576, 32_768, 49_152, 65_536, 131_072, 262_144, 524_288,
+    1_048_576,
 ];
 /// Positions a radix run is read over, past the first differing one.
 const SIZE_EXTRA_POSITIONS: usize = 4;
@@ -1703,7 +1708,7 @@ pub(crate) async fn size_run_pages_erased(
     }
     let last_pt = SIZE_POINTS[SIZE_POINTS.len() - 1];
     if reached == last_pt {
-        let (far_reached, far_post) = farthest(&SIZE_FAR_POINTS, false).await;
+        let (far_reached, far_post) = farthest(&SIZE_FAR_POINTS, true).await;
         reached = reached.max(far_reached);
         if let Some(k) = far_post {
             note_post_scope(&mut post_scope_key, k);
@@ -1741,11 +1746,17 @@ pub(crate) struct DenseRunSizing {
     /// observed while sizing (e.g., `2026-000000` after a `2025-*` run in a
     /// multi-family flat bucket).
     pub(crate) post_scope_key: Option<String>,
+    /// Optional tail refinement `(tail_pos, tail_key)` already prefetched in
+    /// Tier 2 for the `(4096, 6144)` bracket so 4M–6M runs finish in 2 RTTs.
+    pub(crate) prefetched_tail: Option<(f64, String)>,
 }
 
-/// Single-RTT ~1.5x sizing for a flat run (covers 2..=1,048,576 pages in one
-/// concurrent round of at most 33 `max-keys=1` probes), also verifying
-/// contiguity and linear density for zero-RTT synthetic cut generation.
+/// Bracketed 2-tier dense sizing for a single flat run:
+/// - Tier 1 probes `SIZE_DENSE_TIER1` (5 probes spanning `2..=4096` pages) so
+///   1–3 page small flat buckets stop at 5 sizing probes (`<= 6` total with root).
+/// - Tier 2 probes ONLY the `<= 1.5x` bracket selected by Tier-1's `reached`
+///   (3–12 probes; for `reached == 4096`, overlaps `(4096, 6144)` tail refinement
+///   in the same RTT so 4M–6M runs complete in 2 RTTs total).
 pub(crate) async fn size_run_pages_dense<F, Fut>(
     first: &str,
     last: &str,
@@ -1776,65 +1787,130 @@ pub(crate) async fn size_run_pages_dense_with_scale_erased(
         Err,
     }
 
-    let points: Vec<(u64, String)> = SIZE_DENSE_POINTS
+    let mut reached = 1u64;
+    let mut last_hit_key: Option<String> = None;
+    let mut post_scope_key: Option<String> = None;
+    let mut points: Vec<(u64, String)> = Vec::with_capacity(SIZE_DENSE_TIER1.len());
+    let mut outcomes: Vec<(u64, DenseProbeOutcome)> = Vec::with_capacity(SIZE_DENSE_TIER1.len());
+    let mut hit_space_ceiling = false;
+
+    let mut absorb_tier = |tier_pts: Vec<(u64, String)>,
+                           found: Vec<Result<Option<String>, String>>,
+                           ceiling_res: Option<Result<Option<String>, String>>|
+     -> u64 {
+        for ((m, c), res) in tier_pts.into_iter().zip(found) {
+            match res {
+                Ok(Some(k)) if k.as_str() > first && k.starts_with(&scale.scope) => {
+                    if m >= reached {
+                        reached = m;
+                        last_hit_key = Some(k.clone());
+                    }
+                    outcomes.push((m, DenseProbeOutcome::InScope(k)));
+                }
+                Ok(Some(k)) if k.as_str() > first => {
+                    if post_scope_key
+                        .as_deref()
+                        .is_none_or(|prev| k.as_str() < prev)
+                    {
+                        post_scope_key = Some(k);
+                    }
+                    outcomes.push((m, DenseProbeOutcome::OutOfScope));
+                }
+                Ok(_) => {
+                    outcomes.push((m, DenseProbeOutcome::Empty));
+                }
+                Err(_) => {
+                    outcomes.push((m, DenseProbeOutcome::Err));
+                }
+            }
+            points.push((m, c));
+        }
+        if let Some(Ok(Some(k))) = ceiling_res
+            && k.as_str() > first
+            && !k.starts_with(&scale.scope)
+            && post_scope_key
+                .as_deref()
+                .is_none_or(|prev| k.as_str() < prev)
+        {
+            post_scope_key = Some(k);
+        }
+        reached
+    };
+
+    // Tier 1: compact 5-point gate `[2, 4, 16, 256, 4096]`.
+    let near_pts: Vec<(u64, String)> = SIZE_DENSE_TIER1
         .iter()
         .map_while(|&m| scale.at(m).map(|c| (m, c)))
         .collect();
-    let hit_space_ceiling = points.len() < SIZE_DENSE_POINTS.len();
-    let past_ceiling = hit_space_ceiling
-        .then(|| scale.past_ceiling_key())
-        .flatten();
-    let (found, ceiling_res) = tokio::join!(
-        futures_util::future::join_all(points.iter().map(|(_, c)| probe(c.clone()))),
+    let near_hit_ceiling = near_pts.len() < SIZE_DENSE_TIER1.len();
+    if near_hit_ceiling {
+        hit_space_ceiling = true;
+    }
+    let near_past_ceiling = near_hit_ceiling.then(|| scale.past_ceiling_key()).flatten();
+    let (near_found, near_ceiling_res) = tokio::join!(
+        futures_util::future::join_all(near_pts.iter().map(|(_, c)| probe(c.clone()))),
         async {
-            match past_ceiling {
+            match near_past_ceiling {
                 Some(c) => Some(probe(c).await),
                 None => None,
             }
         }
     );
+    let near_reached = absorb_tier(near_pts, near_found, near_ceiling_res);
 
-    let mut reached = 1u64;
-    let mut last_hit_key: Option<String> = None;
-    let mut post_scope_key: Option<String> = None;
-    let mut note_post_scope = |k: String| {
-        if post_scope_key
-            .as_deref()
-            .is_none_or(|prev| k.as_str() < prev)
-        {
-            post_scope_key = Some(k);
-        }
+    // Tier 2: refine ONLY the bracket containing the true end (`near_reached >= 4`).
+    // Tiny 1–3 page runs (`near_reached <= 2`) skip Tier 2 completely.
+    let tier2_grid: &[u64] = match near_reached {
+        4 => &SIZE_DENSE_BRACKET_4_16,
+        16 => &SIZE_DENSE_BRACKET_16_256,
+        256 => &SIZE_DENSE_BRACKET_256_4096,
+        4096 => &SIZE_DENSE_UPPER,
+        _ => &[],
     };
-    let mut outcomes: Vec<(u64, DenseProbeOutcome)> = Vec::with_capacity(points.len());
-    for ((m, _), res) in points.iter().zip(found) {
-        match res {
-            Ok(Some(k)) if k.as_str() > first && k.starts_with(&scale.scope) => {
-                if *m >= reached {
-                    reached = *m;
-                    last_hit_key = Some(k.clone());
+    let mut prefetched_tail: Option<(f64, String)> = None;
+    if !tier2_grid.is_empty() {
+        let far_pts: Vec<(u64, String)> = tier2_grid
+            .iter()
+            .map_while(|&m| scale.at(m).map(|c| (m, c)))
+            .collect();
+        let far_hit_ceiling = far_pts.len() < tier2_grid.len();
+        if far_hit_ceiling {
+            hit_space_ceiling = true;
+        }
+        let far_past_ceiling = (far_hit_ceiling && !near_hit_ceiling)
+            .then(|| scale.past_ceiling_key())
+            .flatten();
+        let prefetch_4096_tail = near_reached == 4096 && !far_pts.is_empty();
+        if !far_pts.is_empty() || far_past_ceiling.is_some() {
+            let (far_found, far_ceiling_res, tail_opt) = tokio::join!(
+                futures_util::future::join_all(far_pts.iter().map(|(_, c)| probe(c.clone()))),
+                async {
+                    match far_past_ceiling {
+                        Some(c) => Some(probe(c).await),
+                        None => None,
+                    }
+                },
+                async {
+                    if prefetch_4096_tail {
+                        refine_contiguous_tail_inner(scale, first, 4096, 6144, false, probe).await
+                    } else {
+                        None
+                    }
                 }
-                outcomes.push((*m, DenseProbeOutcome::InScope(k)));
-            }
-            Ok(Some(k)) if k.as_str() > first => {
-                note_post_scope(k);
-                outcomes.push((*m, DenseProbeOutcome::OutOfScope));
-            }
-            Ok(_) => {
-                outcomes.push((*m, DenseProbeOutcome::Empty));
-            }
-            Err(_) => {
-                outcomes.push((*m, DenseProbeOutcome::Err));
+            );
+            let final_reached = absorb_tier(far_pts, far_found, far_ceiling_res);
+            if final_reached == 4096 {
+                prefetched_tail = tail_opt;
             }
         }
     }
-    if let Some(Ok(Some(k))) = ceiling_res
-        && k.as_str() > first
-        && !k.starts_with(&scale.scope)
-    {
-        note_post_scope(k);
-    }
 
-    let next = SIZE_DENSE_POINTS
+    // Sort points & outcomes ascending by page multiple so contiguity & miss checks
+    // inspect every probed checkpoint in strict order regardless of tier order.
+    points.sort_by_key(|(m, _)| *m);
+    outcomes.sort_by_key(|(m, _)| *m);
+
+    let next = SIZE_DENSE_ALL
         .iter()
         .copied()
         .find(|&m| m > reached)
@@ -1900,6 +1976,7 @@ pub(crate) async fn size_run_pages_dense_with_scale_erased(
         last_hit_key,
         proven_miss_key,
         post_scope_key,
+        prefetched_tail,
     }))
 }
 

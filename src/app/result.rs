@@ -503,6 +503,56 @@ pub fn output_schema_for(is_diff: bool, versions: bool) -> Vec<SchemaColumn> {
     }
 }
 
+/// Return the self-describing JSON-line schema for streaming NDJSON (`-o -`) output.
+/// Matches the exact keys emitted by `data_map::ndjson::render_text_row_at`.
+pub fn output_schema_for_ndjson(versions: bool) -> Vec<SchemaColumn> {
+    let mut cols = vec![
+        SchemaColumn {
+            name: "key",
+            col_type: "string",
+            nullable: false,
+        },
+        SchemaColumn {
+            name: "size",
+            col_type: "uint64",
+            nullable: false,
+        },
+        SchemaColumn {
+            name: "last_modified",
+            col_type: "rfc3339_utc",
+            nullable: true,
+        },
+        SchemaColumn {
+            name: "etag",
+            col_type: "string",
+            nullable: true,
+        },
+        SchemaColumn {
+            name: "storage_class",
+            col_type: "string",
+            nullable: true,
+        },
+    ];
+    if versions {
+        cols.push(SchemaColumn {
+            name: "version_id",
+            col_type: "string",
+            nullable: true,
+        });
+        cols.push(SchemaColumn {
+            name: "is_latest",
+            col_type: "boolean",
+            nullable: false,
+        });
+        cols.push(SchemaColumn {
+            name: "is_delete_marker",
+            col_type: "boolean",
+            nullable: false,
+        });
+    }
+    cols
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FileInfo {
     pub path: String,
@@ -524,7 +574,7 @@ pub struct OutputInfo {
     pub files: Vec<FileInfo>,
     /// Total rows committed across the dataset.
     pub rows: usize,
-    /// Self-describing output schema (`null` when `format == "none"` and not planned).
+    /// Self-describing output schema (`null` when `format == "none"`).
     pub schema: Option<Vec<SchemaColumn>>,
 }
 

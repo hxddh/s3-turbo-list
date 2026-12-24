@@ -912,6 +912,19 @@ impl S3Client {
         key: &str,
         max_bytes: usize,
     ) -> Result<Option<Bytes>, S3Error> {
+        Ok(self
+            .get_object_bytes_with_etag(key, max_bytes)
+            .await?
+            .map(|(bytes, _)| bytes))
+    }
+
+    /// Execute `GetObject` for small control-plane artifacts returning both
+    /// body bytes and the response `ETag` header (for optimistic CAS updates).
+    pub async fn get_object_bytes_with_etag(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Bytes, Option<String>)>, S3Error> {
         let path = self.inner.endpoint.object_path(key);
         let resp = self
             .send_signed(Method::GET, &path, &[], &[], Bytes::new(), None)
@@ -923,6 +936,13 @@ impl S3Client {
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
+        let etag = resp
+            .headers
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         use http_body::Body as _;
         let mut body = resp.body;
         let mut out = Vec::new();
@@ -941,7 +961,7 @@ impl S3Client {
                 break;
             }
         }
-        Ok(Some(Bytes::from(out)))
+        Ok(Some((Bytes::from(out), etag)))
     }
 
     /// Compute a body's SHA-256 hex digest once (offloading buffers >= 256 KiB
@@ -961,6 +981,67 @@ impl S3Client {
         SigV4Signer::payload_sha256(body)
     }
 
+    /// Execute `PutObject` with optional conditional headers (`If-None-Match: *`
+    /// or `If-Match: <etag>`), returning the response `ETag` header when present.
+    pub async fn put_object_conditional_with_sha256(
+        &self,
+        key: &str,
+        content_type: &str,
+        body: Bytes,
+        payload_sha256: &str,
+        if_match: Option<&str>,
+        if_none_match_star: bool,
+    ) -> Result<Option<String>, S3Error> {
+        let path = self.inner.endpoint.object_path(key);
+        let mut extra_buf = [
+            ExtraHeader {
+                name: "content-type",
+                value: content_type,
+            },
+            ExtraHeader {
+                name: "",
+                value: "",
+            },
+        ];
+        let extra_len = if if_none_match_star {
+            extra_buf[1] = ExtraHeader {
+                name: "if-none-match",
+                value: "*",
+            };
+            2
+        } else if let Some(etag) = if_match {
+            extra_buf[1] = ExtraHeader {
+                name: "if-match",
+                value: etag,
+            };
+            2
+        } else {
+            1
+        };
+        let resp = self
+            .send_signed(
+                Method::PUT,
+                &path,
+                &[],
+                &extra_buf[..extra_len],
+                body,
+                Some(payload_sha256),
+            )
+            .await?;
+        if !resp.status.is_success() {
+            return Err(read_service_error(resp).await);
+        }
+        let etag = resp
+            .headers
+            .get(http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        drain_empty_body(resp.body).await;
+        Ok(etag)
+    }
+
     /// Execute single-shot `PutObject` with a precomputed `payload_sha256`
     /// (avoids re-hashing multi-MiB Parquet buffers across retries).
     pub async fn put_object_with_sha256(
@@ -970,23 +1051,20 @@ impl S3Client {
         body: Bytes,
         payload_sha256: &str,
     ) -> Result<(), S3Error> {
-        let path = self.inner.endpoint.object_path(key);
-        let extra = [ExtraHeader {
-            name: "content-type",
-            value: content_type,
-        }];
-        let resp = self
-            .send_signed(Method::PUT, &path, &[], &extra, body, Some(payload_sha256))
-            .await?;
-        if !resp.status.is_success() {
-            return Err(read_service_error(resp).await);
-        }
-        drain_empty_body(resp.body).await;
-        Ok(())
+        self.put_object_conditional_with_sha256(
+            key,
+            content_type,
+            body,
+            payload_sha256,
+            None,
+            false,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Execute conditional `PutObject` with `If-None-Match: *` so concurrent
-    /// writers targeting the same S3 prefix cannot silently overwrite `_result.json`.
+    /// writers targeting the same S3 prefix cannot silently overwrite `_manifest.json`.
     pub async fn put_object_if_none_match_with_sha256(
         &self,
         key: &str,
@@ -994,25 +1072,9 @@ impl S3Client {
         body: Bytes,
         payload_sha256: &str,
     ) -> Result<(), S3Error> {
-        let path = self.inner.endpoint.object_path(key);
-        let extra = [
-            ExtraHeader {
-                name: "content-type",
-                value: content_type,
-            },
-            ExtraHeader {
-                name: "if-none-match",
-                value: "*",
-            },
-        ];
-        let resp = self
-            .send_signed(Method::PUT, &path, &[], &extra, body, Some(payload_sha256))
-            .await?;
-        if !resp.status.is_success() {
-            return Err(read_service_error(resp).await);
-        }
-        drain_empty_body(resp.body).await;
-        Ok(())
+        self.put_object_conditional_with_sha256(key, content_type, body, payload_sha256, None, true)
+            .await
+            .map(|_| ())
     }
 
     /// Execute `CreateMultipartUpload` and return the `UploadId`.

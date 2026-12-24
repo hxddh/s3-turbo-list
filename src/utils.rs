@@ -183,6 +183,184 @@ pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     common_prefix_len_swar(a, b, 0)
 }
 
+#[inline]
+fn bytes_eq_swar(a: &[u8], b: &[u8], mut i: usize) -> bool {
+    let len = a.len();
+    while i + 8 <= len {
+        let wa = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+        if wa != wb {
+            return false;
+        }
+        i += 8;
+    }
+    while i < len {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bytes_eq_avx2(a: &[u8], b: &[u8]) -> bool {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+    };
+    let len = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    while i + 128 <= len {
+        let e0 = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(ap.add(i) as *const __m256i),
+                _mm256_loadu_si256(bp.add(i) as *const __m256i),
+            )
+        };
+        let e1 = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(ap.add(i + 32) as *const __m256i),
+                _mm256_loadu_si256(bp.add(i + 32) as *const __m256i),
+            )
+        };
+        let e2 = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(ap.add(i + 64) as *const __m256i),
+                _mm256_loadu_si256(bp.add(i + 64) as *const __m256i),
+            )
+        };
+        let e3 = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(ap.add(i + 96) as *const __m256i),
+                _mm256_loadu_si256(bp.add(i + 96) as *const __m256i),
+            )
+        };
+        let all = _mm256_and_si256(_mm256_and_si256(e0, e1), _mm256_and_si256(e2, e3));
+        if _mm256_movemask_epi8(all) != -1i32 {
+            return false;
+        }
+        i += 128;
+    }
+    while i + 32 <= len {
+        let eq = unsafe {
+            _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(ap.add(i) as *const __m256i),
+                _mm256_loadu_si256(bp.add(i) as *const __m256i),
+            )
+        };
+        if _mm256_movemask_epi8(eq) != -1i32 {
+            return false;
+        }
+        i += 32;
+    }
+    bytes_eq_swar(a, b, i)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn bytes_eq_neon(a: &[u8], b: &[u8]) -> bool {
+    use std::arch::aarch64::{vandq_u8, vceqq_u8, vld1q_u8, vminvq_u8};
+    let len = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let all_eq = unsafe {
+            let e0 = vceqq_u8(vld1q_u8(ap.add(i)), vld1q_u8(bp.add(i)));
+            let e1 = vceqq_u8(vld1q_u8(ap.add(i + 16)), vld1q_u8(bp.add(i + 16)));
+            let e2 = vceqq_u8(vld1q_u8(ap.add(i + 32)), vld1q_u8(bp.add(i + 32)));
+            let e3 = vceqq_u8(vld1q_u8(ap.add(i + 48)), vld1q_u8(bp.add(i + 48)));
+            vminvq_u8(vandq_u8(vandq_u8(e0, e1), vandq_u8(e2, e3))) == 0xFF
+        };
+        if !all_eq {
+            return false;
+        }
+        i += 64;
+    }
+    while i + 16 <= len {
+        let all_eq =
+            unsafe { vminvq_u8(vceqq_u8(vld1q_u8(ap.add(i)), vld1q_u8(bp.add(i)))) == 0xFF };
+        if !all_eq {
+            return false;
+        }
+        i += 16;
+    }
+    bytes_eq_swar(a, b, i)
+}
+
+/// SIMD-accelerated (AVX2 / NEON / u64 SWAR) byte-slice equality. Replaces
+/// static musl libc's 1-byte-at-a-time `memcmp` on hot page/arena fast paths.
+#[inline]
+pub(crate) fn bytes_eq_fast(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if a.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified at runtime above; `a.len() == b.len()`.
+            return unsafe { bytes_eq_avx2(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if a.len() >= 16 {
+            return bytes_eq_neon(a, b);
+        }
+    }
+    bytes_eq_swar(a, b, 0)
+}
+
+#[inline]
+pub(crate) fn u64_slice_eq_fast(a: &[u64], b: &[u64]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let bytes = std::mem::size_of_val(a);
+    // SAFETY: `u64` has no padding bytes and `u8` has alignment 1.
+    let (ab, bb) = unsafe {
+        (
+            std::slice::from_raw_parts(a.as_ptr() as *const u8, bytes),
+            std::slice::from_raw_parts(b.as_ptr() as *const u8, bytes),
+        )
+    };
+    bytes_eq_fast(ab, bb)
+}
+
+#[inline]
+pub(crate) fn i32_slice_eq_fast(a: &[i32], b: &[i32]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let bytes = std::mem::size_of_val(a);
+    // SAFETY: `i32` has no padding bytes and `u8` has alignment 1.
+    let (ab, bb) = unsafe {
+        (
+            std::slice::from_raw_parts(a.as_ptr() as *const u8, bytes),
+            std::slice::from_raw_parts(b.as_ptr() as *const u8, bytes),
+        )
+    };
+    bytes_eq_fast(ab, bb)
+}
+
+#[inline]
+pub(crate) fn u16_slice_eq_fast(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let bytes = std::mem::size_of_val(a);
+    // SAFETY: `u16` has no padding bytes and `u8` has alignment 1.
+    let (ab, bb) = unsafe {
+        (
+            std::slice::from_raw_parts(a.as_ptr() as *const u8, bytes),
+            std::slice::from_raw_parts(b.as_ptr() as *const u8, bytes),
+        )
+    };
+    bytes_eq_fast(ab, bb)
+}
+
 /// Fast lexicographical byte-slice comparison backed by [`common_prefix_len`],
 /// avoiding musl libc's byte-by-byte `memcmp` in XML/Parquet/diff hot loops.
 #[inline]
@@ -193,6 +371,176 @@ pub(crate) fn bytes_cmp_fast(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     } else {
         a.len().cmp(&b.len())
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_xml_leaf_ascii_avx2(bytes: &[u8], check_url: bool) -> Option<(bool, bool, bool)> {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+    };
+    let ctrl_max = _mm256_set1_epi8(0x1f);
+    let rbr = _mm256_set1_epi8(b']' as i8);
+    let amp = _mm256_set1_epi8(b'&' as i8);
+    let pct = _mm256_set1_epi8(b'%' as i8);
+    let plus = _mm256_set1_epi8(b'+' as i8);
+    let mut acc_bad = _mm256_setzero_si256();
+    let mut acc_rbr = _mm256_setzero_si256();
+    let mut acc_amp = _mm256_setzero_si256();
+    let mut acc_url = _mm256_setzero_si256();
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i + 32 <= len {
+        let v = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(i) as *const __m256i) };
+        // Non-ASCII bytes have high bit set (checked by `_mm256_movemask_epi8(v)`);
+        // control bytes `0x00..=0x1F` satisfy `min_epu8(v, 0x1F) == v`.
+        let is_ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(v, ctrl_max), v);
+        acc_bad = _mm256_or_si256(acc_bad, _mm256_or_si256(v, is_ctrl));
+        acc_rbr = _mm256_or_si256(acc_rbr, _mm256_cmpeq_epi8(v, rbr));
+        acc_amp = _mm256_or_si256(acc_amp, _mm256_cmpeq_epi8(v, amp));
+        if check_url {
+            let u = _mm256_or_si256(_mm256_cmpeq_epi8(v, pct), _mm256_cmpeq_epi8(v, plus));
+            acc_url = _mm256_or_si256(acc_url, u);
+        }
+        i += 32;
+    }
+    if _mm256_movemask_epi8(acc_bad) != 0 {
+        return None;
+    }
+    let mut has_rbr = _mm256_movemask_epi8(acc_rbr) != 0;
+    let mut has_amp = _mm256_movemask_epi8(acc_amp) != 0;
+    let mut has_url = check_url && _mm256_movemask_epi8(acc_url) != 0;
+    for &b in &bytes[i..] {
+        if !(0x20..0x80).contains(&b) {
+            return None;
+        }
+        has_rbr |= b == b']';
+        has_amp |= b == b'&';
+        if check_url {
+            has_url |= b == b'%' || b == b'+';
+        }
+    }
+    Some((has_rbr, has_amp, has_url))
+}
+
+#[cfg(target_arch = "aarch64")]
+fn scan_xml_leaf_ascii_neon(bytes: &[u8], check_url: bool) -> Option<(bool, bool, bool)> {
+    use std::arch::aarch64::{
+        vceqq_u8, vcgeq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8,
+    };
+    let mut i = 0usize;
+    let len = bytes.len();
+    let (mut has_rbr, mut has_amp, mut has_url) = (false, false, false);
+    unsafe {
+        let ctrl_lim = vdupq_n_u8(0x20);
+        let ascii_lim = vdupq_n_u8(0x80);
+        let rbr = vdupq_n_u8(b']');
+        let amp = vdupq_n_u8(b'&');
+        let pct = vdupq_n_u8(b'%');
+        let plus = vdupq_n_u8(b'+');
+        let mut acc_bad = vdupq_n_u8(0);
+        let mut acc_rbr = vdupq_n_u8(0);
+        let mut acc_amp = vdupq_n_u8(0);
+        let mut acc_url = vdupq_n_u8(0);
+        while i + 16 <= len {
+            let v = vld1q_u8(bytes.as_ptr().add(i));
+            acc_bad = vorrq_u8(
+                acc_bad,
+                vorrq_u8(vcltq_u8(v, ctrl_lim), vcgeq_u8(v, ascii_lim)),
+            );
+            acc_rbr = vorrq_u8(acc_rbr, vceqq_u8(v, rbr));
+            acc_amp = vorrq_u8(acc_amp, vceqq_u8(v, amp));
+            if check_url {
+                acc_url = vorrq_u8(acc_url, vorrq_u8(vceqq_u8(v, pct), vceqq_u8(v, plus)));
+            }
+            i += 16;
+        }
+        if vmaxvq_u8(acc_bad) != 0 {
+            return None;
+        }
+        has_rbr = vmaxvq_u8(acc_rbr) != 0;
+        has_amp = vmaxvq_u8(acc_amp) != 0;
+        has_url = check_url && vmaxvq_u8(acc_url) != 0;
+    }
+    for &b in &bytes[i..] {
+        if !(0x20..0x80).contains(&b) {
+            return None;
+        }
+        has_rbr |= b == b']';
+        has_amp |= b == b'&';
+        if check_url {
+            has_url |= b == b'%' || b == b'+';
+        }
+    }
+    Some((has_rbr, has_amp, has_url))
+}
+
+#[inline]
+fn scan_xml_leaf_ascii_swar(bytes: &[u8], check_url: bool) -> Option<(bool, bool, bool)> {
+    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    let mut non_clean = 0u64;
+    let mut rbracket = 0u64;
+    let mut amp = 0u64;
+    let mut url = 0u64;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &ch in chunks {
+        let w = u64::from_ne_bytes(ch);
+        non_clean |= (w | w.wrapping_sub(0x2020_2020_2020_2020)) & HIGH_BITS;
+        let xr = w ^ 0x5d5d_5d5d_5d5d_5d5d;
+        rbracket |= xr.wrapping_sub(LOW_ONES) & !xr & HIGH_BITS;
+        let xa = w ^ 0x2626_2626_2626_2626;
+        amp |= xa.wrapping_sub(LOW_ONES) & !xa & HIGH_BITS;
+        if check_url {
+            let xp = w ^ 0x2525_2525_2525_2525;
+            let xpl = w ^ 0x2b2b_2b2b_2b2b_2b2b;
+            url |= (xp.wrapping_sub(LOW_ONES) & !xp & HIGH_BITS)
+                | (xpl.wrapping_sub(LOW_ONES) & !xpl & HIGH_BITS);
+        }
+    }
+    let mut rem_rbr = false;
+    let mut rem_amp = false;
+    let mut rem_url = false;
+    for &b in remainder {
+        if !(0x20..0x80).contains(&b) {
+            return None;
+        }
+        rem_rbr |= b == b']';
+        rem_amp |= b == b'&';
+        if check_url {
+            rem_url |= b == b'%' || b == b'+';
+        }
+    }
+    if non_clean != 0 {
+        return None;
+    }
+    Some((
+        rbracket != 0 || rem_rbr,
+        amp != 0 || rem_amp,
+        check_url && (url != 0 || rem_url),
+    ))
+}
+
+/// SIMD-accelerated (AVX2 / NEON / u64 SWAR) printable-ASCII XML leaf scanner.
+/// Returns `Some((has_rbracket, has_amp, has_url_escape))` when every byte is
+/// in `0x20..=0x7F`, or `None` when non-ASCII/control bytes require full UTF-8 validation.
+#[inline]
+pub(crate) fn scan_xml_leaf_ascii(bytes: &[u8], check_url: bool) -> Option<(bool, bool, bool)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified at runtime above.
+            return unsafe { scan_xml_leaf_ascii_avx2(bytes, check_url) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if bytes.len() >= 16 {
+            return scan_xml_leaf_ascii_neon(bytes, check_url);
+        }
+    }
+    scan_xml_leaf_ascii_swar(bytes, check_url)
 }
 
 /// SWAR 8-byte check: returns `true` iff any byte in `w` is `< 0x20`, `"` (`0x22`),

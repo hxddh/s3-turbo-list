@@ -693,12 +693,14 @@ where
         }
         let target_boundaries = target_fn();
         // Live Segment-0 progress feedback BEFORE emitting this wave's boundaries
-        // or descending another depth: if Segment 0 has already swept a large
-        // fraction of this level in a handful of pages (e.g. a small multi-level
-        // date tree `y=2026/m=01..12/d=01..25`), cap to the remaining tail pages
-        // and stop descending immediately instead of exploding into hundreds of
-        // tiny leaf segments.
-        if let Some(hp) = head_progress {
+        // or descending another depth: only when the root listing was NOT
+        // truncated (so `frontier` covers the entire remaining tree, unlike
+        // ultra-wide 52k-prefix Hive buckets where `tails` holds 85%+ of the
+        // key space).
+        if !root_page_truncated
+            && tails.is_empty()
+            && let Some(hp) = head_progress
+        {
             let (pages, cursor) = hp.snapshot();
             if pages >= 1 && !cursor.is_empty() && frontier.len() >= 2 {
                 let before = frontier.len();
@@ -723,11 +725,7 @@ where
                 }
             }
         }
-        let depth0_early_stop = if target_boundaries <= 128 {
-            16.min(target_boundaries)
-        } else {
-            (target_boundaries / 2).clamp(24, 32)
-        };
+        let depth0_early_stop = 16.min(target_boundaries);
         let done_here = frontier.is_empty()
             || boundaries.len() >= target_boundaries
             || (depth == 0
@@ -1195,23 +1193,7 @@ impl<'a> CutCollector<'a> {
     }
 }
 
-/// Bisect the flat runs startup discovery found, sharing `budget` boundaries
-/// between them by their estimated size: a run holding 90% of the keys gets
-/// about 90% of the boundaries, not `1/runs` of them.  `probe(prefix,
-/// start_after)` is `discover_flat_boundaries`' probe under `prefix`.
-/// Sizing costs one concurrent probe round (see
-/// `flat_cut::estimate_run_keys`), skipped for a single run.  Every boundary
-/// is a real key inside its run, so the result — sorted, distinct, at most
-/// `budget` long — merges with the structural boundaries as is.
-pub async fn partition_flat_runs<F, Fut>(runs: &[FlatRun], budget: usize, probe: F) -> Vec<String>
-where
-    F: Fn(String, Option<String>) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Result<Option<String>, String>> + Send,
-{
-    partition_flat_runs_emitting(runs, budget, probe, |_| {}).await
-}
-
-/// [`partition_flat_runs`], handing a run's first-round cuts to `emit` as
+/// [`partition_flat_runs_emitting`], handing a run's first-round cuts to `emit` as
 /// soon as a second round is to follow (startup gives them to the listing
 /// a round trip earlier; the second round's cuts come with the result).
 pub async fn partition_flat_runs_emitting<F, Fut, E>(
@@ -1453,7 +1435,10 @@ async fn phase_a_synthetic_dense_cuts(
             main_budget
         };
     let refine_fut = async {
-        if potential_main_budget > all.len() && dense.next.saturating_sub(dense.reached) > 2 {
+        if let Some(ref prefetched) = dense.prefetched_tail {
+            Some(prefetched.clone())
+        } else if potential_main_budget > all.len() && dense.next.saturating_sub(dense.reached) > 2
+        {
             crate::flat_cut::refine_contiguous_tail(
                 &run.first_key,
                 &run.last_key,
@@ -1919,6 +1904,17 @@ async fn partition_single_flat_run(
         phase_a_cuts = cuts;
         first_done = done;
         tail_page_outcome = checked;
+    }
+
+    if !first_done
+        && scope_budget == 1
+        && post_scope_key.is_none()
+        && let Some(RunSpan::Dense(ref dense)) = span
+        && let Some(ref hit) = dense.last_hit_key
+    {
+        collector.push_one_and_emit(hit);
+        phase_a_cuts.push(hit.clone());
+        first_done = true;
     }
 
     if !first_done

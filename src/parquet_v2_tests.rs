@@ -766,7 +766,7 @@ async fn parquet_v5_page_index_and_all_column_statistics_verified_by_arrow_reade
 
     assert_eq!(
         meta.file_metadata().created_by(),
-        Some("s3tl version 5.0.0")
+        Some(concat!("s3tl version ", env!("CARGO_PKG_VERSION")))
     );
     let kv = meta.file_metadata().key_value_metadata().unwrap();
     assert!(
@@ -939,5 +939,265 @@ async fn parquet_v5_page_index_and_all_column_statistics_verified_by_arrow_reade
             "diff col {col_idx} ({}) missing Page Index",
             col.column_descr().name()
         );
+    }
+}
+
+#[tokio::test]
+async fn parquet_v5_mixed_all_null_pages_decode_cleanly_across_list_versions_and_diff() {
+    use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::basic::Encoding as ParquetEncoding;
+    use parquet::column::page::Page;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+
+    let verify_file = |raw: Bytes, expected_rows: usize, label: &str| {
+        let meta = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Required)
+            .parse_and_finish(&raw)
+            .unwrap_or_else(|e| panic!("{label}: metadata + Page Index parse failed: {e}"));
+        assert_eq!(
+            meta.file_metadata().num_rows() as usize,
+            expected_rows,
+            "{label}: num_rows"
+        );
+
+        // Verify EVERY DataPageV2 with DELTA_BINARY_PACKED has a non-empty valid header
+        // (prevents Apache Parquet C++ / pyarrow `InitHeader EOF` on all-null 16,384-row pages).
+        let file_reader = SerializedFileReader::new(raw.clone())
+            .unwrap_or_else(|e| panic!("{label}: SerializedFileReader failed: {e}"));
+        for rg_idx in 0..file_reader.num_row_groups() {
+            let rg_reader = file_reader.get_row_group(rg_idx).unwrap();
+            for col_idx in 0..rg_reader.num_columns() {
+                let mut page_reader = rg_reader.get_column_page_reader(col_idx).unwrap();
+                while let Some(page) = page_reader.get_next_page().unwrap() {
+                    if let Page::DataPageV2 {
+                        buf,
+                        encoding,
+                        def_levels_byte_len,
+                        rep_levels_byte_len,
+                        num_values,
+                        num_nulls,
+                        ..
+                    } = page
+                    {
+                        if encoding == ParquetEncoding::DELTA_BINARY_PACKED {
+                            let val_offset = (rep_levels_byte_len + def_levels_byte_len) as usize;
+                            let val_bytes = &buf.as_ref()[val_offset..];
+                            assert!(
+                                val_bytes.len() >= 5,
+                                "{label}: rg={rg_idx} col={col_idx} DELTA_BINARY_PACKED page has {} value bytes (num_values={num_values}, num_nulls={num_nulls}); InitHeader would hit EOF",
+                                val_bytes.len()
+                            );
+                            // Parse DELTA_BINARY_PACKED header: block_size=128, miniblocks=4, total_value_count == non_null.
+                            let read_uleb = |slice: &[u8], pos: &mut usize| -> u64 {
+                                let mut val = 0u64;
+                                let mut shift = 0u32;
+                                loop {
+                                    let b = slice[*pos];
+                                    *pos += 1;
+                                    val |= u64::from(b & 0x7f) << shift;
+                                    if b & 0x80 == 0 {
+                                        return val;
+                                    }
+                                    shift += 7;
+                                }
+                            };
+                            let mut pos = 0usize;
+                            let block_size = read_uleb(val_bytes, &mut pos);
+                            let miniblocks = read_uleb(val_bytes, &mut pos);
+                            let total_count = read_uleb(val_bytes, &mut pos);
+                            assert_eq!(block_size, 128, "{label}: block_size");
+                            assert_eq!(miniblocks, 4, "{label}: miniblocks");
+                            assert_eq!(
+                                total_count as u32,
+                                num_values - num_nulls,
+                                "{label}: DELTA_BINARY_PACKED total_value_count must equal non-null count"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full Arrow decode across every column and row with Page Index enabled.
+        let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+            raw,
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+        )
+        .unwrap_or_else(|e| panic!("{label}: Arrow reader builder failed: {e}"));
+        let reader = builder.build().unwrap();
+        let mut decoded = 0usize;
+        for batch in reader {
+            let b = batch.unwrap_or_else(|e| panic!("{label}: batch decode failed: {e}"));
+            decoded += b.num_rows();
+        }
+        assert_eq!(decoded, expected_rows, "{label}: decoded row count");
+    };
+
+    // 1. `list` with 38,000 rows:
+    //    - Case A: Page 0 (0..16,384) all-NULL last_modified, Page 1 mixed, Page 2 all-NULL.
+    //    - Case B: Page 0 non-null, Page 1 (16,384..32,768) all-NULL, Page 2 non-null.
+    for (case_label, null_pattern) in [("list_null_first_and_last", 0u8), ("list_null_middle", 1u8)]
+    {
+        let total = 38_000usize;
+        let mut buf = Vec::new();
+        let mut w = default_parquet_writer(&mut buf, Layout::List);
+        for chunk_start in (0..total).step_by(1_000) {
+            let mut page = ObjectPage::with_capacity(1_000, 32_000);
+            for i in chunk_start..(chunk_start + 1_000).min(total) {
+                let key = format!("k/{i:06}");
+                let is_null_lm = match null_pattern {
+                    0 => !(16_384..32_768).contains(&i) || (i % 7 == 0),
+                    _ => (16_384..32_768).contains(&i),
+                };
+                let lm = if is_null_lm {
+                    LAST_MODIFIED_NULL
+                } else {
+                    1_700_000_000_000 + (i as i64) * 10
+                };
+                page.push_columns_with_md5(
+                    &key,
+                    i as u64,
+                    lm,
+                    [0xAB; 16],
+                    0,
+                    true,
+                    storage_class_code("STANDARD"),
+                    0,
+                    None,
+                    None,
+                );
+            }
+            w.write_list_page(page).await.unwrap();
+        }
+        w.close().await.unwrap();
+        verify_file(Bytes::from(buf), total, case_label);
+    }
+
+    // 2. `list --versions` with 36,000 rows (all-NULL middle page for last_modified + delete markers).
+    {
+        let total = 36_000usize;
+        let mut buf = Vec::new();
+        let mut w = default_parquet_writer(&mut buf, Layout::ListVersions);
+        for chunk_start in (0..total).step_by(1_000) {
+            let mut page = ObjectPage::with_capacity(1_000, 32_000);
+            page.versioned = true;
+            for i in chunk_start..(chunk_start + 1_000).min(total) {
+                let key = format!("v/{i:06}");
+                let is_dm = (16_384..32_768).contains(&i);
+                let lm = if is_dm {
+                    LAST_MODIFIED_NULL
+                } else {
+                    1_700_000_000_000 + i as i64
+                };
+                let flags = if is_dm {
+                    crate::core::ROW_FLAG_DELETE_MARKER
+                } else {
+                    crate::core::ROW_FLAG_LATEST
+                };
+                page.push_columns_with_md5(
+                    &key,
+                    if is_dm { 0 } else { i as u64 },
+                    lm,
+                    if is_dm { [0; 16] } else { [0xCD; 16] },
+                    0,
+                    !is_dm,
+                    if is_dm {
+                        0
+                    } else {
+                        storage_class_code("STANDARD")
+                    },
+                    flags,
+                    None,
+                    Some(&format!("vid-{i}")),
+                );
+            }
+            w.write_list_page(page).await.unwrap();
+        }
+        w.close().await.unwrap();
+        verify_file(Bytes::from(buf), total, "list_versions_null_middle");
+    }
+
+    // 3. `diff` with 52,000 rows:
+    //    - Page 0 (0..16,384): 100% `right_only` -> `left_size` / `left_last_modified` all-NULL
+    //    - Page 1 (16,384..32,768): 100% `left_only` -> `right_size` / `right_last_modified` all-NULL
+    //    - Page 2 (32,768..49,152): `changed` with partial NULL timestamps
+    //    - Page 3 (49,152..52,000): 100% `right_only` -> `left_*` all-NULL again
+    {
+        let total = 52_000usize;
+        let mut lp = ObjectPage::with_capacity(1, 16);
+        lp.push_columns_with_md5(
+            "x",
+            100,
+            1_700_000_000_000,
+            [1; 16],
+            0,
+            true,
+            1,
+            0,
+            None,
+            None,
+        );
+        let mut rp = ObjectPage::with_capacity(1, 16);
+        rp.push_columns_with_md5(
+            "x",
+            200,
+            1_700_000_000_100,
+            [2; 16],
+            2,
+            true,
+            1,
+            0,
+            None,
+            None,
+        );
+        let mut rp_null_lm = ObjectPage::with_capacity(1, 16);
+        rp_null_lm.push_columns_with_md5(
+            "x",
+            250,
+            LAST_MODIFIED_NULL,
+            [3; 16],
+            0,
+            true,
+            1,
+            0,
+            None,
+            None,
+        );
+
+        let mut buf = Vec::new();
+        let mut w = default_parquet_writer(&mut buf, Layout::Diff);
+        for chunk_start in (0..total).step_by(2_000) {
+            let chunk_end = (chunk_start + 2_000).min(total);
+            let mut batch =
+                DiffColumnBatch::with_capacity_for(chunk_end - chunk_start, 32_000, true);
+            for i in chunk_start..chunk_end {
+                let key = format!("d/{i:06}");
+                if !(16_384..49_152).contains(&i) {
+                    batch.push_right_only(&rp, 0, &key);
+                } else if i < 32_768 {
+                    batch.push_left_only(&lp, 0, &key);
+                } else if i % 5 == 0 {
+                    batch.push_changed(&lp, 0, &rp_null_lm, 0, &key);
+                } else {
+                    batch.push_changed(&lp, 0, &rp, 0, &key);
+                }
+            }
+            w.write_diff_batch(batch).await.unwrap();
+        }
+        w.close().await.unwrap();
+        verify_file(Bytes::from(buf), total, "diff_mixed_all_null_pages");
+    }
+
+    // 4. Empty 0-row tables across all three layouts (`list`, `list --versions`, `diff`).
+    for (label, layout) in [
+        ("empty_list", Layout::List),
+        ("empty_list_versions", Layout::ListVersions),
+        ("empty_diff", Layout::Diff),
+    ] {
+        let mut buf = Vec::new();
+        let w = default_parquet_writer(&mut buf, layout);
+        w.close().await.unwrap();
+        verify_file(Bytes::from(buf), 0, label);
     }
 }

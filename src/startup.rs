@@ -519,6 +519,30 @@ async fn diff_boundaries_pair_inner(
         }
     }
 
+    // Deduplicate identical structured flat leaves & tails across left/right so
+    // isomorphic multi-prefix diff buckets do not pay 2x+ redundant sizing/bisection
+    // probes only to discard duplicate right-side cuts during merge.
+    let mut right_disc = right_disc;
+    if !left_disc.flat_runs.is_empty() && !right_disc.flat_runs.is_empty() {
+        let left_run_prefixes: std::collections::HashSet<&str> = left_disc
+            .flat_runs
+            .iter()
+            .map(|r| r.prefix.as_str())
+            .collect();
+        right_disc.flat_runs.retain(|r| {
+            !keys.holds_right(&r.prefix)
+                || !left_run_prefixes.contains(keys.to_left(&r.prefix).as_str())
+        });
+    }
+    if !left_disc.tails.is_empty() && !right_disc.tails.is_empty() {
+        let left_tail_prefixes: std::collections::HashSet<&str> =
+            left_disc.tails.iter().map(|t| t.prefix.as_str()).collect();
+        right_disc.tails.retain(|t| {
+            !keys.holds_right(&t.prefix)
+                || !left_tail_prefixes.contains(keys.to_left(&t.prefix).as_str())
+        });
+    }
+
     let (left_bounds_raw, right_bounds_raw) = tokio::join!(
         finish_side_discovery(
             &left_client,

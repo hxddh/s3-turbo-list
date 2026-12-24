@@ -1303,22 +1303,46 @@ async fn cut_flat_run(
                 .collect()
         }
         _ => {
-            let bounded_probe = |prefix: String, start_after: Option<String>| {
-                let fut = probe(prefix, start_after);
+            let Some(scale) = scale.as_ref() else {
+                return SplitProbe::Failed;
+            };
+            let bounded_probe = |start_after: String| {
+                let fut = probe(run.prefix.clone(), Some(start_after));
                 async move {
                     let res = fut.await?;
                     Ok(res.filter(|k| end.is_none_or(|e| k.as_str() < e)))
                 }
             };
-            crate::auto_hints::partition_flat_runs(std::slice::from_ref(&run), k, bounded_probe)
-                .await
+            let Ok(Some(sizing)) = crate::flat_cut::size_run_pages(
+                &run.first_key,
+                &run.last_key,
+                &run.prefix,
+                &bounded_probe,
+            )
+            .await
+            else {
+                return SplitProbe::Failed;
+            };
+            let mut out = Vec::new();
+            if sizing.reached >= 2 {
+                let max_children = ((sizing.reached as f64) / min_span).floor() as usize;
+                let want = k.min(max_children.saturating_sub(1).max(1));
+                out.extend(scale.even_cuts(0.0, sizing.reached as f64, want));
+            }
+            if let Some(post) = sizing.post_scope_key {
+                out.push(post);
+            }
+            if out.is_empty() {
+                return SplitProbe::TooShort;
+            }
+            out
         }
     };
     let mut cuts: Vec<String> = cuts.into_iter().filter(|c| in_range(c)).collect();
     cuts.sort();
     cuts.dedup();
     if cuts.is_empty() {
-        SplitProbe::Failed
+        SplitProbe::TooShort
     } else {
         SplitProbe::Cut(cuts)
     }
@@ -1691,17 +1715,21 @@ pub(super) fn maybe_start_split_probes(
         let split_tx = split_tx.clone();
         let deep_tail = policy.deep_tail;
         let flat_leaf_run = control.latest_sample().and_then(|(first, last, keys)| {
-            if keys < 2
-                || !first.starts_with(&listing_prefix)
-                || !last.starts_with(&listing_prefix)
-                || first[listing_prefix.len()..].contains('/')
-                || last[listing_prefix.len()..].contains('/')
+            if keys < 2 || !first.starts_with(&listing_prefix) || !last.starts_with(&listing_prefix)
             {
                 return None;
             }
-            crate::flat_cut::RunScale::new(&first, &last, &listing_prefix)?;
+            let leaf_dir = first
+                .rfind('/')
+                .map_or(listing_prefix.as_str(), |i| &first[..=i]);
+            if !leaf_dir.starts_with(&listing_prefix)
+                || last.rfind('/').map_or("", |i| &last[..=i]) != leaf_dir
+            {
+                return None;
+            }
+            crate::flat_cut::RunScale::new(&first, &last, leaf_dir)?;
             Some(FlatRun {
-                prefix: listing_prefix.clone(),
+                prefix: leaf_dir.to_string(),
                 first_key: first,
                 last_key: last,
                 keys,
@@ -1896,17 +1924,46 @@ pub(super) fn maybe_start_right_split_probes(
         let flat_high = Arc::clone(right_flat_high);
         let split_tx = split_tx.clone();
         let deep_tail = policy.deep_tail;
+        let flat_leaf_run = twin_control
+            .latest_sample()
+            .and_then(|(first, last, keys)| {
+                if keys < 2
+                    || !first.starts_with(&listing_prefix)
+                    || !last.starts_with(&listing_prefix)
+                {
+                    return None;
+                }
+                let leaf_dir = first
+                    .rfind('/')
+                    .map_or(listing_prefix.as_str(), |i| &first[..=i]);
+                if !leaf_dir.starts_with(&listing_prefix)
+                    || last.rfind('/').map_or("", |i| &last[..=i]) != leaf_dir
+                {
+                    return None;
+                }
+                crate::flat_cut::RunScale::new(&first, &last, leaf_dir)?;
+                Some(FlatRun {
+                    prefix: leaf_dir.to_string(),
+                    first_key: first,
+                    last_key: last,
+                    keys,
+                })
+            });
         probes.spawn(async move {
-            let found = probe_split_candidate(
-                &probe_ctx,
-                &listing_prefix,
-                &cursor,
-                end.as_deref(),
-                &flat_high,
-                share,
-                deep_tail,
-            )
-            .await;
+            let found = if let Some(run) = flat_leaf_run {
+                cut_flat_run(&probe_ctx, run, &cursor, end.as_deref(), share, deep_tail).await
+            } else {
+                probe_split_candidate(
+                    &probe_ctx,
+                    &listing_prefix,
+                    &cursor,
+                    end.as_deref(),
+                    &flat_high,
+                    share,
+                    deep_tail,
+                )
+                .await
+            };
             match found {
                 SplitProbe::Cut(_) if probe_ctx.is_quit() => {
                     twin_control.splitting.store(false, Ordering::Release);

@@ -308,7 +308,7 @@ fn write_stderr_line(line: &str) {
     let _ = writeln!(stderr, "{}", line);
 }
 
-/// Checked write + flush to stderr for the required `s3tl.result/1` JSON
+/// Checked write + flush to stderr for the required `s3tl.result/2` JSON
 /// document emitted in `-o -` mode (never swallows `ENOSPC` / `EPIPE`).
 fn write_stderr_line_checked(line: &str) -> std::io::Result<()> {
     use std::io::Write;
@@ -509,7 +509,7 @@ fn build_panic_outcome(command: &'static str, stdout_is_data: bool, message: Str
 /// Install a panic hook compatible with `[profile.release] panic = "abort"`.
 ///
 /// When [`arm_panic_context`] is active (CLI execution), emits the contract
-/// `internal.panic` `s3tl.result/1` JSON document and exits cleanly with
+/// `internal.panic` `s3tl.result/2` JSON document and exits cleanly with
 /// `ExitCode::Internal` (1) instead of terminating with SIGABRT (134).
 fn install_panic_hook() {
     let default = std::panic::take_hook();

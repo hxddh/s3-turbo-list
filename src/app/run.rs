@@ -62,7 +62,7 @@ pub fn plan(job: &Job, result: &mut RunResult) {
         "resume_ranges": job.resume_from.as_ref().map(|c| c.remaining.len()),
         "first_part": job.first_part,
         // `--resume` of a finished dataset: the run would report its
-        // `_result.json` again and list nothing.
+        // `_manifest.json` again and list nothing.
         "already_complete": job.already_complete.is_some(),
         "region": if job.source.region.is_some() {
             "explicit"
@@ -694,7 +694,14 @@ async fn run_listing(
             }
             S3Preflight::Resumed(out, cp) => {
                 let cp = *cp;
-                job.run_tag = cp.run_tag.clone();
+                // Keep a fresh, unique attempt tag for THIS execution's newly
+                // written parts (`part-<attempt_tag>-NNNNN.parquet`) while
+                // historical chunks in `cp` retain their original `part_name`.
+                // Two concurrent `--resume` processes can never overwrite or
+                // delete each other's (or historical) Parquet parts.
+                while job.run_tag == cp.run_tag {
+                    job.run_tag = crate::checkpoint::generate_run_tag();
+                }
                 job.first_part = cp.fold().next_part_index;
                 out.set_run_tag(job.run_tag.clone());
                 job.resume_from = Some(cp);
@@ -1073,13 +1080,16 @@ async fn resolve_s3_resume(
     let identity = job.identity();
 
     // 1. Check `_checkpoint` first (interrupted or rotated in-progress run).
-    if let Some(cp_bytes) = out
-        .get_control_object(crate::checkpoint::CHECKPOINT_FILE, MAX_CONTROL_BYTES)
+    if let Some((cp_bytes, cp_etag)) = out
+        .get_control_object_with_etag(crate::checkpoint::CHECKPOINT_FILE, MAX_CONTROL_BYTES)
         .await
         .map_err(map_err)?
     {
         return match Checkpoint::parse_bytes(&cp_bytes, &identity) {
-            Ok(cp) => Ok(S3Preflight::Resumed(out, Box::new(cp))),
+            Ok(cp) => {
+                out.set_checkpoint_etag(cp_etag);
+                Ok(S3Preflight::Resumed(out, Box::new(cp)))
+            }
             Err(crate::checkpoint::CheckpointError::Mismatch(fields)) => Err(Failure::usage(
                 "usage.checkpoint_mismatch",
                 format!(
@@ -2715,28 +2725,78 @@ fn finish_s3(
                         project_prior_failure(None, warnings, failure)
                     }
                     Err(crate::s3_output::PutResultError::Ambiguous(e)) => {
-                        if rt.block_on(out.manifest_exists()) == Some(true) {
-                            let _ = rt.block_on(out.delete_checkpoint());
-                            committed
-                        } else {
-                            let rm_res = rt.block_on(out.remove_manifest());
-                            let unpub = rt.block_on(out.unpublish_part_names(&own_this_run_parts));
-                            let mut warnings = Vec::new();
-                            if let Err(url) = &rm_res {
-                                warnings.push(format!("S3 rollback failed to remove {}", url));
-                            }
-                            let rollback_note =
-                                if let Some(w) = unpub.warning_message(&out.root_url()) {
-                                    warnings.push(w.clone());
-                                    w
+                        // Never trust a bare HEAD and never call `remove_manifest()`:
+                        // GET `_manifest.json` and verify exact ownership via `run_tag`
+                        // (unique per process execution attempt).
+                        match rt.block_on(out.get_manifest_bytes()) {
+                            Ok(Some(bytes)) => {
+                                let owner_matches =
+                                    serde_json::from_slice::<serde_json::Value>(&bytes)
+                                        .ok()
+                                        .and_then(|v| {
+                                            v.get("run_tag")
+                                                .and_then(|t| t.as_str())
+                                                .map(|t| t == job.run_tag)
+                                        })
+                                        .unwrap_or(false);
+                                if owner_matches {
+                                    let _ = rt.block_on(out.delete_checkpoint());
+                                    committed
                                 } else {
-                                    "this run's committed parts were rolled back".to_string()
-                                };
-                            project_prior_failure(
-                                None,
-                                warnings,
-                                Failure::output(format!("{}; {}", e, rollback_note)),
-                            )
+                                    // Another concurrent run published `_manifest.json`!
+                                    // Roll back ONLY this process's isolated parts and never touch `_manifest.json`.
+                                    let unpub =
+                                        rt.block_on(out.unpublish_part_names(&own_this_run_parts));
+                                    let mut warnings = Vec::new();
+                                    if let Some(w) = unpub.warning_message(&out.root_url()) {
+                                        warnings.push(w);
+                                    }
+                                    let failure = Failure::output_conflict(format!(
+                                        "{}; another concurrent run already published _manifest.json and this run's isolated parts (run_tag={}) were cleaned up",
+                                        e, job.run_tag
+                                    ))
+                                    .hint(
+                                        "another concurrent run already published _manifest.json under this prefix",
+                                    );
+                                    project_prior_failure(None, warnings, failure)
+                                }
+                            }
+                            Ok(None) => {
+                                // Confirmed absent (404): our conditional PUT did not land.
+                                // Clean up ONLY our isolated parts; never delete `_manifest.json`.
+                                let unpub =
+                                    rt.block_on(out.unpublish_part_names(&own_this_run_parts));
+                                let mut warnings = Vec::new();
+                                let rollback_note =
+                                    if let Some(w) = unpub.warning_message(&out.root_url()) {
+                                        warnings.push(w.clone());
+                                        w
+                                    } else {
+                                        "this run's committed parts were rolled back".to_string()
+                                    };
+                                project_prior_failure(
+                                    None,
+                                    warnings,
+                                    Failure::output(format!("{}; {}", e, rollback_note)),
+                                )
+                            }
+                            Err(read_err) => {
+                                // Manifest status remains indeterminate: never delete `_manifest.json`
+                                // and do not destroy parts that a landed manifest could reference.
+                                let warnings = vec![format!(
+                                    "could not verify {} ownership after ambiguous publish ({}); left objects untouched",
+                                    out.url_for_name(crate::checkpoint::MANIFEST_FILE),
+                                    read_err
+                                )];
+                                project_prior_failure(
+                                    None,
+                                    warnings,
+                                    Failure::output(format!(
+                                        "{}; manifest verification failed: {}",
+                                        e, read_err
+                                    )),
+                                )
+                            }
                         }
                     }
                     Err(crate::s3_output::PutResultError::Failed(e)) => {
@@ -2784,11 +2844,13 @@ fn finish_s3(
         signal_state.can_force_exit.store(false, Ordering::Release);
         out.enter_commit();
         let mut all_chunks = committed_chunks_so_far.clone();
+        let mut newly_committed_tail: Vec<String> = Vec::new();
         let mut commit_ok = true;
         for p in &tail_parts {
             if p.rows > 0 {
                 match rt.block_on(out.commit_single_part(p.index)) {
                     Ok((name, file_bytes)) => {
+                        newly_committed_tail.push(name.clone());
                         let cid = next_chunk_id;
                         next_chunk_id = next_chunk_id.saturating_add(1);
                         all_chunks.push(crate::checkpoint::CommittedChunk::from_output_part(
@@ -2821,6 +2883,13 @@ fn finish_s3(
         )
         .with_seq(next_seq);
         let cp_saved = commit_ok && rt.block_on(out.put_checkpoint(&cp)).is_ok();
+        let mut rollback_warnings = Vec::new();
+        if !cp_saved && !newly_committed_tail.is_empty() {
+            let unpub = rt.block_on(out.unpublish_part_names(&newly_committed_tail));
+            if let Some(w) = unpub.warning_message(&out.root_url()) {
+                rollback_warnings.push(w);
+            }
+        }
         signal_state.can_force_exit.store(true, Ordering::Release);
         if cp_saved {
             let folded = cp.fold();
@@ -2839,6 +2908,13 @@ fn finish_s3(
                 },
             );
         }
+        let surviving_cp = job.resume_from.as_ref().map(|cp| {
+            (
+                out.url_for_name(crate::checkpoint::CHECKPOINT_FILE),
+                cp.remaining.len(),
+            )
+        });
+        return project_prior_failure(surviving_cp, rollback_warnings, failure);
     }
 
     // No resumable checkpoint saved: abort remaining uploads cleanly.

@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
     version,
     about = "Fast S3-compatible bucket listing and diffing to Parquet",
     long_about = "Fast S3-compatible bucket listing and diffing to Parquet.\n\n\
-        stdout always carries one JSON result document (schema s3tl.result/1), \
+        stdout always carries one JSON result document (schema s3tl.result/2), \
         unless `-o -` streams rows there, in which case the result is the last \
         line on stderr. Exit codes: 0 ok, 1 internal, 2 usage, 3 auth/config, \
         4 retryable (network, throttling), 5 output, 130 interrupted (resumable).",

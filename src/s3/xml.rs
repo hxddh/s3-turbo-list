@@ -1388,88 +1388,37 @@ fn validate_xml_text_no_cdata_str(bytes: &[u8]) -> Result<&str, String> {
     Ok(s)
 }
 
-/// Fused single-pass SWAR leaf scanner: simultaneously verifies clean printable
-/// ASCII (`0x20..=0x7F`), detects any `]` (only then checking `]]>`), and
-/// detects any `&` so clean leaves skip both `contains_cdata_end` and
+/// Fused single-pass SIMD/SWAR leaf scanner: simultaneously verifies clean
+/// printable ASCII (`0x20..=0x7F`), detects any `]` (only then checking `]]>`),
+/// and detects any `&` so clean leaves skip both `contains_cdata_end` and
 /// `memchr(b'&')` entity scans.
 #[inline]
 fn scan_leaf_text_no_cdata(bytes: &[u8]) -> Result<(&str, bool), String> {
-    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-    let mut non_clean = 0u64;
-    let mut rbracket = 0u64;
-    let mut amp = 0u64;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for &ch in chunks {
-        let w = u64::from_ne_bytes(ch);
-        non_clean |= (w | w.wrapping_sub(0x2020_2020_2020_2020)) & HIGH_BITS;
-        let xr = w ^ 0x5d5d_5d5d_5d5d_5d5d;
-        rbracket |= xr.wrapping_sub(LOW_ONES) & !xr & HIGH_BITS;
-        let xa = w ^ 0x2626_2626_2626_2626;
-        amp |= xa.wrapping_sub(LOW_ONES) & !xa & HIGH_BITS;
-    }
-    let mut rem_non_clean = false;
-    let mut rem_rbracket = false;
-    let mut rem_amp = false;
-    for &b in remainder {
-        rem_non_clean |= !(0x20..0x80).contains(&b);
-        rem_rbracket |= b == b']';
-        rem_amp |= b == b'&';
-    }
-    if non_clean == 0 && !rem_non_clean {
-        if (rbracket != 0 || rem_rbracket) && contains_cdata_end(bytes) {
+    if let Some((has_rbr, has_amp, _)) = crate::utils::scan_xml_leaf_ascii(bytes, false) {
+        if has_rbr && contains_cdata_end(bytes) {
             return Err("unexpected ']]>' in XML text".to_string());
         }
         // SAFETY: every byte was verified in `0x20..=0x7F` (valid UTF-8).
         let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-        return Ok((s, amp != 0 || rem_amp));
+        return Ok((s, has_amp));
     }
     let s = validate_xml_text_no_cdata_str(bytes)?;
     Ok((s, memchr(b'&', bytes).is_some()))
 }
 
-/// Fused single-pass SWAR scanner for `<Key>` leaves: checks clean printable
-/// ASCII (`0x20..=0x7F`), `]`, `&`, `%`, and `+` in one 8-byte-at-a-time loop
-/// so clean keys skip both `memchr(b'&')` and `memchr2(b'%', b'+')`.
+/// Fused single-pass SIMD/SWAR scanner for `<Key>` leaves: checks clean
+/// printable ASCII (`0x20..=0x7F`), `]`, `&`, `%`, and `+` in one vectorized
+/// pass so clean keys skip both `memchr(b'&')` and `memchr2(b'%', b'+')`.
 /// Returns `(text, has_amp, has_url_escape)`.
 #[inline]
 fn scan_leaf_key_no_cdata(bytes: &[u8]) -> Result<(&str, bool, bool), String> {
-    const LOW_ONES: u64 = 0x0101_0101_0101_0101;
-    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-    let mut non_clean = 0u64;
-    let mut rbracket = 0u64;
-    let mut amp = 0u64;
-    let mut url = 0u64;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for &ch in chunks {
-        let w = u64::from_ne_bytes(ch);
-        non_clean |= (w | w.wrapping_sub(0x2020_2020_2020_2020)) & HIGH_BITS;
-        let xr = w ^ 0x5d5d_5d5d_5d5d_5d5d;
-        rbracket |= xr.wrapping_sub(LOW_ONES) & !xr & HIGH_BITS;
-        let xa = w ^ 0x2626_2626_2626_2626;
-        amp |= xa.wrapping_sub(LOW_ONES) & !xa & HIGH_BITS;
-        let xp = w ^ 0x2525_2525_2525_2525; // '%'
-        let xpl = w ^ 0x2b2b_2b2b_2b2b_2b2b; // '+'
-        url |= (xp.wrapping_sub(LOW_ONES) & !xp & HIGH_BITS)
-            | (xpl.wrapping_sub(LOW_ONES) & !xpl & HIGH_BITS);
-    }
-    let mut rem_non_clean = false;
-    let mut rem_rbracket = false;
-    let mut rem_amp = false;
-    let mut rem_url = false;
-    for &b in remainder {
-        rem_non_clean |= !(0x20..0x80).contains(&b);
-        rem_rbracket |= b == b']';
-        rem_amp |= b == b'&';
-        rem_url |= b == b'%' || b == b'+';
-    }
-    if non_clean == 0 && !rem_non_clean {
-        if (rbracket != 0 || rem_rbracket) && contains_cdata_end(bytes) {
+    if let Some((has_rbr, has_amp, has_url)) = crate::utils::scan_xml_leaf_ascii(bytes, true) {
+        if has_rbr && contains_cdata_end(bytes) {
             return Err("unexpected ']]>' in XML text".to_string());
         }
         // SAFETY: every byte was verified in `0x20..=0x7F` (valid UTF-8).
         let s = unsafe { std::str::from_utf8_unchecked(bytes) };
-        return Ok((s, amp != 0 || rem_amp, url != 0 || rem_url));
+        return Ok((s, has_amp, has_url));
     }
     let s = validate_xml_text_no_cdata_str(bytes)?;
     Ok((
