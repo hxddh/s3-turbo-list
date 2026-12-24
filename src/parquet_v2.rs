@@ -514,23 +514,17 @@ fn encode_constant_def_levels(n: usize, level: u8) -> Vec<u8> {
 
 struct DeltaI64Encoder {
     out: Vec<u8>,
-    total_count: usize,
-    started: bool,
+    count: usize,
     prev: i64,
     block: [i64; 128],
     in_block: usize,
 }
 
 impl DeltaI64Encoder {
-    fn new(total_count: usize) -> Self {
-        let mut out = Vec::with_capacity(16 + total_count * 2);
-        put_uleb128(&mut out, 128);
-        put_uleb128(&mut out, 4);
-        put_uleb128(&mut out, total_count as u64);
+    fn new(capacity_hint: usize) -> Self {
         Self {
-            out,
-            total_count,
-            started: false,
+            out: Vec::with_capacity(16 + capacity_hint * 2),
+            count: 0,
             prev: 0,
             block: [0; 128],
             in_block: 0,
@@ -539,14 +533,15 @@ impl DeltaI64Encoder {
 
     #[inline]
     fn put(&mut self, v: i64) {
-        if !self.started {
+        if self.count == 0 {
             put_zigzag_i64(&mut self.out, v);
             self.prev = v;
-            self.started = true;
+            self.count = 1;
             return;
         }
         self.block[self.in_block] = v.wrapping_sub(self.prev);
         self.prev = v;
+        self.count += 1;
         self.in_block += 1;
         if self.in_block == 128 {
             self.flush_block();
@@ -590,30 +585,52 @@ impl DeltaI64Encoder {
         self.in_block = 0;
     }
 
-    fn finish_slice(&mut self) -> &[u8] {
-        debug_assert!(self.total_count == 0 || self.started);
-        if !self.started {
-            put_zigzag_i64(&mut self.out, 0);
-            self.started = true;
-        }
+    /// Return `(header_buf, header_len, body_slice)` for the exact number of
+    /// non-null values pushed so far. When `count == 0` (an all-null page or
+    /// empty column), `header` contains the valid 5-byte zero-value
+    /// `DELTA_BINARY_PACKED` header (`block_size=128, miniblocks=4, count=0,
+    /// first_value=0`) so readers calling `InitHeader()` never hit EOF.
+    fn finish_parts(&mut self) -> ([u8; 16], usize, &[u8]) {
         self.flush_block();
-        &self.out
+        let mut hdr = [0u8; 16];
+        let mut hlen = 0usize;
+        let push_uleb = |buf: &mut [u8; 16], len: &mut usize, mut v: u64| {
+            loop {
+                let mut byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                buf[*len] = byte;
+                *len += 1;
+                if v == 0 {
+                    break;
+                }
+            }
+        };
+        push_uleb(&mut hdr, &mut hlen, 128);
+        push_uleb(&mut hdr, &mut hlen, 4);
+        push_uleb(&mut hdr, &mut hlen, self.count as u64);
+        if self.count == 0 {
+            hdr[hlen] = 0; // zigzag(first_value = 0)
+            hlen += 1;
+        }
+        (hdr, hlen, &self.out)
     }
 
-    fn reset(&mut self, total_count: usize) {
+    fn reset(&mut self) {
         self.out.clear();
-        put_uleb128(&mut self.out, 128);
-        put_uleb128(&mut self.out, 4);
-        put_uleb128(&mut self.out, total_count as u64);
-        self.total_count = total_count;
-        self.started = false;
+        self.count = 0;
         self.prev = 0;
         self.in_block = 0;
     }
 
     fn finish(mut self) -> Vec<u8> {
-        let _ = self.finish_slice();
-        self.out
+        let (hdr, hlen, body) = self.finish_parts();
+        let mut combined = Vec::with_capacity(hlen + body.len());
+        combined.extend_from_slice(&hdr[..hlen]);
+        combined.extend_from_slice(body);
+        combined
     }
 }
 
@@ -1565,20 +1582,26 @@ impl<const UNSIGNED: bool, const OPTIONAL: bool> PagedDeltaI64Writer<UNSIGNED, O
         let has_val = self.page_nulls < self.page_rows;
         let def_bytes = if !OPTIONAL {
             Vec::new()
-        } else if !self.track_nulls || self.page_nulls == 0 {
+        } else if !self.track_nulls {
             encode_constant_def_levels(self.page_rows, 1)
-        } else if !has_val {
-            encode_constant_def_levels(self.page_rows, 0)
         } else {
-            std::mem::replace(&mut self.def, RleU8Encoder::new(1, 64)).finish()
+            let prev_def = std::mem::replace(&mut self.def, RleU8Encoder::new(1, 64));
+            if self.page_nulls == 0 {
+                encode_constant_def_levels(self.page_rows, 1)
+            } else if !has_val {
+                encode_constant_def_levels(self.page_rows, 0)
+            } else {
+                prev_def.finish()
+            }
         };
-        let raw_slice: &[u8] = if has_val {
-            self.enc.finish_slice()
+        debug_assert_eq!(self.enc.count, self.page_rows - self.page_nulls);
+        let (hdr, hdr_len, body) = self.enc.finish_parts();
+        let slices: [&[u8]; 2] = [&hdr[..hdr_len], body];
+        let val_slices: &[&[u8]] = if body.is_empty() {
+            &slices[..1]
         } else {
-            &[]
+            &slices[..]
         };
-        let slices: [&[u8]; 1] = [raw_slice];
-        let val_slices: &[&[u8]] = if raw_slice.is_empty() { &[] } else { &slices };
         self.builder.push_page_slices(
             &def_bytes,
             val_slices,
@@ -1588,7 +1611,7 @@ impl<const UNSIGNED: bool, const OPTIONAL: bool> PagedDeltaI64Writer<UNSIGNED, O
             has_val.then(|| self.pmax.to_le_bytes().to_vec()),
         )?;
         if next_cap > 0 {
-            self.enc.reset(next_cap);
+            self.enc.reset();
         }
         self.page_rows = 0;
         self.page_nulls = 0;

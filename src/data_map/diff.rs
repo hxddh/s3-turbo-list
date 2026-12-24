@@ -963,11 +963,17 @@ pub(super) async fn merge_diff_streams(
                     && l_len > 0
                     && l_len == r_len
                     && left.buf.len() == right.buf.len()
-                    && left.buf.key_data == right.buf.key_data
-                    && left.buf.key_offsets == right.buf.key_offsets
+                    && crate::utils::bytes_eq_fast(&left.buf.key_data, &right.buf.key_data)
+                    && crate::utils::i32_slice_eq_fast(
+                        &left.buf.key_offsets,
+                        &right.buf.key_offsets,
+                    )
                 {
                     if compare == core::CompareMode::Size
-                        && left.buf.sizes[..l_len] == right.buf.sizes[..l_len]
+                        && crate::utils::u64_slice_eq_fast(
+                            &left.buf.sizes[..l_len],
+                            &right.buf.sizes[..l_len],
+                        )
                     {
                         sink.push_equal_n(l_len);
                         equal_since_progress += l_len;
@@ -994,9 +1000,18 @@ pub(super) async fn merge_diff_streams(
                         continue;
                     }
                     if fast_md5
-                        && left.buf.sizes[..l_len] == right.buf.sizes[..l_len]
-                        && left.buf.etag_parts[..l_len] == right.buf.etag_parts[..l_len]
-                        && left.buf.etag_md5[..l_len * 16] == right.buf.etag_md5[..l_len * 16]
+                        && crate::utils::u64_slice_eq_fast(
+                            &left.buf.sizes[..l_len],
+                            &right.buf.sizes[..l_len],
+                        )
+                        && crate::utils::u16_slice_eq_fast(
+                            &left.buf.etag_parts[..l_len],
+                            &right.buf.etag_parts[..l_len],
+                        )
+                        && crate::utils::bytes_eq_fast(
+                            &left.buf.etag_md5[..l_len * 16],
+                            &right.buf.etag_md5[..l_len * 16],
+                        )
                     {
                         sink.push_equal_n(l_len);
                         equal_since_progress += l_len;
@@ -1524,10 +1539,21 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
         let next_part = if let Some(wal) = &r.wal {
             if let Some(s3_out) = r.sink.s3() {
                 let (part_name, file_bytes) = s3_out.commit_single_part(finished_part).await?;
-                chunk.part_name = part_name;
+                chunk.part_name = part_name.clone();
                 chunk.file_bytes = file_bytes;
                 let cp = wal.record_s3_diff_chunk(chunk, after);
-                s3_out.put_checkpoint(&cp).await?;
+                let recorded_cid = cp.chunks.last().map(|c| c.chunk_id);
+                if let Err(e) = s3_out.put_checkpoint(&cp).await {
+                    if let Some(cid) = recorded_cid {
+                        wal.unrecord_s3_chunk(cid);
+                    }
+                    let unpub = s3_out.unpublish_part_names(&[part_name]).await;
+                    return if let Some(w) = unpub.warning_message(&s3_out.root_url()) {
+                        Err(format!("{e}; {w}"))
+                    } else {
+                        Err(e)
+                    };
+                }
             } else {
                 let wal = Arc::clone(wal);
                 let after_owned = after.to_string();

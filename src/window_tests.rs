@@ -103,7 +103,7 @@ async fn requests_past_the_window_wait() {
     // Two slots: one page and three probes fill them.
     let w = std::sync::Arc::new(Window::new(2));
     let a = w.acquire(Kind::List).await;
-    let _probes = [
+    let probes = [
         w.acquire(Kind::Probe).await,
         w.acquire(Kind::Probe).await,
         w.acquire(Kind::Probe).await,
@@ -122,10 +122,16 @@ async fn requests_past_the_window_wait() {
         .await
         .unwrap()
         .unwrap();
+    // Unfinished probe permits must not be counted until they complete.
+    assert_eq!(w.stats().probes, 0);
+    let [p1, p2, p3] = probes;
+    p1.finish(Outcome::Answered(Duration::from_millis(5)));
+    p2.finish(Outcome::Abandoned);
+    drop(p3); // cancelled before dispatch -> must NOT increment `stats.probes`
     let stats = w.stats();
     assert_eq!(
         (stats.list_requests, stats.probes, stats.peak_concurrency),
-        (2, 3, 2)
+        (2, 2, 2)
     );
 }
 

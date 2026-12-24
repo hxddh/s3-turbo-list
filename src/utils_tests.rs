@@ -71,3 +71,94 @@ fn simd_encode_md5_hex_32_matches_scalar() {
         assert_eq!(std::str::from_utf8(&got).unwrap(), expected);
     }
 }
+
+#[test]
+fn simd_bytes_and_typed_slice_eq_match_scalar_across_lengths_and_offsets() {
+    for len in [
+        0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 260,
+    ] {
+        let a: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+        assert!(bytes_eq_fast(&a, &a));
+        if len > 0 {
+            assert!(!bytes_eq_fast(&a, &a[..len - 1]));
+            for pos in [0, 1, len / 3, len / 2, len.saturating_sub(33), len - 1] {
+                if pos >= len {
+                    continue;
+                }
+                let mut b = a.clone();
+                b[pos] ^= 0x01;
+                assert!(
+                    !bytes_eq_fast(&a, &b),
+                    "missed byte mismatch at pos {pos}/{len}"
+                );
+            }
+        }
+    }
+
+    for len in [0usize, 1, 3, 4, 8, 15, 16, 17, 33, 65] {
+        let u64_a: Vec<u64> = (0..len).map(|i| i as u64 * 0x0102_0304_0506_0708).collect();
+        assert!(u64_slice_eq_fast(&u64_a, &u64_a));
+        let i32_a: Vec<i32> = (0..len).map(|i| (i as i32) * -17).collect();
+        assert!(i32_slice_eq_fast(&i32_a, &i32_a));
+        let u16_a: Vec<u16> = (0..len).map(|i| (i as u16).wrapping_mul(13)).collect();
+        assert!(u16_slice_eq_fast(&u16_a, &u16_a));
+        if len > 0 {
+            let mut u64_b = u64_a.clone();
+            u64_b[len - 1] ^= 1;
+            assert!(!u64_slice_eq_fast(&u64_a, &u64_b));
+            let mut i32_b = i32_a.clone();
+            i32_b[len / 2] ^= 1;
+            assert!(!i32_slice_eq_fast(&i32_a, &i32_b));
+            let mut u16_b = u16_a.clone();
+            u16_b[0] ^= 1;
+            assert!(!u16_slice_eq_fast(&u16_a, &u16_b));
+        }
+    }
+}
+
+#[test]
+fn simd_scan_xml_leaf_ascii_matches_scalar_for_all_specials() {
+    let scalar_scan = |bytes: &[u8], check_url: bool| -> Option<(bool, bool, bool)> {
+        let (mut has_rbr, mut has_amp, mut has_url) = (false, false, false);
+        for &b in bytes {
+            if !(0x20..0x80).contains(&b) {
+                return None;
+            }
+            has_rbr |= b == b']';
+            has_amp |= b == b'&';
+            if check_url {
+                has_url |= b == b'%' || b == b'+';
+            }
+        }
+        Some((has_rbr, has_amp, has_url))
+    };
+
+    for check_url in [false, true] {
+        for len in [0usize, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 129] {
+            let clean = vec![b'a'; len];
+            assert_eq!(
+                scan_xml_leaf_ascii(&clean, check_url),
+                Some((false, false, false))
+            );
+
+            for special in [
+                0x00u8, 0x09, 0x0a, 0x0d, 0x1f, 0x80, 0xe4, b']', b'&', b'%', b'+', b' ',
+            ] {
+                for pos in [0, 1, len / 2, len.saturating_sub(1)] {
+                    if pos >= len {
+                        continue;
+                    }
+                    let mut buf = clean.clone();
+                    buf[pos] = special;
+                    assert_eq!(
+                        scan_xml_leaf_ascii(&buf, check_url),
+                        scalar_scan(&buf, check_url),
+                        "mismatch for byte 0x{special:02x} at pos {pos}/{len} (check_url={check_url})"
+                    );
+                }
+            }
+        }
+    }
+}

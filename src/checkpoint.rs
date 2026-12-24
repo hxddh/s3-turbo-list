@@ -1619,6 +1619,17 @@ impl WalCommitter {
         .with_seq(state.seq)
     }
 
+    /// Remove an uncommitted S3 chunk from the in-memory ledger when the
+    /// remote `PUT _checkpoint` failed and the uploaded part was deleted.
+    pub fn unrecord_s3_chunk(&self, chunk_id: u64) {
+        let mut state = self.lock_state();
+        if let Some(pos) = state.chunks.iter().rposition(|c| c.chunk_id == chunk_id)
+            && pos >= state.base_chunk_count
+        {
+            state.chunks.remove(pos);
+        }
+    }
+
     /// Publish a closed local `list -o DIR` part file and append a synced
     /// [`CommittedChunk`] frame to `DIR/_checkpoint`.
     pub fn publish_list_part_and_commit(

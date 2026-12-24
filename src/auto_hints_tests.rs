@@ -21,6 +21,14 @@ where
     .await
 }
 
+async fn partition_flat_runs<F, Fut>(runs: &[FlatRun], budget: usize, probe: F) -> Vec<String>
+where
+    F: Fn(String, Option<String>) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<Option<String>, String>> + Send,
+{
+    partition_flat_runs_emitting(runs, budget, probe, |_| {}).await
+}
+
 async fn discover_flat_boundaries<F, Fut>(
     prefix: &str,
     target_boundaries: usize,

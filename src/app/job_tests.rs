@@ -85,3 +85,185 @@ fn target_endpoint_identity_uses_strict_redaction() {
         "http://gw:9000/tenant@org.example/s3"
     );
 }
+
+#[test]
+fn posix_shell_escape_and_resume_command_prevent_injection() {
+    assert_eq!(shell_escape_posix("--resume"), "--resume");
+    assert_eq!(
+        shell_escape_posix("s3://bucket/a/b=1/"),
+        "s3://bucket/a/b=1/"
+    );
+    assert_eq!(shell_escape_posix(""), "''");
+    assert_eq!(shell_escape_posix("/tmp/my dir"), "'/tmp/my dir'");
+    assert_eq!(shell_escape_posix("a'b"), "'a'\\''b'");
+    assert_eq!(
+        shell_escape_posix("$HOME/$(id);`uname`"),
+        "'$HOME/$(id);`uname`'"
+    );
+
+    let tricky_source = "s3://bucket/prefix with space/$HOME/$(id)/it's/";
+    let tricky_out = "/tmp/out dir/it's/$HOME/$(id)";
+    let cli: Cli = clap::Parser::try_parse_from([
+        "s3tl",
+        "list",
+        tricky_source,
+        "-o",
+        tricky_out,
+        "--dry-run",
+    ])
+    .unwrap();
+    let job = prepare(&cli).unwrap();
+    let cmd = job.resume_command_string();
+    assert!(
+        cmd.contains("'s3://bucket/prefix with space/$HOME/$(id)/it'\\''s/'"),
+        "source URL must be single-quoted safely: {cmd}"
+    );
+    assert!(
+        cmd.contains("'/tmp/out dir/it'\\''s/$HOME/$(id)'"),
+        "output path must be single-quoted safely: {cmd}"
+    );
+    assert!(cmd.ends_with(" --resume"), "{cmd}");
+
+    // Verify POSIX `sh -c` parses the exact original arguments without expanding `$HOME` or `$(id)`.
+    #[cfg(unix)]
+    {
+        let probe_cmd = cmd.replacen("s3tl ", "printf '%s\\0' ", 1);
+        let output = std::process::Command::new("sh")
+            .args(["-c", &probe_cmd])
+            .output()
+            .expect("sh available");
+        assert!(output.status.success(), "{output:?}");
+        let parsed: Vec<String> = output
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8(s.to_vec()).unwrap())
+            .collect();
+        assert_eq!(
+            parsed,
+            vec!["list", tricky_source, "-o", tricky_out, "--resume",]
+        );
+    }
+}
+
+#[test]
+fn output_schema_dispatches_accurately_across_parquet_ndjson_and_none() {
+    let parse_job = |argv: &[&str]| -> Job {
+        let cli: Cli = clap::Parser::try_parse_from(argv).unwrap();
+        prepare(&cli).unwrap()
+    };
+
+    // 1. `format == "none"` (no `-o`) -> `output.schema == None` (`null`).
+    let none_list = parse_job(&["s3tl", "list", "s3://b/", "--dry-run"]);
+    assert_eq!(none_list.output_info().format, "none");
+    assert!(
+        none_list.output_info().schema.is_none(),
+        "format=none must emit null output.schema"
+    );
+    let none_diff = parse_job(&["s3tl", "diff", "s3://a/", "s3://b/", "--dry-run"]);
+    assert_eq!(none_diff.output_info().format, "none");
+    assert!(none_diff.output_info().schema.is_none());
+
+    // 2. `format == "ndjson"` (`-o -`) -> matches `ndjson::render_text_row_at` keys exactly.
+    let ndjson_list = parse_job(&["s3tl", "list", "s3://b/", "-o", "-", "--dry-run"]);
+    let ndjson_info = ndjson_list.output_info();
+    assert_eq!(ndjson_info.format, "ndjson");
+    let ndjson_names: Vec<&str> = ndjson_info
+        .schema
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(
+        ndjson_names,
+        vec!["key", "size", "last_modified", "etag", "storage_class"]
+    );
+    assert_eq!(
+        ndjson_info.schema.as_ref().unwrap()[2].col_type,
+        "rfc3339_utc"
+    );
+
+    let ndjson_ver = parse_job(&[
+        "s3tl",
+        "list",
+        "s3://b/",
+        "--versions",
+        "-o",
+        "-",
+        "--dry-run",
+    ]);
+    let ndjson_ver_names: Vec<&str> = ndjson_ver
+        .output_info()
+        .schema
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(
+        ndjson_ver_names,
+        vec![
+            "key",
+            "size",
+            "last_modified",
+            "etag",
+            "storage_class",
+            "version_id",
+            "is_latest",
+            "is_delete_marker"
+        ]
+    );
+
+    // 3. `format == "parquet"` (`-o DIR` / `-o s3://`) -> Parquet physical/logical schema.
+    let dir = tempfile::tempdir().unwrap();
+    let parquet_list = parse_job(&[
+        "s3tl",
+        "list",
+        "s3://b/",
+        "-o",
+        dir.path().to_str().unwrap(),
+        "--dry-run",
+    ]);
+    let pq_info = parquet_list.output_info();
+    assert_eq!(pq_info.format, "parquet");
+    let pq_names: Vec<&str> = pq_info
+        .schema
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(
+        pq_names,
+        vec![
+            "key",
+            "size",
+            "last_modified",
+            "etag_md5",
+            "etag_parts",
+            "etag_other",
+            "storage_class"
+        ]
+    );
+
+    let parquet_diff = parse_job(&[
+        "s3tl",
+        "diff",
+        "s3://a/",
+        "s3://b/",
+        "-o",
+        "s3://out/prefix/",
+        "--dry-run",
+    ]);
+    let pq_diff_names: Vec<&str> = parquet_diff
+        .output_info()
+        .schema
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|c| c.name)
+        .collect();
+    assert!(pq_diff_names.contains(&"left_etag_md5"));
+    assert!(pq_diff_names.contains(&"right_etag_md5"));
+}

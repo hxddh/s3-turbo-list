@@ -1,4 +1,4 @@
-# The s3tl Contract (`v5.0.0`)
+# The s3tl Contract (`v5.0`)
 
 Machine-readable specification for scripts, CI jobs, and agents.
 
@@ -46,10 +46,12 @@ All top-level keys are always present (`null` when not applicable):
 | `source`, `target` | object \| null | `{url, bucket, prefix, region, endpoint_url, path_style, delimiter}` (`endpoint_url` redacted; `null` = AWS S3) |
 | `versions` | bool \| null | `list`: whether `--versions` was enabled (`null` for `diff` / `check`) |
 | `compare` | string \| null | `diff`: comparison mode (`etag`, `size`, `checksum`; `null` for `list` / `check`) |
-| `output` | object \| null | `{format, path, glob, schema, files: [{path, rows, bytes, min_key, max_key}], rows}` (also populated with `schema` / `glob` on `--dry-run`) |
+| `resume_state` | string \| null | Top-level resume lifecycle state: `"fresh"`, `"resumed"`, `"already_completed"`, or `null` |
+| `resume_command` | string \| null | Top-level POSIX-shell-escaped command with `--resume` when a resumable checkpoint exists |
+| `output` | object \| null | `{format, path, glob, schema, files: [{path, rows, bytes, min_key, max_key}], rows}` (`schema` matches actual format: Parquet columns for `parquet`, NDJSON fields for `ndjson`, `null` for `none`; also populated on `--dry-run`) |
 | `stats` | object \| null | `{objects, folders, bytes, elapsed_secs, throttled, timeouts, top_prefixes, requests, probes, hedged, head_requests, segments, avg_concurrency, peak_concurrency}` (dataset counts pure-folded from committed ledger; timing/request metrics per-run) |
 | `diff` | object \| null | `{left_only, right_only, changed, equal, verified_equal, unverified}` (pure-folded from committed ledger) |
-| `resume` | object \| null | `{resumed, resume_state, resume_command, checkpoint, remaining_ranges}` (`resume_state`: `fresh` \| `resumed` \| `already_completed`) |
+| `resume` | object \| null | `{resumed, checkpoint, remaining_ranges}` |
 | `plan` | object \| null | `--dry-run` only: `{partitioning, partitioning_reason, concurrency, compare, versions, no_sign_request, request_url, max_keys, resume_ranges, first_part, already_complete, region}` |
 | `check` | object \| null | `check` only: `{credentials, region, endpoint_url, path_style, request_url, proxy, probe}` |
 | `warnings` | string[] | Non-fatal warnings (including probe overhead warnings when `probes > requests` on successful runs) |
@@ -121,16 +123,19 @@ lakehouse-clean file naming (all control/temp files start with `_` or `._`):
   by pure-folding the committed ledger.
 - **100% idempotent `--resume` (local & S3)**:
   - Empty target / orphan temps only → starts fresh (`resume_state: "fresh"`).
-  - Matching `_checkpoint` → resumes remaining ranges (`resume_state: "resumed"`), inheriting `run_tag`.
+  - Matching `_checkpoint` → resumes remaining ranges (`resume_state: "resumed"`). Local runs keep the directory's `run_tag` under `._s3tl.lock`; S3 runs isolate newly written parts under a fresh per-attempt `run_tag` while preserving historically committed part names in `_checkpoint`.
   - Matching `_manifest.json` → zero source scans, replays manifest immediately (`resume_state: "already_completed"`, exit 0).
   - Mismatched parameters → fails fast (`usage.checkpoint_mismatch`, exit 2).
-- **Fail-Closed S3 preflight & Run-Tag isolation**: `-o s3://` verifies prefix
-  emptiness fail-closed (if `ListObjectsV2` returns `403`, falls back to
-  `HEAD _manifest.json` + `HEAD _checkpoint`; if still unreadable, refuses).
-  On completion, `_manifest.json` is uploaded with conditional
-  `If-None-Match: *` (with HTTP 501 fallback + warning). On `412` conflict, the
-  losing run deletes **only** its own `part-<run_tag>-*` objects — zero damage
-  to the winning run.
+- **Fail-Closed S3 preflight, optimistic CAS & Run-Tag isolation**: `-o s3://`
+  verifies prefix emptiness fail-closed (if `ListObjectsV2` returns `403`, falls
+  back to `HEAD _manifest.json` + `HEAD _checkpoint`; if still unreadable,
+  refuses). `_checkpoint` updates use optimistic CAS (`If-None-Match: *` on
+  creation, `If-Match: <etag>` on updates, with HTTP 501 fallback), and
+  `_manifest.json` publishes with conditional `If-None-Match: *` (ambiguous
+  transport drops verify manifest ownership via `GET _manifest.json` and never
+  delete an unverified manifest). On `412` conflict, the losing run deletes
+  **only** its own newly created `part-<attempt_tag>-*` objects — zero damage to
+  historical checkpoint parts or the winning run.
 - **Parquet `s3tl.*/3` metadata**: `s3tl.schema` = `s3tl.list/3`,
   `s3tl.list-versions/3`, or `s3tl.diff/3`; `created_by` =
   `s3tl version <version>`; native `ColumnIndex` + `OffsetIndex` (16,384-row
@@ -145,7 +150,7 @@ out=$(s3tl list s3://b/p/ -o run/ --resume); code=$?
 case $code in
   0) jq -r '.output.files[].path' <<<"$out" ;;
   4|130)
-    cmd=$(jq -r '.resume.resume_command // empty' <<<"$out")
+    cmd=$(jq -r '.resume_command // empty' <<<"$out")
     echo "retryable ($code): $cmd" >&2 ;;
   *) jq -r '.error.code, .error.stage, .error.recovery_action' <<<"$out"; exit $code ;;
 esac

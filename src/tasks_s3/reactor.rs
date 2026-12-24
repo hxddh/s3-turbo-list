@@ -1061,15 +1061,18 @@ impl<'a> ReactorState<'a> {
                 let Some(start) = start else {
                     return 0;
                 };
-                let total_cap = 10 + (stats.list_requests * 25) / 100;
+                let total_cap = 10 + (stats.list_requests * 20) / 100;
                 let runtime_cap = (cap as u64 / 2).clamp(10, 32) + stats.list_requests / 5;
                 let rem_total = total_cap.saturating_sub(stats.probes);
                 let rem_runtime = runtime_cap.saturating_sub(stats.probes.saturating_sub(start));
                 let budget = (rem_total.min(rem_runtime) as usize)
                     .saturating_sub(inflight.saturating_mul(12));
                 // In diff mode, never starve a blocking `merge_head` of a split probe
-                // when no split probe is currently in flight on that side.
-                if head_blocking && inflight == 0 {
+                // when no split probe is currently in flight on that side, while
+                // keeping a hard ratio ceiling so balanced multi-prefix diffs cannot
+                // repeatedly bypass `total_cap` on every short segment.
+                let hol_ceiling = 8 + (stats.list_requests * 25) / 100;
+                if head_blocking && inflight == 0 && stats.probes < hol_ceiling {
                     budget.max(12)
                 } else {
                     budget

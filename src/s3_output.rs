@@ -313,17 +313,29 @@ pub struct S3CommitError {
     pub unpublish: UnpublishReport,
 }
 
-/// Typed failure writing `_result.json` with conditional `If-None-Match: *`.
+/// Typed failure writing `_manifest.json` with conditional `If-None-Match: *`.
 #[derive(Debug, Clone)]
 pub enum PutResultError {
-    /// Another writer already created `_result.json` (`412`/`409` on a clean
-    /// conditional PUT). Never mask via `result_exists()` and never delete it.
+    /// Another writer already created `_manifest.json` (`412`/`409` on a clean
+    /// conditional PUT). Never mask via `HEAD` and never delete it.
     Conflict(String),
     /// Write failed after a timeout, transport drop, or retry where the server
-    /// may have stored our `_result.json`.
+    /// may have stored our `_manifest.json`.
     Ambiguous(String),
     /// Clean non-ambiguous rejection (e.g. `403 AccessDenied`, `400`).
     Failed(String),
+}
+
+/// Optimistic CAS progression state for `<prefix>_checkpoint`.
+#[derive(Debug, Clone)]
+enum CheckpointCas {
+    /// No `_checkpoint` existed when this process opened the prefix: first write
+    /// uses `If-None-Match: *`.
+    Absent,
+    /// Known current `_checkpoint` ETag: next write uses `If-Match: <etag>`.
+    Etag(String),
+    /// Endpoint returned `501 NotImplemented` or omitted `ETag`: fall back to plain PUT.
+    Unconditional,
 }
 
 struct ActiveUploadGuard {
@@ -355,9 +367,12 @@ pub struct S3Output {
     bucket: String,
     /// Ends in `/` unless empty.
     prefix: String,
-    /// 8-hex-char run tag isolating this run's `part-<run_tag>-NNNNN.parquet`
-    /// objects from concurrent writers targeting the same prefix.
+    /// 8-hex-char attempt tag isolating THIS execution's new
+    /// `part-<attempt_tag>-NNNNN.parquet` objects from concurrent writers and
+    /// earlier resumed attempts targeting the same prefix.
     run_tag: std::sync::RwLock<String>,
+    /// Optimistic CAS state for `<prefix>_checkpoint` updates.
+    checkpoint_cas: Mutex<CheckpointCas>,
     timeout: Duration,
     /// Timeout for uploading one multipart body (scaled above the metadata
     /// request timeout because a 16 MiB upload takes longer than a small GET).
@@ -478,6 +493,7 @@ impl S3Output {
             bucket: bucket.to_string(),
             prefix,
             run_tag: std::sync::RwLock::new(crate::checkpoint::generate_run_tag()),
+            checkpoint_cas: Mutex::new(CheckpointCas::Absent),
             timeout,
             upload_timeout,
             max_attempts: max_attempts.max(1),
@@ -494,9 +510,17 @@ impl S3Output {
         })
     }
 
-    /// Override `run_tag` when `--resume` inherits an existing checkpoint's tag.
+    /// Set this process's unique attempt tag for newly written parts.
     pub fn set_run_tag(&self, tag: String) {
         *self.run_tag.write().unwrap() = tag;
+    }
+
+    /// Seed the `_checkpoint` CAS ETag after loading an existing checkpoint on `--resume`.
+    pub fn set_checkpoint_etag(&self, etag: Option<String>) {
+        *self.checkpoint_cas.lock().unwrap() = match etag {
+            Some(e) => CheckpointCas::Etag(e),
+            None => CheckpointCas::Unconditional,
+        };
     }
 
     #[inline]
@@ -915,9 +939,21 @@ impl S3Output {
         name: &str,
         max_bytes: usize,
     ) -> Result<Option<Bytes>, (ErrorKind, String)> {
+        Ok(self
+            .get_control_object_with_etag(name, max_bytes)
+            .await?
+            .map(|(bytes, _)| bytes))
+    }
+
+    /// Fetch a small control object along with its response `ETag` header.
+    pub async fn get_control_object_with_etag(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Bytes, Option<String>)>, (ErrorKind, String)> {
         let key = format!("{}{}", self.prefix, name);
         self.retry_call(self.timeout, || {
-            self.client.get_object_bytes(&key, max_bytes)
+            self.client.get_object_bytes_with_etag(&key, max_bytes)
         })
         .await
         .map_err(|err| match err {
@@ -1496,27 +1532,86 @@ impl S3Output {
         self.unpublish(&objs).await
     }
 
-    /// Persist CRC32-framed `_checkpoint` to the S3 output prefix for `--resume`.
+    /// Persist CRC32-framed `_checkpoint` to the S3 output prefix with optimistic CAS:
+    /// - First write on a fresh prefix uses `If-None-Match: *`.
+    /// - Subsequent writes use `If-Match: <prev_etag>` when the endpoint returned an `ETag`.
+    /// - `501 NotImplemented` gracefully falls back to plain `PUT`.
+    /// - `412`/`409` fails immediately without retrying so concurrent writers abort fast.
     pub async fn put_checkpoint(&self, cp: &crate::checkpoint::Checkpoint) -> Result<(), String> {
         let key = self.checkpoint_key();
         let bytes = Bytes::from(cp.serialize_bytes()?);
         let sha = S3Client::compute_payload_sha256(&bytes).await;
-        self.retry_cleanup_call(self.timeout, || {
-            self.client.put_object_with_sha256(
-                &key,
-                "application/octet-stream",
-                bytes.clone(),
-                &sha,
-            )
-        })
-        .await
-        .map_err(|e| {
-            format!(
+        let cas = self.checkpoint_cas.lock().unwrap().clone();
+        let (if_match, if_none_match_star) = match &cas {
+            CheckpointCas::Absent => (None, true),
+            CheckpointCas::Etag(e) => (Some(e.as_str()), false),
+            CheckpointCas::Unconditional => (None, false),
+        };
+        let res = self
+            .retry_cleanup_call(self.timeout, || {
+                self.client.put_object_conditional_with_sha256(
+                    &key,
+                    "application/octet-stream",
+                    bytes.clone(),
+                    &sha,
+                    if_match,
+                    if_none_match_star,
+                )
+            })
+            .await;
+        match res {
+            Ok(new_etag) => {
+                *self.checkpoint_cas.lock().unwrap() = match new_etag {
+                    Some(e) => CheckpointCas::Etag(e),
+                    None => CheckpointCas::Unconditional,
+                };
+                Ok(())
+            }
+            Err(OutputCallError::S3 {
+                err: S3Error::Service { status: 501, .. },
+                ever_ambiguous: false,
+                ..
+            }) if if_none_match_star || if_match.is_some() => {
+                *self.checkpoint_cas.lock().unwrap() = CheckpointCas::Unconditional;
+                self.retry_cleanup_call(self.timeout, || {
+                    self.client.put_object_conditional_with_sha256(
+                        &key,
+                        "application/octet-stream",
+                        bytes.clone(),
+                        &sha,
+                        None,
+                        false,
+                    )
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| {
+                    format!(
+                        "cannot write {}: {}",
+                        self.url(&key),
+                        format_output_call_err(e)
+                    )
+                })
+            }
+            Err(OutputCallError::S3 {
+                err:
+                    S3Error::Service {
+                        status: status @ (412 | 409),
+                        ..
+                    },
+                ever_ambiguous: false,
+                ..
+            }) => Err(format!(
+                "concurrent checkpoint conflict (HTTP {}) writing {}",
+                status,
+                self.url(&key)
+            )),
+            Err(e) => Err(format!(
                 "cannot write {}: {}",
                 self.url(&key),
                 format_output_call_err(e)
-            )
-        })
+            )),
+        }
     }
 
     /// Best-effort delete `<prefix>_checkpoint` after `_manifest.json` is published.
@@ -1524,18 +1619,22 @@ impl S3Output {
         self.delete(&self.checkpoint_key()).await
     }
 
-    /// Whether `_manifest.json` is stored (`None`: the store did not say).
-    pub async fn manifest_exists(&self) -> Option<bool> {
+    /// Fetch `_manifest.json` bytes for post-`Ambiguous` ownership verification.
+    /// Returns `Ok(Some(bytes))` if present, `Ok(None)` if confirmed 404, or
+    /// `Err(msg)` if unreadable.
+    pub async fn get_manifest_bytes(&self) -> Result<Option<Bytes>, String> {
+        const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
         let key = self.manifest_key();
-        match tokio::time::timeout(self.timeout, self.client.head_object_exists(&key)).await {
-            Ok(Ok(exists)) => Some(exists),
-            _ => None,
+        match tokio::time::timeout(
+            self.timeout,
+            self.client.get_object_bytes(&key, MAX_MANIFEST_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(opt)) => Ok(opt),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!("reading {} timed out", self.url(&key))),
         }
-    }
-
-    /// Remove `_manifest.json`, returning `Err(url)` if deletion failed.
-    pub async fn remove_manifest(&self) -> Result<(), String> {
-        self.delete(&self.manifest_key()).await
     }
 
     /// Atomically publish `_manifest.json` using conditional `If-None-Match: *`.
