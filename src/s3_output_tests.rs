@@ -202,12 +202,24 @@ mod whitebox_s3_mock {
 
     struct RecordedRequest {
         method: String,
+        path: String,
         query: HashMap<String, String>,
         headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl RecordedRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
     }
 
     struct MockResponse {
         status: u16,
+        headers: Vec<(String, String)>,
         body: Vec<u8>,
         drop_conn: bool,
     }
@@ -216,6 +228,7 @@ mod whitebox_s3_mock {
         fn ok_xml(xml: String) -> Self {
             Self {
                 status: 200,
+                headers: Vec::new(),
                 body: xml.into_bytes(),
                 drop_conn: false,
             }
@@ -223,6 +236,7 @@ mod whitebox_s3_mock {
         fn empty_ok() -> Self {
             Self {
                 status: 200,
+                headers: Vec::new(),
                 body: Vec::new(),
                 drop_conn: false,
             }
@@ -233,6 +247,7 @@ mod whitebox_s3_mock {
             );
             Self {
                 status,
+                headers: Vec::new(),
                 body: xml.into_bytes(),
                 drop_conn: false,
             }
@@ -240,6 +255,7 @@ mod whitebox_s3_mock {
         fn drop_connection() -> Self {
             Self {
                 status: 200,
+                headers: Vec::new(),
                 body: Vec::new(),
                 drop_conn: true,
             }
@@ -287,8 +303,10 @@ mod whitebox_s3_mock {
                 .iter()
                 .map(|r| RecordedRequest {
                     method: r.method.clone(),
+                    path: r.path.clone(),
                     query: r.query.clone(),
                     headers: r.headers.clone(),
+                    body: r.body.clone(),
                 })
                 .collect()
         }
@@ -336,8 +354,13 @@ mod whitebox_s3_mock {
                                 let mut parts = req_line.split_whitespace();
                                 let method = parts.next().unwrap_or("").to_string();
                                 let target = parts.next().unwrap_or("/");
+                                let (path_str, query_str) = match target.split_once('?') {
+                                    Some((p, q)) => (p, Some(q)),
+                                    None => (target, None),
+                                };
+                                let path = path_str.to_string();
                                 let mut query = HashMap::new();
-                                if let Some((_, q)) = target.split_once('?') {
+                                if let Some(q) = query_str {
                                     for kv in q.split('&') {
                                         if let Some((k, v)) = kv.split_once('=') {
                                             query.insert(k.to_string(), v.to_string());
@@ -357,17 +380,20 @@ mod whitebox_s3_mock {
                                         headers.push((k.trim().to_string(), v));
                                     }
                                 }
-                                let mut have = buf.len() - header_end;
-                                while have < content_len {
+                                let mut body = buf[header_end..].to_vec();
+                                while body.len() < content_len {
                                     match stream.read(&mut tmp) {
                                         Ok(0) | Err(_) => break,
-                                        Ok(n) => have += n,
+                                        Ok(n) => body.extend_from_slice(&tmp[..n]),
                                     }
                                 }
+                                body.truncate(content_len);
                                 let req = RecordedRequest {
                                     method,
+                                    path,
                                     query,
                                     headers,
+                                    body,
                                 };
                                 let s = seq_c.fetch_add(1, Ordering::SeqCst);
                                 let resp = handler_c(&req, s);
@@ -376,11 +402,15 @@ mod whitebox_s3_mock {
                                     drop(stream);
                                     return;
                                 }
-                                let hdr = format!(
-                                    "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                let mut hdr = format!(
+                                    "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
                                     resp.status,
                                     resp.body.len()
                                 );
+                                for (k, v) in &resp.headers {
+                                    hdr.push_str(&format!("{k}: {v}\r\n"));
+                                }
+                                hdr.push_str("\r\n");
                                 let _ = stream.write_all(hdr.as_bytes());
                                 let _ = stream.write_all(&resp.body);
                                 let _ = stream.flush();
@@ -770,6 +800,296 @@ mod whitebox_s3_mock {
             assert!(
                 deleted.load(Ordering::SeqCst),
                 "rollback MUST delete object when an earlier retry attempt had an ambiguous outcome"
+            );
+        });
+    }
+
+    #[test]
+    fn checkpoint_cas_from_etag_filters_weak_and_empty_etags() {
+        assert_eq!(
+            super::checkpoint_cas_from_etag(Some("\"abc123\"".into())),
+            super::CheckpointCas::Etag("\"abc123\"".into())
+        );
+        assert_eq!(
+            super::checkpoint_cas_from_etag(Some("  \"abc123\"  ".into())),
+            super::CheckpointCas::Etag("\"abc123\"".into())
+        );
+        assert_eq!(
+            super::checkpoint_cas_from_etag(Some("W/\"weak-etag\"".into())),
+            super::CheckpointCas::Unconditional
+        );
+        assert_eq!(
+            super::checkpoint_cas_from_etag(Some("w/\"weak-lower\"".into())),
+            super::CheckpointCas::Unconditional
+        );
+        assert_eq!(
+            super::checkpoint_cas_from_etag(Some("   ".into())),
+            super::CheckpointCas::Unconditional
+        );
+        assert_eq!(
+            super::checkpoint_cas_from_etag(None),
+            super::CheckpointCas::Unconditional
+        );
+    }
+
+    fn test_checkpoint_identity() -> crate::checkpoint::CheckpointIdentity {
+        crate::checkpoint::CheckpointIdentity {
+            bucket: "src".into(),
+            prefix: String::new(),
+            endpoint_url: None,
+            delimiter: String::new(),
+            max_keys: None,
+            versions: false,
+            target: None,
+            compare: None,
+        }
+    }
+
+    #[test]
+    fn put_checkpoint_recovers_from_ambiguous_500_then_self_412_and_refreshes_cas() {
+        let store = Arc::new(Mutex::new(Option::<(Vec<u8>, String)>::None));
+        let cp_puts = Arc::new(AtomicUsize::new(0));
+        let if_matches_seen = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let store_srv = Arc::clone(&store);
+        let puts_srv = Arc::clone(&cp_puts);
+        let hdrs_srv = Arc::clone(&if_matches_seen);
+
+        let server = MockS3Server::start(move |request, _| {
+            if request.path.ends_with("/_checkpoint") {
+                if request.method == "PUT" {
+                    let n = puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let if_match = request.header("if-match").map(ToString::to_string);
+                    let if_none_match = request.header("if-none-match").map(ToString::to_string);
+                    hdrs_srv
+                        .lock()
+                        .unwrap()
+                        .push((if_match.clone(), if_none_match.clone()));
+                    let mut guard = store_srv.lock().unwrap();
+                    if n == 1 {
+                        // Attempt 1 persists on S3 with new strong ETag, then returns 500.
+                        *guard = Some((request.body.clone(), "\"etag-v1\"".to_string()));
+                        return MockResponse::error(
+                            500,
+                            "InternalError",
+                            "injected post-write 500",
+                        );
+                    }
+                    if if_none_match.as_deref() == Some("*") && guard.is_some() {
+                        return MockResponse::error(412, "PreconditionFailed", "already exists");
+                    }
+                    if let Some(expected) = if_match.as_deref() {
+                        let cur = guard.as_ref().map(|(_, e)| e.as_str());
+                        if cur != Some(expected) {
+                            return MockResponse::error(412, "PreconditionFailed", "etag mismatch");
+                        }
+                    }
+                    let next_etag = format!("\"etag-v{n}\"");
+                    *guard = Some((request.body.clone(), next_etag.clone()));
+                    return MockResponse {
+                        status: 200,
+                        headers: vec![("ETag".to_string(), next_etag)],
+                        body: Vec::new(),
+                        drop_conn: false,
+                    };
+                }
+                if request.method == "GET" {
+                    let guard = store_srv.lock().unwrap();
+                    if let Some((bytes, etag)) = guard.as_ref() {
+                        return MockResponse {
+                            status: 200,
+                            headers: vec![("ETag".to_string(), etag.clone())],
+                            body: bytes.clone(),
+                            drop_conn: false,
+                        };
+                    }
+                    return MockResponse::error(404, "NoSuchKey", "not found");
+                }
+            }
+            MockResponse::empty_ok()
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let creds = Arc::new(crate::s3::credentials::CredentialsCache::new(Some(
+                crate::s3::credentials::Credentials::new("k", "s", None, None).into_provider(),
+            )));
+            let shared = crate::s3::S3Shared {
+                transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
+                credentials: creds,
+                default_region: Some("us-east-1".to_string()),
+                no_sign_request: false,
+            };
+            let client = crate::s3::S3Client::new(
+                &shared,
+                "bkt",
+                Some("us-east-1"),
+                Some(&server.endpoint()),
+                true,
+            )
+            .unwrap();
+            let out = crate::s3_output::S3Output::new_with_retry(
+                client,
+                "bkt",
+                "out/",
+                5,
+                1024 * 1024,
+                3,
+                0,
+            );
+            let id = test_checkpoint_identity();
+            let cp1 = crate::checkpoint::Checkpoint::new("run1".into(), id.clone(), vec![], vec![])
+                .with_seq(1);
+            out.put_checkpoint(&cp1)
+                .await
+                .expect("self-412 after ambiguous 500 must self-heal via GET verification");
+
+            // Next checkpoint write must carry refreshed If-Match: "etag-v1".
+            let cp2 =
+                crate::checkpoint::Checkpoint::new("run1".into(), id, vec![], vec![]).with_seq(2);
+            out.put_checkpoint(&cp2)
+                .await
+                .expect("subsequent checkpoint write must succeed with refreshed CAS ETag");
+
+            let hdrs = if_matches_seen.lock().unwrap();
+            assert_eq!(hdrs.len(), 3, "expected 2 attempts for cp1 + 1 for cp2");
+            assert_eq!(hdrs[0], (None, Some("*".to_string())));
+            assert_eq!(hdrs[1], (None, Some("*".to_string())));
+            assert_eq!(hdrs[2], (Some("\"etag-v1\"".to_string()), None));
+        });
+    }
+
+    #[test]
+    fn put_checkpoint_indeterminate_when_ambiguous_and_get_fails() {
+        let server = MockS3Server::start(move |request, _| {
+            if request.path.ends_with("/_checkpoint") {
+                if request.method == "PUT" {
+                    return MockResponse::drop_connection();
+                }
+                if request.method == "GET" {
+                    return MockResponse::error(500, "InternalError", "get failed");
+                }
+            }
+            MockResponse::empty_ok()
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let creds = Arc::new(crate::s3::credentials::CredentialsCache::new(Some(
+                crate::s3::credentials::Credentials::new("k", "s", None, None).into_provider(),
+            )));
+            let shared = crate::s3::S3Shared {
+                transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
+                credentials: creds,
+                default_region: Some("us-east-1".to_string()),
+                no_sign_request: false,
+            };
+            let client = crate::s3::S3Client::new(
+                &shared,
+                "bkt",
+                Some("us-east-1"),
+                Some(&server.endpoint()),
+                true,
+            )
+            .unwrap();
+            let out = crate::s3_output::S3Output::new_with_retry(
+                client,
+                "bkt",
+                "out/",
+                5,
+                1024 * 1024,
+                1,
+                0,
+            );
+            let cp = crate::checkpoint::Checkpoint::new(
+                "run1".into(),
+                test_checkpoint_identity(),
+                vec![],
+                vec![],
+            )
+            .with_seq(1);
+            let err = out
+                .put_checkpoint(&cp)
+                .await
+                .expect_err("ambiguous PUT + failed GET must error");
+            assert!(
+                matches!(err, crate::s3_output::PutCheckpointError::Indeterminate(_)),
+                "expected Indeterminate to protect committed part from blind deletion, got {err:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn put_checkpoint_weak_etag_falls_back_to_unconditional() {
+        let saw_if_match = Arc::new(AtomicBool::new(false));
+        let puts = Arc::new(AtomicUsize::new(0));
+        let saw_srv = Arc::clone(&saw_if_match);
+        let puts_srv = Arc::clone(&puts);
+
+        let server = MockS3Server::start(move |request, _| {
+            if request.path.ends_with("/_checkpoint") && request.method == "PUT" {
+                let n = puts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if request.header("if-match").is_some() {
+                    saw_srv.store(true, Ordering::SeqCst);
+                    return MockResponse::error(412, "PreconditionFailed", "weak etag rejected");
+                }
+                return MockResponse {
+                    status: 200,
+                    headers: vec![("ETag".to_string(), format!("W/\"weak-{n}\""))],
+                    body: Vec::new(),
+                    drop_conn: false,
+                };
+            }
+            MockResponse::empty_ok()
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let creds = Arc::new(crate::s3::credentials::CredentialsCache::new(Some(
+                crate::s3::credentials::Credentials::new("k", "s", None, None).into_provider(),
+            )));
+            let shared = crate::s3::S3Shared {
+                transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
+                credentials: creds,
+                default_region: Some("us-east-1".to_string()),
+                no_sign_request: false,
+            };
+            let client = crate::s3::S3Client::new(
+                &shared,
+                "bkt",
+                Some("us-east-1"),
+                Some(&server.endpoint()),
+                true,
+            )
+            .unwrap();
+            let out = crate::s3_output::S3Output::new_with_retry(
+                client,
+                "bkt",
+                "out/",
+                5,
+                1024 * 1024,
+                2,
+                0,
+            );
+            let id = test_checkpoint_identity();
+            let cp1 = crate::checkpoint::Checkpoint::new("run1".into(), id.clone(), vec![], vec![])
+                .with_seq(1);
+            let cp2 =
+                crate::checkpoint::Checkpoint::new("run1".into(), id, vec![], vec![]).with_seq(2);
+            out.put_checkpoint(&cp1).await.unwrap();
+            out.put_checkpoint(&cp2).await.unwrap();
+            assert_eq!(puts.load(Ordering::SeqCst), 2);
+            assert!(
+                !saw_if_match.load(Ordering::SeqCst),
+                "weak ETag must never be sent in If-Match"
             );
         });
     }

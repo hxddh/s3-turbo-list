@@ -1201,3 +1201,134 @@ async fn parquet_v5_mixed_all_null_pages_decode_cleanly_across_list_versions_and
         verify_file(Bytes::from(buf), 0, label);
     }
 }
+
+#[tokio::test]
+async fn parquet_v2_u64_size_above_i64_max_roundtrip_and_unsigned_column_index() {
+    use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader};
+    use parquet::file::page_index::column_index::ColumnIndexMetaData;
+
+    let vals: [u64; 5] = [0, 42, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX];
+    let mut page = ObjectPage::with_capacity(vals.len(), 64);
+    for (i, &sz) in vals.iter().enumerate() {
+        page.push_columns_with_md5(
+            &format!("k{i}"),
+            sz,
+            1_700_000_000_000,
+            [0x11; 16],
+            0,
+            true,
+            storage_class_code("STANDARD"),
+            0,
+            None,
+            None,
+        );
+    }
+    let mut buf = Vec::new();
+    let mut w = default_parquet_writer(&mut buf, Layout::List);
+    w.write_list_page(page).await.unwrap();
+    w.close().await.unwrap();
+
+    let raw = Bytes::from(buf);
+    let meta = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Required)
+        .parse_and_finish(&raw)
+        .unwrap();
+    // Verify unsigned ColumnIndex min/max for size column (index 1).
+    let pi = meta.page_index().expect("page index present");
+    match pi.column_index(0, 1).expect("size column index") {
+        ColumnIndexMetaData::INT64(idx) => {
+            assert_eq!(idx.min_value(0).copied().map(|v| v as u64), Some(0));
+            assert_eq!(idx.max_value(0).copied().map(|v| v as u64), Some(u64::MAX));
+        }
+        other => panic!("unexpected size column index variant: {other:?}"),
+    }
+    // Verify exact u64 values via SerializedFileReader + Arrow reader.
+    let reader = SerializedFileReader::new(raw.clone()).unwrap();
+    let rows: Vec<_> = reader
+        .get_row_iter(None)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows.len(), vals.len());
+    for (i, &expected) in vals.iter().enumerate() {
+        assert_eq!(rows[i].get_ulong(1).unwrap(), expected);
+    }
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        raw,
+        ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let batches: Vec<_> = builder.build().unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(batches[0].num_rows(), vals.len());
+}
+
+#[tokio::test]
+async fn parquet_v2_lossless_over_256_custom_storage_classes_and_page_mutations() {
+    use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::file::metadata::PageIndexPolicy;
+
+    // Build XML with 300 distinct custom storage classes + STANDARD + absent (null).
+    let mut xml = String::from("<ListBucketResult>");
+    let mut expected: Vec<Option<String>> = Vec::with_capacity(302);
+    for i in 0..300usize {
+        let sc = format!("CUSTOM_TIER_V502_{i:04}");
+        xml.push_str(&format!(
+            "<Contents><Key>k/{i:04}</Key><Size>{i}</Size><StorageClass>{sc}</StorageClass></Contents>"
+        ));
+        expected.push(Some(sc));
+    }
+    xml.push_str(
+        "<Contents><Key>k/9000</Key><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>",
+    );
+    expected.push(Some("STANDARD".to_string()));
+    xml.push_str("<Contents><Key>k/9001</Key><Size>2</Size></Contents>");
+    expected.push(None);
+    xml.push_str("</ListBucketResult>");
+
+    let mut parser = crate::s3::xml::ListV2StreamParser::new(false, Some(1000));
+    parser.feed(xml.as_bytes()).unwrap();
+    let mut page = parser.finish().unwrap().objects;
+    assert_eq!(page.len(), expected.len());
+
+    // Exercise split_off -> compact_copy -> append -> reorder_by to verify all SoA mutations.
+    let tail = page.split_off(150);
+    let mut tail_compact = tail.compact_copy();
+    page.append(&mut tail_compact);
+    let rev_order: Vec<usize> = (0..page.len()).rev().collect();
+    let reordered = page.reorder_by(&rev_order);
+    let restored = reordered.reorder_by(&rev_order);
+    for (i, exp) in expected.iter().enumerate() {
+        assert_eq!(
+            restored.storage_class_name_at(i).as_deref(),
+            exp.as_deref(),
+            "StorageClass mismatch after page mutations at row {i}"
+        );
+    }
+
+    // Write to Parquet (>256 distinct classes triggers Encoding::Plain fallback) and read back.
+    let mut buf = Vec::new();
+    let mut w = default_parquet_writer(&mut buf, Layout::List);
+    w.write_list_page(restored).await.unwrap();
+    w.close().await.unwrap();
+
+    let raw = Bytes::from(buf);
+    let reader = SerializedFileReader::new(raw.clone()).unwrap();
+    let rows: Vec<_> = reader
+        .get_row_iter(None)
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(rows.len(), expected.len());
+    for (i, exp) in expected.iter().enumerate() {
+        let got = rows[i].get_string(6).ok().map(String::as_str);
+        assert_eq!(got, exp.as_deref(), "row {i} StorageClass mismatch");
+    }
+    let builder = ParquetRecordBatchReaderBuilder::try_new_with_options(
+        raw,
+        ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required),
+    )
+    .unwrap();
+    let batches: Vec<_> = builder.build().unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(batches[0].num_rows(), expected.len());
+}

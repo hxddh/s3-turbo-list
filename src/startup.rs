@@ -63,6 +63,7 @@ pub fn diff_boundaries_pair(
     max_keys: Option<i32>,
     shared: crate::s3::S3Shared,
     g_state: core::GlobalState,
+    side_bounds: Arc<crate::tasks_s3::DiffSideBounds>,
 ) -> crate::tasks_s3::LateBoundaries {
     if no_auto_hints {
         return crate::tasks_s3::LateBoundaries::new(|_| async {
@@ -71,7 +72,7 @@ pub fn diff_boundaries_pair(
     }
     crate::tasks_s3::LateBoundaries::new(move |early| async move {
         let res = tokio::select! {
-            bounds = diff_boundaries_pair_inner(
+            batch = diff_boundaries_pair_inner(
                 left,
                 right,
                 keys,
@@ -79,12 +80,21 @@ pub fn diff_boundaries_pair(
                 max_keys,
                 &shared,
                 &early,
-            ) => Some(bounds),
+                &side_bounds,
+            ) => Some(batch),
             _ = quit_requested(&g_state) => None,
         };
-        let boundaries = res.unwrap_or_default();
-        info!("Diff startup discovery: {} boundaries", boundaries.len());
-        crate::tasks_s3::DiscoveryBatch::boundaries(boundaries)
+        let batch = res.unwrap_or_default();
+        info!(
+            "Diff startup discovery: {} boundaries{}",
+            batch.boundaries.len(),
+            if batch.exact_leaf_prefixes {
+                " (exact leaf prefixes)"
+            } else {
+                ""
+            }
+        );
+        batch
     })
 }
 
@@ -166,6 +176,14 @@ impl<'a> DiffBoundaryAccumulator<'a> {
         self.emit(false, mapped);
     }
 
+    fn is_empty(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .2
+            .is_empty()
+    }
+
     fn into_boundaries(self) -> Vec<String> {
         self.state.into_inner().unwrap_or_else(|e| e.into_inner()).2
     }
@@ -182,41 +200,46 @@ async fn probe_secondary_tail(
     last_left: String,
     primary_miss_key: Option<String>,
     timeout_secs: u64,
+    side_bounds: &crate::tasks_s3::DiffSideBounds,
 ) -> Option<auto_hints::FlatRun> {
     let last_right = keys.to_right(&last_left);
     if let Some(miss_left) = primary_miss_key {
-        let (sec_client, sec_bucket, sec_window, sec_prefix, sec_miss, sec_last) = if use_right {
-            (
-                left_client,
-                &left.bucket,
-                &left.window,
-                &left.prefix,
-                miss_left,
-                last_left,
-            )
-        } else {
-            (
-                right_client,
-                &right.bucket,
-                &right.window,
-                &right.prefix,
-                keys.to_right(&miss_left),
-                last_right,
-            )
-        };
-        let has_sec_past_primary = single_key_probe(
+        let (sec_client, sec_bucket, sec_window, sec_prefix, sec_miss, sec_last, sec_bounds) =
+            if use_right {
+                (
+                    left_client,
+                    &left.bucket,
+                    &left.window,
+                    &left.prefix,
+                    miss_left,
+                    last_left,
+                    &side_bounds.left,
+                )
+            } else {
+                (
+                    right_client,
+                    &right.bucket,
+                    &right.window,
+                    &right.prefix,
+                    keys.to_right(&miss_left),
+                    last_right,
+                    &side_bounds.right,
+                )
+            };
+        let sec_probe = single_key_probe(
             sec_client,
             sec_bucket,
             sec_window,
             sec_prefix.clone(),
-            Some(sec_miss),
+            Some(sec_miss.clone()),
             timeout_secs,
             false,
         )
-        .await
-        .ok()
-        .flatten()
-        .is_some();
+        .await;
+        if matches!(sec_probe, Ok(None)) && !sec_client.is_s3_express() {
+            sec_bounds.note_eof_after(&sec_miss);
+        }
+        let has_sec_past_primary = sec_probe.ok().flatten().is_some();
         if has_sec_past_primary {
             probe_tail_run(sec_client, sec_window, sec_prefix, &sec_last, timeout_secs).await
         } else {
@@ -264,6 +287,7 @@ async fn discover_single_primary_flat_diff(
     max_flat: usize,
     timeout_secs: u64,
     acc: &DiffBoundaryAccumulator<'_>,
+    side_bounds: &crate::tasks_s3::DiffSideBounds,
 ) -> Vec<String> {
     let emit_left = |b: &[String]| acc.emit_left(b);
     let emit_right = |b: &[String]| acc.emit_right(b);
@@ -279,6 +303,7 @@ async fn discover_single_primary_flat_diff(
             timeout_secs,
             false,
             &emit_right,
+            Some(&side_bounds.right),
         )
         .await;
         let mapped = right_bounds
@@ -302,6 +327,7 @@ async fn discover_single_primary_flat_diff(
             timeout_secs,
             false,
             &emit_left,
+            Some(&side_bounds.left),
         )
         .await
     };
@@ -326,6 +352,7 @@ async fn discover_single_primary_flat_diff(
             last_left,
             primary_miss_key,
             timeout_secs,
+            side_bounds,
         )
         .await
     {
@@ -334,14 +361,16 @@ async fn discover_single_primary_flat_diff(
                 &[sec_run],
                 max_flat,
                 |p, sa| {
-                    single_key_probe(
+                    single_key_probe_bounded(
                         left_client,
                         &left.bucket,
                         &left.window,
+                        &left.prefix,
                         p,
                         sa,
                         timeout_secs,
                         false,
+                        Some(&side_bounds.left),
                     )
                 },
                 &emit_left,
@@ -352,14 +381,16 @@ async fn discover_single_primary_flat_diff(
                 &[sec_run],
                 max_flat,
                 |p, sa| {
-                    single_key_probe(
+                    single_key_probe_bounded(
                         right_client,
                         &right.bucket,
                         &right.window,
+                        &right.prefix,
                         p,
                         sa,
                         timeout_secs,
                         false,
+                        Some(&side_bounds.right),
                     )
                 },
                 &emit_right,
@@ -390,7 +421,8 @@ async fn diff_boundaries_pair_inner(
     max_keys: Option<i32>,
     shared: &crate::s3::S3Shared,
     early: &crate::tasks_s3::EarlyBoundaries,
-) -> Vec<String> {
+    side_bounds: &crate::tasks_s3::DiffSideBounds,
+) -> crate::tasks_s3::DiscoveryBatch {
     let timeout_secs = cfg.s3.operation_timeout_secs;
     let (structural_target, flat_target) = startup_targets(cfg.runtime.max_concurrency);
     let left_client = crate::tasks_s3::build_s3_client(
@@ -443,6 +475,47 @@ async fn diff_boundaries_pair_inner(
         ),
     );
 
+    // Exact depth-0 leaf prefix union for multi-directory diffs: when both sides
+    // have zero root keys, untruncated root pages, no flat runs/tails, and
+    // pairwise prefix-free direct children, preserve the complete union WITHOUT
+    // `filter_non_redundant_boundaries` so every directory on either side runs
+    // with exact `prefix = dir/` and zero boundary overshoot.
+    let side_is_empty = |d: &auto_hints::StartupDiscovery| {
+        !d.root_page_truncated && d.root_page_keys == 0 && d.boundaries.is_empty()
+    };
+    if left_sa.is_none()
+        && right_sa.is_none()
+        && !left_client.is_s3_express()
+        && !right_client.is_s3_express()
+        && (left_disc.exact_leaf_prefixes || side_is_empty(&left_disc))
+        && (right_disc.exact_leaf_prefixes || side_is_empty(&right_disc))
+        && (left_disc.exact_leaf_prefixes || right_disc.exact_leaf_prefixes)
+        && acc.is_empty()
+        && right_disc.boundaries.iter().all(|k| keys.holds_right(k))
+    {
+        let mut merged =
+            Vec::with_capacity(left_disc.boundaries.len() + right_disc.boundaries.len());
+        merged.extend(left_disc.boundaries.iter().cloned());
+        merged.extend(right_disc.boundaries.iter().map(|k| keys.to_left(k)));
+        merged.sort();
+        merged.dedup();
+        let direct_prefix_free = merged.len() >= 2
+            && merged.len() <= crate::window::AUTO_CEILING
+            && merged.iter().all(|b| {
+                b.ends_with('/')
+                    && b.starts_with(&left.prefix)
+                    && b.len() > left.prefix.len()
+                    && !b[left.prefix.len()..b.len() - 1].contains('/')
+            })
+            && merged.windows(2).all(|w| !w[1].starts_with(&w[0]));
+        if direct_prefix_free {
+            return crate::tasks_s3::DiscoveryBatch {
+                boundaries: merged,
+                exact_leaf_prefixes: true,
+            };
+        }
+    }
+
     let eff_targets = |w: &Window| -> (usize, usize) {
         match w.latency_target() {
             Some(cap) => (
@@ -461,7 +534,7 @@ async fn diff_boundaries_pair_inner(
         if left_disc.is_single_page_listing(max_keys) && right_disc.is_single_page_listing(max_keys)
         {
             info!("Diff startup discovery: single-page on both sides");
-            return Vec::new();
+            return crate::tasks_s3::DiscoveryBatch::default();
         }
         let side_has_run = |d: &auto_hints::StartupDiscovery| {
             d.root_first_key.is_some()
@@ -498,7 +571,7 @@ async fn diff_boundaries_pair_inner(
                     left_disc.root_first_key.is_none() && right_disc.root_first_key.is_some()
                 }
             };
-            return discover_single_primary_flat_diff(
+            let bounds = discover_single_primary_flat_diff(
                 use_right,
                 left_has_run,
                 right_has_run,
@@ -514,8 +587,10 @@ async fn diff_boundaries_pair_inner(
                 max_flat,
                 timeout_secs,
                 &acc,
+                side_bounds,
             )
             .await;
+            return crate::tasks_s3::DiscoveryBatch::boundaries(bounds);
         }
     }
 
@@ -557,6 +632,7 @@ async fn diff_boundaries_pair_inner(
             timeout_secs,
             false,
             &emit_left,
+            Some(&side_bounds.left),
         ),
         finish_side_discovery(
             &right_client,
@@ -571,6 +647,7 @@ async fn diff_boundaries_pair_inner(
             timeout_secs,
             false,
             &emit_right,
+            Some(&side_bounds.right),
         ),
     );
     let left_filtered: Vec<String> = match left_sa {
@@ -588,7 +665,7 @@ async fn diff_boundaries_pair_inner(
         .collect();
     let _ = acc.absorb(true, left_filtered);
     let _ = acc.absorb(false, right_mapped);
-    acc.into_boundaries()
+    crate::tasks_s3::DiscoveryBatch::boundaries(acc.into_boundaries())
 }
 
 /// Probe one page past `start_after` to detect a multi-page secondary tail
@@ -737,6 +814,7 @@ pub async fn startup_boundaries_from(
                 timeout_secs,
                 versions,
                 &emit,
+                None,
             )
             .await;
             crate::tasks_s3::DiscoveryBatch {
@@ -767,6 +845,7 @@ async fn finish_side_discovery(
     timeout_secs: u64,
     versions: bool,
     emit: &(dyn Fn(&[String]) + Sync),
+    side_bound: Option<&Arc<crate::tasks_s3::SideBoundState>>,
 ) -> Vec<String> {
     if !discovery.boundaries.is_empty() {
         let tails = discovery.tails.clone();
@@ -834,6 +913,7 @@ async fn finish_side_discovery(
             timeout_secs,
             versions,
             emit,
+            side_bound,
         )
         .await
     }
@@ -851,6 +931,7 @@ async fn finish_flat_discovery(
     timeout_secs: u64,
     versions: bool,
     emit: &(dyn Fn(&[String]) + Sync),
+    side_bound: Option<&Arc<crate::tasks_s3::SideBoundState>>,
 ) -> Vec<String> {
     finish_flat_discovery_with_bound(
         client,
@@ -863,6 +944,7 @@ async fn finish_flat_discovery(
         timeout_secs,
         versions,
         emit,
+        side_bound,
     )
     .await
     .0
@@ -880,6 +962,7 @@ async fn finish_flat_discovery_with_bound(
     timeout_secs: u64,
     versions: bool,
     emit: &(dyn Fn(&[String]) + Sync),
+    side_bound: Option<&Arc<crate::tasks_s3::SideBoundState>>,
 ) -> (Vec<String>, Option<String>) {
     match (discovery.root_first_key, discovery.root_last_key) {
         (Some(first_key), Some(last_key)) if discovery.root_page_keys >= 2 => {
@@ -895,22 +978,42 @@ async fn finish_flat_discovery_with_bound(
             auto_hints::partition_flat_runs_emitting_with_tail_probe(
                 &[run],
                 flat_target,
-                |p, sa| single_key_probe(client, bucket, window, p, sa, timeout_secs, versions),
+                |p, sa| {
+                    single_key_probe_bounded(
+                        client,
+                        bucket,
+                        window,
+                        prefix,
+                        p,
+                        sa,
+                        timeout_secs,
+                        versions,
+                        side_bound,
+                    )
+                },
                 tail_probe,
                 emit,
             )
             .await
         }
         (first, _) => (
-            discover_flat_boundaries_via_client(
-                client,
-                bucket,
-                window,
+            auto_hints::discover_flat_boundaries_emitting(
                 prefix,
                 flat_target,
                 first.or_else(|| start_after.map(str::to_string)),
-                timeout_secs,
-                versions,
+                |sa| {
+                    single_key_probe_bounded(
+                        client,
+                        bucket,
+                        window,
+                        prefix,
+                        prefix.to_string(),
+                        sa,
+                        timeout_secs,
+                        versions,
+                        side_bound,
+                    )
+                },
                 emit,
             )
             .await,
@@ -1154,39 +1257,46 @@ pub async fn bisect_tails(
     boundaries
 }
 
-/// Bisect a flat key range into boundaries via single-key ListObjectsV2
-/// probes on the given client. Shared by list-mode startup discovery and the
-/// per-side diff hints resolver.
+/// Single-key probe that also records a proven EOF bound on `side_bound` when
+/// querying the side's root `prefix` (`p == side_prefix`) with `start_after = Some(sa)`
+/// yields `Ok(None)`.
 #[allow(clippy::too_many_arguments)]
-pub async fn discover_flat_boundaries_via_client(
+fn single_key_probe_bounded(
     client: &crate::s3::S3Client,
     bucket: &str,
     window: &Arc<Window>,
-    prefix: &str,
-    target: usize,
-    first_key: Option<String>,
+    side_prefix: &str,
+    prefix: String,
+    start_after: Option<String>,
     timeout_secs: u64,
     versions: bool,
-    emit: &(dyn Fn(&[String]) + Sync),
-) -> Vec<String> {
-    auto_hints::discover_flat_boundaries_emitting(
-        prefix,
-        target,
-        first_key,
-        |start_after| {
-            single_key_probe(
-                client,
-                bucket,
-                window,
-                prefix.to_string(),
-                start_after,
-                timeout_secs,
-                versions,
-            )
-        },
-        emit,
-    )
-    .await
+    side_bound: Option<&Arc<crate::tasks_s3::SideBoundState>>,
+) -> impl std::future::Future<Output = Result<Option<String>, String>> + use<> {
+    let client = client.clone();
+    let bucket = bucket.to_string();
+    let window = Arc::clone(window);
+    let record_eof = (!versions && !client.is_s3_express() && prefix == side_prefix)
+        .then(|| side_bound.cloned())
+        .flatten();
+    async move {
+        let res = crate::probe::first_key(
+            &window,
+            timeout_secs,
+            &client,
+            &bucket,
+            &prefix,
+            start_after.as_deref(),
+            versions,
+        )
+        .await;
+        if let (Ok(None), Some(bounds)) = (&res, &record_eof) {
+            match start_after.as_deref() {
+                Some(sa) if !sa.is_empty() => bounds.note_eof_after(sa),
+                _ => bounds.note_empty(),
+            }
+        }
+        res
+    }
 }
 
 /// The first key under `prefix` strictly after `start_after` (the first of

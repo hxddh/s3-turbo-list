@@ -52,6 +52,7 @@ pub(super) async fn flat_list_run_to_complete(
     control: &SegmentControl,
     express_dir_tree: bool,
     express_seed: Option<ExpressSeed>,
+    side_bounds: Option<&super::reactor::SideBoundState>,
 ) -> SegmentRunResult {
     let mut start_after = start.to_string();
     let mut retry_attempt: u32 = 0;
@@ -93,6 +94,7 @@ pub(super) async fn flat_list_run_to_complete(
                 &mut seen_subdirs,
                 control,
                 retry_attempt,
+                side_bounds,
             )
             .await
         };
@@ -469,6 +471,7 @@ async fn flat_list(
     seen_subdirs: &mut std::collections::HashSet<String>,
     control: &SegmentControl,
     retry_attempt: u32,
+    side_bounds: Option<&super::reactor::SideBoundState>,
 ) -> Result<(), FlatRuntimeError> {
     let req_prefix = control.scoped_prefix().unwrap_or(prefix);
     let is_s3_express = ctx.s3_client.is_s3_express();
@@ -585,6 +588,24 @@ async fn flat_list(
         } else {
             (page.objects, page.common_prefixes)
         };
+        let can_record_bounds = side_bounds.is_some()
+            && !is_s3_express
+            && !ctx.versions
+            && control.scoped_prefix().is_none()
+            && delimiter_opt.is_none();
+        if can_record_bounds
+            && page_token.is_none()
+            && let (Some(bounds), Some(fk)) = (side_bounds, batch.first_key())
+        {
+            if start_after.is_empty() {
+                bounds.note_first_key(fk);
+            } else if until
+                .as_deref()
+                .is_some_and(|e| fk > e || (end_exclusive && fk == e))
+            {
+                bounds.note_empty_gap(start_after, fk);
+            }
+        }
         let allow_unordered = is_s3_express && until.is_none() && start_after.is_empty();
         let shaped = shape_page(
             batch,
@@ -623,6 +644,17 @@ async fn flat_list(
                 &mut cycle_tokens,
             )
         };
+        if can_record_bounds
+            && !is_ended
+            && matches!(next_tok_res, Ok(None))
+            && let Some(bounds) = side_bounds
+        {
+            if next_start.is_empty() {
+                bounds.note_empty();
+            } else {
+                bounds.note_eof_after(&next_start);
+            }
+        }
         if matches!(next_tok_res, Ok(Some(_))) {
             if page_count == 0 {
                 control.adapt_wan_min_pages(ctx.window.latency_ms());

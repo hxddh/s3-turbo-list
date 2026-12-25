@@ -19,8 +19,8 @@ pub use context::{
 };
 pub(crate) use reactor::filter_non_redundant_boundaries;
 pub use reactor::{
-    DIFF_OUTPUT_BUDGET, DIFF_OUTPUT_BUDGET_BYTES, DiffRight, DiscoveryBatch, EarlyBoundaries,
-    LateBoundaries, diff_ranges_task, flat_list_main_task,
+    DIFF_OUTPUT_BUDGET, DIFF_OUTPUT_BUDGET_BYTES, DiffRight, DiffSideBounds, DiscoveryBatch,
+    EarlyBoundaries, LateBoundaries, SideBoundState, diff_ranges_task, flat_list_main_task,
 };
 pub use split::KeyMap;
 

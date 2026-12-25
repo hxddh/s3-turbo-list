@@ -92,6 +92,7 @@ With `--no-sign-request`, `check.credentials` reports `{"found": null, "skipped"
 | `endpoint.tls_error` | 3 | TLS certificate verification or handshake configuration failure (non-retryable). |
 | `endpoint.unsupported` | 3 | Operation not supported (HTTP 405/501/505 / `NotImplemented` / `NotSupported` / unexpected XML root). |
 | `endpoint.bad_request` | 3 | Endpoint rejected request parameters (HTTP 400 / `InvalidArgument` / `BadRequest`). |
+| `endpoint.malformed_response` | 3 | Endpoint returned syntactically or semantically corrupt XML (e.g. illegal char ref, negative/overflow `<Size>`, invalid `<LastModified>`), failing fast without retries. |
 | `endpoint.unreachable` | 3 | DNS, proxy, or TCP connect failure before any response. |
 | `compat.pagination_broken` | 3 | `IsTruncated=true` with missing, repeating, or ignored pagination tokens/markers. |
 | `net.throttled` | 4 | Rate-limited past retry budget (429/503/`SlowDown`). |

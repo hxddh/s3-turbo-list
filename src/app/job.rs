@@ -90,6 +90,8 @@ pub struct Job {
     pub versions: bool,
     /// `--no-sign-request`: skip AWS credentials and send unsigned requests.
     pub no_sign_request: bool,
+    /// Whether `--path-style` was explicitly passed on the CLI.
+    pub path_style_explicit: bool,
     /// Advisory exclusive lock on `DIR/._s3tl.lock` held for the lifetime of a
     /// local `-o DIR` run (released and removed after `_manifest.json` is written).
     pub dir_lock: Option<crate::checkpoint::DirLock>,
@@ -235,6 +237,18 @@ impl Job {
         if let Some(ep) = &self.source.endpoint {
             parts.push("--endpoint-url".to_string());
             parts.push(crate::redact::redact_url(ep));
+        }
+        let side_needs_explicit_path_style = |s: &SideSpec| {
+            s.path_style && !needs_path_style(s.endpoint.as_deref()) && !s.url.bucket.contains('.')
+        };
+        if self.path_style_explicit
+            || side_needs_explicit_path_style(&self.source)
+            || self
+                .target
+                .as_ref()
+                .is_some_and(side_needs_explicit_path_style)
+        {
+            parts.push("--path-style".to_string());
         }
         if let Some(region) = &self.source.region {
             parts.push("--region".to_string());
@@ -1050,6 +1064,7 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         compare: compare_mode,
         versions: list_versions,
         no_sign_request: g.no_sign_request,
+        path_style_explicit: g.path_style,
         dir_lock: None,
     };
     if let Some(path) = &job.trace {

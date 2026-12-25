@@ -326,16 +326,65 @@ pub enum PutResultError {
     Failed(String),
 }
 
-/// Optimistic CAS progression state for `<prefix>_checkpoint`.
+/// Typed failure persisting `<prefix>_checkpoint` to S3.
 #[derive(Debug, Clone)]
+pub enum PutCheckpointError {
+    /// Confirmed that this checkpoint write did NOT take effect (clean `412`/`409`
+    /// concurrent conflict, `403`, or post-ambiguous `GET` proved S3 holds `404`
+    /// or a checkpoint not referencing our newly committed part). Safe to delete
+    /// newly committed uncommitted parts.
+    NotPersisted(String),
+    /// Ambiguous write failure where post-failure `GET _checkpoint` also failed,
+    /// timed out, or revealed our part is already referenced by S3's checkpoint.
+    /// Callers MUST NOT blindly delete newly committed part(s).
+    Indeterminate(String),
+}
+
+impl PutCheckpointError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::NotPersisted(m) | Self::Indeterminate(m) => m,
+        }
+    }
+}
+
+/// Optimistic CAS progression state for `<prefix>_checkpoint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum CheckpointCas {
     /// No `_checkpoint` existed when this process opened the prefix: first write
     /// uses `If-None-Match: *`.
     Absent,
-    /// Known current `_checkpoint` ETag: next write uses `If-Match: <etag>`.
+    /// Known current `_checkpoint` strong ETag: next write uses `If-Match: <etag>`.
     Etag(String),
-    /// Endpoint returned `501 NotImplemented` or omitted `ETag`: fall back to plain PUT.
+    /// Endpoint returned `501 NotImplemented`, omitted `ETag`, or returned a weak
+    /// `W/"..."` ETag (RFC 9110 §8.8.3.2 forbids strong `If-Match` against weak
+    /// validators): fall back to plain PUT.
     Unconditional,
+}
+
+/// Convert an HTTP `ETag` response header into a [`CheckpointCas`] state.
+/// Weak ETags (`W/` or `w/`, per RFC 9110 §8.8.3.2) and empty values fall back
+/// to [`CheckpointCas::Unconditional`] so `If-Match` never spuriously 412s.
+fn checkpoint_cas_from_etag(etag: Option<String>) -> CheckpointCas {
+    match etag.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }) {
+        Some(strong) => CheckpointCas::Etag(strong),
+        None => CheckpointCas::Unconditional,
+    }
+}
+
+fn output_call_was_ambiguous(err: &OutputCallError) -> bool {
+    match err {
+        OutputCallError::TimedOut | OutputCallError::Interrupted { attempted: true } => true,
+        OutputCallError::Interrupted { attempted: false } => false,
+        OutputCallError::S3 { ever_ambiguous, .. } => *ever_ambiguous,
+    }
 }
 
 struct ActiveUploadGuard {
@@ -431,7 +480,10 @@ struct RetryPolicy<'a> {
 /// the server-side commit state ambiguous (so rollback MUST unpublish).
 fn commit_error_may_have_committed(err: &S3Error, retried: bool) -> bool {
     match err {
-        S3Error::Timeout(_) | S3Error::Transport(_) | S3Error::XmlParse(_) => true,
+        S3Error::Timeout(_)
+        | S3Error::Transport(_)
+        | S3Error::XmlParse(_)
+        | S3Error::MalformedResponse(_) => true,
         S3Error::Service { code, status, .. } => {
             // If an earlier attempt timed out or lost its response right after
             // S3 assembled the object, a retry returns 404 NoSuchUpload.
@@ -517,10 +569,7 @@ impl S3Output {
 
     /// Seed the `_checkpoint` CAS ETag after loading an existing checkpoint on `--resume`.
     pub fn set_checkpoint_etag(&self, etag: Option<String>) {
-        *self.checkpoint_cas.lock().unwrap() = match etag {
-            Some(e) => CheckpointCas::Etag(e),
-            None => CheckpointCas::Unconditional,
-        };
+        *self.checkpoint_cas.lock().unwrap() = checkpoint_cas_from_etag(etag);
     }
 
     #[inline]
@@ -1532,14 +1581,84 @@ impl S3Output {
         self.unpublish(&objs).await
     }
 
+    /// Verify S3's `_checkpoint` after an ambiguous write failure (e.g. attempt 1
+    /// persisted then returned 500/timeout/disconnect, followed by self-412 on retry).
+    async fn verify_ambiguous_checkpoint(
+        &self,
+        key: &str,
+        expected: &Bytes,
+        cp: &crate::checkpoint::Checkpoint,
+        orig_err: OutputCallError,
+    ) -> Result<(), PutCheckpointError> {
+        let max_bytes = expected.len().max(16 * 1024 * 1024);
+        let url = self.url(key);
+        match self
+            .retry_cleanup_call(self.timeout, || {
+                self.client.get_object_bytes_with_etag(key, max_bytes)
+            })
+            .await
+        {
+            Ok(Some((remote_bytes, remote_etag))) if remote_bytes.as_ref() == expected.as_ref() => {
+                *self.checkpoint_cas.lock().unwrap() = checkpoint_cas_from_etag(remote_etag);
+                Ok(())
+            }
+            Ok(Some((remote_bytes, _))) => {
+                // Even if another writer advanced `_checkpoint` right after our
+                // ambiguous PUT landed, check whether the latest part we tried to
+                // record is already referenced remotely before allowing deletion.
+                let latest_part = cp
+                    .chunks
+                    .last()
+                    .map(|c| c.part_name.as_str())
+                    .filter(|s| !s.is_empty());
+                if let Some(part_name) = latest_part
+                    && let Ok(remote_cp) =
+                        crate::checkpoint::Checkpoint::parse_bytes(&remote_bytes, &cp.identity)
+                    && remote_cp.chunks.iter().any(|c| c.part_name == part_name)
+                {
+                    return Err(PutCheckpointError::Indeterminate(format!(
+                        "concurrent checkpoint conflict writing {} ({}): remote checkpoint already references '{}'; keeping committed part intact",
+                        url,
+                        format_output_call_err(orig_err),
+                        part_name,
+                    )));
+                }
+                Err(PutCheckpointError::NotPersisted(format!(
+                    "cannot write {}: {} (verified remote checkpoint holds different state)",
+                    url,
+                    format_output_call_err(orig_err)
+                )))
+            }
+            Ok(None) => Err(PutCheckpointError::NotPersisted(format!(
+                "cannot write {}: {} (verified remote checkpoint absent)",
+                url,
+                format_output_call_err(orig_err)
+            ))),
+            Err(get_err) => Err(PutCheckpointError::Indeterminate(format!(
+                "cannot verify {} after ambiguous write ({}): GET failed ({}); keeping newly committed part(s) intact to avoid dangling checkpoint references",
+                url,
+                format_output_call_err(orig_err),
+                format_output_call_err(get_err),
+            ))),
+        }
+    }
+
     /// Persist CRC32-framed `_checkpoint` to the S3 output prefix with optimistic CAS:
     /// - First write on a fresh prefix uses `If-None-Match: *`.
-    /// - Subsequent writes use `If-Match: <prev_etag>` when the endpoint returned an `ETag`.
+    /// - Subsequent writes use `If-Match: <prev_etag>` when the endpoint returned a strong `ETag`.
     /// - `501 NotImplemented` gracefully falls back to plain `PUT`.
-    /// - `412`/`409` fails immediately without retrying so concurrent writers abort fast.
-    pub async fn put_checkpoint(&self, cp: &crate::checkpoint::Checkpoint) -> Result<(), String> {
+    /// - Clean `412`/`409` fails immediately without retrying so concurrent writers abort fast.
+    /// - Any ambiguous failure (including self-`412` on retry after a 500/timeout/disconnect)
+    ///   verifies persistence via `GET _checkpoint` before returning or allowing rollback.
+    pub async fn put_checkpoint(
+        &self,
+        cp: &crate::checkpoint::Checkpoint,
+    ) -> Result<(), PutCheckpointError> {
         let key = self.checkpoint_key();
-        let bytes = Bytes::from(cp.serialize_bytes()?);
+        let bytes = Bytes::from(
+            cp.serialize_bytes()
+                .map_err(PutCheckpointError::NotPersisted)?,
+        );
         let sha = S3Client::compute_payload_sha256(&bytes).await;
         let cas = self.checkpoint_cas.lock().unwrap().clone();
         let (if_match, if_none_match_star) = match &cas {
@@ -1561,10 +1680,7 @@ impl S3Output {
             .await;
         match res {
             Ok(new_etag) => {
-                *self.checkpoint_cas.lock().unwrap() = match new_etag {
-                    Some(e) => CheckpointCas::Etag(e),
-                    None => CheckpointCas::Unconditional,
-                };
+                *self.checkpoint_cas.lock().unwrap() = checkpoint_cas_from_etag(new_etag);
                 Ok(())
             }
             Err(OutputCallError::S3 {
@@ -1573,25 +1689,29 @@ impl S3Output {
                 ..
             }) if if_none_match_star || if_match.is_some() => {
                 *self.checkpoint_cas.lock().unwrap() = CheckpointCas::Unconditional;
-                self.retry_cleanup_call(self.timeout, || {
-                    self.client.put_object_conditional_with_sha256(
-                        &key,
-                        "application/octet-stream",
-                        bytes.clone(),
-                        &sha,
-                        None,
-                        false,
-                    )
-                })
-                .await
-                .map(|_| ())
-                .map_err(|e| {
-                    format!(
+                match self
+                    .retry_cleanup_call(self.timeout, || {
+                        self.client.put_object_conditional_with_sha256(
+                            &key,
+                            "application/octet-stream",
+                            bytes.clone(),
+                            &sha,
+                            None,
+                            false,
+                        )
+                    })
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(e) if output_call_was_ambiguous(&e) => {
+                        self.verify_ambiguous_checkpoint(&key, &bytes, cp, e).await
+                    }
+                    Err(e) => Err(PutCheckpointError::NotPersisted(format!(
                         "cannot write {}: {}",
                         self.url(&key),
                         format_output_call_err(e)
-                    )
-                })
+                    ))),
+                }
             }
             Err(OutputCallError::S3 {
                 err:
@@ -1601,16 +1721,19 @@ impl S3Output {
                     },
                 ever_ambiguous: false,
                 ..
-            }) => Err(format!(
+            }) => Err(PutCheckpointError::NotPersisted(format!(
                 "concurrent checkpoint conflict (HTTP {}) writing {}",
                 status,
                 self.url(&key)
-            )),
-            Err(e) => Err(format!(
+            ))),
+            Err(e) if output_call_was_ambiguous(&e) => {
+                self.verify_ambiguous_checkpoint(&key, &bytes, cp, e).await
+            }
+            Err(e) => Err(PutCheckpointError::NotPersisted(format!(
                 "cannot write {}: {}",
                 self.url(&key),
                 format_output_call_err(e)
-            )),
+            ))),
         }
     }
 

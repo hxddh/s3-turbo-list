@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn map_xml_parse_error_treats_unexpected_empty_root_as_unsupported() {
+fn map_xml_parse_error_separates_unsupported_truncated_and_malformed() {
     let err = map_xml_parse_error(
         "unexpected empty root element <ListBucketResult/> (expected <ListVersionsResult>)".into(),
     );
@@ -9,8 +9,19 @@ fn map_xml_parse_error_treats_unexpected_empty_root_as_unsupported() {
         matches!(err, S3Error::UnsupportedResponse(_)),
         "expected UnsupportedResponse, got {err:?}"
     );
-    let normal = map_xml_parse_error("malformed XML token".into());
-    assert!(matches!(normal, S3Error::XmlParse(_)));
+    let truncated = map_xml_parse_error("truncated or unclosed XML construct at EOF".into());
+    assert!(
+        matches!(truncated, S3Error::XmlParse(_)),
+        "expected retryable XmlParse for truncated body, got {truncated:?}"
+    );
+    assert!(truncated.classify(true).is_retryable());
+    let corrupt = map_xml_parse_error("illegal XML character U+0000".into());
+    assert!(
+        matches!(corrupt, S3Error::MalformedResponse(_)),
+        "expected non-retryable MalformedResponse for corrupt XML, got {corrupt:?}"
+    );
+    assert!(!corrupt.classify(true).is_retryable());
+    assert!(corrupt.classify(true).is_setup_error());
 }
 
 #[tokio::test]

@@ -154,6 +154,7 @@ pub(super) fn handle_s3_error(
         S3Error::TlsHostnameMismatch(msg) | S3Error::Tls(msg) => ("TlsError", msg),
         S3Error::InvalidRequest(msg) => ("InvalidRequest", msg),
         S3Error::UnsupportedResponse(msg) => ("UnsupportedResponse", msg),
+        S3Error::MalformedResponse(msg) => ("MalformedResponse", msg),
         S3Error::Credentials(msg) => ("CredentialsProviderError", msg),
         S3Error::CredentialsTransient(msg) => ("CredentialsRefreshTransient", msg),
         S3Error::Transport(msg) | S3Error::XmlParse(msg) => ("TransportFailure", msg),

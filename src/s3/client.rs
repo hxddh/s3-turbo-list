@@ -137,6 +137,9 @@ pub enum S3Error {
     /// Endpoint returned an HTTP 200 XML body with an unexpected root element
     /// (e.g. `<ListBucketResult>` in response to `?versions`).
     UnsupportedResponse(String),
+    /// Endpoint returned a complete HTTP 200 response with syntactically or
+    /// semantically invalid XML (e.g. illegal char ref, negative `<Size>`, bad timestamp).
+    MalformedResponse(String),
     /// Connect, DNS, TLS, or read timed out.
     Timeout(String),
     /// DNS hostname lookup failed (NXDOMAIN / unresolvable host).
@@ -145,7 +148,7 @@ pub enum S3Error {
     Connect(String),
     /// Transient TLS, proxy, or HTTP stream transport error.
     Transport(String),
-    /// Response XML was malformed or truncated.
+    /// Response XML was truncated or empty at EOF (retryable transport/proxy issue).
     XmlParse(String),
 }
 
@@ -171,6 +174,7 @@ impl std::fmt::Display for S3Error {
             | S3Error::Tls(m)
             | S3Error::InvalidRequest(m)
             | S3Error::UnsupportedResponse(m)
+            | S3Error::MalformedResponse(m)
             | S3Error::Timeout(m)
             | S3Error::DnsNotFound(m)
             | S3Error::Connect(m)
@@ -264,6 +268,7 @@ impl S3Error {
             S3Error::TlsHostnameMismatch(_) | S3Error::Tls(_) => ErrorKind::TlsError,
             S3Error::InvalidRequest(_) => ErrorKind::BadRequest,
             S3Error::UnsupportedResponse(_) => ErrorKind::NotImplemented,
+            S3Error::MalformedResponse(_) => ErrorKind::MalformedResponse,
             S3Error::Service { status, code, .. } => {
                 ErrorKind::from_service_response(code.as_deref(), *status)
             }
@@ -280,8 +285,8 @@ impl S3Error {
     }
 
     /// Whether this error is a decisive non-retryable setup/configuration error
-    /// (credentials, TLS, proxy config, invalid request, unsupported response,
-    /// or non-retryable S3 4xx/501/505 service error).
+    /// (credentials, TLS, proxy config, invalid request, unsupported/malformed
+    /// response, or non-retryable S3 4xx/501/505 service error).
     pub fn is_setup_error(&self) -> bool {
         self.classify(true).is_setup_error()
     }
@@ -305,6 +310,7 @@ impl S3Error {
             | S3Error::Tls(_)
             | S3Error::InvalidRequest(_)
             | S3Error::UnsupportedResponse(_)
+            | S3Error::MalformedResponse(_)
             | S3Error::Transport(_)
             | S3Error::XmlParse(_) => false,
         }
@@ -1577,12 +1583,22 @@ fn embedded_xml_error_to_s3_error(err: crate::s3::xml::S3ErrorXml, headers: &Hea
     }
 }
 
+fn is_truncated_xml_error(msg: &str) -> bool {
+    msg.contains("truncated")
+        || msg.contains("unclosed")
+        || msg.contains("empty XML document")
+        || msg.contains("missing result element")
+        || msg.contains("missing CreateSessionResult")
+}
+
 fn map_xml_parse_error(msg: String) -> S3Error {
     if msg.contains("unexpected root element <") || msg.contains("unexpected empty root element <")
     {
         S3Error::UnsupportedResponse(msg)
-    } else {
+    } else if is_truncated_xml_error(&msg) {
         S3Error::XmlParse(msg)
+    } else {
+        S3Error::MalformedResponse(msg)
     }
 }
 

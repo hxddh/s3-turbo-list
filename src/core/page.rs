@@ -253,6 +253,9 @@ pub struct ObjectPage {
     pub(crate) row_flags: Vec<u8>,
     /// Non-MD5 vendor ETags (allocated only when present).
     pub(crate) etag_other: Option<SparseStringArena>,
+    /// Overflow custom storage class names when the 1-byte global interning table
+    /// (>243 custom classes) saturates (`storage_class[i] == OTHER_STORAGE_CLASS`).
+    pub(crate) storage_class_other: Option<SparseStringArena>,
     /// Version IDs for `--versions` (allocated only when present).
     pub(crate) version_id: Option<SparseStringArena>,
     /// Row indices whose single-part MD5 ETag is genuinely all-zero (`0000...0000`).
@@ -283,6 +286,7 @@ impl ObjectPage {
             storage_class: Vec::new(),
             row_flags: Vec::new(),
             etag_other: None,
+            storage_class_other: None,
             version_id: None,
             zero_md5_rows: None,
             versioned: false,
@@ -304,6 +308,7 @@ impl ObjectPage {
             storage_class: Vec::with_capacity(rows),
             row_flags: Vec::with_capacity(rows),
             etag_other: None,
+            storage_class_other: None,
             version_id: None,
             zero_md5_rows: None,
             versioned: false,
@@ -328,6 +333,7 @@ impl ObjectPage {
             storage_class: Vec::new(),
             row_flags: Vec::with_capacity(rows),
             etag_other: None,
+            storage_class_other: None,
             version_id: None,
             zero_md5_rows: None,
             versioned: false,
@@ -364,6 +370,10 @@ impl ObjectPage {
             + self.storage_class.len()
             + self.row_flags.len()
             + self.etag_other.as_ref().map_or(0, |a| a.approx_bytes())
+            + self
+                .storage_class_other
+                .as_ref()
+                .map_or(0, |a| a.approx_bytes())
             + self.version_id.as_ref().map_or(0, |a| a.approx_bytes())
     }
 
@@ -382,6 +392,10 @@ impl ObjectPage {
             + self.row_flags.capacity()
             + self
                 .etag_other
+                .as_ref()
+                .map_or(0, |a| a.data.capacity() + a.entries.capacity() * 12)
+            + self
+                .storage_class_other
                 .as_ref()
                 .map_or(0, |a| a.data.capacity() + a.entries.capacity() * 12)
             + self
@@ -435,6 +449,7 @@ impl ObjectPage {
         out.storage_class.extend_from_slice(&self.storage_class);
         out.row_flags.extend_from_slice(&self.row_flags);
         out.etag_other = self.etag_other.clone();
+        out.storage_class_other = self.storage_class_other.clone();
         out.version_id = self.version_id.clone();
         out.zero_md5_rows = self.zero_md5_rows.clone();
         out.versioned = self.versioned;
@@ -459,6 +474,10 @@ impl ObjectPage {
             || self.row_flags.capacity() > max_rows
             || self
                 .etag_other
+                .as_ref()
+                .is_some_and(|a| a.approx_allocated_bytes() > 64 * 1024)
+            || self
+                .storage_class_other
                 .as_ref()
                 .is_some_and(|a| a.approx_allocated_bytes() > 64 * 1024)
             || self
@@ -561,8 +580,19 @@ impl ObjectPage {
     }
 
     #[inline]
-    pub fn storage_class_name_at(&self, idx: usize) -> Option<std::borrow::Cow<'static, str>> {
-        storage_class_name(self.storage_class[idx])
+    pub fn storage_class_name_at(&self, idx: usize) -> Option<std::borrow::Cow<'_, str>> {
+        let code = self.storage_class[idx];
+        if code == super::props::OTHER_STORAGE_CLASS
+            && let Some(other) = self.storage_class_other_at(idx)
+        {
+            return Some(std::borrow::Cow::Borrowed(other));
+        }
+        storage_class_name(code)
+    }
+
+    #[inline]
+    pub fn storage_class_other_at(&self, idx: usize) -> Option<&str> {
+        self.storage_class_other.as_ref()?.get(idx)
     }
 
     #[inline]
@@ -745,6 +775,7 @@ impl ObjectPage {
         etag_parts: u16,
         has_md5: bool,
         storage_class: u8,
+        storage_class_other: Option<&str>,
         row_flags: u8,
         etag_other: Option<&str>,
         version_id: Option<&str>,
@@ -780,6 +811,11 @@ impl ObjectPage {
                 .get_or_insert_with(SparseStringArena::default)
                 .push(idx, other);
         }
+        if let Some(sc_other) = storage_class_other {
+            self.storage_class_other
+                .get_or_insert_with(SparseStringArena::default)
+                .push(idx, sc_other);
+        }
         if let Some(vid) = version_id {
             self.version_id
                 .get_or_insert_with(SparseStringArena::default)
@@ -810,6 +846,7 @@ impl ObjectPage {
             debug_assert!(self.etag_parts.is_empty());
             debug_assert!(self.storage_class.is_empty());
             debug_assert!(self.etag_other.is_none());
+            debug_assert!(self.storage_class_other.is_none());
             debug_assert!(self.version_id.is_none());
             debug_assert!(self.zero_md5_rows.is_none());
         } else {
@@ -854,6 +891,7 @@ impl ObjectPage {
             );
             return;
         }
+        let dst_idx = self.sizes.len();
         self.push_columns_with_md5(
             src.key(idx),
             src.sizes[idx],
@@ -866,6 +904,11 @@ impl ObjectPage {
             src.etag_other_at(idx),
             src.version_id_at(idx),
         );
+        if let Some(sc_other) = src.storage_class_other_at(idx) {
+            self.storage_class_other
+                .get_or_insert_with(SparseStringArena::default)
+                .push(dst_idx, sc_other);
+        }
     }
 
     /// Whether every row in this page has a direct MD5 ETag (no null/folder
@@ -925,6 +968,12 @@ impl ObjectPage {
                 self.etag_other = None;
             }
         }
+        if let Some(arena) = &mut self.storage_class_other {
+            arena.truncate(new_len);
+            if arena.is_empty() {
+                self.storage_class_other = None;
+            }
+        }
         if let Some(arena) = &mut self.version_id {
             arena.truncate(new_len);
             if arena.is_empty() {
@@ -951,6 +1000,7 @@ impl ObjectPage {
         self.storage_class.clear();
         self.row_flags.clear();
         self.etag_other = None;
+        self.storage_class_other = None;
         self.version_id = None;
         self.zero_md5_rows = None;
         self.versioned = false;
@@ -1002,6 +1052,11 @@ impl ObjectPage {
         self.row_flags.extend_from_slice(&other.row_flags);
         if let Some(src) = other.etag_other.take() {
             self.etag_other
+                .get_or_insert_with(SparseStringArena::default)
+                .append(&src, row_offset);
+        }
+        if let Some(src) = other.storage_class_other.take() {
+            self.storage_class_other
                 .get_or_insert_with(SparseStringArena::default)
                 .append(&src, row_offset);
         }
@@ -1068,6 +1123,17 @@ impl ObjectPage {
         {
             self.etag_other = None;
         }
+        let tail_sc_other = self
+            .storage_class_other
+            .as_mut()
+            .and_then(|a| a.split_off(at));
+        if self
+            .storage_class_other
+            .as_ref()
+            .is_some_and(SparseStringArena::is_empty)
+        {
+            self.storage_class_other = None;
+        }
         let tail_version_id = self.version_id.as_mut().and_then(|a| a.split_off(at));
         if self
             .version_id
@@ -1094,6 +1160,7 @@ impl ObjectPage {
             storage_class: tail_sc,
             row_flags: tail_rf,
             etag_other: tail_etag_other,
+            storage_class_other: tail_sc_other,
             version_id: tail_version_id,
             zero_md5_rows: tail_zero_md5,
             versioned: self.versioned,

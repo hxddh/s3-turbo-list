@@ -1350,6 +1350,7 @@ async fn spawn_diff(
     let key_map = tasks_s3::KeyMap::new(&left_prefix, &right_prefix);
     let left_start = (!start.is_empty()).then(|| start.clone());
     let right_start = left_start.as_deref().map(|k| key_map.to_right(k));
+    let side_bounds = Arc::new(tasks_s3::DiffSideBounds::default());
     let discovery = startup::diff_boundaries_pair(
         startup::DiffDiscoverySide {
             bucket: job.source.url.bucket.clone(),
@@ -1375,6 +1376,7 @@ async fn spawn_diff(
         job.max_keys,
         contexts.shared.clone(),
         contexts.g_state.clone(),
+        Arc::clone(&side_bounds),
     );
     let ranges = Arc::new(
         data_map::RangeOrder::new(1)
@@ -1410,6 +1412,7 @@ async fn spawn_diff(
             tally: Arc::clone(&tally),
             progress: progress.clone(),
         },
+        side_bounds,
     };
     let g_state = contexts.g_state.clone();
     // Mark diff tasks active before spawning monitor (eliminates barrier).
@@ -2882,12 +2885,27 @@ fn finish_s3(
             progress.remaining,
         )
         .with_seq(next_seq);
-        let cp_saved = commit_ok && rt.block_on(out.put_checkpoint(&cp)).is_ok();
+        let cp_res = if commit_ok {
+            rt.block_on(out.put_checkpoint(&cp))
+        } else {
+            Err(crate::s3_output::PutCheckpointError::NotPersisted(
+                "tail part commit failed".to_string(),
+            ))
+        };
+        let cp_saved = cp_res.is_ok();
         let mut rollback_warnings = Vec::new();
-        if !cp_saved && !newly_committed_tail.is_empty() {
-            let unpub = rt.block_on(out.unpublish_part_names(&newly_committed_tail));
-            if let Some(w) = unpub.warning_message(&out.root_url()) {
-                rollback_warnings.push(w);
+        match cp_res {
+            Ok(()) => {}
+            Err(crate::s3_output::PutCheckpointError::NotPersisted(_)) => {
+                if !newly_committed_tail.is_empty() {
+                    let unpub = rt.block_on(out.unpublish_part_names(&newly_committed_tail));
+                    if let Some(w) = unpub.warning_message(&out.root_url()) {
+                        rollback_warnings.push(w);
+                    }
+                }
+            }
+            Err(crate::s3_output::PutCheckpointError::Indeterminate(msg)) => {
+                rollback_warnings.push(msg);
             }
         }
         signal_state.can_force_exit.store(true, Ordering::Release);

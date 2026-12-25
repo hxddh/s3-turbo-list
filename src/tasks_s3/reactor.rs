@@ -11,7 +11,8 @@ use super::chain::{
 use super::split::{
     FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SPLIT_QUEUE_SOFT_CAP, SegmentControl,
     SplitProbePolicy, SplitRange, SplitReceiver, SplitSender, SplitWake,
-    maybe_start_right_split_probes, maybe_start_split_probes, split_channel,
+    maybe_start_right_split_probes, maybe_start_split_probes, prev_dir_resume_cursor,
+    split_channel,
 };
 use super::{JoinFailure, classify_join_failure};
 use crate::core;
@@ -169,6 +170,129 @@ pub const DIFF_OUTPUT_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// and sparse diffs saturate high-RTT endpoints without being capped at 256.
 const DIFF_RANGES_AHEAD: usize = crate::window::AUTO_CEILING;
 
+/// Monotonically-narrowed key-space bounds proven for one side of a diff.
+/// Every recorded bound is an invariant guaranteed by S3's lexicographical
+/// `ListObjectsV2` contract (never populated on unordered S3 Express buckets).
+#[derive(Default)]
+pub struct SideBoundState {
+    inner: Mutex<SideBoundInner>,
+}
+
+const MAX_SIDE_BOUND_GAPS: usize = 64;
+
+#[derive(Default)]
+struct SideBoundInner {
+    /// Proven that this side's prefix contains 0 objects.
+    empty: bool,
+    /// Proven lower bound: every object key on this side is `>= first_key`.
+    first_key: Option<String>,
+    /// Proven upper bound: no object key on this side is strictly `> eof_after`.
+    eof_after: Option<String>,
+    /// Proven empty open intervals `(after, first_after)` where S3 returned
+    /// `first_after` as the very first key strictly `> after`, proving zero
+    /// keys exist in `(after, first_after)`.
+    gaps: Vec<(String, String)>,
+}
+
+impl SideBoundState {
+    pub fn note_empty(&self) {
+        self.inner.lock().unwrap().empty = true;
+    }
+
+    pub fn note_first_key(&self, key: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.first_key.as_deref().is_none_or(|cur| key < cur) {
+            inner.first_key = Some(key.to_string());
+        }
+    }
+
+    pub fn note_eof_after(&self, key: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.eof_after.as_deref().is_none_or(|cur| key < cur) {
+            inner.eof_after = Some(key.to_string());
+        }
+    }
+
+    /// Record that S3 proved zero keys exist strictly between `after` and `next_key`.
+    pub fn note_empty_gap(&self, after: &str, next_key: &str) {
+        if next_key <= after {
+            return;
+        }
+        if after.is_empty() {
+            self.note_first_key(next_key);
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        // Coalesce overlapping/adjacent gaps; if already covered, no-op.
+        for (lo, hi) in &mut inner.gaps {
+            if after >= lo.as_str() && next_key <= hi.as_str() {
+                return;
+            }
+            if after <= hi.as_str() && next_key >= lo.as_str() {
+                if after < lo.as_str() {
+                    *lo = after.to_string();
+                }
+                if next_key > hi.as_str() {
+                    *hi = next_key.to_string();
+                }
+                return;
+            }
+        }
+        if inner.gaps.len() < MAX_SIDE_BOUND_GAPS {
+            inner.gaps.push((after.to_string(), next_key.to_string()));
+        }
+    }
+
+    /// Returns `true` when proven key-space bounds guarantee that listing this
+    /// range (`start_after = start`, optional `prefix = scoped_prefix`, upper
+    /// bound `end`/`end_exclusive`) will yield 0 objects.
+    pub fn range_is_empty(
+        &self,
+        start: &str,
+        scoped_prefix: Option<&str>,
+        end: Option<&str>,
+        end_exclusive: bool,
+    ) -> bool {
+        let inner = self.inner.lock().unwrap();
+        if inner.empty {
+            return true;
+        }
+        let scoped_upper = scoped_prefix.and_then(prev_dir_resume_cursor);
+        let below_key = |fk: &str| {
+            end.is_some_and(|e| e < fk || (end_exclusive && e == fk))
+                || scoped_upper.as_deref().is_some_and(|u| u <= fk)
+        };
+        if let Some(fk) = inner.first_key.as_deref()
+            && below_key(fk)
+        {
+            return true;
+        }
+        if let Some(eof) = inner.eof_after.as_deref() {
+            if !start.is_empty() && start >= eof {
+                return true;
+            }
+            if scoped_prefix.is_some_and(|p| p > eof) {
+                return true;
+            }
+        }
+        for (lo, hi) in &inner.gaps {
+            let above_lo = (!start.is_empty() && start >= lo.as_str())
+                || scoped_prefix.is_some_and(|p| p > lo.as_str());
+            if above_lo && below_key(hi.as_str()) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Shared proven key-space bounds for the left and right sides of a diff run.
+#[derive(Default)]
+pub struct DiffSideBounds {
+    pub left: Arc<SideBoundState>,
+    pub right: Arc<SideBoundState>,
+}
+
 /// The right side of a range-aligned diff (`diff_ranges_task`).
 pub struct DiffRight {
     /// The right side's context: its client, window and bucket.
@@ -176,6 +300,7 @@ pub struct DiffRight {
     pub prefix: String,
     pub compare: core::CompareMode,
     pub ranges: crate::data_map::DiffRanges,
+    pub side_bounds: Arc<DiffSideBounds>,
 }
 
 /// What a range task needs besides the left side's context.
@@ -190,6 +315,9 @@ struct Pairs {
     progress: Option<Arc<crate::data_map::DiffProgress>>,
     /// Shared byte budget capping buffered pages across concurrent diff sides.
     side_budget: Arc<core::SideByteBudget>,
+    /// Shared proven key-space bounds enabling zero-RPC short-circuiting on
+    /// disjoint or asymmetric ranges.
+    side_bounds: Arc<DiffSideBounds>,
 }
 
 /// List a diff range by range: each range of the key space is listed on
@@ -220,6 +348,7 @@ pub async fn diff_ranges_task(
         tally: right.ranges.tally,
         progress: right.ranges.progress,
         side_budget,
+        side_bounds: right.side_bounds,
     };
     pairs.right.start();
     flat_reactor_task(
@@ -401,6 +530,7 @@ impl<'a> ReactorState<'a> {
                         start: String::new(),
                         end: None,
                         scoped_prefix: Some(child_prefix),
+                        resume_start: None,
                         end_exclusive: false,
                         from_discovery: false,
                     },
@@ -651,6 +781,7 @@ impl<'a> ReactorState<'a> {
                                 start: String::new(),
                                 end: None,
                                 scoped_prefix: Some(child_prefix),
+                                resume_start: None,
                                 end_exclusive: false,
                                 from_discovery: false,
                             },
@@ -710,6 +841,7 @@ impl<'a> ReactorState<'a> {
                                     start: String::new(),
                                     end: None,
                                     scoped_prefix: Some(grand_prefix),
+                                    resume_start: None,
                                     end_exclusive: false,
                                     from_discovery: false,
                                 },
@@ -752,6 +884,7 @@ impl<'a> ReactorState<'a> {
                                 start: String::new(),
                                 end: None,
                                 scoped_prefix: Some(child_prefix),
+                                resume_start: None,
                                 end_exclusive: false,
                                 from_discovery: false,
                             },
@@ -837,7 +970,7 @@ impl<'a> ReactorState<'a> {
         for range in ranges {
             let index = self.next_child_index;
             self.next_child_index += 1;
-            linked.insert_after(range.parent, index, &range.start);
+            linked.insert_after(range.parent, index, range.progress_start());
             if self.wal.is_some() {
                 wal_batch.push((
                     index,
@@ -851,10 +984,10 @@ impl<'a> ReactorState<'a> {
             self.pending_children.push((index, range));
         }
         if self.in_key_order && self.pending_children.len() > 1 {
-            // Keep lowest-start child at the back for O(1) `next_child` pop
+            // Keep lowest-key child at the back for O(1) `next_child` pop
             // and O(1) reach check in diff mode.
             self.pending_children
-                .sort_unstable_by(|a, b| b.1.start.cmp(&a.1.start).then(b.0.cmp(&a.0)));
+                .sort_unstable_by(|a, b| b.1.order_key().cmp(a.1.order_key()).then(b.0.cmp(&a.0)));
         }
         if let Some(wal) = &self.wal {
             wal.link_list_children(&wal_batch);
@@ -892,38 +1025,48 @@ impl<'a> ReactorState<'a> {
                     linked.within_reach(idx, DIFF_RANGES_AHEAD)
                 }
             };
-            let (index, start, end, scoped_prefix, end_exclusive, from_hints, from_discovery) =
-                if let Some((index, child)) =
-                    next_child(&mut self.pending_children, self.in_key_order, child_admit)
-                {
-                    (
-                        index,
-                        child.start,
-                        child.end,
-                        child.scoped_prefix,
-                        child.end_exclusive,
-                        false,
-                        child.from_discovery,
-                    )
-                } else if !hol_only
-                    && let Some(pair) = self.held.take().or_else(|| self.hints.next())
-                {
-                    if !self.admit(pair.index) {
-                        self.held = Some(pair);
-                        break;
-                    }
-                    (
-                        pair.index,
-                        pair.start,
-                        pair.end,
-                        pair.prefix,
-                        pair.end_exclusive,
-                        true,
-                        false,
-                    )
-                } else {
+            let (
+                index,
+                start,
+                progress_start,
+                end,
+                scoped_prefix,
+                end_exclusive,
+                from_hints,
+                from_discovery,
+            ) = if let Some((index, child)) =
+                next_child(&mut self.pending_children, self.in_key_order, child_admit)
+            {
+                let progress_start = child.progress_start().to_string();
+                (
+                    index,
+                    child.start,
+                    progress_start,
+                    child.end,
+                    child.scoped_prefix,
+                    child.end_exclusive,
+                    false,
+                    child.from_discovery,
+                )
+            } else if !hol_only && let Some(pair) = self.held.take().or_else(|| self.hints.next()) {
+                if !self.admit(pair.index) {
+                    self.held = Some(pair);
                     break;
-                };
+                }
+                let progress_start = pair.start.clone();
+                (
+                    pair.index,
+                    pair.start,
+                    progress_start,
+                    pair.end,
+                    pair.prefix,
+                    pair.end_exclusive,
+                    true,
+                    false,
+                )
+            } else {
+                break;
+            };
 
             let task_ctx = self.ctx.clone();
             let latency_ms = self.ctx.window.latency_ms();
@@ -939,7 +1082,7 @@ impl<'a> ReactorState<'a> {
             .starting_at(&start);
             if let (Some(pairs), Some(ranges)) = (&self.pairs, &self.ranges) {
                 if let Some(progress) = &pairs.progress {
-                    progress.record_start(index, &start);
+                    progress.record_start(index, &progress_start);
                 }
                 let Some(out) = ranges.take_sender(index) else {
                     error!("diff range {} has no channel", index);
@@ -948,6 +1091,7 @@ impl<'a> ReactorState<'a> {
                     break;
                 };
                 let right_start = pairs.keys.to_right(&start);
+                let right_scoped_prefix = scoped_prefix.as_deref().map(|p| pairs.keys.to_right(p));
                 let right_latency_ms = pairs.right.window.latency_ms();
                 let twin_end = end.as_deref().map(|e| pairs.keys.to_right(e));
                 let twin = Arc::new(
@@ -956,7 +1100,9 @@ impl<'a> ReactorState<'a> {
                     } else {
                         SegmentControl::new_child(twin_end)
                     }
+                    .with_scoped_prefix(right_scoped_prefix)
                     .with_split_wake(self.split_wake.clone(), index)
+                    .with_end_exclusive(end_exclusive)
                     .starting_at(&right_start),
                 );
                 control = control.with_twin(Arc::clone(&twin), pairs.keys.clone());
@@ -1010,6 +1156,7 @@ impl<'a> ReactorState<'a> {
                     &control,
                     express_dir_tree,
                     express_seed,
+                    None,
                 )
                 .await;
                 SegmentOutcome {
@@ -1232,6 +1379,7 @@ impl<'a> ReactorState<'a> {
                                     start: String::new(),
                                     end: None,
                                     scoped_prefix: Some(child_prefix),
+                                    resume_start: None,
                                     end_exclusive: false,
                                     from_discovery: false,
                                 },
@@ -1300,7 +1448,7 @@ impl<'a> ReactorState<'a> {
                 }
                 (
                     batch.boundaries,
-                    batch.exact_leaf_prefixes && !self.in_key_order && self.split_count == 0,
+                    batch.exact_leaf_prefixes && self.split_count == 0,
                 )
             }
         };
@@ -1393,6 +1541,7 @@ impl<'a> ReactorState<'a> {
                                 start: String::new(),
                                 end: None,
                                 scoped_prefix: Some(child_prefix),
+                                resume_start: None,
                                 end_exclusive: false,
                                 from_discovery: false,
                             },
@@ -1427,6 +1576,7 @@ impl<'a> ReactorState<'a> {
             start: pair.start,
             end: pair.end,
             scoped_prefix: pair.prefix,
+            resume_start: None,
             end_exclusive: pair.end_exclusive,
             parent: pair.index,
             from_discovery: false,
@@ -1792,18 +1942,59 @@ async fn run_range(
         let control = Arc::clone(&control);
         Arc::new(move |w: bool| control.set_waiting(w)) as Arc<dyn Fn(bool) + Send + Sync>
     };
-    let fallback_key = start.get(pairs.strip.0..).unwrap_or(&start).to_string();
+    let fallback_src = if !start.is_empty() {
+        start.as_str()
+    } else {
+        control.scoped_prefix().unwrap_or("")
+    };
+    let fallback_key = fallback_src
+        .get(pairs.strip.0..)
+        .unwrap_or(fallback_src)
+        .to_string();
     let mut out =
         crate::data_map::RangeOut::new(ranges, index, out, waiting).with_fallback_key(fallback_key);
     let same_prefix = left_prefix == pairs.right_prefix;
     let left = async {
         let ctx = left_ctx;
-        flat_list_run_to_complete(&ctx, index, &left_prefix, &start, &control, false, None)
-            .await
-            .completed
+        let (end, end_excl) = control.current_end_spec();
+        if !ctx.s3_client.is_s3_express()
+            && pairs.side_bounds.left.range_is_empty(
+                &start,
+                control.scoped_prefix(),
+                end.as_deref(),
+                end_excl,
+            )
+        {
+            control.mark_finished();
+            return true;
+        }
+        flat_list_run_to_complete(
+            &ctx,
+            index,
+            &left_prefix,
+            &start,
+            &control,
+            false,
+            None,
+            Some(pairs.side_bounds.left.as_ref()),
+        )
+        .await
+        .completed
     };
     let right = async {
         let ctx = right_ctx;
+        let (end, end_excl) = twin.current_end_spec();
+        if !ctx.s3_client.is_s3_express()
+            && pairs.side_bounds.right.range_is_empty(
+                &right_start,
+                twin.scoped_prefix(),
+                end.as_deref(),
+                end_excl,
+            )
+        {
+            twin.mark_finished();
+            return true;
+        }
         flat_list_run_to_complete(
             &ctx,
             index,
@@ -1812,6 +2003,7 @@ async fn run_range(
             &twin,
             false,
             None,
+            Some(pairs.side_bounds.right.as_ref()),
         )
         .await
         .completed
@@ -1968,6 +2160,7 @@ fn hand_over(
                     start: cuts[i].clone(),
                     end,
                     scoped_prefix: None,
+                    resume_start: None,
                     end_exclusive: i == last_idx && old_end_exclusive,
                     parent: *child_id,
                     from_discovery: true,

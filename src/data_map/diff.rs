@@ -1503,7 +1503,15 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
                 chunk.file_bytes = 0;
                 if let Some(s3_out) = r.sink.s3() {
                     let cp = wal.record_s3_diff_chunk(chunk, after);
-                    s3_out.put_checkpoint(&cp).await?;
+                    let recorded_cid = cp.chunks.last().map(|c| c.chunk_id);
+                    if let Err(e) = s3_out.put_checkpoint(&cp).await {
+                        if matches!(e, crate::s3_output::PutCheckpointError::NotPersisted(_))
+                            && let Some(cid) = recorded_cid
+                        {
+                            wal.unrecord_s3_chunk(cid);
+                        }
+                        return Err(e.into_message());
+                    }
                 } else {
                     let wal = Arc::clone(wal);
                     let after_owned = after.to_string();
@@ -1543,16 +1551,22 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
                 chunk.file_bytes = file_bytes;
                 let cp = wal.record_s3_diff_chunk(chunk, after);
                 let recorded_cid = cp.chunks.last().map(|c| c.chunk_id);
-                if let Err(e) = s3_out.put_checkpoint(&cp).await {
-                    if let Some(cid) = recorded_cid {
-                        wal.unrecord_s3_chunk(cid);
+                match s3_out.put_checkpoint(&cp).await {
+                    Ok(()) => {}
+                    Err(crate::s3_output::PutCheckpointError::NotPersisted(e)) => {
+                        if let Some(cid) = recorded_cid {
+                            wal.unrecord_s3_chunk(cid);
+                        }
+                        let unpub = s3_out.unpublish_part_names(&[part_name]).await;
+                        return if let Some(w) = unpub.warning_message(&s3_out.root_url()) {
+                            Err(format!("{e}; {w}"))
+                        } else {
+                            Err(e)
+                        };
                     }
-                    let unpub = s3_out.unpublish_part_names(&[part_name]).await;
-                    return if let Some(w) = unpub.warning_message(&s3_out.root_url()) {
-                        Err(format!("{e}; {w}"))
-                    } else {
-                        Err(e)
-                    };
+                    Err(crate::s3_output::PutCheckpointError::Indeterminate(e)) => {
+                        return Err(e);
+                    }
                 }
             } else {
                 let wal = Arc::clone(wal);

@@ -691,7 +691,7 @@ fn summary_page_clear_append_and_empty_split_off_preserve_layout_and_zero_absent
     assert_eq!(full.etag_md5_at(0), &[0u8; 16]);
     assert_eq!(full.etag_parts_at(0), 0);
     full.key_buf_mut().extend_from_slice(b"k2");
-    full.commit_columns(6, 200, [0xBB; 16], 7, false, 0, 0, None, None);
+    full.commit_columns(6, 200, [0xBB; 16], 7, false, 0, None, 0, None, None);
     assert!(!full.has_etag_md5_at(1));
     assert_eq!(full.etag_md5_at(1), &[0u8; 16]);
     assert_eq!(full.etag_parts_at(1), 0);

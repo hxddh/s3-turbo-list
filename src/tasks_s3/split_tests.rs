@@ -918,3 +918,40 @@ async fn test_split_wake_notifies_on_page_one_only_for_blocking_head() {
         "cleared head must not wake on page 1 before next_probe_page"
     );
 }
+
+#[test]
+fn test_diff_exact_leaf_prefix_scoping_syncs_twin_end_exclusive_and_resume_cursors() {
+    let right = Arc::new(SegmentControl::new(None).starting_at(""));
+    let left = SegmentControl::new(None)
+        .starting_at("")
+        .with_twin(Arc::clone(&right), KeyMap::new("l/", "r/"));
+    let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
+    // Simulate parent having already paged through `l/d-1/` (`l/d-1/f9`), so
+    // `l/d/` and `l/d0/` become exact-leaf children while `l/d-1/` stays in parent.
+    left.record_page("l/d-1/f9");
+    right.record_page("r/d-1/f9");
+
+    let cuts = vec![
+        "l/d-1/".to_string(),
+        "l/d/".to_string(),
+        "l/d0/".to_string(),
+    ];
+    assert_eq!(left.apply_cuts_now_into(0, &cuts, true, &tx), 2);
+    // Both left and twin must stop strictly BEFORE `l/d/` (`r/d/`).
+    assert_eq!(left.current_end_spec(), (Some("l/d/".to_string()), true));
+    assert_eq!(right.current_end_spec(), (Some("r/d/".to_string()), true));
+
+    let mut children = Vec::new();
+    while let Ok(c) = rx.try_recv() {
+        children.push(c);
+    }
+    // Emitted descending so LIFO SegmentOrder::insert_after stays sorted.
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].scoped_prefix.as_deref(), Some("l/d0/"));
+    assert_eq!(children[0].resume_start.as_deref(), Some("l/d0"));
+    assert!("l/d/zzz" < children[0].progress_start() && children[0].progress_start() < "l/d0/");
+
+    assert_eq!(children[1].scoped_prefix.as_deref(), Some("l/d/"));
+    assert_eq!(children[1].resume_start.as_deref(), Some("l/d-10"));
+    assert!("l/d-1/zzz" < children[1].progress_start() && children[1].progress_start() < "l/d/");
+}
