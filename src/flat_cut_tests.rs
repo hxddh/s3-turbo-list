@@ -900,3 +900,75 @@ fn run_scale_coarse_varying_suffix_handles_multibyte_utf8_without_panic() {
     let scale2 = super::RunScale::new("199-a", "2🚀-b", "").expect("numeric RunScale");
     assert!(scale2.has_coarse_varying_suffix("199-a", "2🚀-b"));
 }
+
+#[tokio::test]
+async fn cjk_flat_keys_unicode_run_scale_and_fraction_cut_with_low_probes() {
+    // 1. Surrogate-safe Unicode dense mapping across 0xD7FF..=0xE000.
+    let lo_sur = "\u{D7FF}a";
+    let hi_sur = "\u{E002}z";
+    for j in 1..=5u64 {
+        if let Some(c) = super::fraction(lo_sur, hi_sur, j, 6) {
+            assert!(c.as_str() > lo_sur && c.as_str() < hi_sur, "bad cut {c:?}");
+        }
+    }
+    assert_eq!(
+        super::dense_to_char(super::char_to_dense('\u{D7FF}')),
+        Some('\u{D7FF}')
+    );
+    assert_eq!(
+        super::dense_to_char(super::char_to_dense('\u{E000}')),
+        Some('\u{E000}')
+    );
+    assert_eq!(
+        super::char_to_dense('\u{D7FF}') + 1,
+        super::char_to_dense('\u{E000}')
+    );
+
+    // 2. 50,000 pure-CJK initial keys spanning U+4E00..=U+9FA5 (50 pages of 1,000).
+    let span = 0x9FA5u32 - 0x4E00u32 + 1;
+    let mut keys = Vec::with_capacity(50_000);
+    for i in 0..50_000u32 {
+        let cp = 0x4E00u32 + ((u64::from(i) * u64::from(span)) / 50_000) as u32;
+        let ch = char::from_u32(cp).unwrap();
+        keys.push(format!("{ch}-{i:05}"));
+    }
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 50_000);
+
+    // RunScale::new models page 1 (`keys[0]..keys[999]`) cleanly.
+    let scale = super::RunScale::new(&keys[0], &keys[999], "").expect("Unicode RunScale");
+    assert!(scale.alphabet.is_empty());
+    let probes = std::sync::atomic::AtomicUsize::new(0);
+    let sizing = super::size_run_pages_dense(&keys[0], &keys[999], "", &|sa: String| {
+        probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let idx = keys.partition_point(|k| k.as_str() <= sa.as_str());
+        std::future::ready(Ok::<Option<String>, String>(keys.get(idx).cloned()))
+    })
+    .await
+    .unwrap()
+    .expect("CJK dense sizing");
+    let sizing_probes = probes.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        sizing_probes <= 16,
+        "CJK RunScale sizing burned {sizing_probes} probes (expected <= 16)"
+    );
+    assert!(
+        (32..=80).contains(&sizing.reached),
+        "CJK RunScale sizing reached {} pages (expected ~50)",
+        sizing.reached
+    );
+
+    // Quantile cuts across the full CJK keyspace use direct Unicode fraction().
+    let cands = super::quantile_candidates(&keys[999], "", keys.last().unwrap(), 31);
+    assert_eq!(cands.len(), 31);
+    for w in cands.windows(2) {
+        assert!(w[0] < w[1], "candidates must be strictly ascending");
+    }
+    // Total probes (sizing + 31 quantile cuts) stays well under 50 (< data_requests).
+    assert!(
+        sizing_probes + cands.len() < 50,
+        "total CJK probes {} must stay < 50 data requests",
+        sizing_probes + cands.len()
+    );
+}

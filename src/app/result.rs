@@ -275,6 +275,13 @@ impl Failure {
                     "the endpoint does not implement this request (e.g. ListObjectVersions for --versions); `s3tl check` shows what it supports",
                 ),
             ),
+            ErrorKind::MalformedResponse => (
+                ExitCode::Setup,
+                "endpoint.malformed_response",
+                Some(
+                    "the endpoint returned malformed XML or invalid field values; run `s3tl check` against it",
+                ),
+            ),
             ErrorKind::BadRequest => (
                 ExitCode::Setup,
                 "endpoint.bad_request",
@@ -695,11 +702,15 @@ impl RunResult {
         self.error = Some(failure.error);
     }
 
-    /// Append a diagnostic warning when partitioning probes exceed data listing requests.
+    /// Append a diagnostic warning when partitioning probes exceed data listing requests
+    /// (gated by a minimum absolute threshold so tiny 1–3 page buckets with a handful of
+    /// startup sizing probes do not emit false-positive warnings).
     pub fn check_probe_overhead_warning(&mut self) {
+        const MIN_PROBE_WARNING_THRESHOLD: u64 = 10;
         if self.ok
             && let Some(ref st) = self.stats
             && st.requests > 0
+            && st.probes > MIN_PROBE_WARNING_THRESHOLD
             && st.probes > st.requests
         {
             let msg = format!(

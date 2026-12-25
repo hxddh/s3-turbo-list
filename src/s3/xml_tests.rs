@@ -400,20 +400,17 @@ fn gen_size(rng: &mut Rng) -> Option<(u64, String)> {
     Some(match rng.below(20) {
         0 => return None,
         1 => {
-            let v = rng.below(1000);
-            (v, format!("+{v}"))
+            let v = (i64::MAX as u64) + 1 + rng.below(1000);
+            (v, v.to_string())
         }
-        2 => {
-            let v = rng.below(1000);
-            (0, format!("-{v}"))
-        }
+        2 => (u64::MAX, u64::MAX.to_string()),
         3 => {
             let v = rng.below(1000);
             (v, format!("{v:05}"))
         }
         4 => (i64::MAX as u64, i64::MAX.to_string()),
         _ => {
-            let v = rng.next() >> (1 + rng.below(63));
+            let v = rng.next() >> rng.below(64);
             (v, v.to_string())
         }
     })
@@ -1653,4 +1650,57 @@ fn go_zero_time_last_modified_maps_to_null_in_list_v2_and_versions() {
         vpage.markers.last_modified_millis(0),
         crate::core::LAST_MODIFIED_NULL
     );
+}
+
+#[test]
+fn size_parsing_supports_full_u64_and_rejects_negative_or_overflow() {
+    let above_i64 = (i64::MAX as u64) + 1; // 9223372036854775808
+    let v2_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <Contents><Key>k0</Key><Size>0</Size></Contents>
+  <Contents><Key>k1</Key><Size>{}</Size></Contents>
+  <Contents><Key>k2</Key><Size>{above_i64}</Size></Contents>
+  <Contents><Key>k3</Key><Size>{}</Size></Contents>
+</ListBucketResult>"#,
+        i64::MAX,
+        u64::MAX
+    );
+    let mut p = ListV2StreamParser::new(false, Some(8));
+    p.feed(v2_xml.as_bytes()).unwrap();
+    let page = p.finish().unwrap();
+    assert_eq!(page.objects.size(0), 0);
+    assert_eq!(page.objects.size(1), i64::MAX as u64);
+    assert_eq!(page.objects.size(2), above_i64);
+    assert_eq!(page.objects.size(3), u64::MAX);
+
+    let ver_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult>
+  <Version><Key>v1</Key><VersionId>1</VersionId><IsLatest>true</IsLatest><Size>{}</Size></Version>
+</ListVersionsResult>"#,
+        u64::MAX
+    );
+    let mut vp = ListVersionsStreamParser::new(Some(8));
+    vp.feed(ver_xml.as_bytes()).unwrap();
+    let vpage = vp.finish().unwrap();
+    assert_eq!(vpage.versions.size(0), u64::MAX);
+
+    for bad in ["-5", "-0", "+5", "", "abc", "18446744073709551616"] {
+        let bad_xml = format!(
+            "<ListBucketResult><Contents><Key>k</Key><Size>{bad}</Size></Contents></ListBucketResult>"
+        );
+        let mut bp = ListV2StreamParser::new(false, Some(8));
+        let res = bp.feed(bad_xml.as_bytes()).and_then(|()| bp.finish());
+        assert!(res.is_err(), "expected invalid Size '{bad}' to fail");
+        let bad_ver = format!(
+            "<ListVersionsResult><Version><Key>k</Key><VersionId>1</VersionId><Size>{bad}</Size></Version></ListVersionsResult>"
+        );
+        let mut bvp = ListVersionsStreamParser::new(Some(8));
+        let vres = bvp.feed(bad_ver.as_bytes()).and_then(|()| bvp.finish());
+        assert!(
+            vres.is_err(),
+            "expected invalid Version Size '{bad}' to fail"
+        );
+    }
 }

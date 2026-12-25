@@ -765,6 +765,8 @@ where
         crate::window::AUTO_CEILING
     } else {
         final_target
+            .saturating_mul(2)
+            .min(crate::window::AUTO_CEILING)
     };
     let all_exact_leaf = small_tree_cap.is_none()
         && !root_page_truncated

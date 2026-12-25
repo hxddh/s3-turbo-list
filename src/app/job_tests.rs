@@ -267,3 +267,98 @@ fn output_schema_dispatches_accurately_across_parquet_ndjson_and_none() {
     assert!(pq_diff_names.contains(&"left_etag_md5"));
     assert!(pq_diff_names.contains(&"right_etag_md5"));
 }
+
+#[test]
+fn resume_command_preserves_path_style_and_all_identity_flags() {
+    let list_cli: Cli = clap::Parser::try_parse_from([
+        "s3tl",
+        "list",
+        "s3://mybucket/data/",
+        "-o",
+        "/tmp/s3tl-resume-list-out",
+        "--endpoint-url",
+        "https://minio.corp.example:9000",
+        "--path-style",
+        "--region",
+        "ap-southeast-1",
+        "--max-keys",
+        "500",
+        "--versions",
+        "--no-sign-request",
+        "--dry-run",
+    ])
+    .unwrap();
+    let list_job = prepare(&list_cli).unwrap();
+    let list_cmd = list_job.resume_command_string();
+    assert!(list_cmd.contains("--path-style"), "{list_cmd}");
+    assert!(
+        list_cmd.contains("--endpoint-url https://minio.corp.example:9000"),
+        "{list_cmd}"
+    );
+    assert!(list_cmd.contains("--region ap-southeast-1"), "{list_cmd}");
+    assert!(list_cmd.contains("--max-keys 500"), "{list_cmd}");
+    assert!(list_cmd.contains("--versions"), "{list_cmd}");
+    assert!(list_cmd.contains("--no-sign-request"), "{list_cmd}");
+    assert!(list_cmd.ends_with(" --resume"), "{list_cmd}");
+
+    // Round-trip through clap and verify identical CheckpointIdentity & path_style.
+    let reparsed_args: Vec<&str> = list_cmd.split_whitespace().collect();
+    let mut reparsed_with_dry = reparsed_args.clone();
+    reparsed_with_dry.push("--dry-run");
+    let reparsed_cli: Cli = clap::Parser::try_parse_from(&reparsed_with_dry).unwrap();
+    let reparsed_job = prepare(&reparsed_cli).unwrap();
+    assert_eq!(reparsed_job.identity(), list_job.identity());
+    assert!(reparsed_job.source.path_style);
+    assert!(reparsed_job.no_sign_request);
+
+    // Diff with distinct target endpoint + compare mode + explicit --path-style.
+    let diff_cli: Cli = clap::Parser::try_parse_from([
+        "s3tl",
+        "diff",
+        "s3://left-bkt/p/",
+        "s3://right-bkt/q/",
+        "-o",
+        "/tmp/s3tl-resume-diff-out",
+        "--endpoint-url",
+        "https://s3-a.corp.example:9000",
+        "--target-endpoint-url",
+        "https://s3-b.corp.example:9000",
+        "--path-style",
+        "--compare",
+        "size",
+        "--region",
+        "eu-west-1",
+        "--dry-run",
+    ])
+    .unwrap();
+    let diff_job = prepare(&diff_cli).unwrap();
+    let diff_cmd = diff_job.resume_command_string();
+    assert!(diff_cmd.contains("--path-style"), "{diff_cmd}");
+    assert!(diff_cmd.contains("--compare size"), "{diff_cmd}");
+    assert!(
+        diff_cmd.contains("--target-endpoint-url https://s3-b.corp.example:9000"),
+        "{diff_cmd}"
+    );
+    let mut diff_roundtrip: Vec<&str> = diff_cmd.split_whitespace().collect();
+    diff_roundtrip.push("--dry-run");
+    let diff_reparsed_cli: Cli = clap::Parser::try_parse_from(&diff_roundtrip).unwrap();
+    let diff_reparsed = prepare(&diff_reparsed_cli).unwrap();
+    assert_eq!(diff_reparsed.identity(), diff_job.identity());
+    assert!(diff_reparsed.source.path_style);
+    assert!(diff_reparsed.target.as_ref().unwrap().path_style);
+
+    // Non-explicit IP endpoint does not redundantly emit --path-style.
+    let ip_cli: Cli = clap::Parser::try_parse_from([
+        "s3tl",
+        "list",
+        "s3://bkt/",
+        "-o",
+        "/tmp/s3tl-resume-ip-out",
+        "--endpoint-url",
+        "http://127.0.0.1:9000",
+        "--dry-run",
+    ])
+    .unwrap();
+    let ip_cmd = prepare(&ip_cli).unwrap().resume_command_string();
+    assert!(!ip_cmd.contains("--path-style"), "{ip_cmd}");
+}

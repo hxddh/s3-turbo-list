@@ -132,6 +132,7 @@ fn children_past_the_merges_reach_do_not_hold_splits_back() {
                 start: format!("k{index}"),
                 end: None,
                 scoped_prefix: None,
+                resume_start: None,
                 end_exclusive: false,
                 from_discovery: false,
             },
@@ -243,6 +244,7 @@ fn hand_over_splits_pending_children_in_descending_order() {
             start: "a/".to_string(),
             end: Some("z/".to_string()),
             scoped_prefix: None,
+            resume_start: None,
             end_exclusive: false,
             parent: 0,
             from_discovery: true,
@@ -271,4 +273,34 @@ fn hand_over_splits_pending_children_in_descending_order() {
     assert_eq!(emitted[1].end.as_deref(), Some("m/"));
     assert_eq!(emitted[1].parent, 7);
     assert!(emitted[1].from_discovery);
+}
+
+#[test]
+fn side_bound_state_short_circuits_only_proven_empty_ranges() {
+    let bounds = super::SideBoundState::default();
+    bounds.note_first_key("b_000000");
+    bounds.note_eof_after("b_079999");
+
+    // Ranges strictly below `first_key`: empty.
+    assert!(bounds.range_is_empty("a_000000", None, Some("a_099999"), false));
+    assert!(bounds.range_is_empty("a_000000", None, Some("b_000000"), true));
+    // Inclusive end == first_key MUST NOT skip (key `b_000000` belongs to it).
+    assert!(!bounds.range_is_empty("a_000000", None, Some("b_000000"), false));
+    // Overlapping range MUST NOT skip.
+    assert!(!bounds.range_is_empty("b_000000", None, Some("b_010000"), false));
+    // Ranges starting at or past `eof_after`: empty.
+    assert!(bounds.range_is_empty("b_079999", None, None, false));
+    assert!(bounds.range_is_empty("c_000000", None, Some("c_099999"), false));
+
+    // Scoped directory prefixes: `a/` ends strictly before `a0 < b_000000`.
+    assert!(bounds.range_is_empty("", Some("a/"), None, false));
+    // `b_079999` is `<= b_08/`, so `b_08/ > eof_after`: empty.
+    assert!(bounds.range_is_empty("", Some("b_08/"), None, false));
+    // Directory prefix equal to `eof_after` MUST NOT skip (0-byte marker).
+    let dir_bounds = super::SideBoundState::default();
+    dir_bounds.note_first_key("d005/");
+    dir_bounds.note_eof_after("d005/");
+    assert!(!dir_bounds.range_is_empty("", Some("d005/"), None, false));
+    assert!(dir_bounds.range_is_empty("", Some("d004/"), None, false));
+    assert!(dir_bounds.range_is_empty("", Some("d006/"), None, false));
 }

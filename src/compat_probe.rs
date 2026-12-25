@@ -520,6 +520,7 @@ impl ProbeCallError {
             }
             Self::S3(S3Error::InvalidRequest(_)) => Some("invalid_request"),
             Self::S3(S3Error::UnsupportedResponse(_)) => Some("unsupported_response"),
+            Self::S3(S3Error::MalformedResponse(_)) => Some("malformed_response"),
             Self::S3(S3Error::Timeout(_)) | Self::Timeout(_) => Some("timeout"),
             Self::S3(S3Error::DnsNotFound(_)) | Self::S3(S3Error::Connect(_)) => Some("connect"),
             Self::S3(S3Error::Transport(_)) => Some("dispatch"),

@@ -50,6 +50,10 @@ pub(super) struct SplitRange {
     /// `prefix = p` (and `start_after = None` when `start` is empty) so S3
     /// finishes with `IsTruncated = false` at zero boundary overshoot.
     pub(super) scoped_prefix: Option<String>,
+    /// Exclusive start-after cursor recorded in `DiffProgress` when `start` is
+    /// empty for an exact-leaf diff child (`prev_dir_resume_cursor(prev_dir)`),
+    /// ensuring `--resume` never skips a 0-byte directory marker `key == P_i`.
+    pub(super) resume_start: Option<String>,
     /// Whether `end` is exclusive (`k < end`), inherited by the highest child
     /// when a parent preceding an exact leaf-prefix segment is split.
     pub(super) end_exclusive: bool,
@@ -58,6 +62,33 @@ pub(super) struct SplitRange {
     /// `true` when emitted from startup discovery (`hand_over`) rather than a
     /// runtime split of a proven long-tail segment.
     pub(super) from_discovery: bool,
+}
+
+impl SplitRange {
+    /// Key used to keep diff `pending_children` ordered in key order.
+    pub(super) fn order_key(&self) -> &str {
+        if !self.start.is_empty() {
+            &self.start
+        } else {
+            self.scoped_prefix.as_deref().unwrap_or("")
+        }
+    }
+
+    /// Exclusive start-after cursor recorded in `DiffProgress` for this range.
+    pub(super) fn progress_start(&self) -> &str {
+        self.resume_start.as_deref().unwrap_or(&self.start)
+    }
+}
+
+/// Strict upper bound for all keys under a `/`-terminated directory prefix `dir`
+/// that lies strictly before any lexicographically greater non-nested sibling
+/// directory prefix: replaces trailing `'/'` (`0x2F`) with `'0'` (`0x30`).
+pub(super) fn prev_dir_resume_cursor(dir: &str) -> Option<String> {
+    let stem = dir.strip_suffix('/')?;
+    let mut out = String::with_capacity(dir.len());
+    out.push_str(stem);
+    out.push('0');
+    Some(out)
 }
 
 /// Soft queue watermark above which new speculative runtime split probes pause
@@ -772,12 +803,19 @@ impl SegmentControl {
         if cuts.is_empty() {
             return 0;
         }
+        let use_leaf_scope = exact_leaf_prefixes && self.scoped_prefix.is_none();
         if self.finished.load(Ordering::Acquire) {
             if let Some(twin) = self.twin.as_ref()
                 && !twin.control.finished.load(Ordering::Acquire)
             {
                 let cuts_right: Vec<String> = cuts.iter().map(|c| twin.keys.to_right(c)).collect();
-                return self.accept_right_split_now_into(parent, cuts_right, true, split_tx);
+                return self.accept_right_split_with_scope(
+                    parent,
+                    cuts_right,
+                    true,
+                    use_leaf_scope,
+                    split_tx,
+                );
             }
             return 0;
         }
@@ -791,11 +829,16 @@ impl SegmentControl {
                 && !twin.control.finished.load(Ordering::Acquire)
             {
                 let cuts_right: Vec<String> = cuts.iter().map(|c| twin.keys.to_right(c)).collect();
-                return self.accept_right_split_now_into(parent, cuts_right, true, split_tx);
+                return self.accept_right_split_with_scope(
+                    parent,
+                    cuts_right,
+                    true,
+                    use_leaf_scope,
+                    split_tx,
+                );
             }
             return 0;
         }
-        let use_leaf_scope = exact_leaf_prefixes && twin.is_none() && self.scoped_prefix.is_none();
         let children = self.apply_cuts_locked(cuts.iter().cloned(), use_leaf_scope);
         let count = children.len();
         for mut child in children {
@@ -819,36 +862,52 @@ impl SegmentControl {
         let twin_cursor = twin
             .zip(twin_inner.as_ref())
             .map(|(t, ti)| t.keys.to_left(&ti.cursor));
-        let mut cuts: Vec<String> = proposed
-            .into_iter()
+        let mut all_proposed: Vec<String> = proposed.into_iter().collect();
+        all_proposed.sort();
+        all_proposed.dedup();
+        let cuts: Vec<String> = all_proposed
+            .iter()
             .filter(|c| {
                 c.as_str() > inner.cursor.as_str()
                     && twin_cursor.as_deref().is_none_or(|t| c.as_str() > t)
                     && inner.end_before.as_deref().is_none_or(|e| c.as_str() < e)
             })
+            .cloned()
             .collect();
-        cuts.sort();
-        cuts.dedup();
         let Some(first) = cuts.first().cloned() else {
             return Vec::new();
         };
+        let first_pred = all_proposed
+            .iter()
+            .rfind(|p| p.as_str() < first.as_str())
+            .cloned();
         if let (Some(t), Some(ti)) = (twin, twin_inner.as_mut()) {
             ti.end_before = Some(t.keys.to_right(&first));
         }
         let old_end = inner.end_before.replace(first);
         let old_end_exclusive = inner.end_exclusive;
         if exact_leaf_prefixes && old_end.is_none() {
-            // Exact leaf prefixes: parent stops strictly BEFORE `cuts[0]` so
-            // even a 0-byte directory marker equal to `cuts[i]` is owned by
-            // child `i` (`prefix = cuts[i], start_after = None`), and each
-            // child finishes with `IsTruncated = false` at zero overshoot.
+            // Exact leaf prefixes: parent stops strictly BEFORE `cuts[0]` on
+            // both sides so even a 0-byte directory marker equal to `cuts[i]`
+            // is owned exclusively by child `i` (`prefix = cuts[i]`,
+            // `start_after = None`), finishing with `IsTruncated = false` at
+            // zero boundary overshoot.
             inner.end_exclusive = true;
+            if let Some(ti) = twin_inner.as_mut() {
+                ti.end_exclusive = true;
+            }
             let mut children = Vec::with_capacity(cuts.len());
-            for prefix in cuts {
+            for (i, prefix) in cuts.iter().enumerate() {
+                let pred = if i == 0 {
+                    first_pred.as_deref()
+                } else {
+                    Some(cuts[i - 1].as_str())
+                };
                 children.push(SplitRange {
                     start: String::new(),
                     end: None,
-                    scoped_prefix: Some(prefix),
+                    scoped_prefix: Some(prefix.clone()),
+                    resume_start: pred.and_then(prev_dir_resume_cursor),
                     end_exclusive: false,
                     parent: 0,
                     from_discovery: true,
@@ -858,6 +917,9 @@ impl SegmentControl {
             return children;
         }
         inner.end_exclusive = false;
+        if let Some(ti) = twin_inner.as_mut() {
+            ti.end_exclusive = false;
+        }
         let last_idx = cuts.len() - 1;
         let mut children = Vec::with_capacity(cuts.len());
         for (i, start) in cuts.iter().enumerate() {
@@ -865,6 +927,7 @@ impl SegmentControl {
                 start: start.clone(),
                 end: cuts.get(i + 1).cloned().or_else(|| old_end.clone()),
                 scoped_prefix: self.scoped_prefix.clone(),
+                resume_start: None,
                 end_exclusive: i == last_idx && old_end_exclusive,
                 parent: 0, // set by caller
                 from_discovery: false,
@@ -888,6 +951,17 @@ impl SegmentControl {
         from_discovery: bool,
         split_tx: &SplitSender,
     ) -> usize {
+        self.accept_right_split_with_scope(index, proposed_right, from_discovery, false, split_tx)
+    }
+
+    fn accept_right_split_with_scope(
+        &self,
+        index: usize,
+        mut proposed_right: Vec<String>,
+        from_discovery: bool,
+        exact_leaf_prefixes: bool,
+        split_tx: &SplitSender,
+    ) -> usize {
         let Some(twin) = self.twin.as_ref() else {
             return 0;
         };
@@ -905,8 +979,10 @@ impl SegmentControl {
         let left_end = left_inner.end_before.as_deref();
         let right_cursor = right_inner.cursor.as_str();
         let right_end = right_inner.end_before.as_deref();
-        let mut cuts_right: Vec<String> = proposed_right
-            .into_iter()
+        proposed_right.sort();
+        proposed_right.dedup();
+        let cuts_right: Vec<String> = proposed_right
+            .iter()
             .filter(|c| {
                 let c_left = twin.keys.to_left(c);
                 c.as_str() > right_cursor
@@ -914,9 +990,8 @@ impl SegmentControl {
                     && c_left.as_str() > left_cursor
                     && left_end.is_none_or(|e| c_left.as_str() < e)
             })
+            .cloned()
             .collect();
-        cuts_right.sort();
-        cuts_right.dedup();
         let Some(first_right) = cuts_right.first().cloned() else {
             drop(right_inner);
             drop(left_inner);
@@ -925,6 +1000,10 @@ impl SegmentControl {
             }
             return 0;
         };
+        let first_pred_left = proposed_right
+            .iter()
+            .rfind(|p| p.as_str() < first_right.as_str())
+            .map(|p| twin.keys.to_left(p));
         if !from_discovery {
             let cur_pages = twin.control.pages.load(Ordering::Acquire);
             twin.control
@@ -936,27 +1015,51 @@ impl SegmentControl {
             twin.control.splitting.store(false, Ordering::Release);
         }
         let first_left = twin.keys.to_left(&first_right);
-        right_inner.end_before = Some(first_right);
-        right_inner.end_exclusive = false;
         let old_left_end = left_inner.end_before.replace(first_left);
-        let old_left_exclusive = std::mem::replace(&mut left_inner.end_exclusive, false);
+        let use_leaf_scope = exact_leaf_prefixes
+            && from_discovery
+            && old_left_end.is_none()
+            && self.scoped_prefix.is_none();
+        right_inner.end_before = Some(first_right);
+        right_inner.end_exclusive = use_leaf_scope;
+        let old_left_exclusive = std::mem::replace(&mut left_inner.end_exclusive, use_leaf_scope);
         drop(right_inner);
         drop(left_inner);
         let cuts_left: Vec<String> = cuts_right.iter().map(|c| twin.keys.to_left(c)).collect();
         let mut children = Vec::with_capacity(cuts_left.len());
-        let last_idx = cuts_left.len() - 1;
-        for (i, start) in cuts_left.iter().enumerate() {
-            children.push(SplitRange {
-                start: start.clone(),
-                end: cuts_left
-                    .get(i + 1)
-                    .cloned()
-                    .or_else(|| old_left_end.clone()),
-                scoped_prefix: None,
-                end_exclusive: i == last_idx && old_left_exclusive,
-                parent: index,
-                from_discovery,
-            });
+        if use_leaf_scope {
+            for (i, prefix) in cuts_left.iter().enumerate() {
+                let pred = if i == 0 {
+                    first_pred_left.as_deref()
+                } else {
+                    Some(cuts_left[i - 1].as_str())
+                };
+                children.push(SplitRange {
+                    start: String::new(),
+                    end: None,
+                    scoped_prefix: Some(prefix.clone()),
+                    resume_start: pred.and_then(prev_dir_resume_cursor),
+                    end_exclusive: false,
+                    parent: index,
+                    from_discovery: true,
+                });
+            }
+        } else {
+            let last_idx = cuts_left.len() - 1;
+            for (i, start) in cuts_left.iter().enumerate() {
+                children.push(SplitRange {
+                    start: start.clone(),
+                    end: cuts_left
+                        .get(i + 1)
+                        .cloned()
+                        .or_else(|| old_left_end.clone()),
+                    scoped_prefix: self.scoped_prefix.clone(),
+                    resume_start: None,
+                    end_exclusive: i == last_idx && old_left_exclusive,
+                    parent: index,
+                    from_discovery,
+                });
+            }
         }
         children.reverse();
         let accepted = children.len();
@@ -969,7 +1072,7 @@ impl SegmentControl {
                 } else {
                     "runtime"
                 },
-                child.start
+                child.order_key()
             );
             let _ = split_tx.send(child);
         }
@@ -1881,11 +1984,13 @@ pub(super) fn maybe_start_right_split_probes(
         if cursor.is_empty() {
             continue;
         }
+        let scoped = twin_control.scoped_prefix();
+        let seg_prefix = scoped.unwrap_or(right_prefix);
         if let Some(sample) = twin_control.latest_sample()
             && let Some(end_ref) = end.as_deref()
             && let Some(cuts_right) = local_cuts_with_min_span(
                 &sample,
-                right_prefix,
+                seg_prefix,
                 &cursor,
                 end_ref,
                 share,
@@ -1905,7 +2010,7 @@ pub(super) fn maybe_start_right_split_probes(
             && twin_control.pages.load(Ordering::Acquire) >= 2
             && let Some(end_ref) = end.as_deref()
             && same_parent_dir(&cursor, end_ref)
-            && let Some(mid) = crate::flat_cut::flat_cut_candidate(&cursor, right_prefix, end_ref)
+            && let Some(mid) = crate::flat_cut::flat_cut_candidate(&cursor, seg_prefix, end_ref)
         {
             if !right_ctx.is_quit() {
                 twin_control.probe_failures.store(0, Ordering::Relaxed);
@@ -1920,8 +2025,12 @@ pub(super) fn maybe_start_right_split_probes(
         twin_control.reserved.store(share as u32, Ordering::Relaxed);
         twin_control.splitting.store(true, Ordering::Release);
         let probe_ctx = right_ctx.clone();
-        let listing_prefix = right_prefix.to_string();
-        let flat_high = Arc::clone(right_flat_high);
+        let listing_prefix = seg_prefix.to_string();
+        let flat_high = if scoped.is_some() {
+            Arc::new(Mutex::new(None))
+        } else {
+            Arc::clone(right_flat_high)
+        };
         let split_tx = split_tx.clone();
         let deep_tail = policy.deep_tail;
         let flat_leaf_run = twin_control

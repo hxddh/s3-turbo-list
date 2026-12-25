@@ -1869,10 +1869,10 @@ fn parse_etag_fast(
 }
 
 #[inline]
-fn parse_i64_trimmed(s: &str) -> Result<i64, String> {
+fn parse_u64_trimmed(s: &str) -> Result<u64, String> {
     let b = s.as_bytes();
-    if !b.is_empty() && b.len() <= 18 {
-        let mut n: i64 = 0;
+    if !b.is_empty() && b.len() <= 19 {
+        let mut n: u64 = 0;
         let mut ok = true;
         for &c in b {
             let d = c.wrapping_sub(b'0');
@@ -1880,15 +1880,19 @@ fn parse_i64_trimmed(s: &str) -> Result<i64, String> {
                 ok = false;
                 break;
             }
-            n = n * 10 + i64::from(d);
+            n = n * 10 + u64::from(d);
         }
         if ok {
             return Ok(n);
         }
     }
-    s.trim()
-        .parse::<i64>()
-        .map_err(|_| format!("invalid integer '{s}'"))
+    let trimmed = s.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(format!("invalid Size '{s}'"));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("invalid Size '{s}'"))
 }
 
 // ── ListObjectsV2 Sink ─────────────────────────────────────
@@ -1903,6 +1907,7 @@ struct ActiveObject {
     etag_has_md5: bool,
     etag_other: Option<String>,
     storage_class: u8,
+    storage_class_other: Option<String>,
     checksum_mask: u8,
     checksum_unknown: bool,
 }
@@ -1919,6 +1924,7 @@ impl Default for ActiveObject {
             etag_has_md5: false,
             etag_other: None,
             storage_class: 0,
+            storage_class_other: None,
             checksum_mask: 0,
             checksum_unknown: false,
         }
@@ -1937,6 +1943,7 @@ impl ActiveObject {
         self.etag_has_md5 = false;
         self.etag_other = None;
         self.storage_class = 0;
+        self.storage_class_other = None;
         self.checksum_mask = 0;
         self.checksum_unknown = false;
     }
@@ -2280,6 +2287,7 @@ impl XmlSink for ListV2Sink {
                                 self.active.etag_parts,
                                 self.active.etag_has_md5,
                                 self.active.storage_class,
+                                self.active.storage_class_other.as_deref(),
                                 self.active.checksum_mask,
                                 self.active.etag_other.as_deref(),
                                 None,
@@ -2340,7 +2348,7 @@ impl XmlSink for ListV2Sink {
                     }
                     b"Size" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        self.active.size = parse_i64_trimmed(s)?.max(0) as u64;
+                        self.active.size = parse_u64_trimmed(s)?;
                     }
                     b"LastModified" if !self.summary_only => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
@@ -2357,11 +2365,15 @@ impl XmlSink for ListV2Sink {
                     }
                     b"StorageClass" if !self.summary_only => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        self.active.storage_class = if s.is_empty() {
-                            0
+                        if s.is_empty() {
+                            self.active.storage_class = 0;
+                            self.active.storage_class_other = None;
                         } else {
-                            storage_class_code(s)
-                        };
+                            let code = storage_class_code(s);
+                            self.active.storage_class = code;
+                            self.active.storage_class_other =
+                                (code == crate::core::OTHER_STORAGE_CLASS).then(|| s.to_string());
+                        }
                     }
                     b"ChecksumAlgorithm" if !self.summary_only => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
@@ -2411,6 +2423,7 @@ struct ActiveVersion {
     etag_has_md5: bool,
     etag_other: Option<String>,
     storage_class: u8,
+    storage_class_other: Option<String>,
     is_latest: bool,
     has_version_id: bool,
 }
@@ -2427,6 +2440,7 @@ impl Default for ActiveVersion {
             etag_has_md5: false,
             etag_other: None,
             storage_class: 0,
+            storage_class_other: None,
             is_latest: false,
             has_version_id: false,
         }
@@ -2445,6 +2459,7 @@ impl ActiveVersion {
         self.etag_has_md5 = false;
         self.etag_other = None;
         self.storage_class = 0;
+        self.storage_class_other = None;
         self.is_latest = false;
         self.has_version_id = false;
     }
@@ -2803,6 +2818,7 @@ impl XmlSink for ListVersionsSink {
                             self.active.etag_parts,
                             self.active.etag_has_md5,
                             self.active.storage_class,
+                            self.active.storage_class_other.as_deref(),
                             rf,
                             self.active.etag_other.as_deref(),
                             vid,
@@ -2838,6 +2854,7 @@ impl XmlSink for ListVersionsSink {
                             0,
                             false,
                             0,
+                            None,
                             rf,
                             None,
                             vid,
@@ -2895,7 +2912,7 @@ impl XmlSink for ListVersionsSink {
                     }
                     b"Size" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        self.active.size = parse_i64_trimmed(s)?.max(0) as u64;
+                        self.active.size = parse_u64_trimmed(s)?;
                     }
                     b"ETag" => {
                         let (md5, parts, has_md5, other) =
@@ -2907,11 +2924,15 @@ impl XmlSink for ListVersionsSink {
                     }
                     b"StorageClass" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        self.active.storage_class = if s.is_empty() {
-                            0
+                        if s.is_empty() {
+                            self.active.storage_class = 0;
+                            self.active.storage_class_other = None;
                         } else {
-                            storage_class_code(s)
-                        };
+                            let code = storage_class_code(s);
+                            self.active.storage_class = code;
+                            self.active.storage_class_other =
+                                (code == crate::core::OTHER_STORAGE_CLASS).then(|| s.to_string());
+                        }
                     }
                     _ => {}
                 },

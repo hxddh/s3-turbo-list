@@ -53,6 +53,43 @@ pub(crate) struct FlatCut {
 
 // ── Candidate generation (pure) ────────────────────────────
 
+/// Highest dense index for Unicode scalar values after collapsing the UTF-16
+/// surrogate gap (`0xD800..=0xDFFF`, 2,048 code points).
+const UNICODE_DENSE_MAX: u32 = (char::MAX as u32) - 0x800;
+
+/// Map a Unicode scalar value to a contiguous order-preserving dense index
+/// skipping the UTF-16 surrogate gap (`0xD800..=0xDFFF`).
+#[inline]
+fn char_to_dense(c: char) -> u32 {
+    let n = c as u32;
+    if n >= 0xE000 { n - 0x800 } else { n }
+}
+
+/// Inverse of [`char_to_dense`]; returns `None` if `idx > UNICODE_DENSE_MAX`.
+#[inline]
+fn dense_to_char(idx: u32) -> Option<char> {
+    if idx > UNICODE_DENSE_MAX {
+        return None;
+    }
+    let raw = if idx >= 0xD800 { idx + 0x800 } else { idx };
+    char::from_u32(raw)
+}
+
+/// Surrogate-safe Unicode scalar value strictly at fraction `num / den` of `(lo_c, hi_c)`.
+fn code_point_fraction(lo_c: Option<char>, hi_c: char, num: u64, den: u64) -> Option<char> {
+    let a = u64::from(lo_c.map_or(FLOOR_CODE_POINT, char_to_dense));
+    let b = u64::from(char_to_dense(hi_c));
+    let span = b.checked_sub(a)?;
+    if span <= 1 || den == 0 {
+        return None;
+    }
+    let m = a + (span * num) / den;
+    if m <= a || m >= b {
+        return None;
+    }
+    dense_to_char(m as u32)
+}
+
 /// The character after `c` in code-point order, skipping surrogates.
 fn next_char(c: char) -> Option<char> {
     match c as u32 {
@@ -507,6 +544,16 @@ fn fraction(lo: &str, hi: &str, num: u64, den: u64) -> Option<String> {
             return Some(c);
         }
     }
+    if (!hi_c.is_ascii() || lo_c.is_some_and(|c| !c.is_ascii()))
+        && let Some(mid) = code_point_fraction(lo_c, hi_c, num, den)
+    {
+        let mut c = String::with_capacity(d + mid.len_utf8());
+        c.push_str(&lo[..d]);
+        c.push(mid);
+        if inside(&c) {
+            return Some(c);
+        }
+    }
     None
 }
 
@@ -829,20 +876,26 @@ pub(crate) async fn discover_high_key_erased(
         let ceiling = if current.is_ascii() {
             ASCII_CEILING
         } else {
-            char::MAX as u32
+            UNICODE_DENSE_MAX
         };
-        if (current as u32) < ceiling {
+        let cur_coord = if current.is_ascii() {
+            current as u32
+        } else {
+            char_to_dense(current)
+        };
+        if cur_coord < ceiling {
             let scope = high[..pos].to_string();
             // A digit or hex character usually climbs within digits, hex
             // (`0-9A-F` / `0-9a-f`), or alphanumerics: probe the remaining
             // characters in that block plus key alphabet boundaries at once so
             // decimal and hex positions both resolve in a single round.
             // Past ASCII the domain spans a million code points while a
-            // script's keys use a narrow block: step geometrically first.
+            // script's keys use a narrow block: step geometrically across BMP
+            // (+4 .. +65536) in round 1 so CJK/Hangul/Cyrillic bracket fast.
             let first_round: Vec<u64> = if shared_sep {
-                vec![u64::from(current) + 1]
+                vec![u64::from(cur_coord) + 1]
             } else if current.is_ascii_digit() {
-                let mut pts: Vec<u64> = (u64::from(current) + 1..=u64::from('9')).collect();
+                let mut pts: Vec<u64> = (u64::from(cur_coord) + 1..=u64::from('9')).collect();
                 for ch in [':', 'F', 'G', 'Z', 'f', 'g', 'z'] {
                     let v = u64::from(ch);
                     if v <= u64::from(ceiling) {
@@ -858,7 +911,7 @@ pub(crate) async fn discover_high_key_erased(
                 } else {
                     'f'
                 };
-                let mut pts: Vec<u64> = (u64::from(current) + 1..=u64::from(block_end)).collect();
+                let mut pts: Vec<u64> = (u64::from(cur_coord) + 1..=u64::from(block_end)).collect();
                 for ch in ['G', 'Z', 'f', 'g', 'z'] {
                     let v = u64::from(ch);
                     if v > u64::from(block_end) && v <= u64::from(ceiling) {
@@ -869,15 +922,20 @@ pub(crate) async fn discover_high_key_erased(
                 pts.dedup();
                 pts
             } else if !current.is_ascii() {
-                (0..PROBE_FANOUT as u32)
-                    .map(|j| u64::from(current) + 4u64.pow(j))
+                (1..=PROBE_FANOUT as u32)
+                    .map(|j| (u64::from(cur_coord) + 4u64.pow(j)).min(u64::from(ceiling)))
                     .chain(std::iter::once(u64::from(ceiling)))
                     .collect()
             } else {
                 Vec::new()
             };
-            let found = search_last_present(current as u32, ceiling, first_round, |v| {
-                let c = char::from_u32(v).unwrap_or('\u{E000}');
+            let ascii_mode = current.is_ascii();
+            let found = search_last_present(cur_coord, ceiling, first_round, |v| {
+                let c = if ascii_mode {
+                    char::from_u32(v).unwrap_or('\u{7E}')
+                } else {
+                    dense_to_char(v).unwrap_or(char::MAX)
+                };
                 probe_scoped(probe, Some(format!("{}{}", scope, c)), lo, end, &scope)
             })
             .await?;
@@ -1228,15 +1286,16 @@ pub(crate) struct RunScale {
     /// Number of characters the value spans.
     width: usize,
     /// Digit characters, ascending: `0-9` for a digit run, the inferred
-    /// alphabet for an alphanumeric one.
+    /// alphabet for an alphanumeric one, or empty for single-scalar Unicode mode
+    /// (`lo`/`hi` in dense surrogate-free space `0..=UNICODE_DENSE_MAX`).
     alphabet: Vec<u8>,
 }
 
 impl RunScale {
     /// The number system `first..last` is written in, found where they first
     /// differ (as the cut candidates do), never reaching back into `floor`
-    /// (the prefix they were listed under).  `None` when they do not differ
-    /// in a digit or alphanumeric position.
+    /// (the prefix they were listed under). Supports ASCII digits, ASCII
+    /// alphanumerics, and non-ASCII Unicode scalar runs (e.g. CJK).
     pub(crate) fn new(first: &str, last: &str, floor: &str) -> Option<RunScale> {
         if last <= first || !first.starts_with(floor) || !last.starts_with(floor) {
             return None;
@@ -1285,6 +1344,25 @@ impl RunScale {
                 .min(lo_run.len().max(hi_run.len()));
             return Self::with(first, start, lo_run, hi_run, width, alphabet);
         }
+        let mut cd = d;
+        while cd > floor.len() && !first.is_char_boundary(cd) {
+            cd -= 1;
+        }
+        if first.is_char_boundary(cd)
+            && last.is_char_boundary(cd)
+            && let (Some(lo_c), Some(hi_c)) =
+                (first[cd..].chars().next(), last[cd..].chars().next())
+            && (!lo_c.is_ascii() || !hi_c.is_ascii())
+            && hi_c > lo_c
+        {
+            return Some(RunScale {
+                scope: first[..cd].to_string(),
+                lo: u128::from(char_to_dense(lo_c)),
+                hi: u128::from(char_to_dense(hi_c)),
+                width: 1,
+                alphabet: Vec::new(),
+            });
+        }
         None
     }
 
@@ -1294,11 +1372,29 @@ impl RunScale {
     /// Each integer step can then hide an entire multi-page subtree, so a small
     /// `reached` count must not cap budget or skip residual bisection.
     pub(crate) fn has_coarse_varying_suffix(&self, first: &str, last: &str) -> bool {
-        let token_end = self.scope.len() + self.width;
-        self.hi.saturating_sub(self.lo) <= 4
-            && first.len() > token_end
-            && last.len() > token_end
-            && first.as_bytes()[token_end..] != last.as_bytes()[token_end..]
+        if self.hi.saturating_sub(self.lo) > 4 {
+            return false;
+        }
+        if self.alphabet.is_empty() {
+            let Some(f_tail) = first.get(self.scope.len()..) else {
+                return false;
+            };
+            let Some(l_tail) = last.get(self.scope.len()..) else {
+                return false;
+            };
+            let Some(f_after) = f_tail.chars().next().map(|c| &f_tail[c.len_utf8()..]) else {
+                return false;
+            };
+            let Some(l_after) = l_tail.chars().next().map(|c| &l_tail[c.len_utf8()..]) else {
+                return false;
+            };
+            !f_after.is_empty() && !l_after.is_empty() && f_after != l_after
+        } else {
+            let token_end = self.scope.len() + self.width;
+            first.len() > token_end
+                && last.len() > token_end
+                && first.as_bytes()[token_end..] != last.as_bytes()[token_end..]
+        }
     }
 
     /// Infer a [`RunScale`] from a full sorted page of sample keys/prefixes
@@ -1485,6 +1581,11 @@ impl RunScale {
     /// outside the run's alphabet, or precedes the first key.
     pub(crate) fn spans_to(&self, key: &str) -> Option<f64> {
         let tail = key.strip_prefix(self.scope.as_str())?;
+        if self.alphabet.is_empty() {
+            let ch = tail.chars().next()?;
+            let v = u128::from(char_to_dense(ch));
+            return (v >= self.lo).then(|| (v - self.lo) as f64 / (self.hi - self.lo) as f64);
+        }
         let run = if self.alphabet.len() == 10 && self.alphabet[0] == b'0' {
             digit_run(tail, 0)
         } else {
@@ -1514,9 +1615,17 @@ impl RunScale {
 
     /// The key position `num / den` page spans past the first key.
     pub(crate) fn at_fraction(&self, num: u128, den: u128) -> Option<String> {
-        let radix = self.alphabet.len() as u128;
         let offset = mul_div_u128(self.hi - self.lo, num, den.max(1))?;
         let mut v = self.lo.checked_add(offset)?;
+        if self.alphabet.is_empty() {
+            let dense = u32::try_from(v).ok()?;
+            let ch = dense_to_char(dense)?;
+            let mut out = String::with_capacity(self.scope.len() + ch.len_utf8());
+            out.push_str(&self.scope);
+            out.push(ch);
+            return Some(out);
+        }
+        let radix = self.alphabet.len() as u128;
         let mut encoded = vec![0u8; self.width];
         for slot in encoded.iter_mut().rev() {
             *slot = self.alphabet[(v % radix) as usize];
@@ -1557,6 +1666,13 @@ impl RunScale {
     /// `width`-digit value of this scale (e.g. `"fffg"` for 4-digit hex
     /// `"0000"`..`"ffff"`), used to detect post-alphabet tails like `"zzz/"`.
     pub(crate) fn past_ceiling_key(&self) -> Option<String> {
+        if self.alphabet.is_empty() {
+            return self
+                .scope
+                .char_indices()
+                .next_back()
+                .and_then(|(i, _)| bump_at(&self.scope, i));
+        }
         let max_digit = *self.alphabet.last()?;
         let mut ceiling = String::with_capacity(self.scope.len() + self.width);
         ceiling.push_str(&self.scope);

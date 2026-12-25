@@ -68,6 +68,7 @@ fn every_setup_error_kind_maps_to_exit_3() {
         e::ErrorKind::NoSuchBucket,
         e::ErrorKind::InconsistentListing,
         e::ErrorKind::NotImplemented,
+        e::ErrorKind::MalformedResponse,
         e::ErrorKind::BadRequest,
         e::ErrorKind::ClockSkew,
         e::ErrorKind::EndpointUnreachable,
@@ -75,4 +76,52 @@ fn every_setup_error_kind_maps_to_exit_3() {
         assert!(kind.is_setup_error(), "kind {kind:?}");
         assert_eq!(Failure::from_error_kind(kind, "x").exit, ExitCode::Setup);
     }
+}
+
+#[test]
+fn probe_overhead_warning_ignores_tiny_buckets_but_flags_large_probe_overhead() {
+    let mut tiny = RunResult::new("list");
+    tiny.stats = Some(Stats {
+        objects: 2500,
+        folders: 0,
+        bytes: 1024,
+        elapsed_secs: 0.2,
+        throttled: 0,
+        timeouts: 0,
+        top_prefixes: Vec::new(),
+        requests: 3,
+        probes: 6,
+        hedged: 0,
+        head_requests: 0,
+        segments: 1,
+        avg_concurrency: 1.0,
+        peak_concurrency: 1,
+    });
+    tiny.check_probe_overhead_warning();
+    assert!(
+        tiny.warnings.is_empty(),
+        "tiny 3-page bucket with 6 probes must not emit warning: {:?}",
+        tiny.warnings
+    );
+
+    let mut heavy = RunResult::new("list");
+    heavy.stats = Some(Stats {
+        objects: 5000,
+        folders: 0,
+        bytes: 2048,
+        elapsed_secs: 0.5,
+        throttled: 0,
+        timeouts: 0,
+        top_prefixes: Vec::new(),
+        requests: 5,
+        probes: 15,
+        hedged: 0,
+        head_requests: 0,
+        segments: 1,
+        avg_concurrency: 1.0,
+        peak_concurrency: 1,
+    });
+    heavy.check_probe_overhead_warning();
+    assert_eq!(heavy.warnings.len(), 1);
+    assert!(heavy.warnings[0].contains("partitioning probes (15)"));
 }

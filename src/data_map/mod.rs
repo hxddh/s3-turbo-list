@@ -224,7 +224,7 @@ impl ListStreamState {
                     let recorded_cid = cp.chunks.last().map(|c| c.chunk_id);
                     match s3_out.put_checkpoint(&cp).await {
                         Ok(()) => Ok(()),
-                        Err(e) => {
+                        Err(crate::s3_output::PutCheckpointError::NotPersisted(e)) => {
                             if let Some(cid) = recorded_cid {
                                 wal_ref.unrecord_s3_chunk(cid);
                             }
@@ -234,6 +234,11 @@ impl ListStreamState {
                             } else {
                                 Err(e)
                             }
+                        }
+                        Err(crate::s3_output::PutCheckpointError::Indeterminate(e)) => {
+                            // Persistence is indeterminate: keep `part_name` intact so
+                            // S3 `_checkpoint` cannot be left pointing at a deleted part.
+                            Err(e)
                         }
                     }
                 }

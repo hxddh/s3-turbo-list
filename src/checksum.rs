@@ -106,6 +106,7 @@ fn classify(err: &S3Error) -> HeadError {
         | S3Error::Tls(m)
         | S3Error::InvalidRequest(m)
         | S3Error::UnsupportedResponse(m)
+        | S3Error::MalformedResponse(m)
         | S3Error::DnsNotFound(m)
         | S3Error::Connect(m)
         | S3Error::Transport(m)

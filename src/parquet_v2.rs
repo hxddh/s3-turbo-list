@@ -2476,9 +2476,23 @@ fn encode_storage_class_column(
         );
     }
 
-    // General path: map observed `u8` storage-class codes directly to dense dict indices.
+    // General path: map observed `u8` storage-class codes directly to dense dict indices,
+    // or fall back to exact string resolution when any page carries overflow `storage_class_other`.
     let extra = extra_storage_classes_snapshot();
     let known_len = KNOWN_STORAGE_CLASSES.len();
+    let any_overflow = pages.iter().any(|p| p.storage_class_other.is_some());
+
+    if any_overflow {
+        return encode_storage_class_column_overflow(
+            col,
+            compression,
+            pages,
+            total_rows,
+            &extra,
+            known_len,
+        );
+    }
+
     let resolve_name = |code: u8| -> Option<&str> {
         if code == 0 {
             None
@@ -2581,6 +2595,180 @@ fn encode_storage_class_column(
         def_levels,
         val_buf,
         Encoding::RleDictionary,
+        total_rows,
+        num_nulls,
+        Some(stats),
+        Some(unencoded_bytes as i64),
+    )
+}
+
+#[inline]
+fn resolve_storage_class_row<'a>(
+    p: &'a ObjectPage,
+    idx: usize,
+    code: u8,
+    extra: &'a [std::sync::Arc<str>],
+    known_len: usize,
+) -> Option<&'a str> {
+    if code == 0 {
+        None
+    } else if code == OTHER_STORAGE_CLASS {
+        p.storage_class_other_at(idx).or(Some("OTHER"))
+    } else if (code as usize) <= known_len {
+        Some(KNOWN_STORAGE_CLASSES[(code as usize) - 1])
+    } else {
+        extra
+            .get((code as usize) - known_len - 1)
+            .map(|s| s.as_ref())
+    }
+}
+
+/// Lossless `storage_class` encoder for Row Groups with `storage_class_other`
+/// overflow (>243 custom vendor storage classes process-wide). Keeps `RLE_DICTIONARY`
+/// when this Row Group has `<= 256` distinct classes and seamlessly falls back to
+/// `Encoding::Plain` `BYTE_ARRAY` when `> 256` distinct classes appear.
+#[cold]
+fn encode_storage_class_column_overflow(
+    col: &'static ColumnSpec,
+    compression: CompressionConfig,
+    pages: &[ObjectPage],
+    total_rows: usize,
+    extra: &[std::sync::Arc<str>],
+    known_len: usize,
+) -> Result<EncodedColumnChunk, String> {
+    let mut dict_map: std::collections::HashMap<&str, u8> = std::collections::HashMap::new();
+    let mut dict_names: Vec<&str> = Vec::with_capacity(64);
+    let mut use_plain = false;
+    let mut num_nulls = 0usize;
+    let mut unencoded_bytes = 0usize;
+    let mut min_name: Option<&[u8]> = None;
+    let mut max_name: Option<&[u8]> = None;
+
+    for p in pages {
+        for (idx, &c) in p.storage_class.iter().enumerate() {
+            let Some(name) = resolve_storage_class_row(p, idx, c, extra, known_len) else {
+                num_nulls += 1;
+                continue;
+            };
+            let nb = name.as_bytes();
+            unencoded_bytes += nb.len();
+            if min_name.is_none_or(|m| nb < m) {
+                min_name = Some(nb);
+            }
+            if max_name.is_none_or(|m| nb > m) {
+                max_name = Some(nb);
+            }
+            if !use_plain && !dict_map.contains_key(name) {
+                if dict_names.len() == 256 {
+                    use_plain = true;
+                } else {
+                    let d = dict_names.len() as u8;
+                    dict_map.insert(name, d);
+                    dict_names.push(name);
+                }
+            }
+        }
+    }
+
+    let non_null = total_rows - num_nulls;
+    if non_null == 0 {
+        return encode_all_null_column(col, total_rows);
+    }
+
+    if !use_plain {
+        let mut dict_bytes = Vec::with_capacity(dict_names.len() * 16);
+        for name in &dict_names {
+            let nb = name.as_bytes();
+            dict_bytes.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+            dict_bytes.extend_from_slice(nb);
+        }
+        let bw = bit_width_u64((dict_names.len().saturating_sub(1)) as u64).max(1);
+        let mut rle = RleU8Encoder::new(bw, 64);
+        let def_levels = if num_nulls == 0 {
+            for p in pages {
+                for (idx, &c) in p.storage_class.iter().enumerate() {
+                    let name =
+                        resolve_storage_class_row(p, idx, c, extra, known_len).expect("non-null");
+                    rle.put(dict_map[name]);
+                }
+            }
+            encode_constant_def_levels(total_rows, 1)
+        } else {
+            let mut def = RleU8Encoder::new(1, 64);
+            for p in pages {
+                for (idx, &c) in p.storage_class.iter().enumerate() {
+                    if let Some(name) = resolve_storage_class_row(p, idx, c, extra, known_len) {
+                        def.put(1);
+                        rle.put(dict_map[name]);
+                    } else {
+                        def.put(0);
+                    }
+                }
+            }
+            def.finish()
+        };
+        let body = rle.finish();
+        let mut val_buf = Vec::with_capacity(1 + body.len());
+        val_buf.push(bw);
+        val_buf.extend_from_slice(&body);
+        let stats = ColumnStats::bytes(
+            min_name,
+            max_name,
+            Some(dict_names.len() as i64),
+            num_nulls as i64,
+        );
+        return finalize_column_chunk(
+            col,
+            compression,
+            Some((dict_bytes, dict_names.len() as u32)),
+            def_levels,
+            val_buf,
+            Encoding::RleDictionary,
+            total_rows,
+            num_nulls,
+            Some(stats),
+            Some(unencoded_bytes as i64),
+        );
+    }
+
+    // >256 distinct custom storage classes in one Row Group: lossless PLAIN BYTE_ARRAY.
+    let mut val_buf = Vec::with_capacity(unencoded_bytes + non_null * 4);
+    let def_levels = if num_nulls == 0 {
+        for p in pages {
+            for (idx, &c) in p.storage_class.iter().enumerate() {
+                let nb = resolve_storage_class_row(p, idx, c, extra, known_len)
+                    .expect("non-null")
+                    .as_bytes();
+                val_buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+                val_buf.extend_from_slice(nb);
+            }
+        }
+        encode_constant_def_levels(total_rows, 1)
+    } else {
+        let mut def = RleU8Encoder::new(1, 64);
+        for p in pages {
+            for (idx, &c) in p.storage_class.iter().enumerate() {
+                if let Some(name) = resolve_storage_class_row(p, idx, c, extra, known_len) {
+                    def.put(1);
+                    let nb = name.as_bytes();
+                    val_buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+                    val_buf.extend_from_slice(nb);
+                } else {
+                    def.put(0);
+                }
+            }
+        }
+        def.finish()
+    };
+
+    let stats = ColumnStats::bytes(min_name, max_name, None, num_nulls as i64);
+    finalize_column_chunk(
+        col,
+        compression,
+        None,
+        def_levels,
+        val_buf,
+        Encoding::Plain,
         total_rows,
         num_nulls,
         Some(stats),
@@ -3160,6 +3348,7 @@ pub(crate) fn encode_list_row_group(
     )?);
     for p in &mut pages {
         p.storage_class = Vec::new();
+        p.storage_class_other = None;
     }
 
     if layout == Layout::ListVersions {

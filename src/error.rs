@@ -29,6 +29,7 @@ pub enum ErrorKind {
     CredentialsProvider,
     CredentialsTransient,
     NotImplemented,
+    MalformedResponse,
     BadRequest,
     ClockSkew,
     Unknown,
@@ -61,6 +62,7 @@ impl ErrorKind {
             | Self::EndpointUnreachable
             | Self::TlsError
             | Self::NotImplemented
+            | Self::MalformedResponse
             | Self::BadRequest
             | Self::ClockSkew
             | Self::Unknown => false,
@@ -86,6 +88,7 @@ impl ErrorKind {
             | Self::EndpointUnreachable
             | Self::TlsError
             | Self::NotImplemented
+            | Self::MalformedResponse
             | Self::BadRequest
             | Self::ClockSkew => true,
             Self::StreamTimeout
@@ -131,6 +134,7 @@ impl ErrorKind {
             Self::EndpointUnreachable => "EndpointUnreachable",
             Self::TlsError => "TlsError",
             Self::NotImplemented => "NotImplemented",
+            Self::MalformedResponse => "MalformedResponse",
             Self::BadRequest => "BadRequest",
             Self::ClockSkew => "RequestTimeTooSkewed",
             Self::Unknown => "Unknown",
