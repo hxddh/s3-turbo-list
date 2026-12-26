@@ -405,6 +405,21 @@ pub fn redact_url(url: &str) -> String {
     format!("{scheme}://<redacted>")
 }
 
+/// Redact credentials, session tokens, signatures, sensitive XML/JSON/KV
+/// fields, reflected auth headers, embedded URL userinfo, and AWS access key
+/// IDs from arbitrary diagnostic or service error text without truncating.
+pub(crate) fn redact_sensitive_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let s = redact_xml_sensitive_tags(raw);
+    let s = redact_json_secret_fields(&s);
+    let s = redact_header_lines(&s);
+    let s = redact_embedded_urls(&s);
+    let s = redact_sensitive_kv(&s);
+    redact_aws_key_ids(&s)
+}
+
 /// Sanitize a diagnostic HTTP error body before persisting to `--trace` or logs,
 /// redacting reflected authorization/session headers, sensitive XML elements,
 /// query tokens, embedded URLs, and AWS access key IDs, then truncating cleanly
@@ -413,12 +428,7 @@ pub(crate) fn redact_error_body(raw: &str, max_bytes: usize) -> String {
     if raw.is_empty() || max_bytes == 0 {
         return String::new();
     }
-    let s = redact_xml_sensitive_tags(raw);
-    let s = redact_json_secret_fields(&s);
-    let s = redact_header_lines(&s);
-    let s = redact_embedded_urls(&s);
-    let s = redact_sensitive_kv(&s);
-    let mut s = redact_aws_key_ids(&s);
+    let mut s = redact_sensitive_text(raw);
     if s.len() > max_bytes {
         let mut end = max_bytes;
         while end > 0 && !s.is_char_boundary(end) {
@@ -451,32 +461,69 @@ fn find_ascii_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usiz
     None
 }
 
+fn find_xml_close_tag(haystack: &str, close_prefix_lower: &str, from: usize) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let mut search = from;
+    while let Some(pos) = find_ascii_ci(haystack, close_prefix_lower, search) {
+        let after = pos + close_prefix_lower.len();
+        if after < bytes.len() && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace()) {
+            return Some(pos);
+        }
+        search = after;
+    }
+    None
+}
+
 fn redact_xml_sensitive_tags(input: &str) -> String {
     const TAGS: &[&str] = &[
         "awsaccesskeyid",
+        "accesskeyid",
         "secretaccesskey",
         "sessiontoken",
         "securitytoken",
         "signatureprovided",
+        "signature",
+        "stringtosign",
     ];
     let mut cur = input.to_string();
     for &tag in TAGS {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
+        let open_prefix = format!("<{tag}");
+        let close_prefix = format!("</{tag}");
         let mut out = String::with_capacity(cur.len());
         let mut pos = 0;
-        while let Some(start) = find_ascii_ci(&cur, &open, pos) {
-            let val_start = start + open.len();
+        let mut search = 0;
+        let mut changed = false;
+        while let Some(start) = find_ascii_ci(&cur, &open_prefix, search) {
+            let after_name = start + open_prefix.len();
+            let bytes = cur.as_bytes();
+            if after_name >= bytes.len()
+                || !(bytes[after_name] == b'>' || bytes[after_name].is_ascii_whitespace())
+            {
+                search = after_name;
+                continue;
+            }
+            let Some(rel_gt) = cur[after_name..].find('>') else {
+                break;
+            };
+            let gt = after_name + rel_gt;
+            // Self-closing tag `<Tag .../>` carries no inner text value.
+            if gt > after_name && bytes[gt - 1] == b'/' {
+                search = gt + 1;
+                continue;
+            }
+            let val_start = gt + 1;
             out.push_str(&cur[pos..val_start]);
             out.push_str("<redacted>");
-            if let Some(end) = find_ascii_ci(&cur, &close, val_start) {
+            changed = true;
+            if let Some(end) = find_xml_close_tag(&cur, &close_prefix, val_start) {
                 pos = end;
+                search = end;
             } else {
                 pos = cur.len();
                 break;
             }
         }
-        if pos == 0 {
+        if !changed {
             continue;
         }
         out.push_str(&cur[pos..]);
@@ -551,7 +598,10 @@ fn redact_embedded_urls(input: &str) -> String {
         let mut end = start;
         while end < bytes.len()
             && !bytes[end].is_ascii_whitespace()
-            && !matches!(bytes[end], b'"' | b'\'' | b'<' | b'>' | b')' | b']')
+            && !matches!(
+                bytes[end],
+                b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}' | b',' | b';'
+            )
         {
             end += 1;
         }
@@ -574,26 +624,43 @@ fn redact_sensitive_kv(input: &str) -> String {
         "x-amz-credential=",
         "aws_secret_access_key=",
         "aws_session_token=",
+        "aws_access_key_id=",
+        "awsaccesskeyid=",
+        "signature=",
+        "password=",
     ];
     let mut cur = input.to_string();
     for &key in KEYS {
         let mut out = String::with_capacity(cur.len());
         let mut pos = 0;
-        while let Some(start) = find_ascii_ci(&cur, key, pos) {
+        let mut search = 0;
+        let mut changed = false;
+        while let Some(start) = find_ascii_ci(&cur, key, search) {
+            let bytes = cur.as_bytes();
+            let prev_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            if !prev_ok {
+                search = start + key.len();
+                continue;
+            }
             let val_start = start + key.len();
             out.push_str(&cur[pos..val_start]);
-            let bytes = cur.as_bytes();
             let mut end = val_start;
             while end < bytes.len()
                 && !bytes[end].is_ascii_whitespace()
-                && !matches!(bytes[end], b'&' | b'<' | b'>' | b'"' | b'\'')
+                && !matches!(
+                    bytes[end],
+                    b'&' | b'<' | b'>' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                )
             {
                 end += 1;
             }
             out.push_str("<redacted>");
+            changed = true;
             pos = end;
+            search = end;
         }
-        if pos == 0 {
+        if !changed {
             continue;
         }
         out.push_str(&cur[pos..]);
@@ -613,6 +680,13 @@ fn redact_json_secret_fields(input: &str) -> String {
         "\"idtoken\"",
         "\"token\"",
         "\"secret\"",
+        "\"x-amz-security-token\"",
+        "\"x-amz-s3session-token\"",
+        "\"signature\"",
+        "\"password\"",
+        "\"aws_access_key_id\"",
+        "\"aws_secret_access_key\"",
+        "\"aws_session_token\"",
     ];
     let mut cur = input.to_string();
     for &field in FIELDS {

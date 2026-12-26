@@ -34,7 +34,7 @@ fn simd_json_needs_escape_matches_scalar_with_utf8_and_boundaries() {
     for len in [0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 95, 96] {
         let base = vec![b'x'; len];
         assert!(!json_needs_escape(&base));
-        for &special in &[0x00u8, 0x09, 0x0a, 0x1f, b'"', b'\\'] {
+        for &special in &[0x00u8, 0x09, 0x0a, 0x1f, b'"', b'\\', 0xe2] {
             for pos in [0, len / 2, len.saturating_sub(1)] {
                 if pos >= len {
                     continue;

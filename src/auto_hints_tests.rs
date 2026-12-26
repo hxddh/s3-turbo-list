@@ -106,6 +106,7 @@ async fn run_discovery_full(
                 keys: if leaf { 1000 } else { 0 },
                 first_key: leaf.then(|| format!("{p}part-00000")),
                 last_key: leaf.then(|| format!("{p}part-00999")),
+                direct_keys: Vec::new(),
             })
         }
     })
@@ -150,6 +151,7 @@ async fn test_startup_discovery_reports_files_next_to_folders() {
         keys: 998,
         first_key: Some(first.to_string()),
         last_key: Some(last.to_string()),
+        direct_keys: Vec::new(),
     };
     let discovery = discover_with_probe("", 16, |p| {
         let result = match p.as_str() {
@@ -394,6 +396,7 @@ async fn test_root_probe_gets_pages_and_truncated_probes_leave_tails() {
                     keys: 0,
                     first_key: None,
                     last_key: None,
+                    direct_keys: Vec::new(),
                 })
             }
         },
@@ -425,6 +428,7 @@ async fn test_untruncated_or_flat_pages_leave_no_tail() {
             keys: 1000,
             first_key: Some("k0".into()),
             last_key: Some("k9".into()),
+            direct_keys: Vec::new(),
         })
     })
     .await;
@@ -492,6 +496,7 @@ async fn test_startup_discovery_keeps_first_key_of_pages_without_prefixes() {
                     keys: 1000,
                     first_key: Some(format!("{p}first")),
                     last_key: Some(format!("{p}last")),
+                    direct_keys: Vec::new(),
                 })
             }
         }
@@ -696,6 +701,7 @@ async fn test_startup_discovery_probe_errors_are_non_fatal() {
                 keys: 0,
                 first_key: None,
                 last_key: None,
+                direct_keys: Vec::new(),
             })
         } else {
             Err("probe failed".to_string())
@@ -725,6 +731,7 @@ async fn test_single_page_decision_honors_max_keys() {
         root_last_key: None,
         tails: Vec::new(),
         exact_leaf_prefixes: false,
+        exact_direct_keys: Vec::new(),
     };
     // The probe returned the whole listing in one page, and the run's page
     // size can too.
@@ -748,6 +755,7 @@ async fn test_single_page_decision_requires_untruncated_page() {
         root_last_key: None,
         tails: Vec::new(),
         exact_leaf_prefixes: false,
+        exact_direct_keys: Vec::new(),
     };
     assert!(!truncated.is_single_page_listing(None));
     // Structure found: partitioned by boundaries, not by this shortcut.
@@ -760,6 +768,7 @@ async fn test_single_page_decision_requires_untruncated_page() {
         root_last_key: None,
         tails: Vec::new(),
         exact_leaf_prefixes: false,
+        exact_direct_keys: Vec::new(),
     };
     assert!(!structured.is_single_page_listing(None));
 }
@@ -1187,6 +1196,7 @@ async fn test_deep_single_child_chain_fast_forwards_in_parallel_rtt() {
                     keys: 0,
                     first_key: None,
                     last_key: None,
+                    direct_keys: Vec::new(),
                 })
             }
         },
@@ -1238,6 +1248,7 @@ async fn test_wide_hex_root_prefixes_produce_scale_sample_and_lean_page1() {
                     keys: 0,
                     first_key: None,
                     last_key: None,
+                    direct_keys: Vec::new(),
                 })
             }
         },
@@ -1352,6 +1363,7 @@ async fn test_wide_prefix_root_marker_and_multi_family_flat_post_scope() {
                     keys: usize::from(p.is_empty()),
                     first_key: p.is_empty().then(|| "_SUCCESS".into()),
                     last_key: p.is_empty().then(|| "_SUCCESS".into()),
+                    direct_keys: Vec::new(),
                 })
             }
         },
@@ -1555,6 +1567,7 @@ async fn test_v334_distribution_matrix_multi_family_gapped_wide_and_small_c() {
                     keys: 0,
                     first_key: None,
                     last_key: None,
+                    direct_keys: Vec::new(),
                 })
             }
         },
@@ -1791,6 +1804,7 @@ async fn hive_daily_and_hourly_date_prefixes_avoid_coarse_scale_short_circuit() 
                         keys: 0,
                         first_key: None,
                         last_key: None,
+                        direct_keys: Vec::new(),
                     });
                 }
                 let mut collected = Vec::new();
@@ -1815,6 +1829,7 @@ async fn hive_daily_and_hourly_date_prefixes_avoid_coarse_scale_short_circuit() 
                     keys: 0,
                     first_key: None,
                     last_key: None,
+                    direct_keys: Vec::new(),
                 })
             }
         },
@@ -1880,6 +1895,7 @@ async fn hive_daily_and_hourly_date_prefixes_avoid_coarse_scale_short_circuit() 
                         keys: 0,
                         first_key: None,
                         last_key: None,
+                        direct_keys: Vec::new(),
                     });
                 }
                 let mut collected = Vec::new();
@@ -1904,6 +1920,7 @@ async fn hive_daily_and_hourly_date_prefixes_avoid_coarse_scale_short_circuit() 
                     keys: 0,
                     first_key: None,
                     last_key: None,
+                    direct_keys: Vec::new(),
                 })
             }
         },
@@ -2340,6 +2357,7 @@ async fn test_depth_zero_exact_leaf_stops_without_depth_one_probes() {
                     keys: 0,
                     first_key: None,
                     last_key: None,
+                    direct_keys: Vec::new(),
                 })
             }
         },
@@ -2393,6 +2411,7 @@ async fn head_progress_prunes_small_multilevel_date_tree_without_depth2_probe_st
                     keys: 0,
                     first_key: None,
                     last_key: None,
+                    direct_keys: Vec::new(),
                 })
             }
         },

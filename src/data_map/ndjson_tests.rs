@@ -157,3 +157,54 @@ fn ndjson_formats_negative_zero_and_positive_timestamps_and_nulls_go_zero_time()
     assert_eq!(lines[4]["last_modified"], "2023-11-14T22:13:20.987Z");
     assert!(lines[5]["last_modified"].is_null());
 }
+
+#[test]
+fn ndjson_escapes_unicode_line_and_paragraph_separators() {
+    let mut page = core::ObjectPage::with_capacity(3, 256);
+    let k_ls = "dir/before\u{2028}after.txt";
+    let k_ps = "dir/para\u{2029}sep\"\\end.txt";
+    let k_euro = "dir/price—€100/数据.parquet";
+    for (i, k) in [k_ls, k_ps, k_euro].into_iter().enumerate() {
+        page.push_columns_with_md5(
+            k,
+            i as u64 + 1,
+            1_700_000_000_000,
+            [0; 16],
+            0,
+            false,
+            1,
+            0,
+            None,
+            None,
+        );
+    }
+    let mut buf = Vec::new();
+    let mut cache = DatePrefixCache::default();
+    let mut prefix_stats = PrefixStats::default();
+    let mut folder = PrefixRunFolder::default();
+    let mut stats = ListStreamingStats::default();
+    assert!(format_list_stdout_batch(
+        &mut prefix_stats,
+        &mut folder,
+        &mut stats,
+        &mut buf,
+        &mut cache,
+        page,
+    ));
+    let text = String::from_utf8(buf).unwrap();
+    assert!(
+        !text.contains('\u{2028}') && !text.contains('\u{2029}'),
+        "raw U+2028/U+2029 must never appear in NDJSON output: {text:?}"
+    );
+    assert!(text.contains("\\u2028"), "expected \\u2028 escape: {text}");
+    assert!(text.contains("\\u2029"), "expected \\u2029 escape: {text}");
+    let raw_lines: Vec<&str> = text.lines().collect();
+    assert_eq!(raw_lines.len(), 3, "must stay strictly 1 JSON object/line");
+    let parsed: Vec<serde_json::Value> = raw_lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(parsed[0]["key"], k_ls);
+    assert_eq!(parsed[1]["key"], k_ps);
+    assert_eq!(parsed[2]["key"], k_euro);
+}

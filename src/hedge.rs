@@ -69,7 +69,7 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = A>,
 {
-    let permit = window.acquire(kind).await;
+    let mut permit = window.acquire(kind).await;
     let started = Instant::now();
     let deadline = started + timeout;
     let schedule = |since: Instant| match window.hedge_delay(kind) {
@@ -77,6 +77,7 @@ where
         None => Next::Check(Instant::now() + RECHECK),
     };
     let mut next = schedule(started);
+    permit.mark_dispatched();
     let first_fut = make();
     tokio::pin!(first_fut);
     let mut first_permit = Some(permit);
@@ -134,10 +135,11 @@ where
             if let Some(delay) = delay {
                 let permit = window.claim_hedge(kind).then(|| window.try_acquire(kind));
                 next = match permit {
-                    Some(Some(permit)) => {
+                    Some(Some(mut permit)) => {
                         let now = Instant::now();
                         latest_sent = now;
                         let slot = sent_count - 1;
+                        permit.mark_dispatched();
                         hedges[slot] = Some(Attempt {
                             request: Box::pin(make()),
                             permit: Some(permit),

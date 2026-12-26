@@ -744,18 +744,88 @@ pub(super) fn format_list_stdout_batch(
 }
 
 /// Write a JSON string literal: SIMD/SWAR fast path for strings without
-/// control bytes, `"` or `\`, falling back to `serde_json::to_writer` only
-/// when escaping is needed.
+/// control bytes, `"`, `\`, or `0xE2`, falling back to a cold zero-allocation
+/// escaper that also escapes `U+2028` / `U+2029` line terminators for NDJSON
+/// consumers (e.g. Python `str.splitlines()`).
 #[inline]
 fn push_json_str(out: &mut Vec<u8>, s: &str) -> Result<(), serde_json::Error> {
     let bytes = s.as_bytes();
     if crate::utils::json_needs_escape(bytes) {
-        return serde_json::to_writer(&mut *out, s);
+        push_json_str_escaped(out, bytes);
+        return Ok(());
     }
     out.push(b'"');
     out.extend_from_slice(bytes);
     out.push(b'"');
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn push_json_str_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.extend_from_slice(&bytes[start..i]);
+                }
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                out.extend_from_slice(&buf);
+                i += 1;
+                start = i;
+                continue;
+            }
+            0xe2 if i + 2 < bytes.len()
+                && bytes[i + 1] == 0x80
+                && matches!(bytes[i + 2], 0xa8 | 0xa9) =>
+            {
+                if start < i {
+                    out.extend_from_slice(&bytes[start..i]);
+                }
+                out.extend_from_slice(if bytes[i + 2] == 0xa8 {
+                    b"\\u2028"
+                } else {
+                    b"\\u2029"
+                });
+                i += 3;
+                start = i;
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if start < i {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        out.extend_from_slice(esc);
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(b'"');
 }
 
 static TWO_DIGITS: &[u8; 200] = b"\

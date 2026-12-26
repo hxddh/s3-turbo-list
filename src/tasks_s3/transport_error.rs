@@ -88,6 +88,7 @@ pub(super) fn handle_s3_error(
         code,
         message,
         request_id,
+        bucket_region,
         body_excerpt,
         ..
     } = err
@@ -96,10 +97,23 @@ pub(super) fn handle_s3_error(
         if kind.is_throttle() || is_throttle_response(code.as_deref(), Some(status)) {
             ctx.g_state.inc_throttled();
         }
+        let detected_region = bucket_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && crate::s3::endpoint::validate_region(r).is_ok());
+        let mut msg = message.unwrap_or_else(|| "Unknown S3 error".into());
+        if matches!(
+            kind,
+            ErrorKind::PermanentRedirect | ErrorKind::AuthHeaderMalformed
+        ) && let Some(region) = detected_region
+            && !msg.contains(region)
+        {
+            msg = format!("{msg} (bucket region: {region}; retry with --region {region})");
+        }
         write_trace(
             ctx,
             traced
-                .failure(ctx, status, code.clone(), message.clone(), retryable)
+                .failure(ctx, status, code.clone(), Some(msg.clone()), retryable)
                 .map(|mut event| {
                     event.request_id = request_id.clone();
                     event.truncated_raw_body = body_excerpt.clone();
@@ -108,14 +122,17 @@ pub(super) fn handle_s3_error(
         );
         debug!(
             "Service error: code={:?}, msg={:?}, http={}",
-            code, message, status
+            code, msg, status
         );
-        return Err(FlatRuntimeError::new(
-            kind,
-            message.unwrap_or_else(|| "Unknown S3 error".into()),
-            next_start.into(),
-        )
-        .with_s3_error_details(status, code, request_id, body_excerpt, tracker));
+        return Err(
+            FlatRuntimeError::new(kind, msg, next_start.into()).with_s3_error_details(
+                status,
+                code,
+                request_id,
+                body_excerpt,
+                tracker,
+            ),
+        );
     }
 
     if matches!(kind, ErrorKind::ClientConnectionTimeout) {

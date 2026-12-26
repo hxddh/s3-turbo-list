@@ -475,40 +475,72 @@ async fn diff_boundaries_pair_inner(
         ),
     );
 
-    // Exact depth-0 leaf prefix union for multi-directory diffs: when both sides
-    // have zero root keys, untruncated root pages, no flat runs/tails, and
-    // pairwise prefix-free direct children, preserve the complete union WITHOUT
-    // `filter_non_redundant_boundaries` so every directory on either side runs
-    // with exact `prefix = dir/` and zero boundary overshoot.
     let side_is_empty = |d: &auto_hints::StartupDiscovery| {
         !d.root_page_truncated && d.root_page_keys == 0 && d.boundaries.is_empty()
+    };
+    // Pre-seed per-side key-space bounds from non-empty flat root discovery
+    // immediately so disjoint flat diffs (which bypass
+    // `discover_single_primary_flat_diff`) short-circuit empty opposite-side
+    // ranges on the very first wave. Never call `note_empty()` from an advisory
+    // `delimiter="/"` probe: only positive keys observed on a flat root page
+    // prove `first_key` (and `eof_after` when untruncated).
+    let preseed_side = |client: &crate::s3::S3Client,
+                        sa: Option<&str>,
+                        disc: &auto_hints::StartupDiscovery,
+                        bound: &crate::tasks_s3::SideBoundState| {
+        if client.is_s3_express() || sa.is_some() {
+            return;
+        }
+        if disc.boundaries.is_empty() && disc.root_page_keys > 0 {
+            if let Some(fk) = disc.root_first_key.as_deref() {
+                bound.note_first_key(fk);
+            }
+            if !disc.root_page_truncated
+                && let Some(lk) = disc.root_last_key.as_deref()
+            {
+                bound.note_eof_after(lk);
+            }
+        }
+    };
+    preseed_side(&left_client, left_sa, &left_disc, &side_bounds.left);
+    preseed_side(&right_client, right_sa, &right_disc, &side_bounds.right);
+
+    // Exact leaf prefix union for multi-directory diffs (both depth-0 and
+    // complete nested trees, with optional bounded root/ancestor direct files):
+    // preserve the complete union WITHOUT `filter_non_redundant_boundaries` so
+    // every leaf directory runs with exact `prefix = dir/` and every direct
+    // file after `first_dir` runs as an exact 1-key segment with zero overshoot.
+    let side_exact_covered = |d: &auto_hints::StartupDiscovery| {
+        d.exact_leaf_prefixes
+            || side_is_empty(d)
+            || (!d.root_page_truncated
+                && d.boundaries.is_empty()
+                && d.root_page_keys <= auto_hints::MAX_EXACT_DIRECT_KEYS
+                && d.exact_direct_keys.len() == d.root_page_keys)
     };
     if left_sa.is_none()
         && right_sa.is_none()
         && !left_client.is_s3_express()
         && !right_client.is_s3_express()
-        && (left_disc.exact_leaf_prefixes || side_is_empty(&left_disc))
-        && (right_disc.exact_leaf_prefixes || side_is_empty(&right_disc))
+        && side_exact_covered(&left_disc)
+        && side_exact_covered(&right_disc)
         && (left_disc.exact_leaf_prefixes || right_disc.exact_leaf_prefixes)
         && acc.is_empty()
         && right_disc.boundaries.iter().all(|k| keys.holds_right(k))
+        && right_disc
+            .exact_direct_keys
+            .iter()
+            .all(|k| keys.holds_right(k))
     {
-        let mut merged =
-            Vec::with_capacity(left_disc.boundaries.len() + right_disc.boundaries.len());
-        merged.extend(left_disc.boundaries.iter().cloned());
-        merged.extend(right_disc.boundaries.iter().map(|k| keys.to_left(k)));
-        merged.sort();
-        merged.dedup();
-        let direct_prefix_free = merged.len() >= 2
-            && merged.len() <= crate::window::AUTO_CEILING
-            && merged.iter().all(|b| {
-                b.ends_with('/')
-                    && b.starts_with(&left.prefix)
-                    && b.len() > left.prefix.len()
-                    && !b[left.prefix.len()..b.len() - 1].contains('/')
-            })
-            && merged.windows(2).all(|w| !w[1].starts_with(&w[0]));
-        if direct_prefix_free {
+        let mut dirs = Vec::with_capacity(left_disc.boundaries.len() + right_disc.boundaries.len());
+        dirs.extend(left_disc.boundaries.iter().cloned());
+        dirs.extend(right_disc.boundaries.iter().map(|k| keys.to_left(k)));
+        let mut direct = Vec::with_capacity(
+            left_disc.exact_direct_keys.len() + right_disc.exact_direct_keys.len(),
+        );
+        direct.extend(left_disc.exact_direct_keys.iter().cloned());
+        direct.extend(right_disc.exact_direct_keys.iter().map(|k| keys.to_left(k)));
+        if let Some(merged) = build_exact_leaf_cuts(dirs, direct, &left.prefix) {
             return crate::tasks_s3::DiscoveryBatch {
                 boundaries: merged,
                 exact_leaf_prefixes: true,
@@ -789,7 +821,20 @@ pub async fn startup_boundaries_from(
                 head_progress,
             )
             .await;
-            let exact_leaf_prefixes = discovery.exact_leaf_prefixes && start_after.is_none();
+            if discovery.exact_leaf_prefixes
+                && start_after.is_none()
+                && !client.is_s3_express()
+                && let Some(cuts) = build_exact_leaf_cuts(
+                    discovery.boundaries.clone(),
+                    discovery.exact_direct_keys.clone(),
+                    prefix,
+                )
+            {
+                return crate::tasks_s3::DiscoveryBatch {
+                    boundaries: cuts,
+                    exact_leaf_prefixes: true,
+                };
+            }
             let (effective_structural, effective_flat) = match window.latency_target() {
                 Some(cap) if latency_sized => (
                     structural_target
@@ -819,7 +864,7 @@ pub async fn startup_boundaries_from(
             .await;
             crate::tasks_s3::DiscoveryBatch {
                 boundaries,
-                exact_leaf_prefixes,
+                exact_leaf_prefixes: false,
             }
         } => {
             if let Some(sa) = start_after {
@@ -829,6 +874,68 @@ pub async fn startup_boundaries_from(
         }
         _ = quit_requested(g_state) => None,
     }
+}
+
+/// Build a validated, pairwise-disjoint exact-leaf cut list combining leaf
+/// directory prefixes (`dirs`, each ending in `/`) and any direct root/ancestor
+/// keys (`direct_keys`) sorting at or after `dirs[0]` (keys `< dirs[0]` are
+/// already owned by Segment 0 via `end_before = Some(dirs[0]), end_exclusive = true`).
+fn build_exact_leaf_cuts(
+    mut dirs: Vec<String>,
+    mut direct_keys: Vec<String>,
+    root_prefix: &str,
+) -> Option<Vec<String>> {
+    dirs.sort();
+    dirs.dedup();
+    if dirs.is_empty()
+        || !dirs
+            .iter()
+            .all(|b| b.ends_with('/') && b.starts_with(root_prefix) && b.len() > root_prefix.len())
+        || !dirs.windows(2).all(|w| !w[1].starts_with(&w[0]))
+    {
+        return None;
+    }
+    let first_dir = dirs[0].clone();
+    direct_keys.sort();
+    direct_keys.dedup();
+    let mut merged = Vec::with_capacity(dirs.len() + direct_keys.len());
+    merged.extend(dirs.iter().cloned());
+    for k in direct_keys {
+        if !k.starts_with(root_prefix) || k.len() <= root_prefix.len() {
+            return None;
+        }
+        // Any direct key already covered by an exact leaf directory (e.g. a
+        // 0-byte directory marker `dir/` echoed in both Contents and
+        // CommonPrefixes) is owned by that directory segment.
+        let idx = dirs.partition_point(|d| d.as_str() <= k.as_str());
+        if idx > 0 && k.starts_with(&dirs[idx - 1]) {
+            continue;
+        }
+        if k.ends_with('/') {
+            // Unexpected `/`-terminated key not in `dirs`; fall back conservatively.
+            return None;
+        }
+        if k.as_str() >= first_dir.as_str() {
+            merged.push(k);
+        }
+    }
+    merged.sort();
+    merged.dedup();
+    if merged.len() < 2 || merged.len() > crate::window::AUTO_CEILING {
+        return None;
+    }
+    // Every consecutive pair `(a, b)` must be non-nested and preserve a strict
+    // exclusive DiffProgress resume boundary between `a` and `b`.
+    let valid = merged.windows(2).all(|w| {
+        if w[0].ends_with('/') {
+            !w[1].starts_with(&w[0])
+                && crate::tasks_s3::prev_dir_resume_cursor(&w[0])
+                    .is_some_and(|c| c.as_str() < w[1].as_str())
+        } else {
+            w[0] < w[1]
+        }
+    });
+    valid.then_some(merged)
 }
 
 #[allow(clippy::too_many_arguments)]

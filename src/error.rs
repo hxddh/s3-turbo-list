@@ -153,7 +153,7 @@ impl ErrorKind {
             | Some("InvalidToken")
             | Some("TokenRefreshRequired") => Self::ExpiredToken,
             Some("InvalidAccessKeyId") => Self::InvalidAccessKey,
-            Some("PermanentRedirect") => Self::PermanentRedirect,
+            Some("PermanentRedirect") | Some("TemporaryRedirect") => Self::PermanentRedirect,
             Some("SignatureDoesNotMatch") => Self::SignatureDoesNotMatch,
             Some("AuthorizationHeaderMalformed") => Self::AuthHeaderMalformed,
             Some("SlowDown") | Some("SlowDownException") => Self::SlowDown,

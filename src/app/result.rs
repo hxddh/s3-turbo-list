@@ -131,11 +131,13 @@ pub struct Failure {
 
 impl Failure {
     pub fn new(exit: ExitCode, code: &'static str, message: impl Into<String>) -> Self {
+        let raw_message = message.into();
+        let message = crate::redact::redact_sensitive_text(&raw_message);
         Self {
             exit,
             error: ErrorInfo {
                 code,
-                message: message.into(),
+                message,
                 retryable: matches!(exit, ExitCode::Retryable | ExitCode::Interrupted),
                 stage: default_error_stage(code),
                 retry_after_ms: default_retry_after_ms(exit, code),
@@ -186,6 +188,13 @@ impl Failure {
     /// JSON error code, stage, recovery action, and operator hint.
     pub fn from_error_kind(kind: e::ErrorKind, message: impl Into<String>) -> Self {
         use e::ErrorKind;
+        let message = message.into();
+        let detected_region = matches!(
+            kind,
+            ErrorKind::PermanentRedirect | ErrorKind::AuthHeaderMalformed
+        )
+        .then(|| extract_detected_bucket_region(&message))
+        .flatten();
         let (exit, code, hint): (ExitCode, &'static str, Option<&str>) = match kind {
             ErrorKind::MissingCredentials => (
                 ExitCode::Setup,
@@ -316,15 +325,33 @@ impl Failure {
             ),
         };
         let failure = Self::new(exit, code, message);
-        match hint {
-            Some(h) => failure.hint(h),
-            None => failure,
+        if let Some(region) = detected_region {
+            failure.hint(format!(
+                "bucket is in region '{region}'; pass --region {region}, or omit --region to auto-detect"
+            ))
+        } else {
+            match hint {
+                Some(h) => failure.hint(h),
+                None => failure,
+            }
         }
     }
 
     pub fn interrupted(message: impl Into<String>) -> Self {
         Self::new(ExitCode::Interrupted, "interrupted", message)
     }
+}
+
+fn extract_detected_bucket_region(message: &str) -> Option<String> {
+    let rest = message.split("(bucket region: ").nth(1)?;
+    let candidate = rest
+        .split([';', ')'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    crate::s3::endpoint::validate_region(candidate)
+        .ok()
+        .map(|()| candidate.to_string())
 }
 
 /// One side of a list or diff.

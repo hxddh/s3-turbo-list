@@ -554,7 +554,9 @@ fn word_needs_json_escape(w: u64) -> bool {
     let has_quote = xq.wrapping_sub(LOW_ONES) & !xq & HIGH_BITS;
     let xs = w ^ 0x5c5c_5c5c_5c5c_5c5c;
     let has_slash = xs.wrapping_sub(LOW_ONES) & !xs & HIGH_BITS;
-    (has_ctrl | has_quote | has_slash) != 0
+    let xe = w ^ 0xe2e2_e2e2_e2e2_e2e2;
+    let has_e2 = xe.wrapping_sub(LOW_ONES) & !xe & HIGH_BITS;
+    (has_ctrl | has_quote | has_slash | has_e2) != 0
 }
 
 #[inline]
@@ -566,7 +568,7 @@ fn json_needs_escape_swar(bytes: &[u8]) -> bool {
         }
     }
     for &b in remainder {
-        if b < 0x20 || b == b'"' || b == b'\\' {
+        if b < 0x20 || b == b'"' || b == b'\\' || b == 0xe2 {
             return true;
         }
     }
@@ -583,6 +585,7 @@ unsafe fn json_needs_escape_avx2(bytes: &[u8]) -> bool {
     let ctrl_max = _mm256_set1_epi8(0x1f);
     let quote = _mm256_set1_epi8(b'"' as i8);
     let slash = _mm256_set1_epi8(b'\\' as i8);
+    let lead_e2 = _mm256_set1_epi8(0xe2u8 as i8);
     let mut i = 0usize;
     let len = bytes.len();
     while i + 32 <= len {
@@ -590,7 +593,11 @@ unsafe fn json_needs_escape_avx2(bytes: &[u8]) -> bool {
         let is_ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(v, ctrl_max), v);
         let is_quote = _mm256_cmpeq_epi8(v, quote);
         let is_slash = _mm256_cmpeq_epi8(v, slash);
-        let hit = _mm256_or_si256(_mm256_or_si256(is_ctrl, is_quote), is_slash);
+        let is_e2 = _mm256_cmpeq_epi8(v, lead_e2);
+        let hit = _mm256_or_si256(
+            _mm256_or_si256(is_ctrl, is_quote),
+            _mm256_or_si256(is_slash, is_e2),
+        );
         if _mm256_movemask_epi8(hit) != 0 {
             return true;
         }
@@ -608,11 +615,12 @@ fn json_needs_escape_neon(bytes: &[u8]) -> bool {
         let ctrl_lim = vdupq_n_u8(0x20);
         let quote = vdupq_n_u8(b'"');
         let slash = vdupq_n_u8(b'\\');
+        let lead_e2 = vdupq_n_u8(0xe2);
         while i + 16 <= len {
             let v = vld1q_u8(bytes.as_ptr().add(i));
             let hit = vorrq_u8(
                 vorrq_u8(vcltq_u8(v, ctrl_lim), vceqq_u8(v, quote)),
-                vceqq_u8(v, slash),
+                vorrq_u8(vceqq_u8(v, slash), vceqq_u8(v, lead_e2)),
             );
             if vmaxvq_u8(hit) != 0 {
                 return true;
@@ -623,7 +631,8 @@ fn json_needs_escape_neon(bytes: &[u8]) -> bool {
     json_needs_escape_swar(&bytes[i..])
 }
 
-/// SIMD-accelerated JSON string escape predicate (`< 0x20`, `"` or `\`).
+/// SIMD-accelerated JSON string escape predicate (`< 0x20`, `"`, `\`, or `0xE2`
+/// lead byte for Unicode line/paragraph separators `U+2028`/`U+2029`).
 #[inline]
 pub(crate) fn json_needs_escape(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "x86_64")]

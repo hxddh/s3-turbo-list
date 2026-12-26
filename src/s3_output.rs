@@ -843,7 +843,7 @@ impl S3Output {
                         self.mark_answered();
                     }
                     if commit_error_may_have_committed(&e, attempt > 1)
-                        || matches!(e, S3Error::Service { status, .. } if status >= 500)
+                        || matches!(e, S3Error::Service { status, .. } if status >= 500 && status != 501)
                     {
                         ever_ambiguous = true;
                     }
@@ -1380,17 +1380,30 @@ impl S3Output {
                             upload_id,
                             parts: mp_parts,
                             bytes,
-                        } => (
-                            key.clone(),
-                            *bytes,
+                        } => {
                             // Use upload_timeout (60s default) because server-side
                             // CompleteMultipartUpload assembly can take >10s on large parts.
-                            self.retry_call_with_abort(self.upload_timeout, &commit_abort, || {
-                                self.client
-                                    .complete_multipart_upload(key, upload_id, mp_parts)
-                            })
-                            .await,
-                        ),
+                            let mut res = self
+                                .retry_call_with_abort(self.upload_timeout, &commit_abort, || {
+                                    self.client
+                                        .complete_multipart_upload(key, upload_id, mp_parts)
+                                })
+                                .await;
+                            if let Err(ref err) = res
+                                && matches!(
+                                    err,
+                                    OutputCallError::TimedOut
+                                        | OutputCallError::S3 {
+                                            ever_ambiguous: true,
+                                            ..
+                                        }
+                                )
+                                && self.verify_multipart_landed(key, *bytes).await
+                            {
+                                res = Ok(());
+                            }
+                            (key.clone(), *bytes, res)
+                        }
                     };
                     match res {
                         Ok(_) => CommitOutcome::Ok(
@@ -1496,6 +1509,23 @@ impl S3Output {
         Ok(published.into_iter().map(|(_, obj)| obj).collect())
     }
 
+    /// Verify via `HeadObject` whether an ambiguous `CompleteMultipartUpload`
+    /// actually merged and persisted the target part object on S3 (e.g. attempt 1
+    /// persisted then returned 500/timeout/disconnect, followed by self-404
+    /// `NoSuchUpload` on retry).
+    async fn verify_multipart_landed(&self, key: &str, expected_bytes: u64) -> bool {
+        match self
+            .retry_cleanup_call(self.timeout, || self.client.head_object_meta(key))
+            .await
+        {
+            Ok(Some(meta)) => {
+                meta.content_length.is_some_and(|len| len == expected_bytes)
+                    || (meta.content_length.is_none() && meta.etag.is_some())
+            }
+            _ => false,
+        }
+    }
+
     /// Commit a single closed part (`part-<run_tag>-NNNNN.parquet`) mid-run for
     /// S3 part rotation or crash-safe `--resume` checkpointing. Returns `(part_name, bytes)`.
     pub async fn commit_single_part(&self, index: usize) -> Result<(String, u64), String> {
@@ -1546,6 +1576,18 @@ impl S3Output {
                     .await;
                 match res {
                     Ok(()) => Ok((part_name, bytes)),
+                    Err(e)
+                        if matches!(
+                            e,
+                            OutputCallError::TimedOut
+                                | OutputCallError::S3 {
+                                    ever_ambiguous: true,
+                                    ..
+                                }
+                        ) && self.verify_multipart_landed(&key, bytes).await =>
+                    {
+                        Ok((part_name, bytes))
+                    }
                     Err(e) => {
                         let _ = self
                             .abort_upload(&Upload::Multipart {
@@ -1688,6 +1730,29 @@ impl S3Output {
                 ever_ambiguous: false,
                 ..
             }) if if_none_match_star || if_match.is_some() => {
+                if if_none_match_star {
+                    // Fail-Closed check aligned with `put_manifest`: verify
+                    // `_checkpoint` is absent before falling back to plain PUT.
+                    match self
+                        .head_control_object(crate::checkpoint::CHECKPOINT_FILE)
+                        .await
+                    {
+                        Ok(true) => {
+                            return Err(PutCheckpointError::NotPersisted(format!(
+                                "concurrent checkpoint conflict: {} already exists",
+                                self.url(&key)
+                            )));
+                        }
+                        Ok(false) => {}
+                        Err((_, msg)) => {
+                            return Err(PutCheckpointError::NotPersisted(format!(
+                                "cannot verify absence of {} before 501 fallback: {}",
+                                self.url(&key),
+                                msg
+                            )));
+                        }
+                    }
+                }
                 *self.checkpoint_cas.lock().unwrap() = CheckpointCas::Unconditional;
                 match self
                     .retry_cleanup_call(self.timeout, || {

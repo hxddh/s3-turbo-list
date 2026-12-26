@@ -378,6 +378,13 @@ pub struct HeadChecksumsResponse {
     pub checksum_type: Option<String>,
 }
 
+/// Minimal object metadata returned by `HeadObject` for output commit verification.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HeadObjectMeta {
+    pub content_length: Option<u64>,
+    pub etag: Option<String>,
+}
+
 /// One completed part for `CompleteMultipartUpload`.
 #[derive(Debug, Clone)]
 pub struct CompletedPart {
@@ -896,17 +903,28 @@ impl S3Client {
 
     /// Execute `HeadObject` to check existence (`Ok(true)` on 2xx, `Ok(false)` on 404).
     pub async fn head_object_exists(&self, key: &str) -> Result<bool, S3Error> {
+        Ok(self.head_object_meta(key).await?.is_some())
+    }
+
+    /// Execute `HeadObject` and extract `Content-Length` / `ETag` (`Ok(None)` on 404).
+    pub async fn head_object_meta(&self, key: &str) -> Result<Option<HeadObjectMeta>, S3Error> {
         let path = self.inner.endpoint.object_path(key);
         let resp = self
             .send_signed(Method::HEAD, &path, &[], &[], Bytes::new(), None)
             .await?;
         if resp.status.is_success() {
+            let content_length = header_str(&resp.headers, "content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok());
+            let etag = header_str(&resp.headers, "etag");
             drain_empty_body(resp.body).await;
-            return Ok(true);
+            return Ok(Some(HeadObjectMeta {
+                content_length,
+                etag,
+            }));
         }
         if resp.status.as_u16() == 404 {
             drain_empty_body(resp.body).await;
-            return Ok(false);
+            return Ok(None);
         }
         Err(read_service_error(resp).await)
     }
@@ -1574,7 +1592,9 @@ fn embedded_xml_error_to_s3_error(err: crate::s3::xml::S3ErrorXml, headers: &Hea
     S3Error::Service {
         status,
         code,
-        message: err.message,
+        message: err
+            .message
+            .map(|m| crate::redact::redact_sensitive_text(&m)),
         request_id: err.request_id.or(request_id),
         request_id_2: err.host_id.or(request_id_2),
         bucket_region,
@@ -1688,7 +1708,9 @@ async fn read_service_error(resp: RawResponse) -> S3Error {
     S3Error::Service {
         status,
         code: xml.code,
-        message: xml.message,
+        message: xml
+            .message
+            .map(|m| crate::redact::redact_sensitive_text(&m)),
         request_id: xml.request_id.or(req_id_hdr),
         request_id_2: xml.host_id.or(req_id_2_hdr),
         bucket_region,

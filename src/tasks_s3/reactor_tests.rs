@@ -304,3 +304,53 @@ fn side_bound_state_short_circuits_only_proven_empty_ranges() {
     assert!(dir_bounds.range_is_empty("", Some("d004/"), None, false));
     assert!(dir_bounds.range_is_empty("", Some("d006/"), None, false));
 }
+
+#[test]
+fn side_bound_state_adjacent_open_gaps_never_erase_boundary_key() {
+    // [P1-REACTOR-EMPTY-GAP-PUNCTURE] Forward insertion: `(a, b)` then `(b, c)`
+    // must remain distinct open intervals so real boundary key `b` is never erased.
+    let fwd = super::SideBoundState::default();
+    fwd.note_empty_gap("a", "b");
+    fwd.note_empty_gap("b", "c");
+    assert!(
+        !fwd.range_is_empty("a5", None, Some("b"), false),
+        "forward adjacent gaps must not mark inclusive range containing 'b' empty"
+    );
+    assert!(
+        fwd.range_is_empty("a5", None, Some("b"), true),
+        "strictly inside (a, b) is still empty"
+    );
+    assert!(
+        fwd.range_is_empty("b", None, Some("b5"), false),
+        "strictly inside (b, c) is still empty"
+    );
+
+    // Reverse insertion: `(b, c)` then `(a, b)`.
+    let rev = super::SideBoundState::default();
+    rev.note_empty_gap("b", "c");
+    rev.note_empty_gap("a", "b");
+    assert!(
+        !rev.range_is_empty("a5", None, Some("b"), false),
+        "reverse adjacent gaps must not mark inclusive range containing 'b' empty"
+    );
+
+    // 0-byte directory marker boundary key `d005/`: `(d004/, d005/)` + `(d005/, d006/)`.
+    let dir = super::SideBoundState::default();
+    dir.note_empty_gap("d004/", "d005/");
+    dir.note_empty_gap("d005/", "d006/");
+    assert!(
+        !dir.range_is_empty("", Some("d005/"), None, false),
+        "adjacent gaps around 0-byte directory marker 'd005/' must not skip it"
+    );
+
+    // Strictly overlapping gaps `(a, c)` and `(b, d)` plus bridging `(c5, e)` DO merge.
+    let overlap = super::SideBoundState::default();
+    overlap.note_empty_gap("a", "c");
+    overlap.note_empty_gap("d", "f");
+    overlap.note_empty_gap("b", "e");
+    assert!(
+        overlap.range_is_empty("a5", None, Some("e5"), false),
+        "strictly overlapping gaps must coalesce into (a, f)"
+    );
+    assert!(!overlap.range_is_empty("a5", None, Some("f"), false));
+}

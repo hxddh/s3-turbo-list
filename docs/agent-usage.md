@@ -84,7 +84,7 @@ With `--no-sign-request`, `check.credentials` reports `{"found": null, "skipped"
 | `auth.invalid_access_key` | 3 | Access key ID rejected. |
 | `auth.access_denied` | 3 | Missing `s3:ListBucket` (or `s3:GetObject` in checksum diff). |
 | `auth.signature_mismatch` | 3 | Secret key, region, or addressing mismatch. |
-| `config.wrong_region` | 3 | Bucket belongs to another region. |
+| `config.wrong_region` | 3 | Bucket belongs to another region (`PermanentRedirect` / `TemporaryRedirect` / HTTP 301/307; surfaces `x-amz-bucket-region` in `error.hint` when present). |
 | `config.missing_region` | 3 | Region could not be resolved. |
 | `config.no_such_bucket` | 3 | Bucket does not exist or bucket name is invalid (`NoSuchBucket` / `InvalidBucketName`). |
 | `config.clock_skew` | 3 | System clock outside S3 skew window. |

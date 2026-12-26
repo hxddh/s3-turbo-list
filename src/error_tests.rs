@@ -89,3 +89,15 @@ fn flat_error_retryable_and_fatal() {
         .with_http_status_code(503);
     assert!(bare_503.is_throttle());
 }
+
+#[test]
+fn temporary_redirect_maps_to_non_retryable_permanent_redirect() {
+    let kind = ErrorKind::from_s3_code(Some("TemporaryRedirect"));
+    assert_eq!(kind, ErrorKind::PermanentRedirect);
+    assert!(!kind.is_retryable());
+    assert!(kind.is_setup_error());
+    assert_eq!(
+        ErrorKind::from_service_response(Some("TemporaryRedirect"), 307),
+        ErrorKind::PermanentRedirect
+    );
+}
