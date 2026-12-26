@@ -378,211 +378,73 @@ pub struct SchemaColumn {
     pub nullable: bool,
 }
 
+impl SchemaColumn {
+    const fn new(name: &'static str, col_type: &'static str, nullable: bool) -> Self {
+        Self {
+            name,
+            col_type,
+            nullable,
+        }
+    }
+}
+
+const LIST_BASE_SCHEMA: &[SchemaColumn] = &[
+    SchemaColumn::new("key", "string", false),
+    SchemaColumn::new("size", "uint64", false),
+    SchemaColumn::new("last_modified", "timestamp_ms_utc", true),
+    SchemaColumn::new("etag_md5", "fixed_binary(16)", true),
+    SchemaColumn::new("etag_parts", "uint16", false),
+    SchemaColumn::new("etag_other", "string", true),
+    SchemaColumn::new("storage_class", "string", true),
+];
+
+const VERSION_EXTRA_SCHEMA: &[SchemaColumn] = &[
+    SchemaColumn::new("version_id", "string", true),
+    SchemaColumn::new("is_latest", "boolean", false),
+    SchemaColumn::new("is_delete_marker", "boolean", false),
+];
+
+const DIFF_SCHEMA: &[SchemaColumn] = &[
+    SchemaColumn::new("key", "string", false),
+    SchemaColumn::new("status", "string", false),
+    SchemaColumn::new("left_size", "uint64", true),
+    SchemaColumn::new("left_last_modified", "timestamp_ms_utc", true),
+    SchemaColumn::new("left_etag_md5", "fixed_binary(16)", true),
+    SchemaColumn::new("left_etag_parts", "uint16", true),
+    SchemaColumn::new("left_etag_other", "string", true),
+    SchemaColumn::new("right_size", "uint64", true),
+    SchemaColumn::new("right_last_modified", "timestamp_ms_utc", true),
+    SchemaColumn::new("right_etag_md5", "fixed_binary(16)", true),
+    SchemaColumn::new("right_etag_parts", "uint16", true),
+    SchemaColumn::new("right_etag_other", "string", true),
+];
+
+const NDJSON_BASE_SCHEMA: &[SchemaColumn] = &[
+    SchemaColumn::new("key", "string", false),
+    SchemaColumn::new("size", "uint64", false),
+    SchemaColumn::new("last_modified", "rfc3339_utc", true),
+    SchemaColumn::new("etag", "string", true),
+    SchemaColumn::new("storage_class", "string", true),
+];
+
 /// Return the self-describing column schema for a `list` / `list --versions` / `diff` dataset.
 pub fn output_schema_for(is_diff: bool, versions: bool) -> Vec<SchemaColumn> {
     if is_diff {
-        vec![
-            SchemaColumn {
-                name: "key",
-                col_type: "string",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "status",
-                col_type: "string",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "left_size",
-                col_type: "uint64",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "left_last_modified",
-                col_type: "timestamp_ms_utc",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "left_etag_md5",
-                col_type: "fixed_binary(16)",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "left_etag_parts",
-                col_type: "uint16",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "left_etag_other",
-                col_type: "string",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "right_size",
-                col_type: "uint64",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "right_last_modified",
-                col_type: "timestamp_ms_utc",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "right_etag_md5",
-                col_type: "fixed_binary(16)",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "right_etag_parts",
-                col_type: "uint16",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "right_etag_other",
-                col_type: "string",
-                nullable: true,
-            },
-        ]
-    } else if versions {
-        vec![
-            SchemaColumn {
-                name: "key",
-                col_type: "string",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "size",
-                col_type: "uint64",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "last_modified",
-                col_type: "timestamp_ms_utc",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "etag_md5",
-                col_type: "fixed_binary(16)",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "etag_parts",
-                col_type: "uint16",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "etag_other",
-                col_type: "string",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "storage_class",
-                col_type: "string",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "version_id",
-                col_type: "string",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "is_latest",
-                col_type: "boolean",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "is_delete_marker",
-                col_type: "boolean",
-                nullable: false,
-            },
-        ]
-    } else {
-        vec![
-            SchemaColumn {
-                name: "key",
-                col_type: "string",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "size",
-                col_type: "uint64",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "last_modified",
-                col_type: "timestamp_ms_utc",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "etag_md5",
-                col_type: "fixed_binary(16)",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "etag_parts",
-                col_type: "uint16",
-                nullable: false,
-            },
-            SchemaColumn {
-                name: "etag_other",
-                col_type: "string",
-                nullable: true,
-            },
-            SchemaColumn {
-                name: "storage_class",
-                col_type: "string",
-                nullable: true,
-            },
-        ]
+        return DIFF_SCHEMA.to_vec();
     }
+    let mut cols = LIST_BASE_SCHEMA.to_vec();
+    if versions {
+        cols.extend_from_slice(VERSION_EXTRA_SCHEMA);
+    }
+    cols
 }
 
 /// Return the self-describing JSON-line schema for streaming NDJSON (`-o -`) output.
 /// Matches the exact keys emitted by `data_map::ndjson::render_text_row_at`.
 pub fn output_schema_for_ndjson(versions: bool) -> Vec<SchemaColumn> {
-    let mut cols = vec![
-        SchemaColumn {
-            name: "key",
-            col_type: "string",
-            nullable: false,
-        },
-        SchemaColumn {
-            name: "size",
-            col_type: "uint64",
-            nullable: false,
-        },
-        SchemaColumn {
-            name: "last_modified",
-            col_type: "rfc3339_utc",
-            nullable: true,
-        },
-        SchemaColumn {
-            name: "etag",
-            col_type: "string",
-            nullable: true,
-        },
-        SchemaColumn {
-            name: "storage_class",
-            col_type: "string",
-            nullable: true,
-        },
-    ];
+    let mut cols = NDJSON_BASE_SCHEMA.to_vec();
     if versions {
-        cols.push(SchemaColumn {
-            name: "version_id",
-            col_type: "string",
-            nullable: true,
-        });
-        cols.push(SchemaColumn {
-            name: "is_latest",
-            col_type: "boolean",
-            nullable: false,
-        });
-        cols.push(SchemaColumn {
-            name: "is_delete_marker",
-            col_type: "boolean",
-            nullable: false,
-        });
+        cols.extend_from_slice(VERSION_EXTRA_SCHEMA);
     }
     cols
 }

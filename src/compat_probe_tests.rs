@@ -25,8 +25,12 @@ fn result(status: &str) -> ProbeTestResult {
 fn overall_status_allows_skipped_probe_without_degrading() {
     let results = vec![result("ok"), result("skipped")];
     assert_eq!(
-        CompatProbeReport::overall_status_for(&results),
+        CompatProbeReport::overall_status_for(&results, false),
         "compatible"
+    );
+    assert_eq!(
+        CompatProbeReport::overall_status_for(&results, true),
+        "partial"
     );
 }
 
@@ -35,9 +39,16 @@ fn overall_status_distinguishes_partial_and_incompatible() {
     let partial = vec![result("ok"), result("error")];
     let incompatible = vec![result("error"), result("error")];
 
-    assert_eq!(CompatProbeReport::overall_status_for(&partial), "partial");
     assert_eq!(
-        CompatProbeReport::overall_status_for(&incompatible),
+        CompatProbeReport::overall_status_for(&partial, false),
+        "partial"
+    );
+    assert_eq!(
+        CompatProbeReport::overall_status_for(&incompatible, false),
+        "incompatible"
+    );
+    assert_eq!(
+        CompatProbeReport::overall_status_for(&incompatible, true),
         "incompatible"
     );
 }
@@ -300,4 +311,54 @@ async fn timed_s3_call_sets_trace_retryable_and_fatal_accurately() {
     assert!(!ev_setup.retryable);
     assert!(ev_setup.fatal);
     assert_eq!(events.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn overall_status_is_partial_when_start_after_is_broken() {
+    let ok_tests = vec![
+        ProbeTestResult {
+            test: "HeadBucket".into(),
+            status: "ok".into(),
+            latency_ms: 1,
+            http_status: Some(200),
+            s3_error_code: None,
+            error_message: None,
+            error_kind: None,
+            diagnostic_code: None,
+            recommendation: None,
+            request_id: None,
+            request_id_2: None,
+            is_truncated: None,
+            key_count: None,
+            contents_count: None,
+            next_continuation_token_present: None,
+            classified_kind: None,
+        },
+        ProbeTestResult {
+            test: "ListObjectsV2 (max-keys=1)".into(),
+            status: "ok".into(),
+            latency_ms: 1,
+            http_status: Some(200),
+            s3_error_code: None,
+            error_message: None,
+            error_kind: None,
+            diagnostic_code: None,
+            recommendation: None,
+            request_id: None,
+            request_id_2: None,
+            is_truncated: None,
+            key_count: None,
+            contents_count: None,
+            next_continuation_token_present: None,
+            classified_kind: None,
+        },
+    ];
+    assert_eq!(
+        CompatProbeReport::overall_status_for(&ok_tests, false),
+        "compatible"
+    );
+    assert_eq!(
+        CompatProbeReport::overall_status_for(&ok_tests, true),
+        "partial"
+    );
 }

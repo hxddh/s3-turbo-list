@@ -221,9 +221,11 @@ mod verify_tests {
             merge_diff_streams(
                 &mut left,
                 &mut right,
-                (0, 0),
-                true,
-                crate::core::CompareMode::Etag,
+                DiffMergeConfig {
+                    strip: (0, 0),
+                    same_prefix: true,
+                    compare: crate::core::CompareMode::Etag,
+                },
                 &mut out_tx_mut,
                 &mut sink,
                 &|| false,
@@ -284,14 +286,23 @@ mod verify_tests {
                 0,
             );
         }
-        let lcp = bracket_lcp_stripped(&left, 0, 4, 4, &right, 0, 4, 7);
+        let slice = |page, start, end, strip| PageSlice {
+            page,
+            start,
+            end,
+            strip,
+        };
+        let lcp = bracket_lcp_stripped(slice(&left, 0, 4, 4), slice(&right, 0, 4, 7));
         assert_eq!(
             lcp,
             base.len() + "part-000".len(),
             "LCP must span full shared ASCII + multi-byte UTF-8 prefix"
         );
         // If strip length is larger than a key (fallback edge case), guard returns 0 safely.
-        assert_eq!(bracket_lcp_stripped(&left, 0, 4, 999, &right, 0, 4, 7), 0);
+        assert_eq!(
+            bracket_lcp_stripped(slice(&left, 0, 4, 999), slice(&right, 0, 4, 7)),
+            0
+        );
         // Short random keys with no shared prefix return 0.
         let mut r1 = ObjectPage::with_capacity(2, 16);
         let mut r2 = ObjectPage::with_capacity(2, 16);
@@ -299,7 +310,10 @@ mod verify_tests {
         push_md5(&mut r1, "zzz", 0, [0; 16], 0);
         push_md5(&mut r2, "bbb", 0, [0; 16], 0);
         push_md5(&mut r2, "yyy", 0, [0; 16], 0);
-        assert_eq!(bracket_lcp_stripped(&r1, 0, 2, 0, &r2, 0, 2, 0), 0);
+        assert_eq!(
+            bracket_lcp_stripped(slice(&r1, 0, 2, 0), slice(&r2, 0, 2, 0)),
+            0
+        );
     }
 
     #[tokio::test]
@@ -372,9 +386,11 @@ mod verify_tests {
             merge_diff_streams(
                 &mut left,
                 &mut right,
-                (l_pfx.len(), r_pfx.len()),
-                same_prefix,
-                crate::core::CompareMode::Etag,
+                DiffMergeConfig {
+                    strip: (l_pfx.len(), r_pfx.len()),
+                    same_prefix,
+                    compare: crate::core::CompareMode::Etag,
+                },
                 &mut out_tx_mut,
                 &mut sink,
                 &|| false,

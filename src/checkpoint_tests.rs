@@ -251,11 +251,8 @@ fn wal_committer_list_publish_and_rollback() {
         Vec::new(),
         100,
     );
-    wal.init_list_hints(vec![
-        (0, "".into(), Some("m".into()), None, false),
-        (1, "m".into(), None, None, false),
-    ]);
-    wal.start_list_segment(0, true, "".into(), Some("m".into()), None, false);
+    wal.init_list_hints(vec![(0, range("", Some("m"))), (1, range("m", None))]);
+    wal.start_list_segment(0, true, range("", Some("m")));
     let part_idx = wal.alloc_part_index();
     std::fs::write(tmp_part_path(dir.path(), TAG, part_idx), b"p0").unwrap();
     let mut max_keys = std::collections::HashMap::new();
@@ -295,28 +292,23 @@ fn wal_list_link_children_preserves_scoped_leaf_cuts_and_end_exclusive() {
         Vec::new(),
         100,
     );
-    wal.init_list_hints(vec![(
-        0,
-        String::new(),
-        Some("a/z".into()),
-        Some("a/".into()),
-        true,
-    )]);
-    wal.start_list_segment(
-        0,
-        true,
-        String::new(),
-        Some("a/z".into()),
-        Some("a/".into()),
-        true,
-    );
+    let root = ResumeRange {
+        start_after: String::new(),
+        end: Some("a/z".into()),
+        prefix: Some("a/".into()),
+        end_exclusive: true,
+    };
+    wal.init_list_hints(vec![(0, root.clone())]);
+    wal.start_list_segment(0, true, root);
     wal.link_list_children(&[(
         1,
         0,
-        "a/m".into(),
-        Some("a/z".into()),
-        Some("a/".into()),
-        true,
+        ResumeRange {
+            start_after: "a/m".into(),
+            end: Some("a/z".into()),
+            prefix: Some("a/".into()),
+            end_exclusive: true,
+        },
     )]);
     let part_idx = wal.alloc_part_index();
     std::fs::write(tmp_part_path(dir.path(), TAG, part_idx), b"p0").unwrap();
@@ -429,8 +421,8 @@ fn rollback_preserves_published_parts_when_wal_cannot_be_removed() {
         Vec::new(),
         10,
     );
-    wal.init_list_hints(vec![(0, String::new(), None, None, false)]);
-    wal.start_list_segment(0, true, String::new(), None, None, false);
+    wal.init_list_hints(vec![(0, range("", None))]);
+    wal.start_list_segment(0, true, range("", None));
     let idx = wal.alloc_part_index();
     std::fs::write(tmp_part_path(dir.path(), TAG, idx), b"part0").unwrap();
     let mut max_keys = std::collections::HashMap::new();
@@ -562,8 +554,8 @@ fn ledger_prefix_sketches_fold_losslessly_across_resume() {
         vec![prior_chunk],
         1,
     );
-    wal.init_list_hints([(0usize, String::new(), None, None, false)]);
-    wal.start_list_segment(0, true, String::new(), None, None, false);
+    wal.init_list_hints([(0usize, range("", None))]);
+    wal.start_list_segment(0, true, range("", None));
     let idx = wal.alloc_part_index();
     assert_eq!(idx, 1);
     std::fs::write(tmp_part_path(dir.path(), TAG, idx), b"PAR1").unwrap();
@@ -606,18 +598,45 @@ fn tainted_express_final_part_on_resume_with_zero_new_parts_returns_none() {
         10_000,
     )
     .with_express_dir_tree(true);
-    wal.init_list_hints([(0usize, String::new(), None, Some("dir/".to_string()), false)]);
-    wal.start_list_segment(
-        0,
-        true,
-        String::new(),
-        None,
-        Some("dir/".to_string()),
-        false,
-    );
+    let dir_interval = ResumeRange {
+        start_after: String::new(),
+        end: None,
+        prefix: Some("dir/".to_string()),
+        end_exclusive: false,
+    };
+    wal.init_list_hints([(0usize, dir_interval.clone())]);
+    wal.start_list_segment(0, true, dir_interval);
     wal.mark_final_express_part_tainted();
     assert!(
         wal.take_final_express_remaining().is_none(),
         "tainted resumed Express run with 0 newly published parts must return None so rollback reverts to prior checkpoint"
+    );
+}
+
+#[test]
+fn oversized_local_checkpoint_rejected_without_unbounded_read() {
+    // [P3-LOCAL-CP-UNBOUNDED-READ]: a >16 MiB local `_checkpoint` file must be
+    // rejected up front via bounded read instead of allocating unbounded RAM.
+    let dir = tempfile::tempdir().unwrap();
+    let cp_path = Checkpoint::path(dir.path());
+    let f = std::fs::File::create(&cp_path).unwrap();
+    f.set_len(MAX_LOCAL_CHECKPOINT_BYTES + 4096).unwrap();
+    drop(f);
+
+    let err = Checkpoint::load(dir.path(), &identity()).unwrap_err();
+    assert!(
+        matches!(err, CheckpointError::Unreadable(ref m) if m.contains("exceeds")),
+        "expected bounded size rejection, got: {err:?}"
+    );
+    let cp = Checkpoint::new(
+        TAG.to_string(),
+        identity(),
+        Vec::new(),
+        vec![range("a", None)],
+    );
+    let save_err = cp.save(dir.path()).unwrap_err();
+    assert!(
+        save_err.contains("exceeds"),
+        "Checkpoint::save must also enforce bounded read, got: {save_err}"
     );
 }

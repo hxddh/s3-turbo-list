@@ -474,62 +474,73 @@ fn find_xml_close_tag(haystack: &str, close_prefix_lower: &str, from: usize) -> 
     None
 }
 
-fn redact_xml_sensitive_tags(input: &str) -> String {
-    const TAGS: &[&str] = &[
-        "awsaccesskeyid",
-        "accesskeyid",
-        "secretaccesskey",
-        "sessiontoken",
-        "securitytoken",
-        "signatureprovided",
-        "signature",
-        "stringtosign",
-    ];
+/// Shared case-insensitive span redactor: scans `input` for each needle,
+/// delegates span selection `(val_start, val_end)` to `find_span`, and only
+/// allocates when at least one secret span is redacted.
+fn replace_ci_spans(
+    input: &str,
+    needles: &[&str],
+    mut find_span: impl FnMut(&str, &str, usize, usize) -> Option<(usize, usize)>,
+) -> String {
     let mut cur = input.to_string();
-    for &tag in TAGS {
-        let open_prefix = format!("<{tag}");
-        let close_prefix = format!("</{tag}");
-        let mut out = String::with_capacity(cur.len());
+    for &needle in needles {
+        let mut out = String::new();
         let mut pos = 0;
         let mut search = 0;
         let mut changed = false;
-        while let Some(start) = find_ascii_ci(&cur, &open_prefix, search) {
-            let after_name = start + open_prefix.len();
-            let bytes = cur.as_bytes();
-            if after_name >= bytes.len()
-                || !(bytes[after_name] == b'>' || bytes[after_name].is_ascii_whitespace())
-            {
-                search = after_name;
-                continue;
-            }
-            let Some(rel_gt) = cur[after_name..].find('>') else {
-                break;
-            };
-            let gt = after_name + rel_gt;
-            // Self-closing tag `<Tag .../>` carries no inner text value.
-            if gt > after_name && bytes[gt - 1] == b'/' {
-                search = gt + 1;
-                continue;
-            }
-            let val_start = gt + 1;
-            out.push_str(&cur[pos..val_start]);
-            out.push_str("<redacted>");
-            changed = true;
-            if let Some(end) = find_xml_close_tag(&cur, &close_prefix, val_start) {
-                pos = end;
-                search = end;
+        while let Some(start) = find_ascii_ci(&cur, needle, search) {
+            let after = start + needle.len();
+            if let Some((val_start, val_end)) = find_span(&cur, needle, start, after) {
+                if !changed {
+                    out.reserve(cur.len());
+                    changed = true;
+                }
+                out.push_str(&cur[pos..val_start]);
+                out.push_str("<redacted>");
+                pos = val_end;
+                search = val_end;
+                if val_end >= cur.len() {
+                    break;
+                }
             } else {
-                pos = cur.len();
-                break;
+                search = after;
             }
         }
-        if !changed {
-            continue;
+        if changed {
+            out.push_str(&cur[pos..]);
+            cur = out;
         }
-        out.push_str(&cur[pos..]);
-        cur = out;
     }
     cur
+}
+
+fn redact_xml_sensitive_tags(input: &str) -> String {
+    const OPEN_TAGS: &[&str] = &[
+        "<awsaccesskeyid",
+        "<accesskeyid",
+        "<secretaccesskey",
+        "<sessiontoken",
+        "<securitytoken",
+        "<signatureprovided",
+        "<signature",
+        "<stringtosign",
+    ];
+    replace_ci_spans(input, OPEN_TAGS, |cur, needle, _start, after_name| {
+        let bytes = cur.as_bytes();
+        if after_name >= bytes.len()
+            || !(bytes[after_name] == b'>' || bytes[after_name].is_ascii_whitespace())
+        {
+            return None;
+        }
+        let gt = after_name + cur[after_name..].find('>')?;
+        if gt > after_name && bytes[gt - 1] == b'/' {
+            return None;
+        }
+        let val_start = gt + 1;
+        let close_prefix = format!("</{}", &needle[1..]);
+        let val_end = find_xml_close_tag(cur, &close_prefix, val_start).unwrap_or(cur.len());
+        Some((val_start, val_end))
+    })
 }
 
 fn redact_header_lines(input: &str) -> String {
@@ -542,43 +553,26 @@ fn redact_header_lines(input: &str) -> String {
         "cookie:",
         "set-cookie:",
     ];
-    let mut cur = input.to_string();
-    for &hdr in HEADERS {
-        let mut out = String::with_capacity(cur.len());
-        let mut pos = 0;
-        while let Some(start) = find_ascii_ci(&cur, hdr, pos) {
-            // Require header name to start at beginning or after a delimiter so
-            // unrelated prose words don't match accidentally.
-            let prev_ok = start == 0
-                || matches!(
-                    cur.as_bytes()[start - 1],
-                    b'\n' | b'\r' | b' ' | b'\t' | b'>' | b'"' | b'\'' | b'{' | b','
-                );
-            if !prev_ok {
-                out.push_str(&cur[pos..start + hdr.len()]);
-                pos = start + hdr.len();
-                continue;
-            }
-            let val_start = start + hdr.len();
-            out.push_str(&cur[pos..val_start]);
-            let mut end = val_start;
-            let bytes = cur.as_bytes();
-            while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n' | b'<') {
-                end += 1;
-            }
-            if val_start < end && bytes[val_start] == b' ' {
-                out.push(' ');
-            }
-            out.push_str("<redacted>");
-            pos = end;
+    replace_ci_spans(input, HEADERS, |cur, _needle, start, after| {
+        let bytes = cur.as_bytes();
+        let prev_ok = start == 0
+            || matches!(
+                bytes[start - 1],
+                b'\n' | b'\r' | b' ' | b'\t' | b'>' | b'"' | b'\'' | b'{' | b','
+            );
+        if !prev_ok {
+            return None;
         }
-        if pos == 0 {
-            continue;
+        let mut val_start = after;
+        let mut end = after;
+        while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n' | b'<') {
+            end += 1;
         }
-        out.push_str(&cur[pos..]);
-        cur = out;
-    }
-    cur
+        if val_start < end && bytes[val_start] == b' ' {
+            val_start += 1;
+        }
+        Some((val_start, end))
+    })
 }
 
 fn redact_embedded_urls(input: &str) -> String {
@@ -629,127 +623,124 @@ fn redact_sensitive_kv(input: &str) -> String {
         "signature=",
         "password=",
     ];
-    let mut cur = input.to_string();
-    for &key in KEYS {
-        let mut out = String::with_capacity(cur.len());
-        let mut pos = 0;
-        let mut search = 0;
-        let mut changed = false;
-        while let Some(start) = find_ascii_ci(&cur, key, search) {
-            let bytes = cur.as_bytes();
-            let prev_ok = start == 0
-                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-            if !prev_ok {
-                search = start + key.len();
-                continue;
-            }
-            let val_start = start + key.len();
-            out.push_str(&cur[pos..val_start]);
-            let mut end = val_start;
-            while end < bytes.len()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(
-                    bytes[end],
-                    b'&' | b'<' | b'>' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
-                )
-            {
-                end += 1;
-            }
-            out.push_str("<redacted>");
-            changed = true;
-            pos = end;
-            search = end;
+    replace_ci_spans(input, KEYS, |cur, _needle, start, after| {
+        let bytes = cur.as_bytes();
+        let prev_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if !prev_ok {
+            return None;
         }
-        if !changed {
-            continue;
+        let mut end = after;
+        while end < bytes.len()
+            && !bytes[end].is_ascii_whitespace()
+            && !matches!(
+                bytes[end],
+                b'&' | b'<' | b'>' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+            )
+        {
+            end += 1;
         }
-        out.push_str(&cur[pos..]);
-        cur = out;
+        Some((after, end))
+    })
+}
+
+/// Match `slashes` consecutive backslashes followed by `"` at `bytes[idx..]`,
+/// returning the byte index immediately after the quote.
+#[inline]
+fn match_escaped_quote(bytes: &[u8], idx: usize, slashes: usize) -> Option<usize> {
+    let end = idx.checked_add(slashes)?.checked_add(1)?;
+    if end <= bytes.len()
+        && bytes[idx..idx + slashes].iter().all(|&b| b == b'\\')
+        && bytes[idx + slashes] == b'"'
+    {
+        Some(end)
+    } else {
+        None
     }
-    cur
 }
 
 fn redact_json_secret_fields(input: &str) -> String {
     const FIELDS: &[&str] = &[
-        "\"secretaccesskey\"",
-        "\"sessiontoken\"",
-        "\"accesskeyid\"",
-        "\"accesstoken\"",
-        "\"clientsecret\"",
-        "\"refreshtoken\"",
-        "\"idtoken\"",
-        "\"token\"",
-        "\"secret\"",
-        "\"x-amz-security-token\"",
-        "\"x-amz-s3session-token\"",
-        "\"signature\"",
-        "\"password\"",
-        "\"aws_access_key_id\"",
-        "\"aws_secret_access_key\"",
-        "\"aws_session_token\"",
+        "secretaccesskey",
+        "sessiontoken",
+        "accesskeyid",
+        "accesstoken",
+        "clientsecret",
+        "refreshtoken",
+        "idtoken",
+        "token",
+        "secret",
+        "x-amz-security-token",
+        "x-amz-s3session-token",
+        "signature",
+        "password",
+        "aws_access_key_id",
+        "aws_secret_access_key",
+        "aws_session_token",
     ];
-    let mut cur = input.to_string();
-    for &field in FIELDS {
-        let mut out = String::with_capacity(cur.len());
-        let mut pos = 0;
-        while let Some(start) = find_ascii_ci(&cur, field, pos) {
-            let after_key = start + field.len();
-            let bytes = cur.as_bytes();
-            let mut i = after_key;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= bytes.len() || bytes[i] != b':' {
-                out.push_str(&cur[pos..after_key]);
-                pos = after_key;
-                continue;
-            }
+    replace_ci_spans(input, FIELDS, |cur, _needle, start, after_name| {
+        let bytes = cur.as_bytes();
+        // Require opening quote immediately before field name, with matching
+        // backslash escape depth (0 for `"password"`, 1 for `\"password\"`, etc.).
+        if start == 0 || bytes[start - 1] != b'"' {
+            return None;
+        }
+        let mut key_slashes = 0usize;
+        while start - 1 > key_slashes && bytes[start - 2 - key_slashes] == b'\\' {
+            key_slashes += 1;
+        }
+        if key_slashes > 0 && key_slashes.is_multiple_of(2) {
+            return None;
+        }
+        let mut i = match_escaped_quote(bytes, after_name, key_slashes)?;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= bytes.len() || bytes[i] != b'"' {
-                out.push_str(&cur[pos..i]);
-                pos = i;
-                continue;
-            }
-            let val_quote = i;
-            out.push_str(&cur[pos..=val_quote]);
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
+        }
+        let val_start = match_escaped_quote(bytes, i, key_slashes)?;
+        let mut j = val_start;
+        if key_slashes == 0 {
             let mut escaped = false;
-            while i < bytes.len() {
-                let b = bytes[i];
+            while j < bytes.len() {
                 if escaped {
                     escaped = false;
-                    i += 1;
-                    continue;
-                }
-                if b == b'\\' {
+                } else if bytes[j] == b'\\' {
                     escaped = true;
-                    i += 1;
-                    continue;
-                }
-                if b == b'"' {
+                } else if bytes[j] == b'"' {
                     break;
                 }
-                i += 1;
+                j += 1;
             }
-            out.push_str("<redacted>");
-            if i < bytes.len() && bytes[i] == b'"' {
-                out.push('"');
-                pos = i + 1;
-            } else {
-                pos = bytes.len();
-                break;
+            Some((val_start, j))
+        } else {
+            // Escaped JSON string (e.g. `\"password\":\"secret\"` inside a JSON
+            // trace field): stop at a quote preceded by `key_slashes` backslashes
+            // (preserving the closing `\"`) or fail-closed before an unescaped
+            // outer quote (`slashes < key_slashes`).
+            while j < bytes.len() {
+                if bytes[j] == b'"' {
+                    let mut slashes = 0usize;
+                    while j > val_start + slashes && bytes[j - 1 - slashes] == b'\\' {
+                        slashes += 1;
+                    }
+                    if slashes == key_slashes {
+                        return Some((val_start, j - slashes));
+                    }
+                    if slashes < key_slashes {
+                        return Some((val_start, j - slashes));
+                    }
+                }
+                j += 1;
             }
+            Some((val_start, bytes.len()))
         }
-        if pos == 0 {
-            continue;
-        }
-        out.push_str(&cur[pos..]);
-        cur = out;
-    }
-    cur
+    })
 }
 
 fn redact_aws_key_ids(input: &str) -> String {

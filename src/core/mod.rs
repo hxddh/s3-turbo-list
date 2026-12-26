@@ -54,8 +54,9 @@ pub(crate) use props::{
     parse_etag_inner,
 };
 pub use state::{
-    CompareMode, DataMapContext, DataSummary, DiffCounts, GlobalState, KeySpaceHints, KeySpacePair,
-    MonContext, OutputPart, PrefixMetric, ResumeProgress, ResumeRange, RunMetricsSnapshot,
+    CompareMode, DataMapContext, DataSummary, DiffCounts, GlobalState, KeyInterval, KeySpaceHints,
+    KeySpacePair, LiveUpperBound, MonContext, OutputPart, PrefixMetric, ResumeProgress,
+    ResumeRange, RunMetricsSnapshot, UpperBound,
 };
 pub(crate) use state::{HeadProgress, PrefixSketchEntry, RangeSideTracker, SideByteBudget};
 

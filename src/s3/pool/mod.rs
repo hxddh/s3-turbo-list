@@ -498,6 +498,27 @@ pub struct RawResponse {
     pub body: PooledBody,
 }
 
+/// Pre-resolved pool and origin metadata for [`S3Transport::send_on_pool`].
+#[derive(Clone, Copy)]
+pub struct PoolTarget<'a> {
+    pub pool: &'a Arc<OriginPool>,
+    pub proxy_intercept: Option<&'a Intercept>,
+    pub scheme: &'static str,
+    pub uri_scheme: &'a Scheme,
+    pub authority: &'a Authority,
+    pub host: &'a str,
+    pub port: u16,
+    pub host_header_value: &'a HeaderValue,
+}
+
+/// Request payload and headers for [`S3Transport::send_on_pool`].
+pub struct PoolRequest<'a> {
+    pub method: Method,
+    pub path_and_query: &'a PathAndQuery,
+    pub headers: &'a [(HeaderName, HeaderValue)],
+    pub body: Bytes,
+}
+
 /// Per-origin connection pool shared across all requests to one `(scheme, host, port)`.
 pub struct OriginPool {
     /// LIFO at back (warmest socket), evicts expired/closed sockets from front.
@@ -1122,18 +1143,22 @@ impl S3Transport {
             self.proxy_for_origin(scheme, &default_host_header)
         };
         self.send_on_pool(
-            &pool,
-            proxy_intercept.as_ref(),
-            scheme,
-            &uri_scheme,
-            &authority,
-            host,
-            port,
-            &host_header_value,
-            method,
-            &path_and_query,
-            headers,
-            body,
+            PoolTarget {
+                pool: &pool,
+                proxy_intercept: proxy_intercept.as_ref(),
+                scheme,
+                uri_scheme: &uri_scheme,
+                authority: &authority,
+                host,
+                port,
+                host_header_value: &host_header_value,
+            },
+            PoolRequest {
+                method,
+                path_and_query: &path_and_query,
+                headers,
+                body,
+            },
         )
         .await
     }
@@ -1327,64 +1352,58 @@ impl S3Transport {
         }
     }
 
-    /// Send one signed HTTP request using pre-bound `pool` and `proxy_intercept`.
-    #[allow(clippy::too_many_arguments)]
+    /// Send one signed HTTP request using pre-bound [`PoolTarget`].
     pub async fn send_on_pool(
         &self,
-        pool: &Arc<OriginPool>,
-        proxy_intercept: Option<&Intercept>,
-        scheme: &'static str,
-        uri_scheme: &Scheme,
-        authority: &Authority,
-        host: &str,
-        port: u16,
-        host_header_value: &HeaderValue,
-        method: Method,
-        path_and_query: &PathAndQuery,
-        headers: &[(HeaderName, HeaderValue)],
-        body: Bytes,
+        target: PoolTarget<'_>,
+        req: PoolRequest<'_>,
     ) -> Result<RawResponse, TransportError> {
+        crate::window::mark_wire_tracked();
         // Plain HTTP through an HTTP/HTTPS proxy uses absolute-form request target
         // and pools connections keyed by the proxy authority.
-        if scheme == "http"
-            && let Some(intercept) = proxy_intercept
+        if target.scheme == "http"
+            && let Some(intercept) = target.proxy_intercept
         {
-            let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
+            let abs_uri = build_abs_uri(target.uri_scheme, target.authority, req.path_and_query)?;
             return self
-                .send_via_http_proxy(intercept, method, abs_uri, host_header_value, headers, body)
+                .send_via_http_proxy(
+                    intercept,
+                    req.method,
+                    abs_uri,
+                    target.host_header_value,
+                    req.headers,
+                    req.body,
+                )
                 .await;
         }
 
         // Coarsely trigger background multi-VIP DNS reservoir refresh on active
         // hostname traffic so long-lived keep-alive/H2 pools keep discovering
         // rotating cloud VIPs. Zero work for IP literals and proxied origins.
-        if !pool.is_ip_literal()
-            && proxy_intercept.is_none()
-            && (pool.req_seq.fetch_add(1, Ordering::Relaxed) & 0x7f) == 0
+        if !target.pool.is_ip_literal()
+            && target.proxy_intercept.is_none()
+            && (target.pool.req_seq.fetch_add(1, Ordering::Relaxed) & 0x7f) == 0
         {
-            self.inner.dns.maybe_refresh_and_sync(host, pool);
+            self.inner
+                .dns
+                .maybe_refresh_and_sync(target.host, target.pool);
         }
 
-        let can_retry_post_send = is_idempotent(&method);
-        let proto = pool.protocol.load(Ordering::Acquire);
+        let can_retry_post_send = is_idempotent(&req.method);
+        let proto = target.pool.protocol.load(Ordering::Acquire);
 
         // 1. Unified HTTPS HTTP/2 path (hot pool + single-flight cold dial + bounded
         //    StaleRetry recovery). Skips H1 idle mutex completely on H2 origins; only
         //    falls through to H1 if ALPN negotiates `http/1.1` (`PROTO_H1_ONLY`).
-        if scheme == "https" && proto != PROTO_H1_ONLY {
+        if target.scheme == "https" && proto != PROTO_H1_ONLY {
             match Box::pin(self.send_h2_with_recovery(
-                pool,
-                proxy_intercept,
-                scheme,
-                uri_scheme,
-                authority,
-                host,
-                port,
-                host_header_value,
-                method.clone(),
-                path_and_query,
-                headers,
-                body.clone(),
+                target,
+                PoolRequest {
+                    method: req.method.clone(),
+                    path_and_query: req.path_and_query,
+                    headers: req.headers,
+                    body: req.body.clone(),
+                },
                 None,
                 H2_MAX_ATTEMPTS,
             ))
@@ -1397,58 +1416,32 @@ impl S3Transport {
 
         // 2. Fast path: existing HTTP/1.1 idle connection (pre-send dead sockets
         // retry for all methods; post-send stale EOF/RST retries only for idempotent).
-        if let Some(h1) = pool.take_h1() {
-            let target_uri = build_origin_uri(path_and_query)?;
+        if let Some(h1) = target.pool.take_h1() {
+            let target_uri = build_origin_uri(req.path_and_query)?;
             match send_on_h1(
                 h1,
-                &method,
-                &target_uri,
-                host_header_value,
-                None,
-                headers,
-                body.clone(),
-                Arc::clone(pool),
+                H1Request {
+                    method: &req.method,
+                    uri: &target_uri,
+                    host_header_value: target.host_header_value,
+                    extra_header: None,
+                    headers: req.headers,
+                    body: req.body.clone(),
+                },
+                Arc::clone(target.pool),
             )
             .await
             {
                 Ok(resp) => return Ok(resp),
                 Err((_err, retry_kind)) if retry_kind.allowed(can_retry_post_send) => {
-                    return Box::pin(self.dial_and_send(
-                        pool,
-                        proxy_intercept,
-                        scheme,
-                        uri_scheme,
-                        authority,
-                        host,
-                        port,
-                        host_header_value,
-                        method,
-                        path_and_query,
-                        headers,
-                        body,
-                    ))
-                    .await;
+                    return Box::pin(self.dial_and_send(target, req)).await;
                 }
                 Err((err, _)) => return Err(err),
             }
         }
 
         // 3. Establish a fresh connection (HTTP, H1-only HTTPS, or FallbackH1).
-        Box::pin(self.dial_and_send(
-            pool,
-            proxy_intercept,
-            scheme,
-            uri_scheme,
-            authority,
-            host,
-            port,
-            host_header_value,
-            method,
-            path_and_query,
-            headers,
-            body,
-        ))
-        .await
+        Box::pin(self.dial_and_send(target, req)).await
     }
 
     /// Bounded HTTP/2 send + connection-recovery loop shared by hot pool sends,
@@ -1459,24 +1452,29 @@ impl S3Transport {
     /// - At most `H2_MAX_COLD_RECOVERIES` (`1`) post-failure `cold_dial_lock`
     ///   recovery passes per request, preventing dial loops on broken endpoints.
     /// - Every unavailable H2 connection is pruned immediately on error.
-    #[allow(clippy::too_many_arguments)]
     async fn send_h2_with_recovery(
         &self,
-        pool: &Arc<OriginPool>,
-        proxy_intercept: Option<&Intercept>,
-        scheme: &'static str,
-        uri_scheme: &Scheme,
-        authority: &Authority,
-        host: &str,
-        port: u16,
-        host_header_value: &HeaderValue,
-        method: Method,
-        path_and_query: &PathAndQuery,
-        headers: &[(HeaderName, HeaderValue)],
-        body: Bytes,
+        target: PoolTarget<'_>,
+        req: PoolRequest<'_>,
         initial_conn: Option<Arc<H2Conn>>,
         max_attempts: usize,
     ) -> Result<H2Outcome, TransportError> {
+        let PoolTarget {
+            pool,
+            proxy_intercept,
+            scheme,
+            uri_scheme,
+            authority,
+            host,
+            port,
+            host_header_value,
+        } = target;
+        let PoolRequest {
+            method,
+            path_and_query,
+            headers,
+            body,
+        } = req;
         let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
         let can_retry_post_send = is_idempotent(&method);
         let mut attempts = 0usize;
@@ -1567,12 +1565,14 @@ impl S3Transport {
                                     let target_uri = build_origin_uri(path_and_query)?;
                                     let resp = send_on_h1(
                                         h1,
-                                        &method,
-                                        &target_uri,
-                                        host_header_value,
-                                        None,
-                                        headers,
-                                        body,
+                                        H1Request {
+                                            method: &method,
+                                            uri: &target_uri,
+                                            host_header_value,
+                                            extra_header: None,
+                                            headers,
+                                            body,
+                                        },
                                         Arc::clone(pool),
                                     )
                                     .await
@@ -1616,42 +1616,33 @@ impl S3Transport {
         Err(last_err.expect("send_h2_with_recovery attempts at least once"))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn dial_and_send(
         &self,
-        pool: &Arc<OriginPool>,
-        proxy_intercept: Option<&Intercept>,
-        scheme: &'static str,
-        uri_scheme: &Scheme,
-        authority: &Authority,
-        host: &str,
-        port: u16,
-        host_header_value: &HeaderValue,
-        method: Method,
-        path_and_query: &PathAndQuery,
-        headers: &[(HeaderName, HeaderValue)],
-        body: Bytes,
+        target: PoolTarget<'_>,
+        req: PoolRequest<'_>,
     ) -> Result<RawResponse, TransportError> {
-        let vip_loads = pool.h2_vip_loads();
+        let vip_loads = target.pool.h2_vip_loads();
         match self
-            .connect_origin_for_pool(scheme, host, port, proxy_intercept, pool, &vip_loads)
+            .connect_origin_for_pool(
+                target.scheme,
+                target.host,
+                target.port,
+                target.proxy_intercept,
+                target.pool,
+                &vip_loads,
+            )
             .await?
         {
             EstablishedConn::H2(h2) => {
-                pool.add_h2(Arc::clone(&h2));
+                target.pool.add_h2(Arc::clone(&h2));
                 match Box::pin(self.send_h2_with_recovery(
-                    pool,
-                    proxy_intercept,
-                    scheme,
-                    uri_scheme,
-                    authority,
-                    host,
-                    port,
-                    host_header_value,
-                    method.clone(),
-                    path_and_query,
-                    headers,
-                    body.clone(),
+                    target,
+                    PoolRequest {
+                        method: req.method.clone(),
+                        path_and_query: req.path_and_query,
+                        headers: req.headers,
+                        body: req.body.clone(),
+                    },
                     Some(h2),
                     2,
                 ))
@@ -1660,49 +1651,71 @@ impl S3Transport {
                     H2Outcome::Response(resp) => Ok(resp),
                     H2Outcome::FallbackH1 => {
                         match self
-                            .connect_origin_for_pool(scheme, host, port, proxy_intercept, pool, &[])
+                            .connect_origin_for_pool(
+                                target.scheme,
+                                target.host,
+                                target.port,
+                                target.proxy_intercept,
+                                target.pool,
+                                &[],
+                            )
                             .await?
                         {
                             EstablishedConn::H1(h1) => {
-                                let target_uri = build_origin_uri(path_and_query)?;
+                                let target_uri = build_origin_uri(req.path_and_query)?;
                                 send_on_h1(
                                     h1,
-                                    &method,
-                                    &target_uri,
-                                    host_header_value,
-                                    None,
-                                    headers,
-                                    body,
-                                    Arc::clone(pool),
+                                    H1Request {
+                                        method: &req.method,
+                                        uri: &target_uri,
+                                        host_header_value: target.host_header_value,
+                                        extra_header: None,
+                                        headers: req.headers,
+                                        body: req.body,
+                                    },
+                                    Arc::clone(target.pool),
                                 )
                                 .await
                                 .map_err(|(e, _)| e)
                             }
                             EstablishedConn::H2(h2_again) => {
-                                pool.add_h2(Arc::clone(&h2_again));
-                                let abs_uri = build_abs_uri(uri_scheme, authority, path_and_query)?;
-                                send_on_h2(&h2_again, pool, &method, &abs_uri, headers, body)
-                                    .await
-                                    .map_err(|(e, _)| e)
+                                target.pool.add_h2(Arc::clone(&h2_again));
+                                let abs_uri = build_abs_uri(
+                                    target.uri_scheme,
+                                    target.authority,
+                                    req.path_and_query,
+                                )?;
+                                send_on_h2(
+                                    &h2_again,
+                                    target.pool,
+                                    &req.method,
+                                    &abs_uri,
+                                    req.headers,
+                                    req.body,
+                                )
+                                .await
+                                .map_err(|(e, _)| e)
                             }
                         }
                     }
                 }
             }
             EstablishedConn::H1(h1) => {
-                if scheme == "https" {
-                    pool.protocol.store(PROTO_H1_ONLY, Ordering::Release);
+                if target.scheme == "https" {
+                    target.pool.protocol.store(PROTO_H1_ONLY, Ordering::Release);
                 }
-                let target_uri = build_origin_uri(path_and_query)?;
+                let target_uri = build_origin_uri(req.path_and_query)?;
                 send_on_h1(
                     h1,
-                    &method,
-                    &target_uri,
-                    host_header_value,
-                    None,
-                    headers,
-                    body,
-                    Arc::clone(pool),
+                    H1Request {
+                        method: &req.method,
+                        uri: &target_uri,
+                        host_header_value: target.host_header_value,
+                        extra_header: None,
+                        headers: req.headers,
+                        body: req.body,
+                    },
+                    Arc::clone(target.pool),
                 )
                 .await
                 .map_err(|(e, _)| e)
@@ -1729,12 +1742,14 @@ impl S3Transport {
         if let Some(h1) = pool.take_h1() {
             match send_on_h1(
                 h1,
-                &method,
-                &abs_uri,
-                host_header_value,
-                proxy_auth.as_ref(),
-                headers,
-                body.clone(),
+                H1Request {
+                    method: &method,
+                    uri: &abs_uri,
+                    host_header_value,
+                    extra_header: proxy_auth.as_ref(),
+                    headers,
+                    body: body.clone(),
+                },
                 Arc::clone(&pool),
             )
             .await
@@ -1759,12 +1774,14 @@ impl S3Transport {
         };
         let resp = send_on_h1(
             h1,
-            &method,
-            &abs_uri,
-            host_header_value,
-            proxy_auth.as_ref(),
-            headers,
-            body,
+            H1Request {
+                method: &method,
+                uri: &abs_uri,
+                host_header_value,
+                extra_header: proxy_auth.as_ref(),
+                headers,
+                body,
+            },
             Arc::clone(&pool),
         )
         .await

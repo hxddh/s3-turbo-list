@@ -35,6 +35,7 @@ pub(super) struct DiffSideStream {
     name: &'static str,
     pub(super) received_objects: usize,
     side_budget: Option<core::RangeSideTracker>,
+    live_bound: Option<Arc<core::LiveUpperBound>>,
 }
 
 impl DiffSideStream {
@@ -55,7 +56,13 @@ impl DiffSideStream {
             name,
             received_objects: 0,
             side_budget,
+            live_bound: None,
         }
+    }
+
+    pub(super) fn with_live_bound(mut self, bound: Option<Arc<core::LiveUpperBound>>) -> Self {
+        self.live_bound = bound;
+        self
     }
 
     #[inline]
@@ -241,6 +248,64 @@ impl DiffSideStream {
                 }
                 None => return Ok(true),
             }
+        }
+    }
+
+    /// Trim buffered/staged rows beyond a live upper bound narrowed below an
+    /// ahead side's cursor (e.g. disjoint diff keyspaces). Only invoked on the
+    /// cold one-sided drain path after the peer side reaches EOF.
+    async fn trim_to_live_bound(&mut self) {
+        let Some((end, excl)) = self.live_bound.as_ref().and_then(|b| b.get()) else {
+            return;
+        };
+        let upper = core::UpperBound::from_parts(Some(&end), excl);
+        let cut_in = |page: &ObjectPage, start: usize| -> usize {
+            let (mut lo, mut hi) = (start, page.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if upper.accepts(page.key(mid)) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let mut hit_bound = false;
+        let cut = cut_in(&self.buf, self.cursor);
+        if cut < self.buf.len() {
+            self.received_objects = self.received_objects.saturating_sub(self.buf.len() - cut);
+            self.buf.truncate(cut);
+            hit_bound = true;
+            if let Some((staged, bytes)) = self.staged.take() {
+                self.received_objects = self.received_objects.saturating_sub(staged.len());
+                self.release_budget(bytes);
+                staged.recycle();
+            }
+        } else if let Some((ref mut staged, bytes)) = self.staged {
+            let sc = cut_in(staged, 0);
+            if sc < staged.len() {
+                self.received_objects = self.received_objects.saturating_sub(staged.len() - sc);
+                staged.truncate(sc);
+                hit_bound = true;
+                if staged.is_empty() {
+                    if let Some((s, _)) = self.staged.take() {
+                        s.recycle();
+                    }
+                    self.release_budget(bytes);
+                }
+            }
+        }
+        if hit_bound && !self.closed {
+            // Drain any already-queued/in-flight pages cleanly so the producer
+            // exits on its narrowed upper bound without hitting a SendError.
+            while let Some(batch) = self.recv_next().await {
+                if self.side_budget.is_some() {
+                    self.release_budget(batch.approx_heap_bytes());
+                }
+                batch.recycle();
+            }
+            self.closed = true;
         }
     }
 }
@@ -563,66 +628,49 @@ const LCP_SUBBLOCK_ROWS: usize = 64;
 
 use crate::utils::common_prefix_len;
 
+#[derive(Clone, Copy)]
+struct PageSlice<'a> {
+    page: &'a ObjectPage,
+    start: usize,
+    end: usize,
+    strip: usize,
+}
+
+impl<'a> PageSlice<'a> {
+    #[inline(always)]
+    fn stripped_endpoints(self) -> Option<(&'a [u8], &'a [u8])> {
+        if self.start >= self.end {
+            return None;
+        }
+        let raw0 = self.page.key(self.start);
+        let raw1 = self.page.key(self.end - 1);
+        if self.strip == 0 {
+            return Some((raw0.as_bytes(), raw1.as_bytes()));
+        }
+        if raw0.len() < self.strip
+            || raw1.len() < self.strip
+            || raw0.as_bytes()[..self.strip] != raw1.as_bytes()[..self.strip]
+            || !raw0.is_char_boundary(self.strip)
+        {
+            return None;
+        }
+        Some((
+            &raw0.as_bytes()[self.strip..],
+            &raw1.as_bytes()[self.strip..],
+        ))
+    }
+}
+
 /// Sound ultrametric common-prefix lower bound over two strictly ascending key
-/// slices `L[li..l_end)` and `R[ri..r_end)` (with optional per-side prefix
-/// strip). Every key in both slices is guaranteed to have length >= `p` and
-/// identical leading `p` bytes in its stripped representation, so comparing
-/// `&lk.as_bytes()[p..]` vs `&rk.as_bytes()[p..]` is 100% equivalent to
-/// `lk.cmp(rk)`.
+/// slices `left` and `right` (with optional per-side prefix strip). Every key
+/// in both slices is guaranteed to have length >= `p` and identical leading `p`
+/// bytes in its stripped representation, so comparing `&lk.as_bytes()[p..]` vs
+/// `&rk.as_bytes()[p..]` is 100% equivalent to `lk.cmp(rk)`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn bracket_lcp_stripped(
-    left: &ObjectPage,
-    li: usize,
-    l_end: usize,
-    strip_l: usize,
-    right: &ObjectPage,
-    ri: usize,
-    r_end: usize,
-    strip_r: usize,
-) -> usize {
-    if li >= l_end || ri >= r_end {
+fn bracket_lcp_stripped(left: PageSlice<'_>, right: PageSlice<'_>) -> usize {
+    let (Some((l0, l1)), Some((r0, r1))) = (left.stripped_endpoints(), right.stripped_endpoints())
+    else {
         return 0;
-    }
-    let raw_l0 = left.key(li);
-    let raw_l1 = left.key(l_end - 1);
-    let raw_r0 = right.key(ri);
-    let raw_r1 = right.key(r_end - 1);
-    if strip_l > 0
-        && (raw_l0.len() < strip_l
-            || raw_l1.len() < strip_l
-            || raw_l0.as_bytes()[..strip_l] != raw_l1.as_bytes()[..strip_l]
-            || !raw_l0.is_char_boundary(strip_l))
-    {
-        return 0;
-    }
-    if strip_r > 0
-        && (raw_r0.len() < strip_r
-            || raw_r1.len() < strip_r
-            || raw_r0.as_bytes()[..strip_r] != raw_r1.as_bytes()[..strip_r]
-            || !raw_r0.is_char_boundary(strip_r))
-    {
-        return 0;
-    }
-    let l0 = if strip_l == 0 {
-        raw_l0.as_bytes()
-    } else {
-        &raw_l0.as_bytes()[strip_l..]
-    };
-    let l1 = if strip_l == 0 {
-        raw_l1.as_bytes()
-    } else {
-        &raw_l1.as_bytes()[strip_l..]
-    };
-    let r0 = if strip_r == 0 {
-        raw_r0.as_bytes()
-    } else {
-        &raw_r0.as_bytes()[strip_r..]
-    };
-    let r1 = if strip_r == 0 {
-        raw_r1.as_bytes()
-    } else {
-        &raw_r1.as_bytes()[strip_r..]
     };
     let pl = common_prefix_len(l0, l1);
     if pl < LCP_SKIP_MIN_BYTES {
@@ -637,26 +685,44 @@ fn bracket_lcp_stripped(
     if p >= LCP_SKIP_MIN_BYTES { p } else { 0 }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DiffMergeConfig {
+    pub strip: (usize, usize),
+    pub same_prefix: bool,
+    pub compare: core::CompareMode,
+}
+
+#[derive(Clone, Copy)]
+struct MergePageCfg {
+    strip: (usize, usize),
+    same_prefix: bool,
+    no_strip: bool,
+    fast_md5: bool,
+    compare: core::CompareMode,
+}
+
+struct MergePageCursor<'a> {
+    li: &'a mut usize,
+    ri: &'a mut usize,
+    budget: &'a mut usize,
+    iter_equal: usize,
+    iter_last_eq_idx: Option<usize>,
+}
+
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn merge_same_prefix_fast_md5_slice<const USE_LCP: bool>(
     left: &ObjectPage,
     right: &ObjectPage,
-    li: &mut usize,
-    ri: &mut usize,
-    l_end: usize,
-    r_end: usize,
-    strip: (usize, usize),
-    no_strip: bool,
+    ends: (usize, usize),
+    cfg: MergePageCfg,
     lcp: usize,
     sink: &mut DiffRowSink,
-    budget: &mut usize,
-    iter_equal: &mut usize,
-    iter_last_eq_idx: &mut Option<usize>,
+    cur: &mut MergePageCursor<'_>,
 ) {
-    while *li < l_end && *ri < r_end && *budget > 0 {
-        let lk = left.key(*li);
-        let rk = right.key(*ri);
+    let (l_end, r_end) = ends;
+    while *cur.li < l_end && *cur.ri < r_end && *cur.budget > 0 {
+        let lk = left.key(*cur.li);
+        let rk = right.key(*cur.ri);
         let ord = if USE_LCP {
             crate::utils::bytes_cmp_fast(&lk.as_bytes()[lcp..], &rk.as_bytes()[lcp..])
         } else {
@@ -664,32 +730,44 @@ fn merge_same_prefix_fast_md5_slice<const USE_LCP: bool>(
         };
         match ord {
             std::cmp::Ordering::Less => {
-                let rel = if no_strip { lk } else { relative(lk, strip.0) };
-                sink.push_left_only(left, *li, rel);
-                *budget -= 1;
-                *li += 1;
+                let rel = if cfg.no_strip {
+                    lk
+                } else {
+                    relative(lk, cfg.strip.0)
+                };
+                sink.push_left_only(left, *cur.li, rel);
+                *cur.budget -= 1;
+                *cur.li += 1;
             }
             std::cmp::Ordering::Greater => {
-                let rel = if no_strip { rk } else { relative(rk, strip.1) };
-                sink.push_right_only(right, *ri, rel);
-                *budget -= 1;
-                *ri += 1;
+                let rel = if cfg.no_strip {
+                    rk
+                } else {
+                    relative(rk, cfg.strip.1)
+                };
+                sink.push_right_only(right, *cur.ri, rel);
+                *cur.budget -= 1;
+                *cur.ri += 1;
             }
             std::cmp::Ordering::Equal => {
-                if left.sizes[*li] == right.sizes[*ri]
-                    && left.etag_parts[*li] == right.etag_parts[*ri]
-                    && left.etag_md5_at(*li) == right.etag_md5_at(*ri)
+                if left.sizes[*cur.li] == right.sizes[*cur.ri]
+                    && left.etag_parts[*cur.li] == right.etag_parts[*cur.ri]
+                    && left.etag_md5_at(*cur.li) == right.etag_md5_at(*cur.ri)
                 {
                     sink.push_equal();
-                    *iter_equal += 1;
-                    *iter_last_eq_idx = Some(*li);
+                    cur.iter_equal += 1;
+                    cur.iter_last_eq_idx = Some(*cur.li);
                 } else {
-                    let rel = if no_strip { lk } else { relative(lk, strip.0) };
-                    sink.push_changed(left, *li, right, *ri, rel);
-                    *budget -= 1;
+                    let rel = if cfg.no_strip {
+                        lk
+                    } else {
+                        relative(lk, cfg.strip.0)
+                    };
+                    sink.push_changed(left, *cur.li, right, *cur.ri, rel);
+                    *cur.budget -= 1;
                 }
-                *li += 1;
-                *ri += 1;
+                *cur.li += 1;
+                *cur.ri += 1;
             }
         }
     }
@@ -699,131 +777,109 @@ fn merge_same_prefix_fast_md5_slice<const USE_LCP: bool>(
 /// `async fn merge_diff_streams` so the aligned `memcmp` fast path keeps a
 /// compact state machine and L1 instruction cache footprint.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn merge_unaligned_page(
     left: &ObjectPage,
     right: &ObjectPage,
-    li: &mut usize,
-    ri: &mut usize,
-    l_len: usize,
-    r_len: usize,
-    strip: (usize, usize),
-    same_prefix: bool,
-    no_strip: bool,
-    fast_md5: bool,
-    compare: core::CompareMode,
+    ends: (usize, usize),
+    cfg: MergePageCfg,
     sink: &mut DiffRowSink,
-    budget: &mut usize,
-) -> (usize, Option<usize>) {
-    let mut iter_equal = 0usize;
-    let mut iter_last_eq_idx: Option<usize> = None;
-    if same_prefix && fast_md5 {
-        let page_lcp = bracket_lcp_stripped(left, *li, l_len, 0, right, *ri, r_len, 0);
+    cur: &mut MergePageCursor<'_>,
+) {
+    let (l_len, r_len) = ends;
+    if cfg.same_prefix && cfg.fast_md5 {
+        let page_lcp = bracket_lcp_stripped(
+            PageSlice {
+                page: left,
+                start: *cur.li,
+                end: l_len,
+                strip: 0,
+            },
+            PageSlice {
+                page: right,
+                start: *cur.ri,
+                end: r_len,
+                strip: 0,
+            },
+        );
         if page_lcp > 0 {
-            merge_same_prefix_fast_md5_slice::<true>(
-                left,
-                right,
-                li,
-                ri,
-                l_len,
-                r_len,
-                strip,
-                no_strip,
-                page_lcp,
-                sink,
-                budget,
-                &mut iter_equal,
-                &mut iter_last_eq_idx,
-            );
-        } else if (l_len - *li) > LCP_SUBBLOCK_ROWS && (r_len - *ri) > LCP_SUBBLOCK_ROWS {
+            merge_same_prefix_fast_md5_slice::<true>(left, right, ends, cfg, page_lcp, sink, cur);
+        } else if (l_len - *cur.li) > LCP_SUBBLOCK_ROWS && (r_len - *cur.ri) > LCP_SUBBLOCK_ROWS {
             let mut zero_streak = 0u8;
-            while *li < l_len && *ri < r_len && *budget > 0 {
-                let l_end = (*li + LCP_SUBBLOCK_ROWS).min(l_len);
-                let r_end = (*ri + LCP_SUBBLOCK_ROWS).min(r_len);
-                let blk_lcp = bracket_lcp_stripped(left, *li, l_end, 0, right, *ri, r_end, 0);
+            while *cur.li < l_len && *cur.ri < r_len && *cur.budget > 0 {
+                let l_end = (*cur.li + LCP_SUBBLOCK_ROWS).min(l_len);
+                let r_end = (*cur.ri + LCP_SUBBLOCK_ROWS).min(r_len);
+                let blk_lcp = bracket_lcp_stripped(
+                    PageSlice {
+                        page: left,
+                        start: *cur.li,
+                        end: l_end,
+                        strip: 0,
+                    },
+                    PageSlice {
+                        page: right,
+                        start: *cur.ri,
+                        end: r_end,
+                        strip: 0,
+                    },
+                );
                 if blk_lcp > 0 {
                     zero_streak = 0;
                     merge_same_prefix_fast_md5_slice::<true>(
                         left,
                         right,
-                        li,
-                        ri,
-                        l_end,
-                        r_end,
-                        strip,
-                        no_strip,
+                        (l_end, r_end),
+                        cfg,
                         blk_lcp,
                         sink,
-                        budget,
-                        &mut iter_equal,
-                        &mut iter_last_eq_idx,
+                        cur,
                     );
                 } else {
                     zero_streak += 1;
                     if zero_streak >= 2 {
                         merge_same_prefix_fast_md5_slice::<false>(
-                            left,
-                            right,
-                            li,
-                            ri,
-                            l_len,
-                            r_len,
-                            strip,
-                            no_strip,
-                            0,
-                            sink,
-                            budget,
-                            &mut iter_equal,
-                            &mut iter_last_eq_idx,
+                            left, right, ends, cfg, 0, sink, cur,
                         );
                         break;
                     }
                     merge_same_prefix_fast_md5_slice::<false>(
                         left,
                         right,
-                        li,
-                        ri,
-                        l_end,
-                        r_end,
-                        strip,
-                        no_strip,
+                        (l_end, r_end),
+                        cfg,
                         0,
                         sink,
-                        budget,
-                        &mut iter_equal,
-                        &mut iter_last_eq_idx,
+                        cur,
                     );
                 }
             }
         } else {
-            merge_same_prefix_fast_md5_slice::<false>(
-                left,
-                right,
-                li,
-                ri,
-                l_len,
-                r_len,
-                strip,
-                no_strip,
-                0,
-                sink,
-                budget,
-                &mut iter_equal,
-                &mut iter_last_eq_idx,
-            );
+            merge_same_prefix_fast_md5_slice::<false>(left, right, ends, cfg, 0, sink, cur);
         }
     } else {
-        let page_lcp = bracket_lcp_stripped(left, *li, l_len, strip.0, right, *ri, r_len, strip.1);
-        while *li < l_len && *ri < r_len && *budget > 0 {
-            let lk = if no_strip {
-                left.key(*li)
+        let page_lcp = bracket_lcp_stripped(
+            PageSlice {
+                page: left,
+                start: *cur.li,
+                end: l_len,
+                strip: cfg.strip.0,
+            },
+            PageSlice {
+                page: right,
+                start: *cur.ri,
+                end: r_len,
+                strip: cfg.strip.1,
+            },
+        );
+        while *cur.li < l_len && *cur.ri < r_len && *cur.budget > 0 {
+            let lk = if cfg.no_strip {
+                left.key(*cur.li)
             } else {
-                relative(left.key(*li), strip.0)
+                relative(left.key(*cur.li), cfg.strip.0)
             };
-            let rk = if no_strip {
-                right.key(*ri)
+            let rk = if cfg.no_strip {
+                right.key(*cur.ri)
             } else {
-                relative(right.key(*ri), strip.1)
+                relative(right.key(*cur.ri), cfg.strip.1)
             };
             let ord = if page_lcp > 0 {
                 crate::utils::bytes_cmp_fast(&lk.as_bytes()[page_lcp..], &rk.as_bytes()[page_lcp..])
@@ -832,54 +888,55 @@ fn merge_unaligned_page(
             };
             match ord {
                 std::cmp::Ordering::Less => {
-                    sink.push_left_only(left, *li, lk);
-                    *budget -= 1;
-                    *li += 1;
+                    sink.push_left_only(left, *cur.li, lk);
+                    *cur.budget -= 1;
+                    *cur.li += 1;
                 }
                 std::cmp::Ordering::Greater => {
-                    sink.push_right_only(right, *ri, rk);
-                    *budget -= 1;
-                    *ri += 1;
+                    sink.push_right_only(right, *cur.ri, rk);
+                    *cur.budget -= 1;
+                    *cur.ri += 1;
                 }
                 std::cmp::Ordering::Equal => {
-                    let equal = if fast_md5 {
-                        left.sizes[*li] == right.sizes[*ri]
-                            && left.etag_parts[*li] == right.etag_parts[*ri]
-                            && left.etag_md5_at(*li) == right.etag_md5_at(*ri)
+                    let equal = if cfg.fast_md5 {
+                        left.sizes[*cur.li] == right.sizes[*cur.ri]
+                            && left.etag_parts[*cur.li] == right.etag_parts[*cur.ri]
+                            && left.etag_md5_at(*cur.li) == right.etag_md5_at(*cur.ri)
                     } else {
-                        ObjectPage::pair_is_equal(compare, left, *li, right, *ri)
+                        ObjectPage::pair_is_equal(cfg.compare, left, *cur.li, right, *cur.ri)
                     };
                     if equal {
                         sink.push_equal();
-                        iter_equal += 1;
-                        iter_last_eq_idx = Some(*li);
+                        cur.iter_equal += 1;
+                        cur.iter_last_eq_idx = Some(*cur.li);
                     } else {
-                        sink.push_changed(left, *li, right, *ri, lk);
-                        *budget -= 1;
+                        sink.push_changed(left, *cur.li, right, *cur.ri, lk);
+                        *cur.budget -= 1;
                     }
-                    *li += 1;
-                    *ri += 1;
+                    *cur.li += 1;
+                    *cur.ri += 1;
                 }
             }
         }
     }
-    (iter_equal, iter_last_eq_idx)
 }
 
 /// Merge the two ordered diff streams into the columnar sink, handing flushed
 /// batches to the Parquet writer loop with zero per-row heap allocations.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn merge_diff_streams(
     left: &mut DiffSideStream,
     right: &mut DiffSideStream,
-    strip: (usize, usize),
-    same_prefix: bool,
-    compare: core::CompareMode,
+    cfg: DiffMergeConfig,
     writer_tx: &mut impl RowOut,
     sink: &mut DiffRowSink,
     aborted: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
     const EQUAL_PROGRESS_INTERVAL: usize = 4_096;
+    let DiffMergeConfig {
+        strip,
+        same_prefix,
+        compare,
+    } = cfg;
     let no_strip = strip == (0, 0);
     let mut equal_since_progress = 0usize;
     let mut last_equal_rel: Option<String> = None;
@@ -900,8 +957,12 @@ pub(super) async fn merge_diff_streams(
         match (has_left, has_right) {
             (false, false) => break,
             (true, false) => {
+                left.trim_to_live_bound().await;
                 let mut li = left.cursor;
                 let l_len = left.safe_len();
+                if li >= l_len {
+                    continue;
+                }
                 let budget = sink.row_budget_for_page(l_len - li, left.buf.key_bytes_len());
                 let end = li + (l_len - li).min(budget);
                 if li < end {
@@ -923,8 +984,12 @@ pub(super) async fn merge_diff_streams(
                 }
             }
             (false, true) => {
+                right.trim_to_live_bound().await;
                 let mut ri = right.cursor;
                 let r_len = right.safe_len();
+                if ri >= r_len {
+                    continue;
+                }
                 let budget = sink.row_budget_for_page(r_len - ri, right.buf.key_bytes_len());
                 let end = ri + (r_len - ri).min(budget);
                 if ri < end {
@@ -1115,21 +1180,28 @@ pub(super) async fn merge_diff_streams(
                     (l_len - li).max(r_len - ri),
                     left.buf.key_bytes_len().max(right.buf.key_bytes_len()),
                 );
-                let (iter_equal, iter_last_eq_idx) = merge_unaligned_page(
+                let mut cur = MergePageCursor {
+                    li: &mut li,
+                    ri: &mut ri,
+                    budget: &mut budget,
+                    iter_equal: 0,
+                    iter_last_eq_idx: None,
+                };
+                merge_unaligned_page(
                     &left.buf,
                     &right.buf,
-                    &mut li,
-                    &mut ri,
-                    l_len,
-                    r_len,
-                    strip,
-                    same_prefix,
-                    no_strip,
-                    fast_md5,
-                    compare,
+                    (l_len, r_len),
+                    MergePageCfg {
+                        strip,
+                        same_prefix,
+                        no_strip,
+                        fast_md5,
+                        compare,
+                    },
                     sink,
-                    &mut budget,
+                    &mut cur,
                 );
+                let (iter_equal, iter_last_eq_idx) = (cur.iter_equal, cur.iter_last_eq_idx);
                 left.cursor = li;
                 right.cursor = ri;
                 equal_since_progress += iter_equal;
@@ -1496,39 +1568,18 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
         if r.wal.is_some() && after <= r.last_wal_after.as_str() {
             return Ok(false);
         }
-        if rows == 0 {
-            if let Some(wal) = &r.wal {
-                chunk.part_name.clear();
-                chunk.rows = 0;
-                chunk.file_bytes = 0;
-                if let Some(s3_out) = r.sink.s3() {
-                    let cp = wal.record_s3_diff_chunk(chunk, after);
-                    let recorded_cid = cp.chunks.last().map(|c| c.chunk_id);
-                    if let Err(e) = s3_out.put_checkpoint(&cp).await {
-                        if matches!(e, crate::s3_output::PutCheckpointError::NotPersisted(_))
-                            && let Some(cid) = recorded_cid
-                        {
-                            wal.unrecord_s3_chunk(cid);
-                        }
-                        return Err(e.into_message());
-                    }
-                } else {
-                    let wal = Arc::clone(wal);
-                    let after_owned = after.to_string();
-                    tokio::task::spawn_blocking(move || {
-                        wal.commit_diff_progress(chunk, &after_owned)
-                    })
-                    .await
-                    .map_err(|e| format!("ledger commit task failed: {}", e))??;
-                }
-                r.last_wal_after.clear();
-                r.last_wal_after.push_str(after);
-                r.last_wal_equal = covered_equal;
-                return Ok(true);
-            }
-            return Ok(false);
-        }
         let finished_part = *r.current_part;
+        if rows == 0 {
+            let Some(wal) = r.wal.as_ref().cloned() else {
+                return Ok(false);
+            };
+            chunk.part_name.clear();
+            chunk.rows = 0;
+            chunk.file_bytes = 0;
+            r.commit_wal_diff_chunk(&wal, chunk, after, covered_equal, false)
+                .await?;
+            return Ok(true);
+        }
         let closing = r.writer.take().expect("open diff parquet writer");
         closing.close().await?;
         chunk.part_index = finished_part;
@@ -1544,43 +1595,10 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
             diff: chunk.diff,
             prefix_sketch: chunk.prefix_sketch.clone(),
         };
-        let next_part = if let Some(wal) = &r.wal {
-            if let Some(s3_out) = r.sink.s3() {
-                let (part_name, file_bytes) = s3_out.commit_single_part(finished_part).await?;
-                chunk.part_name = part_name.clone();
-                chunk.file_bytes = file_bytes;
-                let cp = wal.record_s3_diff_chunk(chunk, after);
-                let recorded_cid = cp.chunks.last().map(|c| c.chunk_id);
-                match s3_out.put_checkpoint(&cp).await {
-                    Ok(()) => {}
-                    Err(crate::s3_output::PutCheckpointError::NotPersisted(e)) => {
-                        if let Some(cid) = recorded_cid {
-                            wal.unrecord_s3_chunk(cid);
-                        }
-                        let unpub = s3_out.unpublish_part_names(&[part_name]).await;
-                        return if let Some(w) = unpub.warning_message(&s3_out.root_url()) {
-                            Err(format!("{e}; {w}"))
-                        } else {
-                            Err(e)
-                        };
-                    }
-                    Err(crate::s3_output::PutCheckpointError::Indeterminate(e)) => {
-                        return Err(e);
-                    }
-                }
-            } else {
-                let wal = Arc::clone(wal);
-                let after_owned = after.to_string();
-                tokio::task::spawn_blocking(move || {
-                    wal.publish_diff_part_and_commit(chunk, &after_owned)
-                })
-                .await
-                .map_err(|e| format!("ledger commit task failed: {}", e))??;
-            }
-            r.last_wal_after.clear();
-            r.last_wal_after.push_str(after);
-            r.last_wal_equal = covered_equal;
-            r.wal.as_ref().unwrap().alloc_part_index()
+        let next_part = if let Some(wal) = r.wal.as_ref().cloned() {
+            r.commit_wal_diff_chunk(&wal, chunk, after, covered_equal, true)
+                .await?;
+            wal.alloc_part_index()
         } else {
             finished_part + 1
         };
@@ -1589,6 +1607,62 @@ impl<W: crate::parquet_output::AsyncByteSink> DiffParquetOut<'_, W> {
         let writer = r.sink.open(next_part).await?;
         *r.writer = Some(open_diff_parquet(writer, &r.output_config));
         Ok(true)
+    }
+}
+
+impl DiffWalRotator<'_> {
+    async fn commit_wal_diff_chunk(
+        &mut self,
+        wal: &Arc<crate::checkpoint::WalCommitter>,
+        mut chunk: crate::checkpoint::CommittedChunk,
+        after: &str,
+        covered_equal: usize,
+        has_part_file: bool,
+    ) -> Result<(), String> {
+        if let Some(s3_out) = self.sink.s3() {
+            let committed_name = if has_part_file {
+                let (part_name, file_bytes) = s3_out.commit_single_part(chunk.part_index).await?;
+                chunk.part_name = part_name.clone();
+                chunk.file_bytes = file_bytes;
+                Some(part_name)
+            } else {
+                None
+            };
+            let cp = wal.record_s3_diff_chunk(chunk, after);
+            let recorded_cid = cp.chunks.last().map(|c| c.chunk_id);
+            if let Err(e) = s3_out.put_checkpoint(&cp).await {
+                if let crate::s3_output::PutCheckpointError::NotPersisted(msg) = e {
+                    if let Some(cid) = recorded_cid {
+                        wal.unrecord_s3_chunk(cid);
+                    }
+                    if let Some(name) = committed_name {
+                        let unpub = s3_out.unpublish_part_names(&[name]).await;
+                        return Err(match unpub.warning_message(&s3_out.root_url()) {
+                            Some(w) => format!("{msg}; {w}"),
+                            None => msg,
+                        });
+                    }
+                    return Err(msg);
+                }
+                return Err(e.into_message());
+            }
+        } else {
+            let wal = Arc::clone(wal);
+            let after_owned = after.to_string();
+            tokio::task::spawn_blocking(move || {
+                if has_part_file {
+                    wal.publish_diff_part_and_commit(chunk, &after_owned)
+                } else {
+                    wal.commit_diff_progress(chunk, &after_owned)
+                }
+            })
+            .await
+            .map_err(|e| format!("ledger commit task failed: {}", e))??;
+        }
+        self.last_wal_after.clear();
+        self.last_wal_after.push_str(after);
+        self.last_wal_equal = covered_equal;
+        Ok(())
     }
 }
 
@@ -2007,18 +2081,28 @@ fn diff_data_summary(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct StoppedDiffState {
+    current_part: usize,
+    committed_parts: Vec<core::OutputPart>,
+    committed_rows: usize,
+    partial: DiffMergeOutcome,
+    after: String,
+}
+
 async fn finalize_stopped_diff(
     g_state: &core::GlobalState,
     sink: &Option<PartSink>,
     parquet: Option<crate::parquet_output::AsyncParquetOutput<crate::s3_output::PartWriter>>,
-    current_part: usize,
-    mut committed_parts: Vec<core::OutputPart>,
-    committed_rows: usize,
-    mut partial: DiffMergeOutcome,
-    after: String,
+    state: StoppedDiffState,
     resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
 ) {
+    let StoppedDiffState {
+        current_part,
+        mut committed_parts,
+        committed_rows,
+        mut partial,
+        after,
+    } = state;
     let rows = parquet.as_ref().map_or(0, |p| p.total_rows());
     let closed = match parquet {
         Some(parquet) if rows > 0 => parquet.close().await.map(|_| true),
@@ -2071,21 +2155,33 @@ async fn finalize_stopped_diff(
     g_state.quit();
 }
 
+/// Output, resume, and WAL wiring for a streaming diff data-map task.
+pub struct DiffStreamOutput {
+    pub sink: Option<PartSink>,
+    pub output_config: OutputConfig,
+    pub first_part: usize,
+    pub resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
+    pub wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+}
+
 /// The diff data map: merge both sides and write the differing keys to
-/// Parquet parts of `sink` (uncommitted until the run commits them), or only
-/// count them when `sink` is `None`. Rotates and commits immutable ledger
-/// chunks mid-run via `wal` on both local `-o DIR` and S3 `-o s3://` runs.
-#[allow(clippy::too_many_arguments)]
+/// Parquet parts of `output.sink` (uncommitted until the run commits them), or
+/// only count them when `output.sink` is `None`. Rotates and commits immutable
+/// ledger chunks mid-run via `output.wal` on both local `-o DIR` and S3
+/// `-o s3://` runs.
 pub async fn data_map_task_diff_streaming_with_wal(
     g_state: core::GlobalState,
     ranges: DiffRanges,
-    sink: Option<PartSink>,
-    output_config: OutputConfig,
     options: DiffOptions,
-    part: usize,
-    resume: Option<Arc<std::sync::Mutex<Option<crate::checkpoint::ResumeProgress>>>>,
-    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+    output: DiffStreamOutput,
 ) {
+    let DiffStreamOutput {
+        sink,
+        output_config,
+        first_part: part,
+        resume,
+        wal,
+    } = output;
     g_state.data_map_task_start();
     info!("Data Map Task — diff streaming started");
 
@@ -2192,11 +2288,13 @@ pub async fn data_map_task_diff_streaming_with_wal(
             &g_state,
             &sink,
             parquet.take(),
-            current_part,
-            committed_parts,
-            committed_rows,
-            partial,
-            after,
+            StoppedDiffState {
+                current_part,
+                committed_parts,
+                committed_rows,
+                partial,
+                after,
+            },
             resume,
         )
         .await;
@@ -2499,30 +2597,40 @@ impl RowOut for RangeOut {
     }
 }
 
+/// Configuration for [`merge_range`].
+pub struct MergeRangeSpec {
+    pub strip: (usize, usize),
+    pub same_prefix: bool,
+    pub compare: core::CompareMode,
+    pub side_budget: Option<core::RangeSideTracker>,
+    pub left_bound: Option<Arc<core::LiveUpperBound>>,
+    pub right_bound: Option<Arc<core::LiveUpperBound>>,
+}
+
 /// Merge one range of a diff: `left` and `right` are its two halves, each
 /// in key order; differing rows go to `out` in key order. `failed` is told
 /// a failure before the halves' receivers are dropped.
-#[allow(clippy::too_many_arguments)]
 pub async fn merge_range(
     left: tokio::sync::mpsc::Receiver<ObjectPage>,
     right: tokio::sync::mpsc::Receiver<ObjectPage>,
-    strip: (usize, usize),
-    same_prefix: bool,
-    compare: core::CompareMode,
+    spec: MergeRangeSpec,
     out: &mut RangeOut,
-    side_budget: Option<core::RangeSideTracker>,
     aborted: &(dyn Fn() -> bool + Send + Sync),
     failed: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<DiffTally, String> {
-    let mut left = DiffSideStream::of_range(left, "left", side_budget.clone());
-    let mut right = DiffSideStream::of_range(right, "right", side_budget);
-    let mut sink = DiffRowSink::for_range(compare);
+    let mut left = DiffSideStream::of_range(left, "left", spec.side_budget.clone())
+        .with_live_bound(spec.left_bound);
+    let mut right = DiffSideStream::of_range(right, "right", spec.side_budget)
+        .with_live_bound(spec.right_bound);
+    let mut sink = DiffRowSink::for_range(spec.compare);
     let merged = match merge_diff_streams(
         &mut left,
         &mut right,
-        strip,
-        same_prefix,
-        compare,
+        DiffMergeConfig {
+            strip: spec.strip,
+            same_prefix: spec.same_prefix,
+            compare: spec.compare,
+        },
         out,
         &mut sink,
         aborted,

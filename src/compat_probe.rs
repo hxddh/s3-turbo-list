@@ -50,17 +50,19 @@ impl CompatProbeReport {
     /// endpoint's behaviour.  Drives the exit code of an incompatible probe.
     pub fn failures_are_setup_errors(&self) -> bool {
         let mut errors = self.tests.iter().filter(|t| t.status == "error").peekable();
-        errors.peek().is_some()
-            && errors.all(|t| {
-                t.is_pagination_broken()
-                    || t.classified_error_kind()
-                        .is_some_and(crate::error::ErrorKind::is_setup_error)
-            })
+        if errors.peek().is_none() {
+            return self.capabilities.start_after.status == "broken";
+        }
+        errors.all(|t| {
+            t.is_pagination_broken()
+                || t.classified_error_kind()
+                    .is_some_and(crate::error::ErrorKind::is_setup_error)
+        })
     }
 
-    fn overall_status_for(results: &[ProbeTestResult]) -> &'static str {
+    fn overall_status_for(results: &[ProbeTestResult], start_after_broken: bool) -> &'static str {
         let error_count = results.iter().filter(|r| r.status == "error").count();
-        if error_count == 0 {
+        if error_count == 0 && !start_after_broken {
             "compatible"
         } else if error_count < results.len() {
             "partial"
@@ -147,38 +149,24 @@ impl ProbeTestResult {
 }
 
 /// What every probe request is sent to, as recorded in its trace event.
-struct ProbeTarget<'a> {
-    endpoint_url: &'a str,
-    region: &'a str,
-    bucket: &'a str,
-    prefix: &'a str,
-    addressing_style: &'a str,
-    timeout: std::time::Duration,
+pub(crate) struct ProbeTarget<'a> {
+    pub endpoint_url: &'a str,
+    pub region: &'a str,
+    pub bucket: &'a str,
+    pub prefix: &'a str,
+    pub addressing_style: &'a str,
+    pub timeout: std::time::Duration,
 }
 
 /// Probe an endpoint with HeadBucket, one-key ListObjectsV2, delimiter listing,
 /// two-page pagination, `start-after` ordering, and `ListObjectVersions`.
 /// Every request is traced to `trace_writer`.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_compat_probe_with_timeout(
     client: &S3Client,
-    endpoint_url: &str,
-    region: &str,
-    bucket: &str,
-    prefix: &str,
-    path_style: bool,
+    target: &ProbeTarget<'_>,
     trace_writer: &dyn S3TraceWriter,
-    timeout: std::time::Duration,
 ) -> CompatProbeReport {
-    let addressing_style = if path_style { "path" } else { "virtual" };
-    let target = ProbeTarget {
-        endpoint_url,
-        region,
-        bucket,
-        prefix,
-        addressing_style,
-        timeout,
-    };
+    let prefix = target.prefix;
 
     // All five initial probes are independent: run them concurrently (1 RTT
     // instead of 5), then follow pagination page 2 and start-after ordering
@@ -186,7 +174,7 @@ pub async fn run_compat_probe_with_timeout(
     let head_fut = timed_s3_call_annotated(
         || async { client.head_bucket().await },
         "HeadBucket",
-        &target,
+        target,
         trace_writer,
         None,
         annotate_head_event,
@@ -203,7 +191,7 @@ pub async fn run_compat_probe_with_timeout(
                 .await
         },
         "ListObjectsV2 (max-keys=1)",
-        &target,
+        target,
         trace_writer,
         None,
         annotate_list_event,
@@ -221,7 +209,7 @@ pub async fn run_compat_probe_with_timeout(
                 .await
         },
         "ListObjectsV2 with delimiter",
-        &target,
+        target,
         trace_writer,
         None,
         annotate_list_event,
@@ -238,7 +226,7 @@ pub async fn run_compat_probe_with_timeout(
                 .await
         },
         "ListObjectsV2 pagination check",
-        &target,
+        target,
         trace_writer,
         None,
         annotate_list_event,
@@ -261,7 +249,7 @@ pub async fn run_compat_probe_with_timeout(
                             .await
                     },
                     "ListObjectVersions (max-keys=1)",
-                    &target,
+                    target,
                     trace_writer,
                     None,
                     annotate_versions_event,
@@ -287,7 +275,7 @@ pub async fn run_compat_probe_with_timeout(
     let max1_ok = max1_res.is_ok();
 
     let (pagination, start_after) = tokio::join!(
-        pagination_probe_result(client, &target, trace_writer, p1_res, &p1_evt),
+        pagination_probe_result(client, target, trace_writer, p1_res, &p1_evt),
         async {
             if is_s3_express {
                 CapabilityCheck {
@@ -301,7 +289,7 @@ pub async fn run_compat_probe_with_timeout(
                     ),
                 }
             } else {
-                start_after_capability(client, &target, trace_writer, max1_ok, first_key.as_deref())
+                start_after_capability(client, target, trace_writer, max1_ok, first_key.as_deref())
                     .await
             }
         }
@@ -326,12 +314,12 @@ pub async fn run_compat_probe_with_timeout(
         pagination,
     ];
 
-    let overall = CompatProbeReport::overall_status_for(&results);
+    let overall = CompatProbeReport::overall_status_for(&results, start_after.status == "broken");
     CompatProbeReport {
-        endpoint_url: crate::redact::redact_url(endpoint_url),
-        region: region.to_string(),
-        bucket: bucket.to_string(),
-        addressing_style: addressing_style.to_string(),
+        endpoint_url: crate::redact::redact_url(target.endpoint_url),
+        region: target.region.to_string(),
+        bucket: target.bucket.to_string(),
+        addressing_style: target.addressing_style.to_string(),
         tests: results,
         capabilities: ProbeCapabilities {
             start_after,
@@ -563,6 +551,62 @@ impl ProbeCallError {
     }
 }
 
+struct Page1Summary<'a> {
+    evt: &'a S3CompatEvent,
+    key_count: i32,
+    content_count: i32,
+    objects: &'a crate::core::ObjectPage,
+    next_token: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct PageStats {
+    truncated: bool,
+    keys: i32,
+    contents: i32,
+    token_present: bool,
+}
+
+fn pagination_result(
+    status: &str,
+    latency_ms: u64,
+    evt: &S3CompatEvent,
+    message: String,
+    stats: PageStats,
+) -> ProbeTestResult {
+    ProbeTestResult {
+        test: "ListObjectsV2 pagination check".to_string(),
+        status: status.to_string(),
+        latency_ms,
+        http_status: Some(200),
+        s3_error_code: None,
+        error_message: Some(message),
+        error_kind: None,
+        diagnostic_code: None,
+        recommendation: None,
+        request_id: evt.request_id.clone(),
+        request_id_2: evt.request_id_2.clone(),
+        is_truncated: Some(stats.truncated),
+        key_count: Some(stats.keys),
+        contents_count: Some(stats.contents),
+        next_continuation_token_present: Some(stats.token_present),
+        classified_kind: None,
+    }
+}
+
+fn pagination_error(
+    mut base: ProbeTestResult,
+    error_kind: &str,
+    diagnostic_code: &str,
+    recommendation: &str,
+) -> ProbeTestResult {
+    base.status = "error".to_string();
+    base.error_kind = Some(error_kind.to_string());
+    base.diagnostic_code = Some(diagnostic_code.to_string());
+    base.recommendation = Some(recommendation.to_string());
+    base
+}
+
 async fn pagination_probe_result(
     client: &S3Client,
     target: &ProbeTarget<'_>,
@@ -581,300 +625,263 @@ async fn pagination_probe_result(
                 .clone()
                 .filter(|t| !t.is_empty());
             if !is_truncated && content_count <= 3 {
-                ProbeTestResult {
-                    test: "ListObjectsV2 pagination check".to_string(),
-                    status: "skipped".to_string(),
-                    latency_ms: evt.latency_ms,
-                    http_status: Some(200),
-                    s3_error_code: None,
-                    error_message: Some(format!(
-                        "insufficient_objects: only {} objects; need > max_keys (3) to test pagination",
-                        content_count
-                    )),
-                    error_kind: None,
-                    diagnostic_code: None,
-                    recommendation: None,
-                    request_id: evt.request_id.clone(),
-                    request_id_2: evt.request_id_2.clone(),
-                    is_truncated: Some(is_truncated),
-                    key_count: Some(key_count),
-                    contents_count: Some(content_count),
-                    next_continuation_token_present: Some(false),
-                    classified_kind: None,
-                }
+                pagination_result(
+                    "skipped",
+                    evt.latency_ms,
+                    evt,
+                    format!(
+                        "insufficient_objects: only {content_count} objects; need > max_keys (3) to test pagination"
+                    ),
+                    PageStats {
+                        truncated: is_truncated,
+                        keys: key_count,
+                        contents: content_count,
+                        token_present: false,
+                    },
+                )
             } else if is_truncated {
-                pagination_second_page_result(
-                    client,
-                    target,
-                    trace_writer,
+                let p1 = Page1Summary {
                     evt,
                     key_count,
                     content_count,
-                    &resp.page.objects,
+                    objects: &resp.page.objects,
                     next_token,
-                )
-                .await
+                };
+                pagination_second_page_result(client, target, trace_writer, &p1).await
             } else {
                 // `!is_truncated && content_count > 3`: the endpoint ignored `max-keys=3`.
-                ProbeTestResult {
-                    test: "ListObjectsV2 pagination check".to_string(),
-                    status: "error".to_string(),
-                    latency_ms: evt.latency_ms,
-                    http_status: Some(200),
-                    s3_error_code: None,
-                    error_message: Some(format!(
-                        "Endpoint ignored max-keys=3 and returned {} objects with IsTruncated=false",
-                        content_count
-                    )),
-                    error_kind: Some("pagination".to_string()),
-                    diagnostic_code: Some("max_keys_ignored".to_string()),
-                    recommendation: Some(
-                        "Endpoint did not honor max-keys=3; verify S3 ListObjectsV2 pagination compatibility"
-                            .to_string(),
+                pagination_error(
+                    pagination_result(
+                        "error",
+                        evt.latency_ms,
+                        evt,
+                        format!(
+                            "Endpoint ignored max-keys=3 and returned {content_count} objects with IsTruncated=false"
+                        ),
+                        PageStats {
+                            truncated: false,
+                            keys: key_count,
+                            contents: content_count,
+                            token_present: false,
+                        },
                     ),
-                    request_id: evt.request_id.clone(),
-                    request_id_2: evt.request_id_2.clone(),
-                    is_truncated: Some(false),
-                    key_count: Some(key_count),
-                    contents_count: Some(content_count),
-                    next_continuation_token_present: Some(false),
-                    classified_kind: None,
-                }
+                    "pagination",
+                    "max_keys_ignored",
+                    "Endpoint did not honor max-keys=3; verify S3 ListObjectsV2 pagination compatibility",
+                )
             }
         }
         Err(_) => probe_result_from("ListObjectsV2 pagination check", res, evt.clone()),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn pagination_second_page_result(
     client: &S3Client,
     target: &ProbeTarget<'_>,
     trace_writer: &dyn S3TraceWriter,
-    evt: &S3CompatEvent,
-    key_count: i32,
-    content_count: i32,
-    page1_objects: &crate::core::ObjectPage,
-    next_token: Option<String>,
+    p1: &Page1Summary<'_>,
 ) -> ProbeTestResult {
+    let evt = p1.evt;
     let is_truncated = evt.is_truncated;
-    match next_token {
-        Some(token) => {
-            let (second_res, second_evt) = timed_s3_call_annotated(
-                || {
-                    let token_for_request = token.clone();
-                    async move {
-                        client
-                            .list_objects_v2(&ListObjectsV2Request {
-                                prefix: target.prefix,
-                                continuation_token: Some(token_for_request.as_str()),
-                                max_keys: Some(3),
-                                want_trace_headers: true,
-                                ..Default::default()
-                            })
-                            .await
-                    }
+    let Some(token) = p1.next_token.as_ref() else {
+        return pagination_error(
+            pagination_result(
+                "error",
+                evt.latency_ms,
+                evt,
+                "is_truncated=true but next_continuation_token is absent".to_string(),
+                PageStats {
+                    truncated: is_truncated,
+                    keys: p1.key_count,
+                    contents: p1.content_count,
+                    token_present: false,
                 },
-                "ListObjectsV2 pagination check (page 2)",
-                target,
-                trace_writer,
-                Some(&token),
-                annotate_list_event,
-            )
-            .await;
+            ),
+            "pagination",
+            "pagination_token_missing",
+            "Endpoint returned is_truncated=true without a continuation token; pagination is not safe for full listings",
+        );
+    };
+    let (second_res, second_evt) = timed_s3_call_annotated(
+        || {
+            let token_for_request = token.clone();
+            async move {
+                client
+                    .list_objects_v2(&ListObjectsV2Request {
+                        prefix: target.prefix,
+                        continuation_token: Some(token_for_request.as_str()),
+                        max_keys: Some(3),
+                        want_trace_headers: true,
+                        ..Default::default()
+                    })
+                    .await
+            }
+        },
+        "ListObjectsV2 pagination check (page 2)",
+        target,
+        trace_writer,
+        Some(token),
+        annotate_list_event,
+    )
+    .await;
 
-            match second_res {
-                Ok(second_resp) => {
-                    let second_key_count = second_resp.page.key_count.unwrap_or(0);
-                    let second_content_count = second_resp.page.objects.len() as i32;
-                    let second_token = second_resp
-                        .page
-                        .next_continuation_token
-                        .as_deref()
-                        .filter(|t| !t.is_empty());
-                    if second_resp.page.is_truncated && second_token.is_none() {
-                        return ProbeTestResult {
-                            test: "ListObjectsV2 pagination check".to_string(),
-                            status: "error".to_string(),
-                            latency_ms: evt.latency_ms + second_evt.latency_ms,
-                            http_status: Some(200),
-                            s3_error_code: None,
-                            error_message: Some(
-                                "page 2 returned IsTruncated=true without NextContinuationToken"
-                                    .to_string(),
-                            ),
-                            error_kind: Some("response".to_string()),
-                            diagnostic_code: Some("pagination_token_missing".to_string()),
-                            recommendation: Some(
-                                "Endpoint truncated page 2 without returning NextContinuationToken; check S3 ListObjectsV2 pagination compatibility".to_string(),
-                            ),
-                            request_id: second_evt.request_id.clone(),
-                            request_id_2: second_evt.request_id_2.clone(),
-                            is_truncated: Some(true),
-                            key_count: Some(key_count + second_key_count),
-                            contents_count: Some(content_count + second_content_count),
-                            next_continuation_token_present: Some(false),
-                            classified_kind: None,
-                        };
-                    }
-                    if second_resp.page.is_truncated && second_token == Some(token.as_str()) {
-                        return ProbeTestResult {
-                            test: "ListObjectsV2 pagination check".to_string(),
-                            status: "error".to_string(),
-                            latency_ms: evt.latency_ms + second_evt.latency_ms,
-                            http_status: Some(200),
-                            s3_error_code: None,
-                            error_message: Some(
-                                "page 2 returned the same NextContinuationToken as page 1: endpoint pagination is looping".to_string(),
-                            ),
-                            error_kind: Some("response".to_string()),
-                            diagnostic_code: Some("pagination_token_missing".to_string()),
-                            recommendation: Some(
-                                "Endpoint repeated the same NextContinuationToken across pages; check S3 ListObjectsV2 pagination compatibility".to_string(),
-                            ),
-                            request_id: second_evt.request_id.clone(),
-                            request_id_2: second_evt.request_id_2.clone(),
-                            is_truncated: Some(true),
-                            key_count: Some(key_count + second_key_count),
-                            contents_count: Some(content_count + second_content_count),
-                            next_continuation_token_present: Some(true),
-                            classified_kind: None,
-                        };
-                    }
-                    if client.is_s3_express() {
-                        // S3 Express directory buckets do not guarantee lexicographical
-                        // key ordering across pages; only reject verbatim repetition of
-                        // page 1 (which indicates the continuation-token was ignored).
-                        let repeated_page1 = !page1_objects.is_empty()
-                            && page1_objects.len() == second_resp.page.objects.len()
-                            && (0..page1_objects.len())
-                                .all(|i| page1_objects.key(i) == second_resp.page.objects.key(i));
-                        if repeated_page1 {
-                            return ProbeTestResult {
-                                test: "ListObjectsV2 pagination check".to_string(),
-                                status: "error".to_string(),
-                                latency_ms: evt.latency_ms + second_evt.latency_ms,
-                                http_status: Some(200),
-                                s3_error_code: None,
-                                error_message: Some(
-                                    "page 2 repeated page 1 verbatim: endpoint ignored continuation-token"
-                                        .to_string(),
-                                ),
-                                error_kind: Some("response".to_string()),
-                                diagnostic_code: Some("pagination_token_missing".to_string()),
-                                recommendation: Some(
-                                    "Endpoint ignored continuation-token and repeated keys from page 1; check S3 ListObjectsV2 pagination compatibility".to_string(),
-                                ),
-                                request_id: second_evt.request_id.clone(),
-                                request_id_2: second_evt.request_id_2.clone(),
-                                is_truncated: Some(is_truncated),
-                                key_count: Some(key_count + second_key_count),
-                                contents_count: Some(content_count + second_content_count),
-                                next_continuation_token_present: Some(true),
-                                classified_kind: None,
-                            };
-                        }
-                    } else if let (Some(p1_last), Some(p2_first)) = (
-                        page1_objects.last_key(),
-                        second_resp.page.objects.first_key(),
-                    ) && p2_first <= p1_last
-                    {
-                        return ProbeTestResult {
-                            test: "ListObjectsV2 pagination check".to_string(),
-                            status: "error".to_string(),
-                            latency_ms: evt.latency_ms + second_evt.latency_ms,
-                            http_status: Some(200),
-                            s3_error_code: None,
-                            error_message: Some(format!(
-                                "page 2 did not advance past page 1 ('{}' <= '{}'): endpoint ignored continuation-token",
-                                p2_first, p1_last
-                            )),
-                            error_kind: Some("response".to_string()),
-                            diagnostic_code: Some("pagination_token_missing".to_string()),
-                            recommendation: Some(
-                                "Endpoint ignored continuation-token and repeated keys from page 1; check S3 ListObjectsV2 pagination compatibility".to_string(),
-                            ),
-                            request_id: second_evt.request_id.clone(),
-                            request_id_2: second_evt.request_id_2.clone(),
-                            is_truncated: Some(is_truncated),
-                            key_count: Some(key_count + second_key_count),
-                            contents_count: Some(content_count + second_content_count),
-                            next_continuation_token_present: Some(true),
-                            classified_kind: None,
-                        };
-                    }
-                    ProbeTestResult {
-                        test: "ListObjectsV2 pagination check".to_string(),
-                        status: "ok".to_string(),
-                        latency_ms: evt.latency_ms + second_evt.latency_ms,
-                        http_status: Some(200),
-                        s3_error_code: None,
-                        error_message: Some(format!(
-                            "page_1_keys={}, page_2_keys={}",
-                            content_count, second_content_count
-                        )),
-                        error_kind: None,
-                        diagnostic_code: None,
-                        recommendation: None,
-                        request_id: second_evt.request_id.clone(),
-                        request_id_2: second_evt.request_id_2.clone(),
-                        is_truncated: Some(is_truncated),
-                        key_count: Some(key_count + second_key_count),
-                        contents_count: Some(content_count + second_content_count),
-                        next_continuation_token_present: Some(true),
-                        classified_kind: None,
-                    }
+    let total_latency = evt.latency_ms + second_evt.latency_ms;
+    match second_res {
+        Ok(second_resp) => {
+            let second_key_count = second_resp.page.key_count.unwrap_or(0);
+            let second_content_count = second_resp.page.objects.len() as i32;
+            let total_keys = p1.key_count + second_key_count;
+            let total_contents = p1.content_count + second_content_count;
+            let second_token = second_resp
+                .page
+                .next_continuation_token
+                .as_deref()
+                .filter(|t| !t.is_empty());
+            let page2_err =
+                |msg: String, truncated: bool, token_present: bool, code: &str, rec: &str| {
+                    pagination_error(
+                        pagination_result(
+                            "error",
+                            total_latency,
+                            &second_evt,
+                            msg,
+                            PageStats {
+                                truncated,
+                                keys: total_keys,
+                                contents: total_contents,
+                                token_present,
+                            },
+                        ),
+                        "response",
+                        code,
+                        rec,
+                    )
+                };
+            if second_resp.page.is_truncated && second_token.is_none() {
+                return page2_err(
+                    "page 2 returned IsTruncated=true without NextContinuationToken".to_string(),
+                    true,
+                    false,
+                    "pagination_token_missing",
+                    "Endpoint truncated page 2 without returning NextContinuationToken; check S3 ListObjectsV2 pagination compatibility",
+                );
+            }
+            if second_resp.page.is_truncated && second_token == Some(token.as_str()) {
+                return page2_err(
+                    "page 2 returned the same NextContinuationToken as page 1: endpoint pagination is looping".to_string(),
+                    true,
+                    true,
+                    "pagination_token_missing",
+                    "Endpoint repeated the same NextContinuationToken across pages; check S3 ListObjectsV2 pagination compatibility",
+                );
+            }
+            if second_content_count == 0 {
+                if second_resp.page.is_truncated {
+                    return page2_err(
+                        "page 2 returned 0 objects with IsTruncated=true: endpoint pagination made no progress".to_string(),
+                        true,
+                        true,
+                        "pagination_token_missing",
+                        "Endpoint returned an empty truncated page 2; check S3 ListObjectsV2 pagination compatibility",
+                    );
                 }
-                Err(e) => {
-                    let http_status = http_status_option(second_evt.http_status);
-                    let error_kind = e.error_kind();
-                    let classified_kind = e.classified_kind();
-                    let (diagnostic_code, recommendation) =
-                        diagnostic_for(error_kind, http_status, second_evt.s3_error_code.as_deref());
-                    ProbeTestResult {
-                        test: "ListObjectsV2 pagination check".to_string(),
-                        status: "error".to_string(),
-                        latency_ms: evt.latency_ms + second_evt.latency_ms,
-                        http_status,
-                        s3_error_code: second_evt.s3_error_code,
-                        error_message: Some(format!("page 2: {}", e.concise())),
-                        error_kind: error_kind.map(str::to_string),
-                        diagnostic_code: Some(diagnostic_code.to_string()),
-                        recommendation: Some(recommendation.to_string()),
-                        request_id: second_evt.request_id,
-                        request_id_2: second_evt.request_id_2,
-                        is_truncated: Some(is_truncated),
-                        key_count: Some(key_count),
-                        contents_count: Some(content_count),
-                        next_continuation_token_present: Some(true),
-                        classified_kind: Some(classified_kind),
-                    }
+                return pagination_result(
+                    "inconclusive",
+                    total_latency,
+                    &second_evt,
+                    format!(
+                        "page_1_keys={}, page_2_keys=0: page 2 returned 0 objects; pagination advancement could not be verified",
+                        p1.content_count
+                    ),
+                    PageStats {
+                        truncated: is_truncated,
+                        keys: total_keys,
+                        contents: total_contents,
+                        token_present: true,
+                    },
+                );
+            }
+            if !second_resp.page.is_truncated && second_content_count > 3 {
+                return page2_err(
+                    format!(
+                        "page 2 ignored max-keys=3 and returned {second_content_count} objects"
+                    ),
+                    false,
+                    false,
+                    "max_keys_ignored",
+                    "Endpoint did not honor max-keys=3 on page 2; verify S3 ListObjectsV2 pagination compatibility",
+                );
+            }
+            if client.is_s3_express() {
+                let repeated_page1 = !p1.objects.is_empty()
+                    && p1.objects.len() == second_resp.page.objects.len()
+                    && (0..p1.objects.len())
+                        .all(|i| p1.objects.key(i) == second_resp.page.objects.key(i));
+                if repeated_page1 {
+                    return page2_err(
+                        "page 2 repeated page 1 verbatim: endpoint ignored continuation-token"
+                            .to_string(),
+                        is_truncated,
+                        true,
+                        "pagination_token_missing",
+                        "Endpoint ignored continuation-token and repeated keys from page 1; check S3 ListObjectsV2 pagination compatibility",
+                    );
                 }
+            } else if let (Some(p1_last), Some(p2_first)) =
+                (p1.objects.last_key(), second_resp.page.objects.first_key())
+                && p2_first <= p1_last
+            {
+                return page2_err(
+                    format!(
+                        "page 2 did not advance past page 1 ('{p2_first}' <= '{p1_last}'): endpoint ignored continuation-token"
+                    ),
+                    is_truncated,
+                    true,
+                    "pagination_token_missing",
+                    "Endpoint ignored continuation-token and repeated keys from page 1; check S3 ListObjectsV2 pagination compatibility",
+                );
+            }
+            pagination_result(
+                "ok",
+                total_latency,
+                &second_evt,
+                format!(
+                    "page_1_keys={}, page_2_keys={}",
+                    p1.content_count, second_content_count
+                ),
+                PageStats {
+                    truncated: is_truncated,
+                    keys: total_keys,
+                    contents: total_contents,
+                    token_present: true,
+                },
+            )
+        }
+        Err(e) => {
+            let http_status = http_status_option(second_evt.http_status);
+            let error_kind = e.error_kind();
+            let classified_kind = e.classified_kind();
+            let (diagnostic_code, recommendation) =
+                diagnostic_for(error_kind, http_status, second_evt.s3_error_code.as_deref());
+            ProbeTestResult {
+                test: "ListObjectsV2 pagination check".to_string(),
+                status: "error".to_string(),
+                latency_ms: total_latency,
+                http_status,
+                s3_error_code: second_evt.s3_error_code,
+                error_message: Some(format!("page 2: {}", e.concise())),
+                error_kind: error_kind.map(str::to_string),
+                diagnostic_code: Some(diagnostic_code.to_string()),
+                recommendation: Some(recommendation.to_string()),
+                request_id: second_evt.request_id,
+                request_id_2: second_evt.request_id_2,
+                is_truncated: Some(is_truncated),
+                key_count: Some(p1.key_count),
+                contents_count: Some(p1.content_count),
+                next_continuation_token_present: Some(true),
+                classified_kind: Some(classified_kind),
             }
         }
-        None => ProbeTestResult {
-            test: "ListObjectsV2 pagination check".to_string(),
-            status: "error".to_string(),
-            latency_ms: evt.latency_ms,
-            http_status: Some(200),
-            s3_error_code: None,
-            error_message: Some(
-                "is_truncated=true but next_continuation_token is absent".to_string(),
-            ),
-            error_kind: Some("pagination".to_string()),
-            diagnostic_code: Some("pagination_token_missing".to_string()),
-            recommendation: Some(
-                "Endpoint returned is_truncated=true without a continuation token; pagination is not safe for full listings"
-                    .to_string(),
-            ),
-            request_id: evt.request_id.clone(),
-            request_id_2: evt.request_id_2.clone(),
-            is_truncated: Some(is_truncated),
-            key_count: Some(key_count),
-            contents_count: Some(content_count),
-            next_continuation_token_present: Some(false),
-            classified_kind: None,
-        },
     }
 }
 

@@ -72,8 +72,8 @@ fn test_key_space_hints_empty() {
     let mut hints = KeySpaceHints::new_from(&[]);
     assert_eq!(hints.index_end(), 1);
     let p0 = hints.next().unwrap();
-    assert_eq!(p0.start, "");
-    assert_eq!(p0.end, None);
+    assert_eq!(p0.range.start_after, "");
+    assert_eq!(p0.range.end, None);
     assert!(hints.next().is_none());
 }
 
@@ -84,16 +84,16 @@ fn test_key_space_hints_with_boundaries() {
     assert_eq!(hints.index_end(), 3); // ""→b/, b/→d/, d/→""
 
     let p0 = hints.next().unwrap();
-    assert_eq!(p0.start, "");
-    assert_eq!(p0.end.as_deref(), Some("b/"));
+    assert_eq!(p0.range.start_after, "");
+    assert_eq!(p0.range.end.as_deref(), Some("b/"));
 
     let p1 = hints.next().unwrap();
-    assert_eq!(p1.start, "b/");
-    assert_eq!(p1.end.as_deref(), Some("d/"));
+    assert_eq!(p1.range.start_after, "b/");
+    assert_eq!(p1.range.end.as_deref(), Some("d/"));
 
     let p2 = hints.next().unwrap();
-    assert_eq!(p2.start, "d/");
-    assert_eq!(p2.end, None);
+    assert_eq!(p2.range.start_after, "d/");
+    assert_eq!(p2.range.end, None);
 
     assert!(hints.next().is_none());
 }
@@ -110,28 +110,28 @@ fn test_key_space_hints_start_after_clean() {
     let mut hints = KeySpaceHints::new_from(&boundaries);
 
     let p0 = hints.next().unwrap();
-    assert_eq!(p0.start, "");
-    assert_eq!(p0.end.as_deref(), Some("alpha/"));
+    assert_eq!(p0.range.start_after, "");
+    assert_eq!(p0.range.end.as_deref(), Some("alpha/"));
 
     let p1 = hints.next().unwrap();
-    assert_eq!(p1.start, "alpha/");
-    assert_eq!(p1.end.as_deref(), Some("beta/file-05.txt"));
+    assert_eq!(p1.range.start_after, "alpha/");
+    assert_eq!(p1.range.end.as_deref(), Some("beta/file-05.txt"));
 
     let p2 = hints.next().unwrap();
-    assert_eq!(p2.start, "beta/file-05.txt");
-    assert_eq!(p2.end.as_deref(), Some("logs/file with spaces.log"));
+    assert_eq!(p2.range.start_after, "beta/file-05.txt");
+    assert_eq!(p2.range.end.as_deref(), Some("logs/file with spaces.log"));
 
     let p3 = hints.next().unwrap();
-    assert_eq!(p3.start, "logs/file with spaces.log");
-    assert_eq!(p3.end.as_deref(), Some("logs/file+plus.log"));
+    assert_eq!(p3.range.start_after, "logs/file with spaces.log");
+    assert_eq!(p3.range.end.as_deref(), Some("logs/file+plus.log"));
 
     let p4 = hints.next().unwrap();
-    assert_eq!(p4.start, "logs/file+plus.log");
-    assert_eq!(p4.end.as_deref(), Some("中文/Unicode"));
+    assert_eq!(p4.range.start_after, "logs/file+plus.log");
+    assert_eq!(p4.range.end.as_deref(), Some("中文/Unicode"));
 
     let p5 = hints.next().unwrap();
-    assert_eq!(p5.start, "中文/Unicode");
-    assert_eq!(p5.end, None);
+    assert_eq!(p5.range.start_after, "中文/Unicode");
+    assert_eq!(p5.range.end, None);
 
     assert!(hints.next().is_none());
 }
@@ -147,20 +147,20 @@ fn test_key_space_hints_with_special_chars_preserved() {
     let mut hints = KeySpaceHints::new_from(&boundaries);
 
     let p = hints.next().unwrap();
-    assert_eq!(p.start, "");
-    assert_eq!(p.end.as_deref(), Some("a b/key.log"));
+    assert_eq!(p.range.start_after, "");
+    assert_eq!(p.range.end.as_deref(), Some("a b/key.log"));
 
     let p = hints.next().unwrap();
-    assert_eq!(p.start, "a b/key.log");
-    assert_eq!(p.end.as_deref(), Some("a+b/key.log"));
+    assert_eq!(p.range.start_after, "a b/key.log");
+    assert_eq!(p.range.end.as_deref(), Some("a+b/key.log"));
 
     let p = hints.next().unwrap();
-    assert_eq!(p.start, "a+b/key.log");
-    assert_eq!(p.end.as_deref(), Some("a%b/key.log"));
+    assert_eq!(p.range.start_after, "a+b/key.log");
+    assert_eq!(p.range.end.as_deref(), Some("a%b/key.log"));
 
     let p = hints.next().unwrap();
-    assert_eq!(p.start, "a%b/key.log");
-    assert_eq!(p.end.as_deref(), Some("中文/key.log"));
+    assert_eq!(p.range.start_after, "a%b/key.log");
+    assert_eq!(p.range.end.as_deref(), Some("中文/key.log"));
 }
 
 #[test]
@@ -990,4 +990,72 @@ fn architecture_module_graph_is_strictly_acyclic() {
         "production module graph must be strictly acyclic; found cycles: {:?}",
         tarjan.cycles
     );
+}
+
+#[test]
+fn key_interval_upper_bound_and_live_bound_algebra_laws() {
+    use super::{KeyInterval, LiveUpperBound, UpperBound};
+
+    // UpperBound laws: Unbounded > Inclusive(k) > Exclusive(k).
+    assert!(UpperBound::Unbounded.accepts("zzzz"));
+    assert!(UpperBound::Unbounded.strictly_above("zzzz"));
+    assert!(!UpperBound::Unbounded.is_exhausted_at("zzzz"));
+
+    let inc = UpperBound::Inclusive("m");
+    assert!(inc.accepts("a"));
+    assert!(inc.accepts("m"));
+    assert!(!inc.accepts("m0"));
+    assert!(!inc.is_exhausted_at("l"));
+    assert!(inc.is_exhausted_at("m"));
+    assert!(inc.strictly_above("l"));
+    assert!(!inc.strictly_above("m"));
+
+    let exc = UpperBound::Exclusive("m");
+    assert!(exc.accepts("l"));
+    assert!(!exc.accepts("m"));
+    assert!(!exc.is_exhausted_at("l"));
+    assert!(exc.is_exhausted_at("m"));
+    assert!(exc.strictly_above("l"));
+    assert!(!exc.strictly_above("m"));
+
+    // KeyInterval exact_leaf vs scoped_prefix vs advance_after vs narrow_upper.
+    let dir_leaf = KeyInterval::exact_leaf("a/b/");
+    assert_eq!(dir_leaf.prefix.as_deref(), Some("a/b/"));
+    assert_eq!(dir_leaf.end, None);
+    assert!(!dir_leaf.is_single_key_exact());
+    assert_eq!(dir_leaf.order_key(), "a/b/");
+
+    let file_leaf = KeyInterval::exact_leaf("root_file.txt");
+    assert_eq!(file_leaf.prefix.as_deref(), Some("root_file.txt"));
+    assert_eq!(file_leaf.end.as_deref(), Some("root_file.txt"));
+    assert!(file_leaf.is_single_key_exact());
+    assert!(file_leaf.advance_after("root_file.txt").is_none());
+
+    let mut iv = KeyInterval::new("a".into(), Some("z".into()), None, false);
+    assert!(iv.narrow_upper("m".into(), true));
+    assert_eq!(iv.upper_bound(), UpperBound::Exclusive("m"));
+    assert!(!iv.narrow_upper("n".into(), false));
+    assert!(!iv.narrow_upper("m".into(), false));
+    assert_eq!(
+        iv.advance_after("f"),
+        Some(KeyInterval::new("f".into(), Some("m".into()), None, true))
+    );
+    assert!(iv.advance_after("m").is_none());
+
+    // LiveUpperBound monotone narrowing via arm/get.
+    let live = LiveUpperBound::default();
+    assert!(!live.is_armed());
+    assert_eq!(live.get(), None);
+    live.arm("m".into(), false);
+    assert!(live.is_armed());
+    assert_eq!(live.get(), Some(("m".into(), false)));
+    // Widening attempt must be ignored.
+    live.arm("z".into(), false);
+    assert_eq!(live.get(), Some(("m".into(), false)));
+    // Narrowing from Inclusive("m") to Exclusive("m") tightens strictly.
+    live.arm("m".into(), true);
+    assert_eq!(live.get(), Some(("m".into(), true)));
+    // Tightening to an earlier key replaces the bound.
+    live.arm("l".into(), false);
+    assert_eq!(live.get(), Some(("l".into(), false)));
 }

@@ -118,10 +118,15 @@ async fn retry_policy_commit_ignores_quit_and_aborted_tracks_attempted() {
         OutputCallError::Interrupted { attempted: false }
     ));
 
-    // Commit-phase retry_call_with_abort ignores `quit` (only responds to sibling `abort`).
+    // Commit-phase retry ignores `quit` (only responds to sibling `abort`).
     let abort = (AtomicBool::new(false), Notify::new());
+    let commit_policy = super::RetryPolicy {
+        cancel_on_quit: false,
+        abort: Some(&abort),
+        pre_send_only: false,
+    };
     let ok = out
-        .retry_call_with_abort(Duration::from_secs(1), &abort, || async {
+        .retry_call_inner(Duration::from_secs(1), commit_policy, || async {
             calls.fetch_add(1, Ordering::Relaxed);
             Ok::<u32, S3Error>(42)
         })
@@ -132,7 +137,7 @@ async fn retry_policy_commit_ignores_quit_and_aborted_tracks_attempted() {
     // When sibling `abort` is already armed, returns Interrupted { attempted: false } without sending.
     abort.0.store(true, Ordering::Release);
     let err2 = out
-        .retry_call_with_abort(Duration::from_secs(1), &abort, || async {
+        .retry_call_inner(Duration::from_secs(1), commit_policy, || async {
             calls.fetch_add(1, Ordering::Relaxed);
             Ok::<u32, S3Error>(99)
         })
@@ -147,7 +152,7 @@ async fn retry_policy_commit_ignores_quit_and_aborted_tracks_attempted() {
     // If a call fails transiently and sibling abort fires during backoff, `attempted` is true.
     abort.0.store(false, Ordering::Release);
     let err3 = out
-        .retry_call_with_abort(Duration::from_secs(1), &abort, || {
+        .retry_call_inner(Duration::from_secs(1), commit_policy, || {
             abort.0.store(true, Ordering::Release);
             abort.1.notify_waiters();
             async { Err::<u32, S3Error>(S3Error::Transport("reset".into())) }
@@ -1385,6 +1390,90 @@ mod whitebox_s3_mock {
                     res.expect("501 fallback must succeed after HEAD 404");
                     assert!(objects.lock().unwrap().contains_key("out/_checkpoint"));
                 }
+            });
+        }
+    }
+
+    #[test]
+    fn verify_multipart_landed_requires_exact_content_length() {
+        // [P3-MP-HEAD-NO-LENGTH] HEAD without Content-Length (even with ETag) or
+        // mismatched Content-Length must NOT falsely certify a multipart upload.
+        for (mode, expect_landed) in [
+            ("missing_length_with_etag", false),
+            ("wrong_length", false),
+            ("exact_length", true),
+        ] {
+            let server = MockS3Server::start(move |request, _| {
+                if request.method == "HEAD" {
+                    return match mode {
+                        "missing_length_with_etag" => MockResponse {
+                            status: 200,
+                            headers: vec![("ETag".to_string(), "\"abc-2\"".to_string())],
+                            body: Vec::new(),
+                            drop_conn: false,
+                        },
+                        "wrong_length" => MockResponse {
+                            status: 200,
+                            headers: vec![
+                                ("Content-Length".to_string(), "123".to_string()),
+                                ("ETag".to_string(), "\"abc-2\"".to_string()),
+                            ],
+                            body: Vec::new(),
+                            drop_conn: false,
+                        },
+                        "exact_length" => MockResponse {
+                            status: 200,
+                            headers: vec![
+                                ("Content-Length".to_string(), "4096".to_string()),
+                                ("ETag".to_string(), "\"abc-2\"".to_string()),
+                            ],
+                            body: Vec::new(),
+                            drop_conn: false,
+                        },
+                        _ => unreachable!(),
+                    };
+                }
+                MockResponse::empty_ok()
+            });
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let creds = Arc::new(crate::s3::credentials::CredentialsCache::new(Some(
+                    crate::s3::credentials::Credentials::new("k", "s", None, None).into_provider(),
+                )));
+                let shared = crate::s3::S3Shared {
+                    transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
+                    credentials: creds,
+                    default_region: Some("us-east-1".to_string()),
+                    no_sign_request: false,
+                };
+                let client = crate::s3::S3Client::new(
+                    &shared,
+                    "bkt",
+                    Some("us-east-1"),
+                    Some(&server.endpoint()),
+                    true,
+                )
+                .unwrap();
+                let out = crate::s3_output::S3Output::new_with_retry(
+                    client,
+                    "bkt",
+                    "out/",
+                    5,
+                    1024 * 1024,
+                    2,
+                    0,
+                );
+                let landed = out
+                    .verify_multipart_landed("out/part-abcd1234-00000.parquet", 4096)
+                    .await;
+                assert_eq!(
+                    landed, expect_landed,
+                    "mode={mode} expected verify_multipart_landed={expect_landed}"
+                );
             });
         }
     }

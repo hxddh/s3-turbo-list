@@ -101,218 +101,86 @@ impl ColumnSpec {
             type_length,
         }
     }
+    const fn str_col(name: &'static str, rep: Repetition) -> Self {
+        Self::new(
+            name,
+            PhysicalType::ByteArray,
+            rep,
+            LogicalColType::String,
+            None,
+        )
+    }
+    const fn u64_col(name: &'static str, rep: Repetition) -> Self {
+        Self::new(name, PhysicalType::Int64, rep, LogicalColType::Uint64, None)
+    }
+    const fn ts_col(name: &'static str) -> Self {
+        Self::new(
+            name,
+            PhysicalType::Int64,
+            Repetition::Optional,
+            LogicalColType::TimestampMillisUtc,
+            None,
+        )
+    }
+    const fn md5_col(name: &'static str) -> Self {
+        Self::new(
+            name,
+            PhysicalType::FixedLenByteArray,
+            Repetition::Optional,
+            LogicalColType::None,
+            Some(16),
+        )
+    }
+    const fn u16_col(name: &'static str, rep: Repetition) -> Self {
+        Self::new(name, PhysicalType::Int32, rep, LogicalColType::Uint16, None)
+    }
+    const fn bool_col(name: &'static str) -> Self {
+        Self::new(
+            name,
+            PhysicalType::Boolean,
+            Repetition::Required,
+            LogicalColType::None,
+            None,
+        )
+    }
 }
 
 pub(crate) static LIST_COLUMNS: &[ColumnSpec] = &[
-    ColumnSpec::new(
-        "key",
-        PhysicalType::ByteArray,
-        Repetition::Required,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "size",
-        PhysicalType::Int64,
-        Repetition::Required,
-        LogicalColType::Uint64,
-        None,
-    ),
-    ColumnSpec::new(
-        "last_modified",
-        PhysicalType::Int64,
-        Repetition::Optional,
-        LogicalColType::TimestampMillisUtc,
-        None,
-    ),
-    ColumnSpec::new(
-        "etag_md5",
-        PhysicalType::FixedLenByteArray,
-        Repetition::Optional,
-        LogicalColType::None,
-        Some(16),
-    ),
-    ColumnSpec::new(
-        "etag_parts",
-        PhysicalType::Int32,
-        Repetition::Required,
-        LogicalColType::Uint16,
-        None,
-    ),
-    ColumnSpec::new(
-        "etag_other",
-        PhysicalType::ByteArray,
-        Repetition::Optional,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "storage_class",
-        PhysicalType::ByteArray,
-        Repetition::Optional,
-        LogicalColType::String,
-        None,
-    ),
+    ColumnSpec::str_col("key", Repetition::Required),
+    ColumnSpec::u64_col("size", Repetition::Required),
+    ColumnSpec::ts_col("last_modified"),
+    ColumnSpec::md5_col("etag_md5"),
+    ColumnSpec::u16_col("etag_parts", Repetition::Required),
+    ColumnSpec::str_col("etag_other", Repetition::Optional),
+    ColumnSpec::str_col("storage_class", Repetition::Optional),
 ];
 
 pub(crate) static LIST_VERSIONS_COLUMNS: &[ColumnSpec] = &[
-    ColumnSpec::new(
-        "key",
-        PhysicalType::ByteArray,
-        Repetition::Required,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "size",
-        PhysicalType::Int64,
-        Repetition::Required,
-        LogicalColType::Uint64,
-        None,
-    ),
-    ColumnSpec::new(
-        "last_modified",
-        PhysicalType::Int64,
-        Repetition::Optional,
-        LogicalColType::TimestampMillisUtc,
-        None,
-    ),
-    ColumnSpec::new(
-        "etag_md5",
-        PhysicalType::FixedLenByteArray,
-        Repetition::Optional,
-        LogicalColType::None,
-        Some(16),
-    ),
-    ColumnSpec::new(
-        "etag_parts",
-        PhysicalType::Int32,
-        Repetition::Required,
-        LogicalColType::Uint16,
-        None,
-    ),
-    ColumnSpec::new(
-        "etag_other",
-        PhysicalType::ByteArray,
-        Repetition::Optional,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "storage_class",
-        PhysicalType::ByteArray,
-        Repetition::Optional,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "version_id",
-        PhysicalType::ByteArray,
-        Repetition::Optional,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "is_latest",
-        PhysicalType::Boolean,
-        Repetition::Required,
-        LogicalColType::None,
-        None,
-    ),
-    ColumnSpec::new(
-        "is_delete_marker",
-        PhysicalType::Boolean,
-        Repetition::Required,
-        LogicalColType::None,
-        None,
-    ),
+    ColumnSpec::str_col("key", Repetition::Required),
+    ColumnSpec::u64_col("size", Repetition::Required),
+    ColumnSpec::ts_col("last_modified"),
+    ColumnSpec::md5_col("etag_md5"),
+    ColumnSpec::u16_col("etag_parts", Repetition::Required),
+    ColumnSpec::str_col("etag_other", Repetition::Optional),
+    ColumnSpec::str_col("storage_class", Repetition::Optional),
+    ColumnSpec::str_col("version_id", Repetition::Optional),
+    ColumnSpec::bool_col("is_latest"),
+    ColumnSpec::bool_col("is_delete_marker"),
 ];
 
 pub(crate) static DIFF_COLUMNS: &[ColumnSpec] = &[
-    ColumnSpec::new(
-        "key",
-        PhysicalType::ByteArray,
-        Repetition::Required,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "status",
-        PhysicalType::ByteArray,
-        Repetition::Required,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "left_size",
-        PhysicalType::Int64,
-        Repetition::Optional,
-        LogicalColType::Uint64,
-        None,
-    ),
-    ColumnSpec::new(
-        "left_last_modified",
-        PhysicalType::Int64,
-        Repetition::Optional,
-        LogicalColType::TimestampMillisUtc,
-        None,
-    ),
-    ColumnSpec::new(
-        "left_etag_md5",
-        PhysicalType::FixedLenByteArray,
-        Repetition::Optional,
-        LogicalColType::None,
-        Some(16),
-    ),
-    ColumnSpec::new(
-        "left_etag_parts",
-        PhysicalType::Int32,
-        Repetition::Optional,
-        LogicalColType::Uint16,
-        None,
-    ),
-    ColumnSpec::new(
-        "left_etag_other",
-        PhysicalType::ByteArray,
-        Repetition::Optional,
-        LogicalColType::String,
-        None,
-    ),
-    ColumnSpec::new(
-        "right_size",
-        PhysicalType::Int64,
-        Repetition::Optional,
-        LogicalColType::Uint64,
-        None,
-    ),
-    ColumnSpec::new(
-        "right_last_modified",
-        PhysicalType::Int64,
-        Repetition::Optional,
-        LogicalColType::TimestampMillisUtc,
-        None,
-    ),
-    ColumnSpec::new(
-        "right_etag_md5",
-        PhysicalType::FixedLenByteArray,
-        Repetition::Optional,
-        LogicalColType::None,
-        Some(16),
-    ),
-    ColumnSpec::new(
-        "right_etag_parts",
-        PhysicalType::Int32,
-        Repetition::Optional,
-        LogicalColType::Uint16,
-        None,
-    ),
-    ColumnSpec::new(
-        "right_etag_other",
-        PhysicalType::ByteArray,
-        Repetition::Optional,
-        LogicalColType::String,
-        None,
-    ),
+    ColumnSpec::str_col("key", Repetition::Required),
+    ColumnSpec::str_col("status", Repetition::Required),
+    ColumnSpec::u64_col("left_size", Repetition::Optional),
+    ColumnSpec::ts_col("left_last_modified"),
+    ColumnSpec::md5_col("left_etag_md5"),
+    ColumnSpec::u16_col("left_etag_parts", Repetition::Optional),
+    ColumnSpec::str_col("left_etag_other", Repetition::Optional),
+    ColumnSpec::u64_col("right_size", Repetition::Optional),
+    ColumnSpec::ts_col("right_last_modified"),
+    ColumnSpec::md5_col("right_etag_md5"),
+    ColumnSpec::u16_col("right_etag_parts", Repetition::Optional),
+    ColumnSpec::str_col("right_etag_other", Repetition::Optional),
 ];
 
 #[inline]
@@ -653,33 +521,34 @@ pub(crate) fn write_dictionary_page_header(
     w.struct_end();
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_data_page_v2_header(
-    out: &mut Vec<u8>,
-    uncompressed_size: i32,
-    compressed_size: i32,
-    num_values: i32,
-    num_nulls: i32,
-    num_rows: i32,
-    encoding: Encoding,
-    def_levels_byte_len: i32,
-    is_compressed: bool,
-) {
+#[derive(Clone, Copy)]
+pub(crate) struct DataPageV2Header {
+    pub uncompressed_size: i32,
+    pub compressed_size: i32,
+    pub num_values: i32,
+    pub num_nulls: i32,
+    pub num_rows: i32,
+    pub encoding: Encoding,
+    pub def_levels_byte_len: i32,
+    pub is_compressed: bool,
+}
+
+pub(crate) fn write_data_page_v2_header(out: &mut Vec<u8>, hdr: &DataPageV2Header) {
     let mut w = CompactWriter::new(out);
     let mut last = 0i16;
     w.field_i32(1, &mut last, PageType::DataPageV2 as i32);
-    w.field_i32(2, &mut last, uncompressed_size);
-    w.field_i32(3, &mut last, compressed_size);
+    w.field_i32(2, &mut last, hdr.uncompressed_size);
+    w.field_i32(3, &mut last, hdr.compressed_size);
     w.field_struct_begin(8, &mut last);
     {
         let mut dlast = 0i16;
-        w.field_i32(1, &mut dlast, num_values);
-        w.field_i32(2, &mut dlast, num_nulls);
-        w.field_i32(3, &mut dlast, num_rows);
-        w.field_i32(4, &mut dlast, encoding as i32);
-        w.field_i32(5, &mut dlast, def_levels_byte_len);
+        w.field_i32(1, &mut dlast, hdr.num_values);
+        w.field_i32(2, &mut dlast, hdr.num_nulls);
+        w.field_i32(3, &mut dlast, hdr.num_rows);
+        w.field_i32(4, &mut dlast, hdr.encoding as i32);
+        w.field_i32(5, &mut dlast, hdr.def_levels_byte_len);
         w.field_i32(6, &mut dlast, 0); // repetition_levels_byte_length
-        w.field_bool(7, &mut dlast, is_compressed);
+        w.field_bool(7, &mut dlast, hdr.is_compressed);
         w.struct_end();
     }
     w.struct_end();

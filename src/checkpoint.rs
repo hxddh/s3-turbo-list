@@ -14,12 +14,16 @@
 
 use crate::core::{DiffCounts, PrefixMetric, PrefixSketchEntry, PrefixStats};
 use serde::{Deserialize, Serialize};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// File / object name of the CRC32-framed checkpoint ledger inside the output prefix.
 pub const CHECKPOINT_FILE: &str = "_checkpoint";
+
+/// Maximum local `_checkpoint` file size read into memory (16 MiB) to prevent
+/// unbounded allocation on corrupt, non-regular, or tampered files.
+pub const MAX_LOCAL_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// File / object name of the atomic dataset publish fence (`s3tl.result/2`).
 pub const MANIFEST_FILE: &str = "_manifest.json";
@@ -32,6 +36,40 @@ pub const CHECKPOINT_LEDGER_SCHEMA: &str = "s3tl.ledger/5";
 
 const LEDGER_MAGIC: &[u8; 8] = b"S3TLLDG5";
 const FRAME_HEADER_LEN: usize = 8; // u32 len + u32 crc32
+
+fn read_bounded_local_checkpoint(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "checkpoint path is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_LOCAL_CHECKPOINT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "checkpoint file exceeds {} bytes ({} bytes)",
+                MAX_LOCAL_CHECKPOINT_BYTES,
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_LOCAL_CHECKPOINT_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_LOCAL_CHECKPOINT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "checkpoint file exceeds {} bytes",
+                MAX_LOCAL_CHECKPOINT_BYTES
+            ),
+        ));
+    }
+    Ok(buf)
+}
 
 static RUN_TAG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -450,6 +488,32 @@ fn scan_valid_ledger_len(bytes: &[u8]) -> u64 {
     if saw_header { pos as u64 } else { 0 }
 }
 
+fn matching_valid_ledger_len(
+    bytes: &[u8],
+    expected_run_tag: &str,
+    expected_identity: &CheckpointIdentity,
+) -> u64 {
+    let valid_len = scan_valid_ledger_len(bytes);
+    if valid_len == 0 {
+        return 0;
+    }
+    let len = u32::from_le_bytes(
+        bytes[LEDGER_MAGIC.len()..LEDGER_MAGIC.len() + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let header_payload =
+        &bytes[LEDGER_MAGIC.len() + FRAME_HEADER_LEN..LEDGER_MAGIC.len() + FRAME_HEADER_LEN + len];
+    match serde_json::from_slice::<LedgerRecord>(header_payload) {
+        Ok(LedgerRecord::Header {
+            identity, run_tag, ..
+        }) if run_tag == expected_run_tag && identity.differences(expected_identity).is_empty() => {
+            valid_len
+        }
+        _ => 0,
+    }
+}
+
 // ── Identity & Checkpoint ──────────────────────────────────
 
 /// Fields that must match between a checkpoint / manifest and a `--resume` run.
@@ -826,7 +890,7 @@ impl Checkpoint {
     /// and that every committed part file referenced by the ledger exists on disk.
     pub fn load(dir: &Path, expected: &CheckpointIdentity) -> Result<Self, CheckpointError> {
         let path = Self::path(dir);
-        let bytes = match std::fs::read(&path) {
+        let bytes = match read_bounded_local_checkpoint(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(CheckpointError::Missing);
@@ -894,29 +958,12 @@ impl Checkpoint {
     /// first write; O(1) append+sync_data on subsequent writes).
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let path = Self::path(dir);
-        let prior_bytes = match std::fs::read(&path) {
+        let prior_bytes = match read_bounded_local_checkpoint(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("could not read {}: {}", path.display(), e)),
         };
-        let mut valid_len = scan_valid_ledger_len(&prior_bytes);
-        if valid_len > 0 {
-            let len = u32::from_le_bytes(
-                prior_bytes[LEDGER_MAGIC.len()..LEDGER_MAGIC.len() + 4]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            let header_payload = &prior_bytes[LEDGER_MAGIC.len() + FRAME_HEADER_LEN
-                ..LEDGER_MAGIC.len() + FRAME_HEADER_LEN + len];
-            let matches_header = matches!(
-                serde_json::from_slice::<LedgerRecord>(header_payload),
-                Ok(LedgerRecord::Header { identity, run_tag, .. })
-                    if run_tag == self.run_tag && identity.differences(&self.identity).is_empty()
-            );
-            if !matches_header {
-                valid_len = 0;
-            }
-        }
+        let valid_len = matching_valid_ledger_len(&prior_bytes, &self.run_tag, &self.identity);
         if valid_len == 0 {
             let buf = self.serialize_bytes()?;
             let tmp_path = dir.join(format!(".{}.tmp", CHECKPOINT_FILE));
@@ -1027,10 +1074,7 @@ pub fn wal_part_rows_from_env() -> usize {
 
 #[derive(Debug, Clone)]
 struct TrackedSegment {
-    start: String,
-    end: Option<String>,
-    prefix: Option<String>,
-    end_exclusive: bool,
+    range: crate::core::KeyInterval,
     durable_cursor: Option<String>,
     final_last_key: Option<String>,
     finished: bool,
@@ -1054,56 +1098,31 @@ impl ListWalTracker {
         self.express_dir_tree = enabled;
     }
 
-    pub fn init_hints(
-        &mut self,
-        pairs: impl IntoIterator<Item = (usize, String, Option<String>, Option<String>, bool)>,
-    ) {
+    pub fn init_hints(&mut self, pairs: impl IntoIterator<Item = (usize, ResumeRange)>) {
         self.unstarted_hints.clear();
         self.pending_children.clear();
         self.segments.clear();
         self.express_parent_of.clear();
-        for (index, start_after, end, prefix, end_exclusive) in pairs {
-            self.unstarted_hints.insert(
-                index,
-                ResumeRange {
-                    start_after,
-                    end,
-                    prefix,
-                    end_exclusive,
-                },
-            );
+        for (index, range) in pairs {
+            self.unstarted_hints.insert(index, range);
         }
     }
 
-    pub fn start_segment(
-        &mut self,
-        index: usize,
-        from_hints: bool,
-        start: String,
-        end: Option<String>,
-        prefix: Option<String>,
-        end_exclusive: bool,
-    ) {
+    pub fn start_segment(&mut self, index: usize, from_hints: bool, range: ResumeRange) {
         if from_hints {
             self.unstarted_hints.remove(&index);
         } else {
             self.pending_children.remove(&index);
         }
+        let range = if self.express_dir_tree {
+            ResumeRange::new(String::new(), None, range.prefix, false)
+        } else {
+            range
+        };
         self.segments.insert(
             index,
             TrackedSegment {
-                start: if self.express_dir_tree {
-                    String::new()
-                } else {
-                    start
-                },
-                end: if self.express_dir_tree { None } else { end },
-                prefix,
-                end_exclusive: if self.express_dir_tree {
-                    false
-                } else {
-                    end_exclusive
-                },
+                range,
                 durable_cursor: None,
                 final_last_key: None,
                 finished: false,
@@ -1114,37 +1133,18 @@ impl ListWalTracker {
         );
     }
 
-    pub fn link_children(
-        &mut self,
-        children: &[(usize, usize, String, Option<String>, Option<String>, bool)],
-    ) {
-        for (child_index, parent_index, start, end, prefix, end_exclusive) in children {
-            let is_leaf_child = prefix.is_some() && start.is_empty();
-            let cut_bound = if is_leaf_child {
-                prefix.as_deref().unwrap_or("")
-            } else {
-                start.as_str()
-            };
+    pub fn link_children(&mut self, children: &[(usize, usize, ResumeRange)]) {
+        for (child_index, parent_index, range) in children {
+            let is_leaf_child = range.prefix.is_some() && range.start_after.is_empty();
+            let cut_bound = range.order_key();
             if let Some(parent) = self.segments.get_mut(parent_index) {
-                if parent.end.as_deref().is_none_or(|cur| cut_bound < cur) {
-                    parent.end = Some(cut_bound.to_string());
-                    parent.end_exclusive = is_leaf_child;
-                }
-            } else if let Some(parent) = self.pending_children.get_mut(parent_index)
-                && parent.end.as_deref().is_none_or(|cur| cut_bound < cur)
-            {
-                parent.end = Some(cut_bound.to_string());
-                parent.end_exclusive = is_leaf_child;
+                parent
+                    .range
+                    .narrow_upper(cut_bound.to_string(), is_leaf_child);
+            } else if let Some(parent) = self.pending_children.get_mut(parent_index) {
+                parent.narrow_upper(cut_bound.to_string(), is_leaf_child);
             }
-            self.pending_children.insert(
-                *child_index,
-                ResumeRange {
-                    start_after: start.clone(),
-                    end: end.clone(),
-                    prefix: prefix.clone(),
-                    end_exclusive: *end_exclusive,
-                },
-            );
+            self.pending_children.insert(*child_index, range.clone());
         }
     }
 
@@ -1158,12 +1158,7 @@ impl ListWalTracker {
             self.express_parent_of.insert(*child_index, parent_index);
             self.pending_children.insert(
                 *child_index,
-                ResumeRange {
-                    start_after: String::new(),
-                    end: None,
-                    prefix: Some(child_prefix.clone()),
-                    end_exclusive: false,
-                },
+                ResumeRange::scoped_prefix(child_prefix.clone()),
             );
         }
         if let Some(seg) = self.segments.get_mut(&parent_index) {
@@ -1176,7 +1171,8 @@ impl ListWalTracker {
     pub fn finish_segment(&mut self, index: usize, sent_cursor: Option<String>) {
         if let Some(seg) = self.segments.get_mut(&index) {
             seg.finished = true;
-            seg.final_last_key = sent_cursor.filter(|k| k.as_str() > seg.start.as_str());
+            seg.final_last_key =
+                sent_cursor.filter(|k| k.as_str() > seg.range.start_after.as_str());
         }
     }
 
@@ -1229,9 +1225,7 @@ impl ListWalTracker {
         let mut remaining = Vec::with_capacity(
             self.unstarted_hints.len() + self.pending_children.len() + self.segments.len(),
         );
-        for range in self.unstarted_hints.values() {
-            remaining.push(range.clone());
-        }
+        remaining.extend(self.unstarted_hints.values().cloned());
         for (&child_id, range) in &self.pending_children {
             if self.express_dir_tree && self.has_unretired_express_ancestor(child_id) {
                 continue;
@@ -1243,45 +1237,23 @@ impl ListWalTracker {
                 if self.has_unretired_express_ancestor(seg_id) {
                     continue;
                 }
-                remaining.push(ResumeRange {
-                    start_after: String::new(),
-                    end: None,
-                    prefix: seg.prefix.clone(),
-                    end_exclusive: false,
-                });
+                remaining.push(ResumeRange::new(
+                    String::new(),
+                    None,
+                    seg.range.prefix.clone(),
+                    false,
+                ));
                 continue;
             }
             let start_after = seg
                 .durable_cursor
                 .clone()
-                .unwrap_or_else(|| seg.start.clone());
-            if seg
-                .end
-                .as_deref()
-                .is_some_and(|end| start_after.as_str() >= end)
-            {
-                continue;
+                .unwrap_or_else(|| seg.range.start_after.clone());
+            if let Some(rem) = seg.range.advance_after(start_after) {
+                remaining.push(rem);
             }
-            remaining.push(ResumeRange {
-                start_after,
-                end: seg.end.clone(),
-                prefix: seg.prefix.clone(),
-                end_exclusive: seg.end_exclusive,
-            });
         }
-        remaining.sort_by(|a, b| {
-            let ak = if a.start_after.is_empty() {
-                a.prefix.as_deref().unwrap_or("")
-            } else {
-                a.start_after.as_str()
-            };
-            let bk = if b.start_after.is_empty() {
-                b.prefix.as_deref().unwrap_or("")
-            } else {
-                b.start_after.as_str()
-            };
-            ak.cmp(bk)
-        });
+        remaining.sort_by(|a, b| a.order_key().cmp(b.order_key()));
         remaining
     }
 }
@@ -1319,9 +1291,8 @@ pub struct WalCommitter {
 }
 
 impl WalCommitter {
-    /// Create a committer backed by local directory `dir` (`_checkpoint`).
-    pub fn new(
-        dir: PathBuf,
+    fn build(
+        dir: Option<PathBuf>,
         run_tag: String,
         identity: CheckpointIdentity,
         first_part: usize,
@@ -1329,31 +1300,11 @@ impl WalCommitter {
         existing_chunks: Vec<CommittedChunk>,
         rotate_rows: usize,
     ) -> Self {
-        let wal_path = Checkpoint::path(&dir);
-        let initial_wal_len = std::fs::read(&wal_path).ok().and_then(|bytes| {
-            let valid_len = scan_valid_ledger_len(&bytes);
-            if valid_len == 0 {
-                return None;
-            }
-            let len = u32::from_le_bytes(
-                bytes[LEDGER_MAGIC.len()..LEDGER_MAGIC.len() + 4]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            let header_payload = &bytes[LEDGER_MAGIC.len() + FRAME_HEADER_LEN
-                ..LEDGER_MAGIC.len() + FRAME_HEADER_LEN + len];
-            match serde_json::from_slice::<LedgerRecord>(header_payload) {
-                Ok(LedgerRecord::Header {
-                    identity: existing_id,
-                    run_tag: existing_tag,
-                    ..
-                }) if existing_tag == run_tag && existing_id.differences(&identity).is_empty() => {
-                    Some(valid_len)
-                }
-                _ => None,
-            }
+        let initial_wal_len = dir.as_deref().and_then(|d| {
+            let bytes = read_bounded_local_checkpoint(&Checkpoint::path(d)).ok()?;
+            let valid = matching_valid_ledger_len(&bytes, &run_tag, &identity);
+            (valid > 0).then_some(valid)
         });
-        let start_len = initial_wal_len.unwrap_or(0);
         let next_chunk_id = existing_chunks
             .iter()
             .map(|c| c.chunk_id.saturating_add(1))
@@ -1361,7 +1312,7 @@ impl WalCommitter {
             .unwrap_or(1);
         let base_chunk_count = existing_chunks.len();
         Self {
-            dir: Some(dir),
+            dir,
             run_tag,
             identity,
             rotate_rows: rotate_rows.max(1),
@@ -1377,11 +1328,32 @@ impl WalCommitter {
                 published_this_run: Vec::new(),
                 list_tracker: ListWalTracker::default(),
                 wal_file: None,
-                wal_len: start_len,
+                wal_len: initial_wal_len.unwrap_or(0),
                 final_express_pages: std::collections::HashMap::new(),
                 final_express_part_tainted: false,
             }),
         }
+    }
+
+    /// Create a committer backed by local directory `dir` (`_checkpoint`).
+    pub fn new(
+        dir: PathBuf,
+        run_tag: String,
+        identity: CheckpointIdentity,
+        first_part: usize,
+        initial_seq: u64,
+        existing_chunks: Vec<CommittedChunk>,
+        rotate_rows: usize,
+    ) -> Self {
+        Self::build(
+            Some(dir),
+            run_tag,
+            identity,
+            first_part,
+            initial_seq,
+            existing_chunks,
+            rotate_rows,
+        )
     }
 
     /// Create an in-memory ledger committer for `-o s3://` runs (persistence is
@@ -1394,34 +1366,15 @@ impl WalCommitter {
         existing_chunks: Vec<CommittedChunk>,
         rotate_rows: usize,
     ) -> Self {
-        let next_chunk_id = existing_chunks
-            .iter()
-            .map(|c| c.chunk_id.saturating_add(1))
-            .max()
-            .unwrap_or(1);
-        let base_chunk_count = existing_chunks.len();
-        Self {
-            dir: None,
+        Self::build(
+            None,
             run_tag,
             identity,
-            rotate_rows: rotate_rows.max(1),
-            express_dir_tree: std::sync::atomic::AtomicBool::new(false),
-            non_resumable: std::sync::atomic::AtomicBool::new(false),
-            next_part_index: std::sync::atomic::AtomicUsize::new(first_part),
-            initial_wal_len: None,
-            state: std::sync::Mutex::new(LedgerState {
-                seq: initial_seq,
-                next_chunk_id,
-                chunks: existing_chunks,
-                base_chunk_count,
-                published_this_run: Vec::new(),
-                list_tracker: ListWalTracker::default(),
-                wal_file: None,
-                wal_len: 0,
-                final_express_pages: std::collections::HashMap::new(),
-                final_express_part_tainted: false,
-            }),
-        }
+            first_part,
+            initial_seq,
+            existing_chunks,
+            rotate_rows,
+        )
     }
 
     pub fn with_express_dir_tree(self, enabled: bool) -> Self {
@@ -1482,36 +1435,41 @@ impl WalCommitter {
         self.lock_state().wal_file.take();
     }
 
-    pub fn init_list_hints(
-        &self,
-        pairs: impl IntoIterator<Item = (usize, String, Option<String>, Option<String>, bool)>,
-    ) {
+    /// Append a final checkpoint snapshot using the already-open WAL handle
+    /// without rereading `_checkpoint` from disk (falls back to `cp.save(dir)`
+    /// only if the run tag differs).
+    pub fn save_final_checkpoint(&self, cp: &Checkpoint) -> Result<(), String> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| "local ledger commit called on S3 committer".to_string())?;
+        if cp.run_tag != self.run_tag {
+            return cp.save(dir);
+        }
+        let mut state = self.lock_state();
+        self.append_commit_locked(dir, &mut state, cp.seq, &cp.chunks, &cp.remaining)
+            .map_err(|(e, _)| {
+                format!(
+                    "could not write checkpoint {}: {}",
+                    Checkpoint::path(dir).display(),
+                    e
+                )
+            })?;
+        state.seq = cp.seq;
+        Ok(())
+    }
+
+    pub fn init_list_hints(&self, pairs: impl IntoIterator<Item = (usize, ResumeRange)>) {
         self.lock_state().list_tracker.init_hints(pairs);
     }
 
-    pub fn start_list_segment(
-        &self,
-        index: usize,
-        from_hints: bool,
-        start: String,
-        end: Option<String>,
-        prefix: Option<String>,
-        end_exclusive: bool,
-    ) {
-        self.lock_state().list_tracker.start_segment(
-            index,
-            from_hints,
-            start,
-            end,
-            prefix,
-            end_exclusive,
-        );
+    pub fn start_list_segment(&self, index: usize, from_hints: bool, range: ResumeRange) {
+        self.lock_state()
+            .list_tracker
+            .start_segment(index, from_hints, range);
     }
 
-    pub fn link_list_children(
-        &self,
-        children: &[(usize, usize, String, Option<String>, Option<String>, bool)],
-    ) {
+    pub fn link_list_children(&self, children: &[(usize, usize, ResumeRange)]) {
         if !children.is_empty() {
             self.lock_state().list_tracker.link_children(children);
         }
@@ -1565,23 +1523,16 @@ impl WalCommitter {
         (!remaining.is_empty()).then_some(remaining)
     }
 
-    /// Record a committed S3 list chunk into the in-memory ledger and return a
-    /// [`Checkpoint`] snapshot ready to upload to `<prefix>_checkpoint`.
-    pub fn record_s3_list_chunk(
+    fn record_s3_chunk_locked(
         &self,
+        state: &mut LedgerState,
         mut chunk: CommittedChunk,
-        seg_max_keys: &std::collections::HashMap<u32, String>,
-        seg_pages: &std::collections::HashMap<u32, usize>,
+        remaining: Vec<ResumeRange>,
     ) -> Checkpoint {
-        let mut state = self.lock_state();
         chunk.chunk_id = state.next_chunk_id;
         state.next_chunk_id = state.next_chunk_id.saturating_add(1);
-        let chunk = chunk.seal();
-        let remaining = state
-            .list_tracker
-            .advance_durable_and_remaining_with_pages(seg_max_keys, seg_pages);
         state.seq = state.seq.saturating_add(1);
-        state.chunks.push(chunk);
+        state.chunks.push(chunk.seal());
         Checkpoint::new(
             self.run_tag.clone(),
             self.identity.clone(),
@@ -1591,32 +1542,27 @@ impl WalCommitter {
         .with_seq(state.seq)
     }
 
-    /// Record a committed S3 diff chunk (or zero-row progress advance) into the
-    /// ledger and return a [`Checkpoint`] snapshot ready for `<prefix>_checkpoint`.
-    pub fn record_s3_diff_chunk(
+    /// Record a committed S3 list chunk into the in-memory ledger and return a
+    /// [`Checkpoint`] snapshot ready to upload to `<prefix>_checkpoint`.
+    pub fn record_s3_list_chunk(
         &self,
-        mut chunk: CommittedChunk,
-        resume_after: &str,
+        chunk: CommittedChunk,
+        seg_max_keys: &std::collections::HashMap<u32, String>,
+        seg_pages: &std::collections::HashMap<u32, usize>,
     ) -> Checkpoint {
         let mut state = self.lock_state();
-        chunk.chunk_id = state.next_chunk_id;
-        state.next_chunk_id = state.next_chunk_id.saturating_add(1);
-        let chunk = chunk.seal();
-        let remaining = vec![ResumeRange {
-            start_after: resume_after.to_string(),
-            end: None,
-            prefix: None,
-            end_exclusive: false,
-        }];
-        state.seq = state.seq.saturating_add(1);
-        state.chunks.push(chunk);
-        Checkpoint::new(
-            self.run_tag.clone(),
-            self.identity.clone(),
-            state.chunks.clone(),
-            remaining,
-        )
-        .with_seq(state.seq)
+        let remaining = state
+            .list_tracker
+            .advance_durable_and_remaining_with_pages(seg_max_keys, seg_pages);
+        self.record_s3_chunk_locked(&mut state, chunk, remaining)
+    }
+
+    /// Record a committed S3 diff chunk (or zero-row progress advance) into the
+    /// ledger and return a [`Checkpoint`] snapshot ready for `<prefix>_checkpoint`.
+    pub fn record_s3_diff_chunk(&self, chunk: CommittedChunk, resume_after: &str) -> Checkpoint {
+        let mut state = self.lock_state();
+        let remaining = vec![ResumeRange::open_after(resume_after)];
+        self.record_s3_chunk_locked(&mut state, chunk, remaining)
     }
 
     /// Remove an uncommitted S3 chunk from the in-memory ledger when the
@@ -1630,19 +1576,12 @@ impl WalCommitter {
         }
     }
 
-    /// Publish a closed local `list -o DIR` part file and append a synced
-    /// [`CommittedChunk`] frame to `DIR/_checkpoint`.
-    pub fn publish_list_part_and_commit(
-        &self,
-        mut chunk: CommittedChunk,
-        seg_max_keys: &std::collections::HashMap<u32, String>,
-        seg_pages: &std::collections::HashMap<u32, usize>,
-    ) -> Result<(), String> {
+    fn sync_and_stat_tmp_part(&self, part_index: usize) -> Result<(&Path, String, u64), String> {
         let dir = self
             .dir
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| "local ledger commit called on S3 committer".to_string())?;
-        let tmp = tmp_part_path(dir, &self.run_tag, chunk.part_index);
+        let tmp = tmp_part_path(dir, &self.run_tag, part_index);
         let meta = std::fs::OpenOptions::new()
             .write(true)
             .open(&tmp)
@@ -1651,8 +1590,20 @@ impl WalCommitter {
                 f.metadata()
             })
             .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
-        chunk.part_name = part_file_name(&self.run_tag, chunk.part_index);
-        chunk.file_bytes = meta.len();
+        Ok((dir, part_file_name(&self.run_tag, part_index), meta.len()))
+    }
+
+    /// Publish a closed local `list -o DIR` part file and append a synced
+    /// [`CommittedChunk`] frame to `DIR/_checkpoint`.
+    pub fn publish_list_part_and_commit(
+        &self,
+        mut chunk: CommittedChunk,
+        seg_max_keys: &std::collections::HashMap<u32, String>,
+        seg_pages: &std::collections::HashMap<u32, usize>,
+    ) -> Result<(), String> {
+        let (dir, part_name, file_bytes) = self.sync_and_stat_tmp_part(chunk.part_index)?;
+        chunk.part_name = part_name;
+        chunk.file_bytes = file_bytes;
 
         let mut state = self.lock_state();
         let mut next_tracker = state.list_tracker.clone();
@@ -1670,29 +1621,12 @@ impl WalCommitter {
         mut chunk: CommittedChunk,
         resume_after: &str,
     ) -> Result<(), String> {
-        let dir = self
-            .dir
-            .as_ref()
-            .ok_or_else(|| "local ledger commit called on S3 committer".to_string())?;
-        let tmp = tmp_part_path(dir, &self.run_tag, chunk.part_index);
-        let meta = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .and_then(|f| {
-                f.sync_all()?;
-                f.metadata()
-            })
-            .map_err(|e| format!("cannot sync {}: {}", tmp.display(), e))?;
-        chunk.part_name = part_file_name(&self.run_tag, chunk.part_index);
-        chunk.file_bytes = meta.len();
+        let (dir, part_name, file_bytes) = self.sync_and_stat_tmp_part(chunk.part_index)?;
+        chunk.part_name = part_name;
+        chunk.file_bytes = file_bytes;
 
         let mut state = self.lock_state();
-        let remaining = vec![ResumeRange {
-            start_after: resume_after.to_string(),
-            end: None,
-            prefix: None,
-            end_exclusive: false,
-        }];
+        let remaining = vec![ResumeRange::open_after(resume_after)];
         self.publish_renamed_and_append_locked(dir, chunk, &mut state, remaining)
     }
 
@@ -1711,12 +1645,7 @@ impl WalCommitter {
         chunk.rows = 0;
         chunk.file_bytes = 0;
         let mut state = self.lock_state();
-        let remaining = vec![ResumeRange {
-            start_after: resume_after.to_string(),
-            end: None,
-            prefix: None,
-            end_exclusive: false,
-        }];
+        let remaining = vec![ResumeRange::open_after(resume_after)];
         let next_seq = state.seq.saturating_add(1);
         chunk.chunk_id = state.next_chunk_id;
         let sealed = chunk.seal();

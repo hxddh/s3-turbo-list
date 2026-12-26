@@ -32,7 +32,7 @@ use crate::core::{
 };
 use crate::parquet_thrift::{
     BoundaryOrder, ColumnChunkMeta, ColumnPageIndex, ColumnSpec, ColumnStats, CompressionCodec,
-    Encoding, Layout, PageEncodingStat, PageIndexEntry, PageType, columns_for,
+    DataPageV2Header, Encoding, Layout, PageEncodingStat, PageIndexEntry, PageType, columns_for,
     write_data_page_v2_header, write_dictionary_page_header,
 };
 
@@ -854,15 +854,17 @@ fn finalize_column_chunk(
                     let val_len = scratch.len();
                     write_data_page_v2_header(
                         &mut data_hdr,
-                        uncomp_size_i32,
-                        i32::try_from(def_len + val_len)
-                            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                        num_rows_i32,
-                        num_nulls_i32,
-                        num_rows_i32,
-                        encoding,
-                        def_len_i32,
-                        true,
+                        &DataPageV2Header {
+                            uncompressed_size: uncomp_size_i32,
+                            compressed_size: i32::try_from(def_len + val_len)
+                                .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
+                            num_values: num_rows_i32,
+                            num_nulls: num_nulls_i32,
+                            num_rows: num_rows_i32,
+                            encoding,
+                            def_levels_byte_len: def_len_i32,
+                            is_compressed: true,
+                        },
                     );
                     let dict_len = dict_encoded
                         .as_ref()
@@ -896,14 +898,16 @@ fn finalize_column_chunk(
             let val_len = raw.len();
             write_data_page_v2_header(
                 &mut data_hdr,
-                uncomp_size_i32,
-                uncomp_size_i32,
-                num_rows_i32,
-                num_nulls_i32,
-                num_rows_i32,
-                encoding,
-                def_len_i32,
-                false,
+                &DataPageV2Header {
+                    uncompressed_size: uncomp_size_i32,
+                    compressed_size: uncomp_size_i32,
+                    num_values: num_rows_i32,
+                    num_nulls: num_nulls_i32,
+                    num_rows: num_rows_i32,
+                    encoding,
+                    def_levels_byte_len: def_len_i32,
+                    is_compressed: false,
+                },
             );
             let dict_len = dict_encoded
                 .as_ref()
@@ -1014,7 +1018,6 @@ impl MultiPageBuilder {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_page_slices(
         &mut self,
         def_levels: &[u8],
@@ -1053,15 +1056,17 @@ impl MultiPageBuilder {
                 let used = if scratch.len() < val_raw_len {
                     write_data_page_v2_header(
                         &mut self.data_hdr,
-                        uncomp_size_i32,
-                        i32::try_from(def_len + scratch.len())
-                            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                        num_rows_i32,
-                        num_nulls_i32,
-                        num_rows_i32,
-                        self.encoding,
-                        def_len_i32,
-                        true,
+                        &DataPageV2Header {
+                            uncompressed_size: uncomp_size_i32,
+                            compressed_size: i32::try_from(def_len + scratch.len())
+                                .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
+                            num_values: num_rows_i32,
+                            num_nulls: num_nulls_i32,
+                            num_rows: num_rows_i32,
+                            encoding: self.encoding,
+                            def_levels_byte_len: def_len_i32,
+                            is_compressed: true,
+                        },
                     );
                     self.out.extend_from_slice(&self.data_hdr);
                     self.out.extend_from_slice(def_levels);
@@ -1083,14 +1088,16 @@ impl MultiPageBuilder {
         } else {
             write_data_page_v2_header(
                 &mut self.data_hdr,
-                uncomp_size_i32,
-                uncomp_size_i32,
-                num_rows_i32,
-                num_nulls_i32,
-                num_rows_i32,
-                self.encoding,
-                def_len_i32,
-                false,
+                &DataPageV2Header {
+                    uncompressed_size: uncomp_size_i32,
+                    compressed_size: uncomp_size_i32,
+                    num_values: num_rows_i32,
+                    num_nulls: num_nulls_i32,
+                    num_rows: num_rows_i32,
+                    encoding: self.encoding,
+                    def_levels_byte_len: def_len_i32,
+                    is_compressed: false,
+                },
             );
             self.out.extend_from_slice(&self.data_hdr);
             self.out.extend_from_slice(def_levels);
@@ -1811,8 +1818,7 @@ fn encode_adaptive_md5_slices(
             def_levels,
             owned_chunks,
             total_bytes,
-            total_rows,
-            num_nulls,
+            (total_rows, num_nulls),
             md5_stats,
         );
     }
@@ -1898,17 +1904,16 @@ fn encode_adaptive_md5_slices(
 ///   `zstd_compress_slices_into`.
 /// - When uncompressed (high-entropy MD5s or incompressible), moves the page
 ///   `Vec<u8>`s zero-copy into `ChunkBody::Many` for vectored `writev`.
-#[allow(clippy::too_many_arguments)]
 fn finalize_plain_md5_chunks(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
     def_levels: Vec<u8>,
     owned_chunks: Vec<Vec<u8>>,
     val_len: usize,
-    total_rows: usize,
-    num_nulls: usize,
+    counts: (usize, usize),
     stats: ColumnStats,
 ) -> Result<EncodedColumnChunk, String> {
+    let (total_rows, num_nulls) = counts;
     let def_len = def_levels.len();
     let uncomp_size = def_len + val_len;
     let uncomp_size_i32 =
@@ -1942,15 +1947,17 @@ fn finalize_plain_md5_chunks(
                     let comp_val_len = scratch.len();
                     write_data_page_v2_header(
                         &mut data_hdr,
-                        uncomp_size_i32,
-                        i32::try_from(def_len + comp_val_len)
-                            .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                        num_rows_i32,
-                        num_nulls_i32,
-                        num_rows_i32,
-                        Encoding::Plain,
-                        def_len_i32,
-                        true,
+                        &DataPageV2Header {
+                            uncompressed_size: uncomp_size_i32,
+                            compressed_size: i32::try_from(def_len + comp_val_len)
+                                .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
+                            num_values: num_rows_i32,
+                            num_nulls: num_nulls_i32,
+                            num_rows: num_rows_i32,
+                            encoding: Encoding::Plain,
+                            def_levels_byte_len: def_len_i32,
+                            is_compressed: true,
+                        },
                     );
                     let mut combined = Vec::with_capacity(data_hdr.len() + def_len + comp_val_len);
                     combined.extend_from_slice(&data_hdr);
@@ -1974,14 +1981,16 @@ fn finalize_plain_md5_chunks(
         None => {
             write_data_page_v2_header(
                 &mut data_hdr,
-                uncomp_size_i32,
-                uncomp_size_i32,
-                num_rows_i32,
-                num_nulls_i32,
-                num_rows_i32,
-                Encoding::Plain,
-                def_len_i32,
-                false,
+                &DataPageV2Header {
+                    uncompressed_size: uncomp_size_i32,
+                    compressed_size: uncomp_size_i32,
+                    num_values: num_rows_i32,
+                    num_nulls: num_nulls_i32,
+                    num_rows: num_rows_i32,
+                    encoding: Encoding::Plain,
+                    def_levels_byte_len: def_len_i32,
+                    is_compressed: false,
+                },
             );
             let mut prefix = Vec::with_capacity(data_hdr.len() + def_len);
             prefix.extend_from_slice(&data_hdr);
@@ -2545,13 +2554,7 @@ fn encode_storage_class_column(
         return encode_all_null_column(col, total_rows);
     }
 
-    let mut dict_bytes = Vec::with_capacity(dict_names.len() * 16);
-    for name in &dict_names {
-        let nb = name.as_bytes();
-        dict_bytes.extend_from_slice(&(nb.len() as u32).to_le_bytes());
-        dict_bytes.extend_from_slice(nb);
-    }
-
+    let dict_bytes = encode_dict_names(&dict_names);
     let bw = bit_width_u64((dict_names.len().saturating_sub(1)) as u64).max(1);
     let mut rle = RleU8Encoder::new(bw, 64);
     let def_levels = if num_nulls == 0 {
@@ -2577,11 +2580,6 @@ fn encode_storage_class_column(
         def.finish()
     };
 
-    let body = rle.finish();
-    let mut val_buf = Vec::with_capacity(1 + body.len());
-    val_buf.push(bw);
-    val_buf.extend_from_slice(&body);
-
     let stats = ColumnStats::bytes(
         min_name,
         max_name,
@@ -2593,13 +2591,31 @@ fn encode_storage_class_column(
         compression,
         Some((dict_bytes, dict_names.len() as u32)),
         def_levels,
-        val_buf,
+        wrap_rle_dict_body(bw, rle),
         Encoding::RleDictionary,
         total_rows,
         num_nulls,
         Some(stats),
         Some(unencoded_bytes as i64),
     )
+}
+
+fn encode_dict_names(names: &[&str]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(names.len() * 16);
+    for name in names {
+        let nb = name.as_bytes();
+        out.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        out.extend_from_slice(nb);
+    }
+    out
+}
+
+fn wrap_rle_dict_body(bw: u8, rle: RleU8Encoder) -> Vec<u8> {
+    let body = rle.finish();
+    let mut val_buf = Vec::with_capacity(1 + body.len());
+    val_buf.push(bw);
+    val_buf.extend_from_slice(&body);
+    val_buf
 }
 
 #[inline]
@@ -2676,12 +2692,7 @@ fn encode_storage_class_column_overflow(
     }
 
     if !use_plain {
-        let mut dict_bytes = Vec::with_capacity(dict_names.len() * 16);
-        for name in &dict_names {
-            let nb = name.as_bytes();
-            dict_bytes.extend_from_slice(&(nb.len() as u32).to_le_bytes());
-            dict_bytes.extend_from_slice(nb);
-        }
+        let dict_bytes = encode_dict_names(&dict_names);
         let bw = bit_width_u64((dict_names.len().saturating_sub(1)) as u64).max(1);
         let mut rle = RleU8Encoder::new(bw, 64);
         let def_levels = if num_nulls == 0 {
@@ -2707,10 +2718,6 @@ fn encode_storage_class_column_overflow(
             }
             def.finish()
         };
-        let body = rle.finish();
-        let mut val_buf = Vec::with_capacity(1 + body.len());
-        val_buf.push(bw);
-        val_buf.extend_from_slice(&body);
         let stats = ColumnStats::bytes(
             min_name,
             max_name,
@@ -2722,7 +2729,7 @@ fn encode_storage_class_column_overflow(
             compression,
             Some((dict_bytes, dict_names.len() as u32)),
             def_levels,
-            val_buf,
+            wrap_rle_dict_body(bw, rle),
             Encoding::RleDictionary,
             total_rows,
             num_nulls,
@@ -2826,12 +2833,8 @@ fn encode_diff_status_column(
     batches: &[DiffColumnBatch],
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
-    const NAMES: [&[u8]; 3] = [b"left_only", b"right_only", b"changed"];
-    let mut dict_bytes = Vec::with_capacity(48);
-    for n in NAMES {
-        dict_bytes.extend_from_slice(&(n.len() as u32).to_le_bytes());
-        dict_bytes.extend_from_slice(n);
-    }
+    const NAMES: [&str; 3] = ["left_only", "right_only", "changed"];
+    let dict_bytes = encode_dict_names(&NAMES);
     let mut rle = RleU8Encoder::new(2, 64);
     let mut seen = [false; 3];
     let mut unencoded_bytes = 0usize;
@@ -2843,18 +2846,13 @@ fn encode_diff_status_column(
             rle.put(idx as u8);
         }
     }
-    let body = rle.finish();
-    let mut val_buf = Vec::with_capacity(1 + body.len());
-    val_buf.push(2u8); // bit_width = 2
-    val_buf.extend_from_slice(&body);
-
     let mut min_b: Option<&[u8]> = None;
     let mut max_b: Option<&[u8]> = None;
     let mut distinct = 0i64;
     for i in 0..3 {
         if seen[i] {
             distinct += 1;
-            let n = NAMES[i];
+            let n = NAMES[i].as_bytes();
             if min_b.is_none_or(|m| n < m) {
                 min_b = Some(n);
             }
@@ -2869,7 +2867,7 @@ fn encode_diff_status_column(
         compression,
         Some((dict_bytes, 3)),
         Vec::new(),
-        val_buf,
+        wrap_rle_dict_body(2, rle),
         Encoding::RleDictionary,
         total_rows,
         0,
@@ -2993,24 +2991,25 @@ fn encode_diff_side_md5(
     } else {
         DIFF_HINT_RIGHT_ABSENT | DIFF_HINT_RIGHT_NULL_ETAG
     };
-    let any_null = batches.iter().any(|b| b.hints & null_hint != 0);
-    if !any_null {
-        let owned: Vec<Vec<u8>> = batches
+    let take_owned = |batches: &mut [DiffColumnBatch]| -> Vec<Vec<u8>> {
+        batches
             .iter_mut()
             .map(|b| {
-                if is_left {
-                    std::mem::take(&mut b.left_etag_md5)
+                std::mem::take(if is_left {
+                    &mut b.left_etag_md5
                 } else {
-                    std::mem::take(&mut b.right_etag_md5)
-                }
+                    &mut b.right_etag_md5
+                })
             })
-            .collect();
+            .collect()
+    };
+    if !batches.iter().any(|b| b.hints & null_hint != 0) {
         return encode_adaptive_md5_slices(
             col,
             compression,
             encode_constant_def_levels(total_rows, 1),
             None,
-            Some(owned),
+            Some(take_owned(batches)),
             total_rows,
             0,
         );
@@ -3020,20 +3019,18 @@ fn encode_diff_side_md5(
     let mut num_nulls = 0usize;
     let mut present_slices: Vec<&[u8; 16]> = Vec::with_capacity(total_rows);
     for b in batches.iter() {
-        let md5s = if is_left {
-            &b.left_etag_md5
+        let (md5s, parts, zeros) = if is_left {
+            (
+                &b.left_etag_md5,
+                &b.left_etag_parts,
+                b.left_zero_md5_rows.as_ref(),
+            )
         } else {
-            &b.right_etag_md5
-        };
-        let parts = if is_left {
-            &b.left_etag_parts
-        } else {
-            &b.right_etag_parts
-        };
-        let zeros = if is_left {
-            b.left_zero_md5_rows.as_ref()
-        } else {
-            b.right_zero_md5_rows.as_ref()
+            (
+                &b.right_etag_md5,
+                &b.right_etag_parts,
+                b.right_zero_md5_rows.as_ref(),
+            )
         };
         let md5_chunks = md5s.as_chunks::<16>().0;
         for i in 0..b.len() {
@@ -3052,22 +3049,12 @@ fn encode_diff_side_md5(
     let def_levels = def.finish();
     if num_nulls == 0 {
         drop(present_slices);
-        let owned: Vec<Vec<u8>> = batches
-            .iter_mut()
-            .map(|b| {
-                if is_left {
-                    std::mem::take(&mut b.left_etag_md5)
-                } else {
-                    std::mem::take(&mut b.right_etag_md5)
-                }
-            })
-            .collect();
         return encode_adaptive_md5_slices(
             col,
             compression,
             def_levels,
             None,
-            Some(owned),
+            Some(take_owned(batches)),
             total_rows,
             0,
         );
@@ -3090,80 +3077,24 @@ fn encode_diff_side_parts(
     is_left: bool,
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
-    let absent_status = if is_left {
-        DIFF_STATUS_RIGHT_ONLY
+    let (absent_status, absent_hint) = if is_left {
+        (DIFF_STATUS_RIGHT_ONLY, DIFF_HINT_LEFT_ABSENT)
     } else {
-        DIFF_STATUS_LEFT_ONLY
+        (DIFF_STATUS_LEFT_ONLY, DIFF_HINT_RIGHT_ABSENT)
     };
-    let absent_hint = if is_left {
-        DIFF_HINT_LEFT_ABSENT
-    } else {
-        DIFF_HINT_RIGHT_ABSENT
-    };
-    let any_absent = batches.iter().any(|b| b.hints & absent_hint != 0);
-
-    if !any_absent {
-        let all_zero = batches.iter().all(|b| {
-            let p = if is_left {
-                &b.left_etag_parts
-            } else {
-                &b.right_etag_parts
-            };
-            p.iter().all(|&v| v == 0)
-        });
-        let (values_raw, min_v, max_v) = if all_zero {
-            (encode_delta_i32_all_zeros(total_rows), 0u16, 0u16)
-        } else {
-            let mut enc = DeltaI32Encoder::new(total_rows);
-            let mut min_v = u16::MAX;
-            let mut max_v = 0u16;
-            for b in batches {
-                let p = if is_left {
-                    &b.left_etag_parts
-                } else {
-                    &b.right_etag_parts
-                };
-                for &v in p {
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
-                    enc.put(i32::from(v));
-                }
-            }
-            (enc.finish(), min_v, max_v)
-        };
-        let stats = ColumnStats::i32(
-            (total_rows > 0).then_some(i32::from(min_v)),
-            (total_rows > 0).then_some(i32::from(max_v)),
-            0,
-        );
-        return finalize_column_chunk(
-            col,
-            compression,
-            None,
-            encode_constant_def_levels(total_rows, 1),
-            values_raw,
-            Encoding::DeltaBinaryPacked,
-            total_rows,
-            0,
-            Some(stats),
-            None,
-        );
-    }
-
-    let mut non_null = 0usize;
-    let mut all_zero = true;
-    for b in batches {
-        let p = if is_left {
+    fn side_parts(b: &DiffColumnBatch, is_left: bool) -> &[u16] {
+        if is_left {
             &b.left_etag_parts
         } else {
             &b.right_etag_parts
-        };
-        for (&st, &v) in b.status.iter().zip(p.iter()) {
-            if st != absent_status {
+        }
+    }
+    let any_absent = batches.iter().any(|b| b.hints & absent_hint != 0);
+    let mut non_null = 0usize;
+    let mut all_zero = true;
+    for b in batches {
+        for (&st, &v) in b.status.iter().zip(side_parts(b, is_left).iter()) {
+            if !any_absent || st != absent_status {
                 non_null += 1;
                 if v != 0 {
                     all_zero = false;
@@ -3175,11 +3106,13 @@ fn encode_diff_side_parts(
         return encode_all_null_column(col, total_rows);
     }
     let num_nulls = total_rows - non_null;
-    let mut def = RleU8Encoder::new(1, 64);
+    let mut def = (num_nulls > 0).then(|| RleU8Encoder::new(1, 64));
     let (values_raw, min_v, max_v) = if all_zero {
-        for b in batches {
-            for &st in &b.status {
-                def.put(u8::from(st != absent_status));
+        if let Some(d) = def.as_mut() {
+            for b in batches {
+                for &st in &b.status {
+                    d.put(u8::from(st != absent_status));
+                }
             }
         }
         (encode_delta_i32_all_zeros(non_null), 0u16, 0u16)
@@ -3188,27 +3121,24 @@ fn encode_diff_side_parts(
         let mut min_v = u16::MAX;
         let mut max_v = 0u16;
         for b in batches {
-            let p = if is_left {
-                &b.left_etag_parts
-            } else {
-                &b.right_etag_parts
-            };
-            for (&st, &v) in b.status.iter().zip(p.iter()) {
-                if st != absent_status {
-                    def.put(1);
-                    if v < min_v {
-                        min_v = v;
+            for (&st, &v) in b.status.iter().zip(side_parts(b, is_left).iter()) {
+                if num_nulls == 0 || st != absent_status {
+                    if let Some(d) = def.as_mut() {
+                        d.put(1);
                     }
-                    if v > max_v {
-                        max_v = v;
-                    }
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
                     enc.put(i32::from(v));
-                } else {
-                    def.put(0);
+                } else if let Some(d) = def.as_mut() {
+                    d.put(0);
                 }
             }
         }
         (enc.finish(), min_v, max_v)
+    };
+    let def_levels = match def {
+        Some(d) => d.finish(),
+        None => encode_constant_def_levels(total_rows, 1),
     };
     let stats = ColumnStats::i32(
         Some(i32::from(min_v)),
@@ -3219,7 +3149,7 @@ fn encode_diff_side_parts(
         col,
         compression,
         None,
-        def.finish(),
+        def_levels,
         values_raw,
         Encoding::DeltaBinaryPacked,
         total_rows,
@@ -3365,24 +3295,17 @@ pub(crate) fn encode_list_row_group(
         for p in &mut pages {
             p.version_id = None;
         }
-        // 8. is_latest
-        check_cancelled(cancelled)?;
-        chunks.push(encode_flag_bool_column(
-            &cols[8],
-            compression,
-            &pages,
-            ROW_FLAG_LATEST,
-            total_rows,
-        )?);
-        // 9. is_delete_marker
-        check_cancelled(cancelled)?;
-        chunks.push(encode_flag_bool_column(
-            &cols[9],
-            compression,
-            &pages,
-            ROW_FLAG_DELETE_MARKER,
-            total_rows,
-        )?);
+        // 8. is_latest & 9. is_delete_marker
+        for (idx, flag) in [(8, ROW_FLAG_LATEST), (9, ROW_FLAG_DELETE_MARKER)] {
+            check_cancelled(cancelled)?;
+            chunks.push(encode_flag_bool_column(
+                &cols[idx],
+                compression,
+                &pages,
+                flag,
+                total_rows,
+            )?);
+        }
     }
 
     Ok(EncodedRowGroup {
@@ -3433,136 +3356,98 @@ pub(crate) fn encode_diff_row_group(
         total_rows,
     )?);
 
-    // 2. left_size
-    check_cancelled(cancelled)?;
-    chunks.push(encode_diff_side_u64(
-        &cols[2],
-        compression,
-        &batches,
-        true,
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.left_size = Vec::new();
-    }
+    // 2..6 left_*, 7..11 right_* — encode and immediately free each side buffer.
+    for (is_left, base) in [(true, 2usize), (false, 7usize)] {
+        check_cancelled(cancelled)?;
+        chunks.push(encode_diff_side_u64(
+            &cols[base],
+            compression,
+            &batches,
+            is_left,
+            total_rows,
+        )?);
+        for b in &mut batches {
+            if is_left {
+                b.left_size = Vec::new();
+            } else {
+                b.right_size = Vec::new();
+            }
+        }
 
-    // 3. left_last_modified
-    check_cancelled(cancelled)?;
-    chunks.push(encode_diff_side_lm(
-        &cols[3],
-        compression,
-        &batches,
-        true,
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.left_last_modified = Vec::new();
-    }
+        check_cancelled(cancelled)?;
+        chunks.push(encode_diff_side_lm(
+            &cols[base + 1],
+            compression,
+            &batches,
+            is_left,
+            total_rows,
+        )?);
+        for b in &mut batches {
+            if is_left {
+                b.left_last_modified = Vec::new();
+            } else {
+                b.right_last_modified = Vec::new();
+            }
+        }
 
-    // 4. left_etag_md5
-    check_cancelled(cancelled)?;
-    chunks.push(encode_diff_side_md5(
-        &cols[4],
-        compression,
-        &mut batches,
-        true,
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.left_etag_md5 = Vec::new();
-        b.left_zero_md5_rows = None;
-    }
+        check_cancelled(cancelled)?;
+        chunks.push(encode_diff_side_md5(
+            &cols[base + 2],
+            compression,
+            &mut batches,
+            is_left,
+            total_rows,
+        )?);
+        for b in &mut batches {
+            if is_left {
+                b.left_etag_md5 = Vec::new();
+                b.left_zero_md5_rows = None;
+            } else {
+                b.right_etag_md5 = Vec::new();
+                b.right_zero_md5_rows = None;
+            }
+        }
 
-    // 5. left_etag_parts
-    check_cancelled(cancelled)?;
-    chunks.push(encode_diff_side_parts(
-        &cols[5],
-        compression,
-        &batches,
-        true,
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.left_etag_parts = Vec::new();
-    }
+        check_cancelled(cancelled)?;
+        chunks.push(encode_diff_side_parts(
+            &cols[base + 3],
+            compression,
+            &batches,
+            is_left,
+            total_rows,
+        )?);
+        for b in &mut batches {
+            if is_left {
+                b.left_etag_parts = Vec::new();
+            } else {
+                b.right_etag_parts = Vec::new();
+            }
+        }
 
-    // 6. left_etag_other
-    check_cancelled(cancelled)?;
-    chunks.push(encode_sparse_string_column(
-        &cols[6],
-        compression,
-        batches
-            .iter()
-            .map(|b| (b.status.len(), b.left_etag_other.as_ref())),
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.left_etag_other = None;
+        check_cancelled(cancelled)?;
+        chunks.push(encode_sparse_string_column(
+            &cols[base + 4],
+            compression,
+            batches.iter().map(|b| {
+                (
+                    b.status.len(),
+                    if is_left {
+                        b.left_etag_other.as_ref()
+                    } else {
+                        b.right_etag_other.as_ref()
+                    },
+                )
+            }),
+            total_rows,
+        )?);
+        for b in &mut batches {
+            if is_left {
+                b.left_etag_other = None;
+            } else {
+                b.right_etag_other = None;
+            }
+        }
     }
-
-    // 7. right_size
-    check_cancelled(cancelled)?;
-    chunks.push(encode_diff_side_u64(
-        &cols[7],
-        compression,
-        &batches,
-        false,
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.right_size = Vec::new();
-    }
-
-    // 8. right_last_modified
-    check_cancelled(cancelled)?;
-    chunks.push(encode_diff_side_lm(
-        &cols[8],
-        compression,
-        &batches,
-        false,
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.right_last_modified = Vec::new();
-    }
-
-    // 9. right_etag_md5
-    check_cancelled(cancelled)?;
-    chunks.push(encode_diff_side_md5(
-        &cols[9],
-        compression,
-        &mut batches,
-        false,
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.right_etag_md5 = Vec::new();
-        b.right_zero_md5_rows = None;
-    }
-
-    // 10. right_etag_parts
-    check_cancelled(cancelled)?;
-    chunks.push(encode_diff_side_parts(
-        &cols[10],
-        compression,
-        &batches,
-        false,
-        total_rows,
-    )?);
-    for b in &mut batches {
-        b.right_etag_parts = Vec::new();
-    }
-
-    // 11. right_etag_other
-    check_cancelled(cancelled)?;
-    chunks.push(encode_sparse_string_column(
-        &cols[11],
-        compression,
-        batches
-            .iter()
-            .map(|b| (b.status.len(), b.right_etag_other.as_ref())),
-        total_rows,
-    )?);
 
     Ok(EncodedRowGroup {
         num_rows: total_rows,

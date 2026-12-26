@@ -25,11 +25,11 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use s3tl::__bench::{
-    CompareMode, DIFF_OUTPUT_BUDGET, DataMapContext, DiffOptions, DiffRanges, DiffTally,
-    GlobalState, ListV2StreamParser, ObjectPage, OutputConfig, PartSink, RangeOrder, RangeOut,
-    S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE, data_map_task_diff_streaming_with_wal,
-    data_map_task_list_blocking_writer_with, data_map_task_list_streaming_with_wal, merge_range,
-    storage_class_code,
+    CompareMode, DIFF_OUTPUT_BUDGET, DataMapContext, DiffOptions, DiffRanges, DiffStreamOutput,
+    DiffTally, GlobalState, ListV2StreamParser, MergeRangeSpec, ObjectPage, OutputConfig, PartSink,
+    RangeOrder, RangeOut, S3_TASK_CONTEXT_DIR_LEFT_LIST_MODE,
+    data_map_task_diff_streaming_with_wal, data_map_task_list_blocking_writer_with,
+    data_map_task_list_streaming_with_wal, merge_range, storage_class_code,
 };
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -449,11 +449,15 @@ fn main() {
                         let t = merge_range(
                             lrx,
                             rrx,
-                            (0, 0),
-                            true,
-                            CompareMode::Etag,
+                            MergeRangeSpec {
+                                strip: (0, 0),
+                                same_prefix: true,
+                                compare: CompareMode::Etag,
+                                side_budget: None,
+                                left_bound: None,
+                                right_bound: None,
+                            },
                             &mut out,
-                            None,
                             &|| false,
                             &|_| {},
                         )
@@ -474,15 +478,17 @@ fn main() {
                 data_map_task_diff_streaming_with_wal(
                     g_state.clone(),
                     ranges,
-                    Some(PartSink::Dir {
-                        dir: out.path().to_path_buf(),
-                        run_tag: "bench001".to_string(),
-                    }),
-                    OutputConfig::default(),
                     DiffOptions::default(),
-                    0,
-                    None,
-                    None,
+                    DiffStreamOutput {
+                        sink: Some(PartSink::Dir {
+                            dir: out.path().to_path_buf(),
+                            run_tag: "bench001".to_string(),
+                        }),
+                        output_config: OutputConfig::default(),
+                        first_part: 0,
+                        resume: None,
+                        wal: None,
+                    },
                 )
                 .await;
                 for h in range_handles {

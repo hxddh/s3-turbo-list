@@ -792,6 +792,13 @@ async fn h2_recovery_handles_refused_stream_on_post_and_goaway_with_strict_cap()
     let host_hv = HeaderValue::from_static("127.0.0.1");
     let pq = PathAndQuery::from_static("/bucket/key?uploads=");
 
+    let make_req = |method: Method| PoolRequest {
+        method,
+        path_and_query: &pq,
+        headers: &[],
+        body: Bytes::new(),
+    };
+
     // 1) Non-idempotent POST hitting REFUSED_STREAM (StaleRetry::PreSend) on initial_conn
     //    (simulating cold-start first-dial or dial_and_send) transparently recovers on conn1!
     {
@@ -800,23 +807,18 @@ async fn h2_recovery_handles_refused_stream_on_post_and_goaway_with_strict_cap()
         let (c_ok, _s1) = spawn_h2_duplex("ok").await;
         pool.add_h2(Arc::clone(&c_bad));
         pool.add_h2(Arc::clone(&c_ok));
+        let target = PoolTarget {
+            pool: &pool,
+            proxy_intercept: None,
+            scheme: "https",
+            uri_scheme: &uri_scheme,
+            authority: &authority,
+            host: "127.0.0.1",
+            port: 443,
+            host_header_value: &host_hv,
+        };
         let outcome = transport
-            .send_h2_with_recovery(
-                &pool,
-                None,
-                "https",
-                &uri_scheme,
-                &authority,
-                "127.0.0.1",
-                443,
-                &host_hv,
-                Method::POST,
-                &pq,
-                &[],
-                Bytes::new(),
-                Some(c_bad),
-                H2_MAX_ATTEMPTS,
-            )
+            .send_h2_with_recovery(target, make_req(Method::POST), Some(c_bad), H2_MAX_ATTEMPTS)
             .await
             .expect("POST with PreSend REFUSED_STREAM must recover on healthy H2 conn");
         assert!(matches!(outcome, H2Outcome::Response(r) if r.status == StatusCode::OK));
@@ -829,20 +831,20 @@ async fn h2_recovery_handles_refused_stream_on_post_and_goaway_with_strict_cap()
         let (c_ok, _s1) = spawn_h2_duplex("ok").await;
         pool.add_h2(Arc::clone(&c_goaway));
         pool.add_h2(Arc::clone(&c_ok));
+        let target = PoolTarget {
+            pool: &pool,
+            proxy_intercept: None,
+            scheme: "https",
+            uri_scheme: &uri_scheme,
+            authority: &authority,
+            host: "127.0.0.1",
+            port: 443,
+            host_header_value: &host_hv,
+        };
         let outcome = transport
             .send_h2_with_recovery(
-                &pool,
-                None,
-                "https",
-                &uri_scheme,
-                &authority,
-                "127.0.0.1",
-                443,
-                &host_hv,
-                Method::GET,
-                &pq,
-                &[],
-                Bytes::new(),
+                target,
+                make_req(Method::GET),
                 Some(Arc::clone(&c_goaway)),
                 H2_MAX_ATTEMPTS,
             )
@@ -862,23 +864,18 @@ async fn h2_recovery_handles_refused_stream_on_post_and_goaway_with_strict_cap()
         pool.add_h2(Arc::clone(&c0));
         pool.add_h2(Arc::clone(&c1));
         pool.add_h2(Arc::clone(&c2));
+        let target = PoolTarget {
+            pool: &pool,
+            proxy_intercept: None,
+            scheme: "https",
+            uri_scheme: &uri_scheme,
+            authority: &authority,
+            host: "127.0.0.1",
+            port: 443,
+            host_header_value: &host_hv,
+        };
         let err = transport
-            .send_h2_with_recovery(
-                &pool,
-                None,
-                "https",
-                &uri_scheme,
-                &authority,
-                "127.0.0.1",
-                443,
-                &host_hv,
-                Method::POST,
-                &pq,
-                &[],
-                Bytes::new(),
-                Some(c0),
-                H2_MAX_ATTEMPTS,
-            )
+            .send_h2_with_recovery(target, make_req(Method::POST), Some(c0), H2_MAX_ATTEMPTS)
             .await;
         assert!(err.is_err(), "exhausted H2_MAX_ATTEMPTS must return Err");
     }

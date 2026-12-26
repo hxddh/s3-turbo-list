@@ -1934,19 +1934,33 @@ impl Default for ActiveObject {
 impl ActiveObject {
     #[inline]
     fn reset(&mut self, key_start: usize) {
-        self.has_key = false;
-        self.key_start = key_start;
-        self.size = 0;
-        self.last_modified = LAST_MODIFIED_NULL;
-        self.etag_md5 = [0u8; 16];
-        self.etag_parts = 0;
-        self.etag_has_md5 = false;
-        self.etag_other = None;
-        self.storage_class = 0;
-        self.storage_class_other = None;
-        self.checksum_mask = 0;
-        self.checksum_unknown = false;
+        *self = Self {
+            key_start,
+            ..Self::default()
+        };
     }
+}
+
+fn check_list_root(
+    name: &[u8],
+    expected: &[u8],
+    op: &str,
+    empty: bool,
+    error: &mut Option<S3ErrorXml>,
+) -> Result<(), String> {
+    if name == b"Error" {
+        *error = Some(S3ErrorXml::default());
+        return Ok(());
+    }
+    if name != expected {
+        let tag = String::from_utf8_lossy(name);
+        return Err(if empty {
+            format!("unexpected empty root element <{tag}/> for {op}")
+        } else {
+            format!("unexpected root element <{tag}> for {op}")
+        });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2066,22 +2080,16 @@ impl XmlSink for ListV2Sink {
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
         match depth {
             1 => {
-                if name == b"Error" {
-                    self.error = Some(S3ErrorXml::default());
-                    return Ok(false);
-                }
-                if name != b"ListBucketResult" {
-                    return Err(format!(
-                        "unexpected root element <{}> for ListObjectsV2",
-                        String::from_utf8_lossy(name)
-                    ));
-                }
+                check_list_root(
+                    name,
+                    b"ListBucketResult",
+                    "ListObjectsV2",
+                    false,
+                    &mut self.error,
+                )?;
                 Ok(false)
             }
-            2 if self.error.is_some() => Ok(matches!(
-                name,
-                b"Code" | b"Message" | b"RequestId" | b"HostId"
-            )),
+            2 if self.error.is_some() => Ok(S3ErrorXml::is_field(name)),
             2 => match name {
                 b"Contents" => {
                     self.container = ListV2Container::Contents;
@@ -2124,17 +2132,13 @@ impl XmlSink for ListV2Sink {
 
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
         if depth == 1 {
-            if name == b"Error" {
-                self.error = Some(S3ErrorXml::default());
-                return Ok(());
-            }
-            if name != b"ListBucketResult" {
-                return Err(format!(
-                    "unexpected empty root element <{}/> for ListObjectsV2",
-                    String::from_utf8_lossy(name)
-                ));
-            }
-            return Ok(());
+            return check_list_root(
+                name,
+                b"ListBucketResult",
+                "ListObjectsV2",
+                true,
+                &mut self.error,
+            );
         }
         if self.error.is_some() {
             return Ok(());
@@ -2263,13 +2267,7 @@ impl XmlSink for ListV2Sink {
         if let Some(err) = self.error.as_mut() {
             if depth == 2 {
                 let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                match name {
-                    b"Code" => err.code = Some(s.trim().to_string()),
-                    b"Message" => err.message = Some(s.trim().to_string()),
-                    b"RequestId" => err.request_id = Some(s.trim().to_string()),
-                    b"HostId" => err.host_id = Some(s.trim().to_string()),
-                    _ => {}
-                }
+                err.record_field(name, s);
             }
             return Ok(());
         }
@@ -2450,18 +2448,7 @@ impl Default for ActiveVersion {
 impl ActiveVersion {
     #[inline]
     fn reset(&mut self) {
-        self.has_key = false;
-        self.size = 0;
-        self.last_modified = LAST_MODIFIED_NULL;
-        self.raw_ms = LAST_MODIFIED_NULL;
-        self.etag_md5 = [0u8; 16];
-        self.etag_parts = 0;
-        self.etag_has_md5 = false;
-        self.etag_other = None;
-        self.storage_class = 0;
-        self.storage_class_other = None;
-        self.is_latest = false;
-        self.has_version_id = false;
+        *self = Self::default();
     }
 }
 
@@ -2559,22 +2546,16 @@ impl XmlSink for ListVersionsSink {
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
         match depth {
             1 => {
-                if name == b"Error" {
-                    self.error = Some(S3ErrorXml::default());
-                    return Ok(false);
-                }
-                if name != b"ListVersionsResult" {
-                    return Err(format!(
-                        "unexpected root element <{}> for ListObjectVersions",
-                        String::from_utf8_lossy(name)
-                    ));
-                }
+                check_list_root(
+                    name,
+                    b"ListVersionsResult",
+                    "ListObjectVersions",
+                    false,
+                    &mut self.error,
+                )?;
                 Ok(false)
             }
-            2 if self.error.is_some() => Ok(matches!(
-                name,
-                b"Code" | b"Message" | b"RequestId" | b"HostId"
-            )),
+            2 if self.error.is_some() => Ok(S3ErrorXml::is_field(name)),
             2 => match name {
                 b"Version" => {
                     self.container = VersionsContainer::Version;
@@ -2620,17 +2601,13 @@ impl XmlSink for ListVersionsSink {
 
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
         if depth == 1 {
-            if name == b"Error" {
-                self.error = Some(S3ErrorXml::default());
-                return Ok(());
-            }
-            if name != b"ListVersionsResult" {
-                return Err(format!(
-                    "unexpected empty root element <{}/> for ListObjectVersions",
-                    String::from_utf8_lossy(name)
-                ));
-            }
-            return Ok(());
+            return check_list_root(
+                name,
+                b"ListVersionsResult",
+                "ListObjectVersions",
+                true,
+                &mut self.error,
+            );
         }
         if self.error.is_some() {
             return Ok(());
@@ -2783,13 +2760,7 @@ impl XmlSink for ListVersionsSink {
         if let Some(err) = self.error.as_mut() {
             if depth == 2 {
                 let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                match name {
-                    b"Code" => err.code = Some(s.trim().to_string()),
-                    b"Message" => err.message = Some(s.trim().to_string()),
-                    b"RequestId" => err.request_id = Some(s.trim().to_string()),
-                    b"HostId" => err.host_id = Some(s.trim().to_string()),
-                    _ => {}
-                }
+                err.record_field(name, s);
             }
             return Ok(());
         }
@@ -2954,6 +2925,45 @@ impl XmlSink for ListVersionsSink {
 
 // ── Error, InitiateMultipartUpload & CompleteMultipartUpload Sinks ──
 
+impl S3ErrorXml {
+    #[inline]
+    fn is_field(name: &[u8]) -> bool {
+        matches!(name, b"Code" | b"Message" | b"RequestId" | b"HostId")
+    }
+
+    #[inline]
+    fn record_field(&mut self, name: &[u8], value: &str) {
+        match name {
+            b"Code" => self.code = Some(value.to_string()),
+            b"Message" => self.message = Some(value.to_string()),
+            b"RequestId" => self.request_id = Some(value.to_string()),
+            b"HostId" => self.host_id = Some(value.to_string()),
+            _ => {}
+        }
+    }
+}
+
+impl StsCredentialsXml {
+    #[inline]
+    fn is_field(name: &[u8]) -> bool {
+        matches!(
+            name,
+            b"AccessKeyId" | b"SecretAccessKey" | b"SessionToken" | b"Expiration"
+        )
+    }
+
+    #[inline]
+    fn record_field(&mut self, name: &[u8], value: &str) {
+        match name {
+            b"AccessKeyId" => self.access_key_id = Some(value.to_string()),
+            b"SecretAccessKey" => self.secret_access_key = Some(value.to_string()),
+            b"SessionToken" => self.session_token = Some(value.to_string()),
+            b"Expiration" => self.expiration = Some(value.to_string()),
+            _ => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct ErrorSink {
     is_error_root: bool,
@@ -2967,9 +2977,7 @@ impl XmlSink for ErrorSink {
             self.is_error_root = name == b"Error";
             return Ok(false);
         }
-        Ok(self.is_error_root
-            && depth == 2
-            && matches!(name, b"Code" | b"Message" | b"RequestId" | b"HostId"))
+        Ok(self.is_error_root && depth == 2 && S3ErrorXml::is_field(name))
     }
 
     fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
@@ -2983,16 +2991,9 @@ impl XmlSink for ErrorSink {
         text: &str,
         already_unescaped: bool,
     ) -> Result<(), String> {
-        if !self.is_error_root || depth != 2 {
-            return Ok(());
-        }
-        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-        match name {
-            b"Code" => self.out.code = Some(s.to_string()),
-            b"Message" => self.out.message = Some(s.to_string()),
-            b"RequestId" => self.out.request_id = Some(s.to_string()),
-            b"HostId" => self.out.host_id = Some(s.to_string()),
-            _ => {}
+        if self.is_error_root && depth == 2 {
+            let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+            self.out.record_field(name, s);
         }
         Ok(())
     }
@@ -3060,45 +3061,38 @@ struct CompleteMultipartSink {
     scratch: String,
 }
 
+impl CompleteMultipartSink {
+    fn classify_root(&mut self, name: &[u8], empty: bool) -> Result<(), String> {
+        match name {
+            b"CompleteMultipartUploadResult" => self.kind = CompleteMultipartKind::Result,
+            b"Error" => self.kind = CompleteMultipartKind::Error,
+            _ => {
+                let tag = String::from_utf8_lossy(name);
+                return Err(if empty {
+                    format!("unexpected empty root element <{tag}/> for CompleteMultipartUpload")
+                } else {
+                    format!("unexpected root element <{tag}> for CompleteMultipartUpload")
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 impl XmlSink for CompleteMultipartSink {
     const MAX_XML_BYTES: Option<usize> = Some(MAX_COMPLETE_MULTIPART_XML_BYTES);
 
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
         if depth == 1 {
-            match name {
-                b"CompleteMultipartUploadResult" => {
-                    self.kind = CompleteMultipartKind::Result;
-                    return Ok(false);
-                }
-                b"Error" => {
-                    self.kind = CompleteMultipartKind::Error;
-                    return Ok(false);
-                }
-                _ => {
-                    return Err(format!(
-                        "unexpected root element <{}> for CompleteMultipartUpload",
-                        String::from_utf8_lossy(name)
-                    ));
-                }
-            }
+            self.classify_root(name, false)?;
+            return Ok(false);
         }
-        Ok(self.kind == CompleteMultipartKind::Error
-            && depth == 2
-            && matches!(name, b"Code" | b"Message" | b"RequestId" | b"HostId"))
+        Ok(self.kind == CompleteMultipartKind::Error && depth == 2 && S3ErrorXml::is_field(name))
     }
 
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
         if depth == 1 {
-            match name {
-                b"CompleteMultipartUploadResult" => self.kind = CompleteMultipartKind::Result,
-                b"Error" => self.kind = CompleteMultipartKind::Error,
-                _ => {
-                    return Err(format!(
-                        "unexpected empty root element <{}/> for CompleteMultipartUpload",
-                        String::from_utf8_lossy(name)
-                    ));
-                }
-            }
+            self.classify_root(name, true)?;
         }
         Ok(())
     }
@@ -3110,113 +3104,58 @@ impl XmlSink for CompleteMultipartSink {
         text: &str,
         already_unescaped: bool,
     ) -> Result<(), String> {
-        if self.kind != CompleteMultipartKind::Error || depth != 2 {
-            return Ok(());
-        }
-        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-        match name {
-            b"Code" => self.error.code = Some(s.to_string()),
-            b"Message" => self.error.message = Some(s.to_string()),
-            b"RequestId" => self.error.request_id = Some(s.to_string()),
-            b"HostId" => self.error.host_id = Some(s.to_string()),
-            _ => {}
+        if self.kind == CompleteMultipartKind::Error && depth == 2 {
+            let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+            self.error.record_field(name, s);
         }
         Ok(())
     }
 }
 
+/// Shared XML sink for AWS STS (`AssumeRoleResult`/`AssumeRoleWithWebIdentityResult`
+/// at depth 2 -> `Credentials` at depth 3 -> fields at depth 4) and S3 Express
+/// `CreateSessionResult` (depth 1 -> `Credentials` at depth 2 -> fields at depth 3).
 #[derive(Default)]
-struct StsCredentialsSink {
-    in_result: bool,
-    in_credentials: bool,
-    out: StsCredentialsXml,
-    scratch: String,
-}
-
-impl XmlSink for StsCredentialsSink {
-    fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
-        match depth {
-            2 => {
-                self.in_result = matches!(
-                    name,
-                    b"AssumeRoleResult" | b"AssumeRoleWithWebIdentityResult"
-                );
-                Ok(false)
-            }
-            3 => {
-                self.in_credentials = self.in_result && name == b"Credentials";
-                Ok(false)
-            }
-            4 => Ok(self.in_credentials
-                && matches!(
-                    name,
-                    b"AccessKeyId" | b"SecretAccessKey" | b"SessionToken" | b"Expiration"
-                )),
-            _ => Ok(false),
-        }
-    }
-
-    fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
-        Ok(())
-    }
-
-    fn on_end(
-        &mut self,
-        depth: usize,
-        name: &[u8],
-        text: &str,
-        already_unescaped: bool,
-    ) -> Result<(), String> {
-        match depth {
-            2 => self.in_result = false,
-            3 => self.in_credentials = false,
-            4 if self.in_credentials => {
-                let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                match name {
-                    b"AccessKeyId" => self.out.access_key_id = Some(s.to_string()),
-                    b"SecretAccessKey" => self.out.secret_access_key = Some(s.to_string()),
-                    b"SessionToken" => self.out.session_token = Some(s.to_string()),
-                    b"Expiration" => self.out.expiration = Some(s.to_string()),
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct CreateSessionSink {
+struct CredsXmlSink<const IS_SESSION: bool> {
     saw_root: bool,
+    in_parent: bool,
     in_credentials: bool,
     out: StsCredentialsXml,
     scratch: String,
 }
 
-impl XmlSink for CreateSessionSink {
+type StsCredentialsSink = CredsXmlSink<false>;
+type CreateSessionSink = CredsXmlSink<true>;
+
+impl<const IS_SESSION: bool> XmlSink for CredsXmlSink<IS_SESSION> {
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
-        match depth {
-            1 => {
-                if name == b"CreateSessionResult" {
+        let parent_depth = if IS_SESSION { 1 } else { 2 };
+        if depth == parent_depth {
+            self.in_parent = if IS_SESSION {
+                let matched = name == b"CreateSessionResult";
+                if matched {
                     self.saw_root = true;
                 }
-                Ok(false)
-            }
-            2 => {
-                self.in_credentials = self.saw_root && name == b"Credentials";
-                Ok(false)
-            }
-            3 => Ok(self.in_credentials
-                && matches!(
+                matched
+            } else {
+                matches!(
                     name,
-                    b"AccessKeyId" | b"SecretAccessKey" | b"SessionToken" | b"Expiration"
-                )),
-            _ => Ok(false),
+                    b"AssumeRoleResult" | b"AssumeRoleWithWebIdentityResult"
+                )
+            };
+            return Ok(false);
         }
+        if depth == parent_depth + 1 {
+            self.in_credentials = self.in_parent && name == b"Credentials";
+            return Ok(false);
+        }
+        Ok(depth == parent_depth + 2 && self.in_credentials && StsCredentialsXml::is_field(name))
     }
 
-    fn on_empty(&mut self, _depth: usize, _name: &[u8]) -> Result<(), String> {
+    fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
+        if IS_SESSION && depth == 1 && name == b"CreateSessionResult" {
+            self.saw_root = true;
+        }
         Ok(())
     }
 
@@ -3227,19 +3166,14 @@ impl XmlSink for CreateSessionSink {
         text: &str,
         already_unescaped: bool,
     ) -> Result<(), String> {
-        match depth {
-            2 => self.in_credentials = false,
-            3 if self.in_credentials => {
-                let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                match name {
-                    b"AccessKeyId" => self.out.access_key_id = Some(s.to_string()),
-                    b"SecretAccessKey" => self.out.secret_access_key = Some(s.to_string()),
-                    b"SessionToken" => self.out.session_token = Some(s.to_string()),
-                    b"Expiration" => self.out.expiration = Some(s.to_string()),
-                    _ => {}
-                }
-            }
-            _ => {}
+        let parent_depth = if IS_SESSION { 1 } else { 2 };
+        if depth == parent_depth {
+            self.in_parent = false;
+        } else if depth == parent_depth + 1 {
+            self.in_credentials = false;
+        } else if depth == parent_depth + 2 && self.in_credentials {
+            let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+            self.out.record_field(name, s);
         }
         Ok(())
     }
@@ -3276,16 +3210,11 @@ impl XmlSink for StsErrorSink {
     ) -> Result<(), String> {
         if self.in_error && depth == self.error_depth {
             self.in_error = false;
-            return Ok(());
-        }
-        if !self.in_error || depth != self.error_depth + 1 {
-            return Ok(());
-        }
-        let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-        match name {
-            b"Code" => self.out.code = Some(s.to_string()),
-            b"Message" => self.out.message = Some(s.to_string()),
-            _ => {}
+        } else if self.in_error && depth == self.error_depth + 1 {
+            let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
+            if matches!(name, b"Code" | b"Message") {
+                self.out.record_field(name, s);
+            }
         }
         Ok(())
     }

@@ -625,3 +625,40 @@ fn redact_sensitive_text_covers_xml_attrs_kv_json_and_embedded_urls() {
     );
     assert!(out.contains(r#"<SelfClosed attr="1"/>"#));
 }
+
+#[test]
+fn redact_sensitive_text_handles_escaped_json_in_nested_trace_bodies() {
+    // [P3-TRACE-ESCAPED-JSON]: escaped JSON inside serialized error/trace payloads
+    // (`\"password\":\"...\"`, `\"SecretAccessKey\":\"...\"`, `\"token\":\"a\\\"b\"`)
+    // must be redacted without leaking the secret value.
+    let escaped = concat!(
+        r#"{"truncated_raw_body":"{\"password\":\"SuperEscapedPass123\","#,
+        r#"\"SecretAccessKey\":\"EscapedSecKey/+=456\","#,
+        r#"\"SessionToken\":\"Escaped\\\"QuotedTok789\","#,
+        r#"\"safe\":\"ok\"}"}"#
+    );
+    let out = super::redact_sensitive_text(escaped);
+    for leaked in [
+        "SuperEscapedPass123",
+        "EscapedSecKey/+=456",
+        "QuotedTok789",
+        "Escaped\\",
+    ] {
+        assert!(
+            !out.contains(leaked),
+            "escaped JSON secret '{leaked}' leaked in: {out}"
+        );
+    }
+    assert!(
+        out.contains(r#"\"safe\":\"ok\""#),
+        "non-secret field altered: {out}"
+    );
+    assert!(
+        out.contains(r#"\"password\":\"<redacted>\""#),
+        "expected escaped password redaction: {out}"
+    );
+    assert!(
+        out.contains(r#"\"SecretAccessKey\":\"<redacted>\""#),
+        "expected escaped SecretAccessKey redaction: {out}"
+    );
+}

@@ -167,6 +167,8 @@ async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
         None,
         None,
     );
+    let sc_custom = storage_class_code("CUSTOM_TIER");
+    let custom_row = page.len();
     page.push_columns_with_md5(
         "b/custom.bin",
         42,
@@ -174,11 +176,16 @@ async fn parquet_v2_list_and_diff_round_trip_readable_by_parquet_crate() {
         [0; 16],
         0,
         false,
-        storage_class_code("CUSTOM_TIER"),
+        sc_custom,
         0,
         Some("non-md5-custom-etag"),
         None,
     );
+    if sc_custom == crate::core::OTHER_STORAGE_CLASS {
+        page.storage_class_other
+            .get_or_insert_with(Default::default)
+            .push(custom_row, "CUSTOM_TIER");
+    }
 
     page.push_common_prefix("c/dir/");
 

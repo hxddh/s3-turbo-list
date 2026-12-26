@@ -8,14 +8,9 @@ use std::time::Duration;
 /// HMAC key derivation) to cross-check our cached zero-copy [`SigV4Signer`].
 fn textbook_sigv4(
     service: &str,
-    method: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    host: &str,
-    region: &str,
+    req: SignRequest<'_>,
     creds: &CachedCredentials,
     payload: &[u8],
-    extra_headers: &[ExtraHeader<'_>],
     now: SystemTime,
 ) -> (String, String, String) {
     let (date_b, amz_b) = crate::time_util::format_amz_timestamps(now);
@@ -24,7 +19,7 @@ fn textbook_sigv4(
     let payload_sha = crate::utils::encode_lower_hex(sha256_digest(&SHA256, payload).as_ref());
 
     let mut hdrs: Vec<(String, String)> = vec![
-        ("host".to_string(), host.trim().to_string()),
+        ("host".to_string(), req.host_header.trim().to_string()),
         ("x-amz-date".to_string(), amz_date.clone()),
     ];
     if service == "s3" {
@@ -33,7 +28,7 @@ fn textbook_sigv4(
     if let Some(tok) = creds.session_token.as_deref() {
         hdrs.push(("x-amz-security-token".to_string(), tok.trim().to_string()));
     }
-    for eh in extra_headers {
+    for eh in req.extra_headers {
         hdrs.push((eh.name.to_ascii_lowercase(), eh.value.trim().to_string()));
     }
     hdrs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -45,18 +40,24 @@ fn textbook_sigv4(
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request = format!(
-        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha}"
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        req.method,
+        req.canonical_uri,
+        req.canonical_query,
+        canonical_headers,
+        signed_headers,
+        payload_sha
     );
     let canonical_hash = crate::utils::encode_lower_hex(
         sha256_digest(&SHA256, canonical_request.as_bytes()).as_ref(),
     );
 
-    let scope = format!("{date}/{region}/{service}/aws4_request");
+    let scope = format!("{date}/{}/{service}/aws4_request", req.region);
     let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_hash}");
 
     let k_secret = format!("AWS4{}", creds.secret_access_key);
     let k_date = hmac_sha256(k_secret.as_bytes(), date.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_region = hmac_sha256(&k_date, req.region.as_bytes());
     let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
     let sig = crate::utils::encode_lower_hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
@@ -81,17 +82,19 @@ fn matches_official_aws_s3_sigv4_documentation_vector() {
     ));
     let now = crate::time_util::parse_rfc3339_system_time("2013-05-24T00:00:00Z").unwrap();
     let signed = signer.sign(
-        "GET",
-        "/test.txt",
-        "",
-        "examplebucket.s3.amazonaws.com",
-        "us-east-1",
+        SignRequest {
+            method: "GET",
+            canonical_uri: "/test.txt",
+            canonical_query: "",
+            host_header: "examplebucket.s3.amazonaws.com",
+            region: "us-east-1",
+            payload_sha256: EMPTY_PAYLOAD_SHA256,
+            extra_headers: &[ExtraHeader {
+                name: "range",
+                value: "bytes=0-9",
+            }],
+        },
         &creds,
-        EMPTY_PAYLOAD_SHA256,
-        &[ExtraHeader {
-            name: "range",
-            value: "bytes=0-9",
-        }],
         now,
     );
     assert_eq!(signed.amz_date_header.to_str().unwrap(), "20130524T000000Z");
@@ -244,29 +247,18 @@ fn differential_parity_across_operations_endpoints_and_day_rollover() {
                     let mut canonical_query = String::new();
                     append_canonical_query_into(params, &mut canonical_query);
                     let sha = SigV4Signer::payload_sha256(payload);
-                    let ours = signer.sign(
+                    let req = SignRequest {
                         method,
-                        &canonical_uri,
-                        &canonical_query,
-                        &ep.host_header,
-                        &ep.region,
-                        creds,
-                        &sha,
-                        extra,
-                        now,
-                    );
-                    let (ref_auth, ref_date, ref_sha) = textbook_sigv4(
-                        "s3",
-                        method,
-                        &canonical_uri,
-                        &canonical_query,
-                        &ep.host_header,
-                        &ep.region,
-                        creds,
-                        payload,
-                        extra,
-                        now,
-                    );
+                        canonical_uri: &canonical_uri,
+                        canonical_query: &canonical_query,
+                        host_header: &ep.host_header,
+                        region: &ep.region,
+                        payload_sha256: &sha,
+                        extra_headers: extra,
+                    };
+                    let ours = signer.sign(req, creds, now);
+                    let (ref_auth, ref_date, ref_sha) =
+                        textbook_sigv4("s3", req, creds, payload, now);
                     assert_eq!(ours.amz_date_header.to_str().unwrap(), ref_date);
                     assert_eq!(sha, ref_sha);
                     assert_eq!(ours.authorization, ref_auth);
@@ -293,32 +285,26 @@ fn sign_for_service_matches_textbook_sts_sigv4() {
         name: "content-type",
         value: "application/x-www-form-urlencoded",
     }];
+    let req = SignRequest {
+        method: "POST",
+        canonical_uri: "/",
+        canonical_query: "",
+        host_header: "sts.us-west-2.amazonaws.com",
+        region: "us-west-2",
+        payload_sha256: &sha,
+        extra_headers: &extra,
+    };
     let ours = sign_for_service(
         "sts",
-        "POST",
-        "/",
-        "",
-        "sts.us-west-2.amazonaws.com",
-        "us-west-2",
-        &creds.access_key_id,
-        &creds.secret_access_key,
-        creds.session_token.as_deref(),
-        &sha,
-        &extra,
+        req,
+        SignCredentials {
+            access_key_id: &creds.access_key_id,
+            secret_access_key: &creds.secret_access_key,
+            session_token: creds.session_token.as_deref(),
+        },
         now,
     );
-    let (ref_auth, ref_date, _) = textbook_sigv4(
-        "sts",
-        "POST",
-        "/",
-        "",
-        "sts.us-west-2.amazonaws.com",
-        "us-west-2",
-        &creds,
-        body,
-        &extra,
-        now,
-    );
+    let (ref_auth, ref_date, _) = textbook_sigv4("sts", req, &creds, body, now);
     assert_eq!(ours.amz_date_header.to_str().unwrap(), ref_date);
     assert_eq!(ours.authorization, ref_auth);
 }

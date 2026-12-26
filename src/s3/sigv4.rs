@@ -152,17 +152,10 @@ impl SigV4Signer {
     }
 
     /// Sign an S3 request at `now`.
-    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         &self,
-        method: &str,
-        canonical_uri: &str,
-        canonical_query: &str,
-        host_header: &str,
-        region: &str,
+        req: SignRequest<'_>,
         creds: &CachedCredentials,
-        payload_sha256: &str,
-        extra_headers: &[ExtraHeader<'_>],
         now: SystemTime,
     ) -> SignedHeaders {
         let (date_stamp, amz_date, amz_date_header) = amz_timestamps_cached(now);
@@ -173,40 +166,14 @@ impl SigV4Signer {
         if let Some(entry) = guard.as_ref()
             && entry.date_stamp == date_stamp
             && entry.secret_fingerprint == creds.secret_fingerprint
-            && entry.region == region
+            && entry.region == req.region
             && entry.access_key_id == creds.access_key_id
         {
-            return sign_with_daily(
-                entry,
-                date_stamp,
-                amz_date,
-                amz_date_header,
-                method,
-                canonical_uri,
-                canonical_query,
-                host_header,
-                region,
-                creds,
-                payload_sha256,
-                extra_headers,
-            );
+            return sign_with_daily(entry, date_stamp, amz_date, amz_date_header, req, creds);
         }
         drop(guard);
-        let entry = self.derive_and_store_daily_key(&date_stamp, region, creds);
-        sign_with_daily(
-            &entry,
-            date_stamp,
-            amz_date,
-            amz_date_header,
-            method,
-            canonical_uri,
-            canonical_query,
-            host_header,
-            region,
-            creds,
-            payload_sha256,
-            extra_headers,
-        )
+        let entry = self.derive_and_store_daily_key(&date_stamp, req.region, creds);
+        sign_with_daily(&entry, date_stamp, amz_date, amz_date_header, req, creds)
     }
 
     fn derive_and_store_daily_key(
@@ -242,29 +209,42 @@ impl SigV4Signer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// HTTP request metadata signed by [`SigV4Signer::sign`] and [`sign_for_service`].
+#[derive(Clone, Copy)]
+pub struct SignRequest<'a> {
+    pub method: &'a str,
+    pub canonical_uri: &'a str,
+    pub canonical_query: &'a str,
+    pub host_header: &'a str,
+    pub region: &'a str,
+    pub payload_sha256: &'a str,
+    pub extra_headers: &'a [ExtraHeader<'a>],
+}
+
+/// Borrowed credentials for one-shot [`sign_for_service`].
+#[derive(Clone, Copy)]
+pub struct SignCredentials<'a> {
+    pub access_key_id: &'a str,
+    pub secret_access_key: &'a str,
+    pub session_token: Option<&'a str>,
+}
+
 fn sign_with_daily(
     daily: &DailySigningKey,
     date_stamp: [u8; 8],
     amz_date: [u8; 16],
     amz_date_header: HeaderValue,
-    method: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    host_header: &str,
-    region: &str,
+    req: SignRequest<'_>,
     creds: &CachedCredentials,
-    payload_sha256: &str,
-    extra_headers: &[ExtraHeader<'_>],
 ) -> SignedHeaders {
     let amz_date_str = unsafe { std::str::from_utf8_unchecked(&amz_date) };
 
     // Collect all headers to sign, sorted strictly by lowercase header name.
     let mut headers: [(&str, &str); 8] = [("", ""); 8];
     let mut hlen = 0usize;
-    headers[hlen] = ("host", host_header);
+    headers[hlen] = ("host", req.host_header);
     hlen += 1;
-    headers[hlen] = ("x-amz-content-sha256", payload_sha256);
+    headers[hlen] = ("x-amz-content-sha256", req.payload_sha256);
     hlen += 1;
     headers[hlen] = ("x-amz-date", amz_date_str);
     hlen += 1;
@@ -272,23 +252,23 @@ fn sign_with_daily(
         headers[hlen] = (daily.session_token_header, tok);
         hlen += 1;
     }
-    for eh in extra_headers {
+    for eh in req.extra_headers {
         debug_assert!(hlen < headers.len(), "too many signed headers");
         headers[hlen] = (eh.name, eh.value.trim());
         hlen += 1;
     }
     let headers = &mut headers[..hlen];
-    if !extra_headers.is_empty() {
+    if !req.extra_headers.is_empty() {
         headers.sort_unstable_by(|a, b| a.0.cmp(b.0));
     }
 
     // 1. Hash the canonical request directly into SHA-256 (zero intermediate String).
     let mut req_hasher = Sha256Context::new(&SHA256);
-    req_hasher.update(method.as_bytes());
+    req_hasher.update(req.method.as_bytes());
     req_hasher.update(b"\n");
-    req_hasher.update(canonical_uri.as_bytes());
+    req_hasher.update(req.canonical_uri.as_bytes());
     req_hasher.update(b"\n");
-    req_hasher.update(canonical_query.as_bytes());
+    req_hasher.update(req.canonical_query.as_bytes());
     req_hasher.update(b"\n");
     for (k, v) in headers.iter() {
         req_hasher.update(k.as_bytes());
@@ -311,13 +291,13 @@ fn sign_with_daily(
     let signed_headers = unsafe { std::str::from_utf8_unchecked(&sh_buf[..sh_len]) };
     req_hasher.update(&sh_buf[..sh_len]);
     req_hasher.update(b"\n");
-    req_hasher.update(payload_sha256.as_bytes());
+    req_hasher.update(req.payload_sha256.as_bytes());
     let req_digest = req_hasher.finish();
     let canonical_req_hash = hex_lower_32_bytes(req_digest.as_ref());
 
     // 2. Compute Signature = HMAC-SHA256(kSigning, StringToSign) via one
     // contiguous stack buffer (avoids 8 separate HMAC update calls).
-    let region_bytes = region.as_bytes();
+    let region_bytes = req.region.as_bytes();
     let service_bytes = daily.service.as_bytes();
     let sts_len = 17 + 16 + 1 + 8 + 1 + region_bytes.len() + 1 + service_bytes.len() + 14 + 64;
     let sig_tag = if sts_len <= 256 {
@@ -445,42 +425,33 @@ fn derive_signing_key_for_service(
 
 /// One-shot SigV4 signing for non-S3 AWS control-plane services (e.g. `sts`).
 /// Keeps the hot-path S3 [`SigV4Signer`] daily-key cache untouched.
-#[allow(clippy::too_many_arguments)]
 pub fn sign_for_service(
     service: &str,
-    method: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    host_header: &str,
-    region: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-    session_token: Option<&str>,
-    payload_sha256: &str,
-    extra_headers: &[ExtraHeader<'_>],
+    req: SignRequest<'_>,
+    creds: SignCredentials<'_>,
     now: SystemTime,
 ) -> SignedHeaders {
     let (date_stamp, amz_date, amz_date_header) = amz_timestamps_cached(now);
     let date_str = std::str::from_utf8(&date_stamp).expect("ASCII date");
     let amz_date_str = std::str::from_utf8(&amz_date).expect("ASCII amz date");
 
-    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(4 + extra_headers.len());
-    headers.push(("host", host_header));
+    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(4 + req.extra_headers.len());
+    headers.push(("host", req.host_header));
     headers.push(("x-amz-date", amz_date_str));
-    if let Some(tok) = session_token {
+    if let Some(tok) = creds.session_token {
         headers.push(("x-amz-security-token", tok));
     }
-    for eh in extra_headers {
+    for eh in req.extra_headers {
         headers.push((eh.name, eh.value.trim()));
     }
     headers.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
     let mut req_hasher = Sha256Context::new(&SHA256);
-    req_hasher.update(method.as_bytes());
+    req_hasher.update(req.method.as_bytes());
     req_hasher.update(b"\n");
-    req_hasher.update(canonical_uri.as_bytes());
+    req_hasher.update(req.canonical_uri.as_bytes());
     req_hasher.update(b"\n");
-    req_hasher.update(canonical_query.as_bytes());
+    req_hasher.update(req.canonical_query.as_bytes());
     req_hasher.update(b"\n");
     for &(k, v) in &headers {
         req_hasher.update(k.as_bytes());
@@ -496,11 +467,12 @@ pub fn sign_for_service(
         .join(";");
     req_hasher.update(signed_headers.as_bytes());
     req_hasher.update(b"\n");
-    req_hasher.update(payload_sha256.as_bytes());
+    req_hasher.update(req.payload_sha256.as_bytes());
     let req_digest = req_hasher.finish();
     let canonical_req_hash = hex_lower_32_bytes(req_digest.as_ref());
 
-    let key = derive_signing_key_for_service(&date_stamp, region, service, secret_access_key);
+    let key =
+        derive_signing_key_for_service(&date_stamp, req.region, service, creds.secret_access_key);
     let signing_key = HmacKey::new(HMAC_SHA256, &key);
     let mut mac = HmacContext::with_key(&signing_key);
     mac.update(b"AWS4-HMAC-SHA256\n");
@@ -508,7 +480,7 @@ pub fn sign_for_service(
     mac.update(b"\n");
     mac.update(&date_stamp);
     mac.update(b"/");
-    mac.update(region.as_bytes());
+    mac.update(req.region.as_bytes());
     mac.update(b"/");
     mac.update(service.as_bytes());
     mac.update(b"/aws4_request\n");
@@ -518,7 +490,8 @@ pub fn sign_for_service(
     let sig_str = std::str::from_utf8(&signature).expect("ASCII hex");
 
     let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={access_key_id}/{date_str}/{region}/{service}/aws4_request, SignedHeaders={signed_headers}, Signature={sig_str}"
+        "AWS4-HMAC-SHA256 Credential={}/{date_str}/{}/{service}/aws4_request, SignedHeaders={signed_headers}, Signature={sig_str}",
+        creds.access_key_id, req.region
     );
     SignedHeaders {
         amz_date_header,

@@ -191,9 +191,11 @@ async fn run_diff_merge_with<W: AsyncByteSink>(
         merge_diff_streams(
             &mut left,
             &mut right,
-            strip,
-            same_prefix,
-            compare,
+            super::diff::DiffMergeConfig {
+                strip,
+                same_prefix,
+                compare,
+            },
             &mut writer_tx,
             &mut sink,
             &*merge_aborted,

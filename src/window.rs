@@ -526,6 +526,95 @@ impl Kind {
     }
 }
 
+/// Bit 63 marks that the attempt entered real S3 transport (`send_on_pool`);
+/// bits 0..63 count actual wire transmissions (`try_send_request` minus pre-send retries).
+const WIRE_TRACKED_BIT: u64 = 1u64 << 63;
+
+std::thread_local! {
+    static ACTIVE_WIRE_TRACKER: std::cell::RefCell<Option<Arc<AtomicU64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Mark the active tracked attempt as having entered S3 transport so
+/// pre-connect cancellations/failures record `0` wire requests.
+#[inline]
+pub(crate) fn mark_wire_tracked() {
+    ACTIVE_WIRE_TRACKER.with(|cell| {
+        if let Some(ref tracker) = *cell.borrow() {
+            tracker.fetch_or(WIRE_TRACKED_BIT, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Record one HTTP request entering wire transmission (`try_send_request`).
+#[inline]
+pub(crate) fn note_wire_send() {
+    ACTIVE_WIRE_TRACKER.with(|cell| {
+        if let Some(ref tracker) = *cell.borrow() {
+            tracker.fetch_or(WIRE_TRACKED_BIT, Ordering::Relaxed);
+            tracker.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Undo a wire-send increment when `hyper` proves zero bytes were written
+/// (`TrySendError::message().is_some()`, `StaleRetry::PreSend`).
+#[inline]
+pub(crate) fn undo_wire_send() {
+    ACTIVE_WIRE_TRACKER.with(|cell| {
+        if let Some(ref tracker) = *cell.borrow() {
+            let mut cur = tracker.load(Ordering::Relaxed);
+            loop {
+                let sends = cur & !WIRE_TRACKED_BIT;
+                if sends == 0 {
+                    break;
+                }
+                let next = (cur & WIRE_TRACKED_BIT) | (sends - 1);
+                match tracker.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    });
+}
+
+/// Future wrapper that binds the active OS thread's wire-dispatch slot during
+/// every `poll()` so multiplexed attempts (primary + hedges) each attribute
+/// their exact socket writes independently.
+pub struct WireTracked<F> {
+    tracker: Arc<AtomicU64>,
+    inner: F,
+}
+
+struct WireTrackerRestore(Option<Arc<AtomicU64>>);
+
+impl Drop for WireTrackerRestore {
+    fn drop(&mut self) {
+        ACTIVE_WIRE_TRACKER.with(|cell| {
+            *cell.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for WireTracked<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let prev =
+            ACTIVE_WIRE_TRACKER.with(|cell| cell.borrow_mut().replace(Arc::clone(&self.tracker)));
+        let _restore = WireTrackerRestore(prev);
+        // SAFETY: `self.inner` is structurally pinned when `self` is pinned;
+        // `self.tracker` is never moved.
+        let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+        inner.poll(cx)
+    }
+}
+
 /// A slot in the window, held for the duration of one request.
 #[must_use]
 pub struct Permit<'a> {
@@ -533,27 +622,32 @@ pub struct Permit<'a> {
     kind: Kind,
     quiet: bool,
     done: bool,
-    dispatched: bool,
+    wire_tracker: Option<Arc<AtomicU64>>,
 }
 
 impl Permit<'_> {
-    /// Mark that the underlying HTTP request has been dispatched on the wire.
-    /// For `Kind::Probe`, counts the probe immediately so mid-flight
-    /// cancellation (e.g. discovery abort or quorum cutoff) still reflects
-    /// actual wire probes 1:1 without double-counting on `finish()`.
-    #[inline]
-    pub fn mark_dispatched(&mut self) {
-        if self.kind == Kind::Probe && !self.dispatched {
-            self.dispatched = true;
-            self.window.probes.fetch_add(1, Ordering::Relaxed);
+    /// Wrap an attempt future so wire transmissions inside `S3Transport` are
+    /// counted 1:1 on this permit (zero counts for attempts cancelled before
+    /// `try_send_request`, exact counts even if cancelled mid-flight).
+    pub fn track<F: std::future::Future>(&mut self, fut: F) -> WireTracked<F> {
+        let tracker = self
+            .wire_tracker
+            .get_or_insert_with(|| Arc::new(AtomicU64::new(0)));
+        WireTracked {
+            tracker: Arc::clone(tracker),
+            inner: fut,
         }
     }
 
     /// Release the slot and report how the request went.
     pub fn finish(mut self, outcome: Outcome) {
         self.done = true;
-        self.window
-            .release(self.kind, self.quiet, self.dispatched, Some(outcome));
+        self.window.release(
+            self.kind,
+            self.quiet,
+            self.wire_tracker.take(),
+            Some(outcome),
+        );
     }
 }
 
@@ -561,7 +655,7 @@ impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if !self.done {
             self.window
-                .release(self.kind, self.quiet, self.dispatched, None);
+                .release(self.kind, self.quiet, self.wire_tracker.take(), None);
         }
     }
 }
@@ -810,21 +904,12 @@ impl Window {
         } else {
             self.pages_in_flight.load(Ordering::Relaxed) <= QUIET_PAGES
         };
-        match kind {
-            Kind::List => {
-                self.list_requests.fetch_add(1, Ordering::Relaxed);
-            }
-            Kind::Probe => {}
-            Kind::Head => {
-                self.head_requests.fetch_add(1, Ordering::Relaxed);
-            }
-        }
         Some(Permit {
             window: self,
             kind,
             quiet,
             done: false,
-            dispatched: false,
+            wire_tracker: None,
         })
     }
 
@@ -865,7 +950,13 @@ impl Window {
         }
     }
 
-    fn release(&self, kind: Kind, quiet: bool, dispatched: bool, outcome: Option<Outcome>) {
+    fn release(
+        &self,
+        kind: Kind,
+        quiet: bool,
+        wire_tracker: Option<Arc<AtomicU64>>,
+        outcome: Option<Outcome>,
+    ) {
         let cost = kind.units();
         let prev_units = self.units.fetch_sub(cost, Ordering::AcqRel);
         self.tick_occupancy(prev_units);
@@ -873,16 +964,32 @@ impl Window {
         if kind == Kind::List {
             self.pages_in_flight.fetch_sub(1, Ordering::Relaxed);
         }
-        if kind == Kind::Probe {
-            if !dispatched && outcome.is_some() {
-                // Count probes that resolved without calling `mark_dispatched`
-                // (e.g. direct unit tests), while `mark_dispatched` already
-                // counted wire-dispatched probes 1:1 even if cancelled mid-flight.
-                self.probes.fetch_add(1, Ordering::Relaxed);
+        let raw = wire_tracker.map_or(0, |t| t.load(Ordering::Relaxed));
+        let tracked = (raw & WIRE_TRACKED_BIT) != 0;
+        let sends = raw & !WIRE_TRACKED_BIT;
+        let count = if sends > 0 {
+            sends
+        } else if !tracked && outcome.is_some() {
+            // Synthetic unit tests that resolve permits without hitting S3Transport.
+            1
+        } else {
+            0
+        };
+        if count > 0 {
+            match kind {
+                Kind::List => {
+                    self.list_requests.fetch_add(count, Ordering::Relaxed);
+                }
+                Kind::Probe => {
+                    self.probes.fetch_add(count, Ordering::Relaxed);
+                }
+                Kind::Head => {
+                    self.head_requests.fetch_add(count, Ordering::Relaxed);
+                }
             }
-            if outcome == Some(Outcome::Throttled) {
-                self.probes_throttled.fetch_add(1, Ordering::Relaxed);
-            }
+        }
+        if kind == Kind::Probe && outcome == Some(Outcome::Throttled) {
+            self.probes_throttled.fetch_add(1, Ordering::Relaxed);
         }
 
         // Fast exit for abandoned/dropped permits with no congestion signal.

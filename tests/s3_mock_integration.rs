@@ -3309,6 +3309,9 @@ fn local_mock_check_probe_covers_head_list_and_pagination() {
             Some("probe-page-2") => {
                 MockResponse::ok_xml(list_bucket_xml("", 3, &["probe/d.txt"], &[], false, None))
             }
+            _ if query(&request, "start-after").is_some() => {
+                MockResponse::ok_xml(list_bucket_xml("", 1, &[], &[], false, None))
+            }
             _ if query(&request, "max-keys") == Some("3") => MockResponse::ok_xml(list_bucket_xml(
                 "",
                 3,
@@ -8652,8 +8655,8 @@ fn local_mock_check_capabilities_report_start_after_and_versions() {
     assert_eq!(caps["versions"]["status"], "supported", "{}", caps);
 
     // 2. Endpoint that denies ListObjectVersions (403) and ignores start-after:
-    //    core ListObjectsV2 tests remain compatible, while capabilities clearly
-    //    report `start_after: broken` and `versions: unsupported`.
+    //    [P2-CHECK-START-AFTER-BROKEN] `check` must surface `overall_status: "partial"`,
+    //    `capabilities.start_after.status: "broken"`, and fail with exit 3 (`compat.start_after_broken`).
     let partial_server = MockS3Server::start(|request, _| match request.method.as_str() {
         "HEAD" => MockResponse::empty_ok(),
         "GET" if request.query.contains_key("versions") => {
@@ -8679,8 +8682,8 @@ fn local_mock_check_capabilities_report_start_after_and_versions() {
 
     let args2 = cli(&partial_server, "check", &["s3://cap-bkt"]);
     let (code2, stdout2, stderr2) = run_cli(&args2, dir.path());
-    let result2 = ok_result(code2, &stdout2, &stderr2);
-    assert_eq!(result2["check"]["probe"]["overall_status"], "compatible");
+    let result2 = failed_result(code2, &stdout2, &stderr2, 3, "compat.start_after_broken");
+    assert_eq!(result2["check"]["probe"]["overall_status"], "partial");
     let caps2 = &result2["check"]["probe"]["capabilities"];
     assert_eq!(caps2["start_after"]["status"], "broken", "{}", caps2);
     assert_eq!(caps2["versions"]["status"], "unsupported", "{}", caps2);
@@ -10244,6 +10247,9 @@ fn local_mock_check_and_trace_preserve_at_sign_in_endpoint_base_path() {
     let server = MockS3Server::start(|req, _seq| {
         if req.method == "HEAD" {
             return MockResponse::empty_ok();
+        }
+        if query(&req, "start-after").is_some() {
+            return MockResponse::ok_xml(list_bucket_xml("", 1, &[], &[], false, None));
         }
         MockResponse::ok_xml(list_bucket_xml("", 1, &["a"], &[], false, None))
     });
@@ -12463,6 +12469,8 @@ fn local_mock_https_ca_bundle_and_smart_path_style_fallback() {
                         } else {
                             let body = if method == "HEAD" {
                                 String::new()
+                            } else if target.contains("start-after=") {
+                                list_bucket_xml("", 1000, &[], &[], false, None)
                             } else {
                                 list_bucket_xml("", 1000, &["tls/ok.dat"], &[], false, None)
                             };
@@ -12994,15 +13002,13 @@ fn local_mock_slow_credential_process_exceeding_s3_timeout_succeeds_in_list_and_
     // while `credential_process` takes 2s (simulating MFA / browser SSO login > 10s).
     // Both `check` and `list` must wait for credential resolution on its dedicated
     // budget instead of aborting at 1s and spinning retries.
-    let server = MockS3Server::start(|_request, _| {
-        MockResponse::ok_xml(list_bucket_xml(
-            "",
-            1000,
-            &["slow-cred.dat"],
-            &[],
-            false,
-            None,
-        ))
+    let server = MockS3Server::start(|request, _| {
+        let keys: &[&str] = if query(&request, "start-after").is_some() {
+            &[]
+        } else {
+            &["slow-cred.dat"]
+        };
+        MockResponse::ok_xml(list_bucket_xml("", 1000, keys, &[], false, None))
     });
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("aws-config");
@@ -14975,8 +14981,10 @@ fn local_mock_diff_disjoint_80k_keyspace_short_circuits_empty_side() {
     let right_keys: Vec<String> = (0..80_000).map(|i| format!("b_{i:06}")).collect();
     let left_cross_reqs = Arc::new(AtomicUsize::new(0));
     let right_cross_reqs = Arc::new(AtomicUsize::new(0));
+    let right_data_reqs = Arc::new(AtomicUsize::new(0));
     let lc = Arc::clone(&left_cross_reqs);
     let rc = Arc::clone(&right_cross_reqs);
+    let rtot = Arc::clone(&right_data_reqs);
     let left_srv = left_keys.clone();
     let right_srv = right_keys.clone();
 
@@ -14998,8 +15006,11 @@ fn local_mock_diff_disjoint_80k_keyspace_short_circuits_empty_side() {
         if is_data {
             if bucket == "left" && sa.starts_with("b_") {
                 lc.fetch_add(1, Ordering::Relaxed);
-            } else if bucket == "right" && sa.starts_with("a_") {
-                rc.fetch_add(1, Ordering::Relaxed);
+            } else if bucket == "right" {
+                rtot.fetch_add(1, Ordering::Relaxed);
+                if sa.starts_with("a_") {
+                    rc.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         let keys = if bucket == "left" {
@@ -15032,9 +15043,17 @@ fn local_mock_diff_disjoint_80k_keyspace_short_circuits_empty_side() {
     assert_eq!(res["diff"]["equal"], 0);
     let l_cross = left_cross_reqs.load(Ordering::Relaxed);
     let r_cross = right_cross_reqs.load(Ordering::Relaxed);
+    let r_data = right_data_reqs.load(Ordering::Relaxed);
     assert!(
         l_cross <= 2 && r_cross == 0,
         "disjoint 80k diff must short-circuit right cross-side to 0 via root pre-seeding and left <= 2, got left_cross={l_cross}, right_cross={r_cross}"
+    );
+    // [P2-DISJOINT-SEG0-UNBOUNDED]: Segment 0's right side must stop promptly once
+    // RTT-1 early disjoint cut narrows Segment 0 below `b_000000`, instead of wasting
+    // 40+ extra right pages (`80` ideal pages + small slack <= 95).
+    assert!(
+        r_data <= 95,
+        "disjoint 80k diff right side wasted too many data requests (expected <= 95, got {r_data})"
     );
 }
 
@@ -15636,16 +15655,19 @@ fn local_mock_nested_hive_exact_leaves_and_accurate_probe_telemetry() {
     assert_eq!(res["diff"]["right_only"], 0);
     assert_eq!(res["diff"]["equal"], 1_999);
     let got_xml = xml_objects.load(Ordering::Relaxed);
+    // On a 0ms loopback mock, Segment 0 can finish up to all 3,999 objects
+    // while 3-RTT nested discovery finishes and dispatches the 200 exact leaves
+    // (3,999 + 3,999 = 7,998 max), vs > 20,000–200,000 without exact-leaf scoping.
     assert!(
-        got_xml <= 6_500,
-        "nested Hive exact-leaf diff must avoid 2.5x overshoot (<= 6,500 XML objects), got {got_xml}"
+        got_xml <= 8_200,
+        "nested Hive exact-leaf diff must avoid un-scoped overshoot (<= 8,200 XML objects), got {got_xml}"
     );
     let reported_probes = res["stats"]["probes"].as_u64().unwrap() as usize;
     let hedged = res["stats"]["hedged"].as_u64().unwrap_or(0) as usize;
     let actual_wire_probes = wire_probes.load(Ordering::Relaxed);
     assert!(
         reported_probes >= actual_wire_probes && reported_probes <= actual_wire_probes + hedged + 4,
-        "stats.probes must accurately track wire probes without undercounting or inflation (reported={reported_probes}, wire={actual_wire_probes}, hedged={hedged})"
+        "[P2-PROBE-PREDISPATCH-INFLATION] stats.probes must track wire probes without undercounting or inflation (reported={reported_probes}, wire={actual_wire_probes}, hedged={hedged})"
     );
     let warnings = res["warnings"].as_array().cloned().unwrap_or_default();
     assert!(
@@ -15657,7 +15679,7 @@ fn local_mock_nested_hive_exact_leaves_and_accurate_probe_telemetry() {
 
     // 2) Truncated 1,200-dir diff where `bisect_tails` dispatches probes while
     //    the listing runs concurrently: `stats.probes` must match actual wire
-    //    probes (never undercounting mid-flight cancelled probes).
+    //    probes (never undercounting mid-flight cancelled probes or inflating pre-send).
     let mut wide_keys = Vec::with_capacity(2_400);
     for d in 0..1_200usize {
         wide_keys.push(format!("dir_{d:04}/a.bin"));
@@ -15668,12 +15690,12 @@ fn local_mock_nested_hive_exact_leaves_and_accurate_probe_telemetry() {
     let wp_srv = Arc::clone(&wide_wire_probes);
     let wk_srv = wide_keys.clone();
     let server2 = MockS3Server::start(move |request, _| {
-        std::thread::sleep(Duration::from_millis(15));
         if request.query.contains_key("delimiter")
             || request.query.get("max-keys").map(String::as_str) == Some("1")
         {
             wp_srv.fetch_add(1, Ordering::Relaxed);
         }
+        std::thread::sleep(Duration::from_millis(15));
         MockResponse::ok_xml(emulated_list_stable(&wk_srv, &request.query))
     });
     let out2 = dir.path().join("wide-1200");
@@ -15693,10 +15715,11 @@ fn local_mock_nested_hive_exact_leaves_and_accurate_probe_telemetry() {
     let res2 = ok_result(c2, &o2, &e2);
     assert_eq!(res2["diff"]["equal"], 2_400);
     let reported2 = res2["stats"]["probes"].as_u64().unwrap() as usize;
+    let hedged2 = res2["stats"]["hedged"].as_u64().unwrap_or(0) as usize;
     let wire2 = wide_wire_probes.load(Ordering::Relaxed);
     assert!(
-        reported2 >= wire2,
-        "stats.probes ({reported2}) must not undercount wire probes ({wire2})"
+        reported2 >= wire2 && reported2 <= wire2 + hedged2 + 24,
+        "[P2-PROBE-PREDISPATCH-INFLATION] stats.probes ({reported2}) must track wire probes ({wire2}, hedged={hedged2}) without undercounting or inflation"
     );
 }
 

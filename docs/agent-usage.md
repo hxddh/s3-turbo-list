@@ -95,6 +95,7 @@ With `--no-sign-request`, `check.credentials` reports `{"found": null, "skipped"
 | `endpoint.malformed_response` | 3 | Endpoint returned syntactically or semantically corrupt XML (e.g. illegal char ref, negative/overflow `<Size>`, invalid `<LastModified>`), failing fast without retries. |
 | `endpoint.unreachable` | 3 | DNS, proxy, or TCP connect failure before any response. |
 | `compat.pagination_broken` | 3 | `IsTruncated=true` with missing, repeating, or ignored pagination tokens/markers. |
+| `compat.start_after_broken` | 3 | `check` detected that the endpoint ignores or misfilters `start-after` (`overall_status: "partial"`, `capabilities.start_after.status: "broken"`); `list`/`diff` fall back to single-stream listing. |
 | `net.throttled` | 4 | Rate-limited past retry budget (429/503/`SlowDown`). |
 | `net.timeout` | 4 | Requests timed out past retry budget. |
 | `net.unavailable` | 4 | Repeated 5xx server errors. |

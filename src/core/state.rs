@@ -644,30 +644,261 @@ impl MonContext {
     }
 }
 
+// ── Unified KeyInterval Algebra ────────────────────────────
+
+/// Upper boundary semantics of a [`KeyInterval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpperBound<'a> {
+    Unbounded,
+    Inclusive(&'a str),
+    Exclusive(&'a str),
+}
+
+impl<'a> UpperBound<'a> {
+    #[inline]
+    pub fn from_parts(end: Option<&'a str>, exclusive: bool) -> Self {
+        match end {
+            None => Self::Unbounded,
+            Some(e) if exclusive => Self::Exclusive(e),
+            Some(e) => Self::Inclusive(e),
+        }
+    }
+
+    #[inline]
+    pub fn key(self) -> Option<&'a str> {
+        match self {
+            Self::Unbounded => None,
+            Self::Inclusive(e) | Self::Exclusive(e) => Some(e),
+        }
+    }
+
+    #[inline]
+    pub fn is_exclusive(self) -> bool {
+        matches!(self, Self::Exclusive(_))
+    }
+
+    /// True if `key` lies within this upper bound (`<= e` inclusive, `< e` exclusive).
+    #[inline]
+    pub fn accepts(self, key: &str) -> bool {
+        match self {
+            Self::Unbounded => true,
+            Self::Inclusive(e) => key <= e,
+            Self::Exclusive(e) => key < e,
+        }
+    }
+
+    /// True if a strictly-greater-than cursor (`key > cursor`) can yield no more keys.
+    #[inline]
+    pub fn is_exhausted_at(self, cursor: &str) -> bool {
+        match self {
+            Self::Unbounded => false,
+            Self::Inclusive(e) | Self::Exclusive(e) => cursor >= e,
+        }
+    }
+
+    /// True if `candidate` lies strictly below this upper bound.
+    #[inline]
+    pub fn strictly_above(self, candidate: &str) -> bool {
+        match self {
+            Self::Unbounded => true,
+            Self::Inclusive(e) | Self::Exclusive(e) => candidate < e,
+        }
+    }
+}
+
+/// Canonical algebraic key-space interval: keys strictly after `start_after`
+/// (`""`: start of the listing prefix) up to `end` (inclusive by default, or
+/// exclusive when `end_exclusive` is `true`). When `prefix` is set, the
+/// interval is scoped to that exact leaf prefix (starting inclusively at
+/// `prefix` when `start_after` is empty).
+///
+/// Serializes identically to the `s3tl.ledger/5` `ResumeRange` record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KeyInterval {
+    pub start_after: String,
+    #[serde(default)]
+    pub end: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end_exclusive: bool,
+}
+
+/// Alias preserved for `s3tl.ledger/5` checkpoints and public crate facade.
+pub type ResumeRange = KeyInterval;
+
+impl KeyInterval {
+    #[inline]
+    pub fn open_after(start_after: impl Into<String>) -> Self {
+        Self {
+            start_after: start_after.into(),
+            end: None,
+            prefix: None,
+            end_exclusive: false,
+        }
+    }
+
+    #[inline]
+    pub fn scoped_prefix(prefix: impl Into<String>) -> Self {
+        Self {
+            start_after: String::new(),
+            end: None,
+            prefix: Some(prefix.into()),
+            end_exclusive: false,
+        }
+    }
+
+    /// Exact leaf interval for discovery cuts: `/`-terminated directories scope
+    /// by `prefix = p` with `end = None`; direct files also set `end = Some(p)`
+    /// so S3 matches only that exact key (`max-keys=1`).
+    #[inline]
+    pub fn exact_leaf(prefix: impl Into<String>) -> Self {
+        let p = prefix.into();
+        let end = (!p.ends_with('/')).then(|| p.clone());
+        Self {
+            start_after: String::new(),
+            end,
+            prefix: Some(p),
+            end_exclusive: false,
+        }
+    }
+
+    #[inline]
+    pub fn new(
+        start_after: String,
+        end: Option<String>,
+        prefix: Option<String>,
+        end_exclusive: bool,
+    ) -> Self {
+        Self {
+            start_after,
+            end,
+            prefix,
+            end_exclusive,
+        }
+    }
+
+    #[inline]
+    pub fn upper_bound(&self) -> UpperBound<'_> {
+        UpperBound::from_parts(self.end.as_deref(), self.end_exclusive)
+    }
+
+    /// Key used for deterministic ordering of intervals in diff queues and checkpoints.
+    #[inline]
+    pub fn order_key(&self) -> &str {
+        if !self.start_after.is_empty() {
+            &self.start_after
+        } else {
+            self.prefix.as_deref().unwrap_or("")
+        }
+    }
+
+    /// True if `prefix` is a non-directory exact single-key leaf (`start_after == ""`
+    /// and `end == prefix` inclusively).
+    #[inline]
+    pub fn is_single_key_exact(&self) -> bool {
+        self.start_after.is_empty()
+            && !self.end_exclusive
+            && self.prefix.is_some()
+            && self.end == self.prefix
+    }
+
+    /// Return the remaining interval after `cursor`, or `None` if exhausted.
+    #[inline]
+    pub fn advance_after(&self, cursor: impl Into<String>) -> Option<Self> {
+        let start_after = cursor.into();
+        if self.upper_bound().is_exhausted_at(&start_after) {
+            return None;
+        }
+        Some(Self {
+            start_after,
+            end: self.end.clone(),
+            prefix: self.prefix.clone(),
+            end_exclusive: self.end_exclusive,
+        })
+    }
+
+    /// Narrow the upper bound if `bound` lies strictly below the current upper bound.
+    #[inline]
+    pub fn narrow_upper(&mut self, bound: String, exclusive: bool) -> bool {
+        if self.upper_bound().strictly_above(&bound) {
+            self.end = Some(bound);
+            self.end_exclusive = exclusive;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn normalized(&self) -> Self {
+        Self {
+            start_after: self.start_after.clone(),
+            end: self.end.clone().filter(|e| !e.is_empty()),
+            prefix: self.prefix.clone().filter(|p| !p.is_empty()),
+            end_exclusive: self.end_exclusive,
+        }
+    }
+}
+
+/// Lock-free-checked live upper bound shared between a diff range's
+/// `SegmentControl` and its `DiffSideStream` consumer.
+///
+/// Only armed when a cut narrows a segment below an ahead side's already-read
+/// cursor (e.g. disjoint diff keyspaces): normal overlapping diffs pay a single
+/// `AtomicBool::load(Acquire)` on the cold one-sided drain path and zero
+/// overhead on the `(true, true)` merge hot loop.
+#[derive(Default)]
+pub struct LiveUpperBound {
+    armed: AtomicBool,
+    bound: Mutex<Option<(String, bool)>>,
+}
+
+impl LiveUpperBound {
+    #[inline]
+    pub fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    /// Arm or monotonically tighten this upper bound.
+    pub fn arm(&self, end: String, exclusive: bool) {
+        let mut guard = self.bound.lock().unwrap_or_else(|e| e.into_inner());
+        let replace = match guard.as_ref() {
+            None => true,
+            Some((cur, cur_excl)) => {
+                end.as_str() < cur.as_str()
+                    || (end.as_str() == cur.as_str() && exclusive && !*cur_excl)
+            }
+        };
+        if replace {
+            *guard = Some((end, exclusive));
+            self.armed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Read the active `(end, end_exclusive)` bound if armed.
+    pub fn get(&self) -> Option<(String, bool)> {
+        if !self.is_armed() {
+            return None;
+        }
+        self.bound.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 // ── KeySpace hints ─────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct KeySpacePair {
     pub index: usize,
-    pub start: String,
-    pub end: Option<String>,
-    /// Optional exact leaf prefix scope (when set, the segment queries S3 with
-    /// `prefix = p` so S3 stops with `IsTruncated = false` at zero overshoot).
-    pub prefix: Option<String>,
-    /// `true` when `end` is exclusive (`k < end`), used when the following
-    /// segment is an exact leaf-prefix segment starting inclusively at `end`.
-    pub end_exclusive: bool,
+    pub range: KeyInterval,
 }
 
 impl KeySpacePair {
     pub fn new(index: usize, start: String, end: String) -> Self {
-        let e = if end.is_empty() { None } else { Some(end) };
+        let end = (!end.is_empty()).then_some(end);
         Self {
             index,
-            start,
-            end: e,
-            prefix: None,
-            end_exclusive: false,
+            range: KeyInterval::new(start, end, None, false),
         }
     }
 }
@@ -676,22 +907,6 @@ pub struct KeySpaceHints {
     inner: VecDeque<KeySpacePair>,
     inflight: HashMap<usize, KeySpacePair>,
     done: Vec<KeySpacePair>,
-}
-
-/// A key range still to be listed: keys after `start_after` (exclusive, `""`
-/// for the start of the listing prefix) up to and including `end` (`None`:
-/// the end of the listing prefix). When `prefix` is set, the range is scoped
-/// to that exact leaf prefix (starting inclusively at the prefix when
-/// `start_after` is empty).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ResumeRange {
-    pub start_after: String,
-    #[serde(default)]
-    pub end: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub end_exclusive: bool,
 }
 
 /// Unfinished key-space summary published by the reactor at exit.
@@ -718,10 +933,7 @@ impl KeySpaceHints {
             .enumerate()
             .map(|(index, range)| KeySpacePair {
                 index,
-                start: range.start_after.clone(),
-                end: range.end.clone().filter(|end| !end.is_empty()),
-                prefix: range.prefix.clone().filter(|p| !p.is_empty()),
-                end_exclusive: range.end_exclusive,
+                range: range.normalized(),
             })
             .collect();
         Self {

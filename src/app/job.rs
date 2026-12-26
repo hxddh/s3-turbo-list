@@ -1096,141 +1096,13 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
                 if !cli.global.dry_run && dir.is_dir() {
                     job.dir_lock = Some(acquire_dir_lock(&dir)?);
                 }
-
-                // 1. Existing `_checkpoint` -> resume remaining spans inheriting `run_tag`.
-                if Checkpoint::path(&dir).exists() {
-                    let checkpoint = match Checkpoint::load(&dir, &job.identity()) {
-                        Ok(cp) => cp,
-                        Err(e) => {
-                            if let Some(lock) = job.dir_lock.take() {
-                                lock.release_and_remove();
-                            }
-                            return Err(match e {
-                                CheckpointError::Mismatch(_) => Failure::usage(
-                                    "usage.checkpoint_mismatch",
-                                    format!("'{}': {}", dir.display(), e),
-                                )
-                                .hint("resume with the same S3 URL, endpoint and options as the interrupted run"),
-                                CheckpointError::Unreadable(_) | CheckpointError::Missing => {
-                                    Failure::usage(
-                                        "usage.checkpoint_unreadable",
-                                        format!("'{}': {}", dir.display(), e),
-                                    )
-                                    .hint("the checkpoint is damaged: write to a new directory")
-                                }
-                            });
-                        }
-                    };
-                    if !cli.global.dry_run {
-                        remove_stale_temp_parts(&dir);
-                        if let Err(e) = checkpoint.remove_unaccounted_parts(&dir) {
-                            if let Some(lock) = job.dir_lock.take() {
-                                lock.release_and_remove();
-                            }
-                            return Err(Failure::output(format!(
-                                "cannot clean unaccounted output files in '{}': {}",
-                                dir.display(),
-                                e
-                            )));
-                        }
-                    }
-                    job.run_tag = checkpoint.run_tag.clone();
-                    job.first_part = checkpoint.fold().next_part_index;
-                    job.resume_from = Some(checkpoint);
-                    return Ok(job);
+                let res = prepare_local_resume(&mut job, &dir, cli.global.dry_run);
+                if res.is_err()
+                    && let Some(lock) = job.dir_lock.take()
+                {
+                    lock.release_and_remove();
                 }
-
-                // 2. Existing `_manifest.json` -> idempotent `already_completed` or fingerprint mismatch.
-                if dir.join(crate::checkpoint::MANIFEST_FILE).exists() {
-                    match finished_dataset(&dir, &job) {
-                        ManifestMatch::Same(stored) => {
-                            if let Some(lock) = job.dir_lock.take() {
-                                lock.release_and_remove();
-                            }
-                            job.already_complete = Some(stored);
-                            return Ok(job);
-                        }
-                        ManifestMatch::Other(differ) => {
-                            if let Some(lock) = job.dir_lock.take() {
-                                lock.release_and_remove();
-                            }
-                            return Err(Failure::usage(
-                                "usage.checkpoint_mismatch",
-                                format!(
-                                    "'{}' holds a completed dataset of a different run ({})",
-                                    dir.display(),
-                                    differ.join("; ")
-                                ),
-                            )
-                            .hint("use a new output directory or pass matching source/options"));
-                        }
-                        ManifestMatch::Missing => {
-                            if let Some(lock) = job.dir_lock.take() {
-                                lock.release_and_remove();
-                            }
-                            return Err(Failure::usage(
-                                "usage.checkpoint_unreadable",
-                                format!(
-                                    "'{}' contains an unreadable or incomplete {}",
-                                    dir.display(),
-                                    crate::checkpoint::MANIFEST_FILE
-                                ),
-                            )
-                            .hint("write to a new output directory"));
-                        }
-                    }
-                }
-
-                // 3. Absent, empty, or orphan-temp-only -> 100% idempotent fresh start!
-                match dir_has_non_lock_entries(&dir) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        job.creates_dir = true;
-                        return Ok(job);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
-                        if let Some(lock) = job.dir_lock.take() {
-                            lock.release_and_remove();
-                        }
-                        return Err(Failure::usage(
-                            "usage.output_not_a_directory",
-                            format!(
-                                "output '{}' cannot be created: a parent path is not a directory",
-                                dir.display()
-                            ),
-                        ));
-                    }
-                    Err(e) => {
-                        if let Some(lock) = job.dir_lock.take() {
-                            lock.release_and_remove();
-                        }
-                        return Err(Failure::output(format!(
-                            "cannot read output directory '{}': {}",
-                            dir.display(),
-                            e
-                        )));
-                    }
-                    Ok(false) => {
-                        if !cli.global.dry_run {
-                            remove_stale_temp_parts(&dir);
-                        }
-                        return Ok(job);
-                    }
-                    Ok(true) => {
-                        if let Some(lock) = job.dir_lock.take() {
-                            lock.release_and_remove();
-                        }
-                        return Err(Failure::usage(
-                            "usage.output_not_empty",
-                            format!(
-                                "output directory '{}' is not empty and has no {} or {}",
-                                dir.display(),
-                                crate::checkpoint::CHECKPOINT_FILE,
-                                crate::checkpoint::MANIFEST_FILE
-                            ),
-                        )
-                        .hint("write to a new directory or remove unrelated files"));
-                    }
-                }
+                return res.map(|()| job);
             }
         }
     } else if let Some(dir) = job.output.dir().map(Path::to_path_buf) {
@@ -1266,6 +1138,140 @@ pub fn prepare(cli: &Cli) -> Result<Job, Failure> {
         }
     }
     Ok(job)
+}
+
+pub(super) fn checkpoint_load_failure(
+    target: &str,
+    dest_kind: &str,
+    e: CheckpointError,
+) -> Failure {
+    match e {
+        CheckpointError::Mismatch(_) => {
+            Failure::usage("usage.checkpoint_mismatch", format!("'{target}': {e}"))
+                .hint("resume with the same S3 URL, endpoint and options as the interrupted run")
+        }
+        CheckpointError::Unreadable(_) | CheckpointError::Missing => {
+            Failure::usage("usage.checkpoint_unreadable", format!("'{target}': {e}")).hint(format!(
+                "the checkpoint is damaged: write to a new {dest_kind}"
+            ))
+        }
+    }
+}
+
+pub(super) fn manifest_mismatch_failure(
+    target: &str,
+    dest_kind: &str,
+    differ: &[String],
+) -> Failure {
+    Failure::usage(
+        "usage.checkpoint_mismatch",
+        format!(
+            "'{target}' holds a completed dataset of a different run ({})",
+            differ.join("; ")
+        ),
+    )
+    .hint(format!(
+        "use a new {dest_kind} or pass matching source/options"
+    ))
+}
+
+pub(super) fn manifest_unreadable_failure(target: &str, dest_kind: &str) -> Failure {
+    Failure::usage(
+        "usage.checkpoint_unreadable",
+        format!(
+            "'{target}' contains an unreadable or incomplete {}",
+            crate::checkpoint::MANIFEST_FILE
+        ),
+    )
+    .hint(format!("write to a new {dest_kind}"))
+}
+
+pub(super) fn output_not_empty_no_control_failure(
+    label: &str,
+    target: &str,
+    dest_kind: &str,
+    item_kind: &str,
+) -> Failure {
+    Failure::usage(
+        "usage.output_not_empty",
+        format!(
+            "{label} '{target}' is not empty and has no {} or {}",
+            crate::checkpoint::CHECKPOINT_FILE,
+            crate::checkpoint::MANIFEST_FILE
+        ),
+    )
+    .hint(format!(
+        "write to a new {dest_kind} or remove unrelated {item_kind}"
+    ))
+}
+
+fn prepare_local_resume(job: &mut Job, dir: &Path, dry_run: bool) -> Result<(), Failure> {
+    let dir_str = dir.display().to_string();
+    // 1. Existing `_checkpoint` -> resume remaining spans inheriting `run_tag`.
+    if Checkpoint::path(dir).exists() {
+        let checkpoint = Checkpoint::load(dir, &job.identity())
+            .map_err(|e| checkpoint_load_failure(&dir_str, "directory", e))?;
+        if !dry_run {
+            remove_stale_temp_parts(dir);
+            checkpoint.remove_unaccounted_parts(dir).map_err(|e| {
+                Failure::output(format!(
+                    "cannot clean unaccounted output files in '{dir_str}': {e}"
+                ))
+            })?;
+        }
+        job.run_tag = checkpoint.run_tag.clone();
+        job.first_part = checkpoint.fold().next_part_index;
+        job.resume_from = Some(checkpoint);
+        return Ok(());
+    }
+
+    // 2. Existing `_manifest.json` -> idempotent `already_completed` or fingerprint mismatch.
+    if dir.join(crate::checkpoint::MANIFEST_FILE).exists() {
+        return match finished_dataset(dir, job) {
+            ManifestMatch::Same(stored) => {
+                if let Some(lock) = job.dir_lock.take() {
+                    lock.release_and_remove();
+                }
+                job.already_complete = Some(stored);
+                Ok(())
+            }
+            ManifestMatch::Other(differ) => Err(manifest_mismatch_failure(
+                &dir_str,
+                "output directory",
+                &differ,
+            )),
+            ManifestMatch::Missing => {
+                Err(manifest_unreadable_failure(&dir_str, "output directory"))
+            }
+        };
+    }
+
+    // 3. Absent, empty, or orphan-temp-only -> 100% idempotent fresh start!
+    match dir_has_non_lock_entries(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            job.creates_dir = true;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Err(Failure::usage(
+            "usage.output_not_a_directory",
+            format!("output '{dir_str}' cannot be created: a parent path is not a directory"),
+        )),
+        Err(e) => Err(Failure::output(format!(
+            "cannot read output directory '{dir_str}': {e}"
+        ))),
+        Ok(false) => {
+            if !dry_run {
+                remove_stale_temp_parts(dir);
+            }
+            Ok(())
+        }
+        Ok(true) => Err(output_not_empty_no_control_failure(
+            "output directory",
+            &dir_str,
+            "directory",
+            "files",
+        )),
+    }
 }
 
 #[cfg(test)]

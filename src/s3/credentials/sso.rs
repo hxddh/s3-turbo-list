@@ -7,8 +7,8 @@
 //! `GET /federation/credentials`.
 
 use super::{
-    Credentials, CredentialsProvider, CredsError, CredsFuture, MAX_AUTH_RESPONSE_BYTES,
-    fetch_auth_http, ini,
+    AuthHttpRequest, Credentials, CredentialsProvider, CredsError, CredsFuture,
+    MAX_AUTH_RESPONSE_BYTES, fetch_auth_http, ini,
 };
 use crate::s3::endpoint::encode_uri_component_into;
 use crate::s3::pool::S3Transport;
@@ -362,14 +362,17 @@ impl SsoCredentialsProvider {
 
         let (status, resp) = fetch_auth_http(
             &self.transport,
-            Method::POST,
-            uri,
-            &headers,
-            body,
-            SSO_CONNECT_TIMEOUT,
-            SSO_READ_TIMEOUT,
-            MAX_AUTH_RESPONSE_BYTES,
-            "SSO OIDC token refresh",
+            AuthHttpRequest {
+                method: Method::POST,
+                uri,
+                headers: &headers,
+                body,
+                connect_timeout: SSO_CONNECT_TIMEOUT,
+                read_timeout: SSO_READ_TIMEOUT,
+                max_bytes: MAX_AUTH_RESPONSE_BYTES,
+                label: "SSO OIDC token refresh",
+                bypass_local_proxy: false,
+            },
         )
         .await?;
 
@@ -441,14 +444,17 @@ impl SsoCredentialsProvider {
 
         let (status, resp) = fetch_auth_http(
             &self.transport,
-            Method::GET,
-            uri,
-            &headers,
-            Bytes::new(),
-            SSO_CONNECT_TIMEOUT,
-            SSO_READ_TIMEOUT,
-            MAX_AUTH_RESPONSE_BYTES,
-            "SSO Portal credentials",
+            AuthHttpRequest {
+                method: Method::GET,
+                uri,
+                headers: &headers,
+                body: Bytes::new(),
+                connect_timeout: SSO_CONNECT_TIMEOUT,
+                read_timeout: SSO_READ_TIMEOUT,
+                max_bytes: MAX_AUTH_RESPONSE_BYTES,
+                label: "SSO Portal credentials",
+                bypass_local_proxy: false,
+            },
         )
         .await?;
 

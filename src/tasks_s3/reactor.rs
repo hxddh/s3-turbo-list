@@ -6,13 +6,13 @@
 
 use super::S3TaskContext;
 use super::chain::{
-    ExpressSeed, deliver_express_probe_batch, fetch_express_probe_page, flat_list_run_to_complete,
+    ExpressSeed, SegmentRunSpec, deliver_express_probe_batch, fetch_express_probe_page,
+    flat_list_run_to_complete,
 };
 use super::split::{
-    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SPLIT_QUEUE_SOFT_CAP, SegmentControl,
-    SplitProbePolicy, SplitRange, SplitReceiver, SplitSender, SplitWake,
-    maybe_start_right_split_probes, maybe_start_split_probes, prev_dir_resume_cursor,
-    split_channel,
+    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SPLIT_QUEUE_SOFT_CAP, SegmentControl, SplitProbeEnv,
+    SplitProbePolicy, SplitRange, SplitReceiver, SplitSender, SplitSide, SplitWake,
+    maybe_start_split_probes_for, prev_dir_resume_cursor, split_channel,
 };
 use super::{JoinFailure, classify_join_failure};
 use crate::core;
@@ -126,6 +126,17 @@ impl LateBoundaries {
     }
 }
 
+enum ReactorMode {
+    List {
+        wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+    },
+    Diff {
+        pairs: Box<Pairs>,
+        ranges: Arc<crate::data_map::RangeOrder>,
+        merge_head: Option<tokio::sync::watch::Receiver<usize>>,
+    },
+}
+
 pub async fn flat_list_main_task(
     ctx: &S3TaskContext,
     start_prefix: &str,
@@ -139,10 +150,8 @@ pub async fn flat_list_main_task(
         start_prefix,
         flat_concurrency,
         hints,
-        None,
         late,
-        None,
-        wal,
+        ReactorMode::List { wal },
     )
     .await
 }
@@ -250,25 +259,19 @@ impl SideBoundState {
         }
     }
 
-    /// Returns `true` when proven key-space bounds guarantee that listing this
-    /// range (`start_after = start`, optional `prefix = scoped_prefix`, upper
-    /// bound `end`/`end_exclusive`) will yield 0 objects.
-    pub fn range_is_empty(
-        &self,
-        start: &str,
-        scoped_prefix: Option<&str>,
-        end: Option<&str>,
-        end_exclusive: bool,
-    ) -> bool {
+    /// Returns `true` when proven key-space bounds guarantee that listing
+    /// `range` will yield 0 objects.
+    pub fn interval_is_empty(&self, range: &core::KeyInterval) -> bool {
         let inner = self.inner.lock().unwrap();
         if inner.empty {
             return true;
         }
+        let start = range.start_after.as_str();
+        let scoped_prefix = range.prefix.as_deref();
+        let upper = range.upper_bound();
         let scoped_upper = scoped_prefix.and_then(prev_dir_resume_cursor);
-        let below_key = |fk: &str| {
-            end.is_some_and(|e| e < fk || (end_exclusive && e == fk))
-                || scoped_upper.as_deref().is_some_and(|u| u <= fk)
-        };
+        let below_key =
+            |fk: &str| !upper.accepts(fk) || scoped_upper.as_deref().is_some_and(|u| u <= fk);
         if let Some(fk) = inner.first_key.as_deref()
             && below_key(fk)
         {
@@ -362,16 +365,13 @@ pub async fn diff_ranges_task(
         ctx,
         left_prefix,
         concurrency.max(1),
-        core::KeySpaceHints::from_ranges(&[crate::checkpoint::ResumeRange {
-            start_after: start.to_string(),
-            end: None,
-            prefix: None,
-            end_exclusive: false,
-        }]),
-        merge_head,
+        core::KeySpaceHints::from_ranges(&[core::KeyInterval::open_after(start)]),
         late,
-        Some((pairs, order)),
-        None,
+        ReactorMode::Diff {
+            pairs: Box::new(pairs),
+            ranges: order,
+            merge_head,
+        },
     )
     .await
 }
@@ -459,6 +459,32 @@ impl<'a> ReactorState<'a> {
         true
     }
 
+    fn register_express_subdirs(
+        &mut self,
+        parent_index: usize,
+        subdirs: Vec<String>,
+        pages_sent: usize,
+    ) {
+        let mut wal_children = Vec::with_capacity(subdirs.len());
+        for child_prefix in subdirs {
+            if !self.record_express_dir(&child_prefix) {
+                continue;
+            }
+            let child_idx = self.next_child_index;
+            self.next_child_index += 1;
+            if self.wal.is_some() {
+                wal_children.push((child_idx, child_prefix.clone()));
+            }
+            self.pending_children.push((
+                child_idx,
+                SplitRange::express_dir(parent_index, child_prefix),
+            ));
+        }
+        if let Some(wal) = &self.wal {
+            wal.register_express_subdirs_and_finish(parent_index, &wal_children, pages_sent);
+        }
+    }
+
     /// Pre-emission adaptive density gate for fresh S3 Express `DirectoryTree`
     /// runs. Fetches root page 1 (`delimiter="/"`), and when many subdirs are
     /// present, concurrently samples up to 6 spread subdirs (plus 1 speculative
@@ -498,10 +524,7 @@ impl<'a> ReactorState<'a> {
                 wal.start_list_segment(
                     root.index,
                     true,
-                    String::new(),
-                    None,
-                    root.prefix.clone(),
-                    false,
+                    core::KeyInterval::new(String::new(), None, root.range.prefix.clone(), false),
                 );
             }
             self.ctx.g_state.inc_segments_started();
@@ -519,33 +542,7 @@ impl<'a> ReactorState<'a> {
                     return;
                 }
             };
-            let pages_sent = usize::from(sent);
-            let mut wal_children = Vec::with_capacity(root_page.subdirs.len());
-            for child_prefix in root_page.subdirs {
-                if !self.record_express_dir(&child_prefix) {
-                    continue;
-                }
-                let child_idx = self.next_child_index;
-                self.next_child_index += 1;
-                if self.wal.is_some() {
-                    wal_children.push((child_idx, child_prefix.clone()));
-                }
-                self.pending_children.push((
-                    child_idx,
-                    SplitRange {
-                        parent: root.index,
-                        start: String::new(),
-                        end: None,
-                        scoped_prefix: Some(child_prefix),
-                        resume_start: None,
-                        end_exclusive: false,
-                        from_discovery: false,
-                    },
-                ));
-            }
-            if let Some(wal) = &self.wal {
-                wal.register_express_subdirs_and_finish(root.index, &wal_children, pages_sent);
-            }
+            self.register_express_subdirs(root.index, root_page.subdirs, usize::from(sent));
             self.hints.finish(root.index);
             return;
         }
@@ -742,10 +739,12 @@ impl<'a> ReactorState<'a> {
                     wal.start_list_segment(
                         root.index,
                         true,
-                        String::new(),
-                        None,
-                        root.prefix.clone(),
-                        false,
+                        core::KeyInterval::new(
+                            String::new(),
+                            None,
+                            root.range.prefix.clone(),
+                            false,
+                        ),
                     );
                 }
                 self.ctx.g_state.inc_segments_started();
@@ -781,18 +780,8 @@ impl<'a> ReactorState<'a> {
                     if let Some(sample_page) = sample_map.remove(&pos) {
                         ready_samples.push((child_idx, child_prefix, sample_page));
                     } else {
-                        self.pending_children.push((
-                            child_idx,
-                            SplitRange {
-                                parent: root.index,
-                                start: String::new(),
-                                end: None,
-                                scoped_prefix: Some(child_prefix),
-                                resume_start: None,
-                                end_exclusive: false,
-                                from_discovery: false,
-                            },
-                        ));
+                        self.pending_children
+                            .push((child_idx, SplitRange::express_dir(root.index, child_prefix)));
                     }
                 }
                 if let Some(wal) = &self.wal {
@@ -810,10 +799,7 @@ impl<'a> ReactorState<'a> {
                             wal.start_list_segment(
                                 child_idx,
                                 false,
-                                String::new(),
-                                None,
-                                Some(child_prefix.clone()),
-                                false,
+                                core::KeyInterval::scoped_prefix(child_prefix.clone()),
                             );
                         }
                         self.ctx.g_state.inc_segments_started();
@@ -831,36 +817,11 @@ impl<'a> ReactorState<'a> {
                                 return;
                             }
                         };
-                        let mut wal_grand = Vec::with_capacity(sample_page.subdirs.len());
-                        for grand_prefix in sample_page.subdirs {
-                            if !self.record_express_dir(&grand_prefix) {
-                                continue;
-                            }
-                            let grand_idx = self.next_child_index;
-                            self.next_child_index += 1;
-                            if self.wal.is_some() {
-                                wal_grand.push((grand_idx, grand_prefix.clone()));
-                            }
-                            self.pending_children.push((
-                                grand_idx,
-                                SplitRange {
-                                    parent: child_idx,
-                                    start: String::new(),
-                                    end: None,
-                                    scoped_prefix: Some(grand_prefix),
-                                    resume_start: None,
-                                    end_exclusive: false,
-                                    from_discovery: false,
-                                },
-                            ));
-                        }
-                        if let Some(wal) = &self.wal {
-                            wal.register_express_subdirs_and_finish(
-                                child_idx,
-                                &wal_grand,
-                                usize::from(sent),
-                            );
-                        }
+                        self.register_express_subdirs(
+                            child_idx,
+                            sample_page.subdirs,
+                            usize::from(sent),
+                        );
                     } else {
                         let sent = match deliver_express_probe_batch(
                             self.ctx,
@@ -884,18 +845,8 @@ impl<'a> ReactorState<'a> {
                                 subdirs: sample_page.subdirs,
                             },
                         );
-                        self.pending_children.push((
-                            child_idx,
-                            SplitRange {
-                                parent: root.index,
-                                start: String::new(),
-                                end: None,
-                                scoped_prefix: Some(child_prefix),
-                                resume_start: None,
-                                end_exclusive: false,
-                                from_discovery: false,
-                            },
-                        ));
+                        self.pending_children
+                            .push((child_idx, SplitRange::express_dir(root.index, child_prefix)));
                     }
                 }
             } else {
@@ -979,14 +930,7 @@ impl<'a> ReactorState<'a> {
             self.next_child_index += 1;
             linked.insert_after(range.parent, index, range.progress_start());
             if self.wal.is_some() {
-                wal_batch.push((
-                    index,
-                    range.parent,
-                    range.start.clone(),
-                    range.end.clone(),
-                    range.scoped_prefix.clone(),
-                    range.end_exclusive,
-                ));
+                wal_batch.push((index, range.parent, range.range.clone()));
             }
             self.pending_children.push((index, range));
         }
@@ -1032,61 +976,43 @@ impl<'a> ReactorState<'a> {
                     linked.within_reach(idx, DIFF_RANGES_AHEAD)
                 }
             };
-            let (
-                index,
-                start,
-                progress_start,
-                end,
-                scoped_prefix,
-                end_exclusive,
-                from_hints,
-                from_discovery,
-            ) = if let Some((index, child)) =
-                next_child(&mut self.pending_children, self.in_key_order, child_admit)
-            {
-                let progress_start = child.progress_start().to_string();
-                (
-                    index,
-                    child.start,
-                    progress_start,
-                    child.end,
-                    child.scoped_prefix,
-                    child.end_exclusive,
-                    false,
-                    child.from_discovery,
-                )
-            } else if !hol_only && let Some(pair) = self.held.take().or_else(|| self.hints.next()) {
-                if !self.admit(pair.index) {
-                    self.held = Some(pair);
+            let (index, interval, progress_start, from_hints, from_discovery) =
+                if let Some((index, child)) =
+                    next_child(&mut self.pending_children, self.in_key_order, child_admit)
+                {
+                    let progress_start = child.progress_start().to_string();
+                    (
+                        index,
+                        child.range,
+                        progress_start,
+                        false,
+                        child.from_discovery,
+                    )
+                } else if !hol_only
+                    && let Some(pair) = self.held.take().or_else(|| self.hints.next())
+                {
+                    if !self.admit(pair.index) {
+                        self.held = Some(pair);
+                        break;
+                    }
+                    let progress_start = pair.range.start_after.clone();
+                    (pair.index, pair.range, progress_start, true, false)
+                } else {
                     break;
-                }
-                let progress_start = pair.start.clone();
-                (
-                    pair.index,
-                    pair.start,
-                    progress_start,
-                    pair.end,
-                    pair.prefix,
-                    pair.end_exclusive,
-                    true,
-                    false,
-                )
-            } else {
-                break;
-            };
+                };
 
             let task_ctx = self.ctx.clone();
             let latency_ms = self.ctx.window.latency_ms();
             let mut range = None;
             let mut control = if from_hints || from_discovery {
-                SegmentControl::new_with_latency(end.clone(), latency_ms)
+                SegmentControl::new_with_latency(interval.end.clone(), latency_ms)
             } else {
-                SegmentControl::new_child(end.clone())
+                SegmentControl::new_child(interval.end.clone())
             }
-            .with_scoped_prefix(scoped_prefix.clone())
+            .with_scoped_prefix(interval.prefix.clone())
             .with_split_wake(self.split_wake.clone(), index)
-            .with_end_exclusive(end_exclusive)
-            .starting_at(&start);
+            .with_end_exclusive(interval.end_exclusive)
+            .starting_at(&interval.start_after);
             if let (Some(pairs), Some(ranges)) = (&self.pairs, &self.ranges) {
                 if let Some(progress) = &pairs.progress {
                     progress.record_start(index, &progress_start);
@@ -1097,10 +1023,13 @@ impl<'a> ReactorState<'a> {
                     self.ctx.g_state.quit();
                     break;
                 };
-                let right_start = pairs.keys.to_right(&start);
-                let right_scoped_prefix = scoped_prefix.as_deref().map(|p| pairs.keys.to_right(p));
+                let left_bound = Arc::new(core::LiveUpperBound::default());
+                let right_bound = Arc::new(core::LiveUpperBound::default());
+                let right_start = pairs.keys.to_right(&interval.start_after);
+                let right_scoped_prefix =
+                    interval.prefix.as_deref().map(|p| pairs.keys.to_right(p));
                 let right_latency_ms = pairs.right.window.latency_ms();
-                let twin_end = end.as_deref().map(|e| pairs.keys.to_right(e));
+                let twin_end = interval.end.as_deref().map(|e| pairs.keys.to_right(e));
                 let twin = Arc::new(
                     if from_hints || from_discovery {
                         SegmentControl::new_with_latency(twin_end, right_latency_ms)
@@ -1109,30 +1038,30 @@ impl<'a> ReactorState<'a> {
                     }
                     .with_scoped_prefix(right_scoped_prefix)
                     .with_split_wake(self.split_wake.clone(), index)
-                    .with_end_exclusive(end_exclusive)
+                    .with_live_bound(Arc::clone(&right_bound))
+                    .with_end_exclusive(interval.end_exclusive)
                     .starting_at(&right_start),
                 );
-                control = control.with_twin(Arc::clone(&twin), pairs.keys.clone());
-                range = Some((out, twin, right_start));
+                control = control
+                    .with_live_bound(Arc::clone(&left_bound))
+                    .with_twin(Arc::clone(&twin), pairs.keys.clone());
+                range = Some((out, twin, right_start, left_bound, right_bound));
             }
             let control = Arc::new(control);
             self.controls.insert(index, Arc::clone(&control));
-            self.starts.insert(index, start.clone());
+            self.starts.insert(index, interval.start_after.clone());
             if let Some(wal) = &self.wal {
-                wal.start_list_segment(
-                    index,
-                    from_hints,
-                    start.clone(),
-                    end.clone(),
-                    scoped_prefix,
-                    end_exclusive,
-                );
+                wal.start_list_segment(index, from_hints, interval.clone());
             }
             self.ctx.g_state.inc_segments_started();
             let start_prefix = self.start_prefix.to_string();
+            let start = interval.start_after;
 
-            if let (Some((out, twin, right_start)), Some(pairs), Some(ranges)) =
-                (range, &self.pairs, &self.ranges)
+            if let (
+                Some((out, twin, right_start, left_bound, right_bound)),
+                Some(pairs),
+                Some(ranges),
+            ) = (range, &self.pairs, &self.ranges)
             {
                 self.set.spawn(run_range(
                     task_ctx,
@@ -1146,6 +1075,8 @@ impl<'a> ReactorState<'a> {
                         left_prefix: start_prefix,
                         control,
                         twin,
+                        left_bound,
+                        right_bound,
                         out,
                     },
                 ));
@@ -1155,16 +1086,16 @@ impl<'a> ReactorState<'a> {
             let express_dir_tree = self.express_dir_tree_active;
             let express_seed = self.express_seeds.remove(&index);
             self.set.spawn(async move {
-                let res = flat_list_run_to_complete(
-                    &task_ctx,
-                    index,
-                    &start_prefix,
-                    &start,
-                    &control,
+                let res = flat_list_run_to_complete(SegmentRunSpec {
+                    ctx: &task_ctx,
+                    segment_index: index,
+                    prefix: &start_prefix,
+                    start: &start,
+                    control: &control,
                     express_dir_tree,
                     express_seed,
-                    None,
-                )
+                    side_bounds: None,
+                })
                 .await;
                 SegmentOutcome {
                     index,
@@ -1294,56 +1225,42 @@ impl<'a> ReactorState<'a> {
                             && c.is_right_split_candidate_for(deep_tail, true)
                     })
             });
-        let left_policy = SplitProbePolicy {
-            in_key_order: self.in_key_order,
-            deep_tail,
-            network_probe_budget: left_probe_budget,
-            priority_head: head_id,
-            head_blocking,
+        let left_env = SplitProbeEnv {
+            ctx: self.ctx,
+            prefix: self.start_prefix,
+            controls: &self.controls,
+            idle_capacity: idle,
+            policy: SplitProbePolicy {
+                in_key_order: self.in_key_order,
+                deep_tail,
+                network_probe_budget: left_probe_budget,
+                priority_head: head_id,
+                head_blocking,
+            },
+            flat_high: &self.flat_high,
+            split_tx: &self.split_tx,
         };
-        let right_policy = SplitProbePolicy {
-            in_key_order: true,
-            deep_tail,
-            network_probe_budget: right_probe_budget,
-            priority_head: head_id,
-            head_blocking,
-        };
-        if head_right_first && let Some(pairs) = self.pairs.as_ref() {
-            maybe_start_right_split_probes(
-                &pairs.right,
-                &pairs.right_prefix,
-                &self.controls,
-                idle,
-                right_policy,
-                reach,
-                &self.right_flat_high,
-                &self.split_tx,
-                &mut self.probes,
-            );
+        let right_env = self.pairs.as_ref().map(|pairs| SplitProbeEnv {
+            ctx: &pairs.right,
+            prefix: &pairs.right_prefix,
+            controls: &self.controls,
+            idle_capacity: idle,
+            policy: SplitProbePolicy {
+                in_key_order: true,
+                deep_tail,
+                network_probe_budget: right_probe_budget,
+                priority_head: head_id,
+                head_blocking,
+            },
+            flat_high: &self.right_flat_high,
+            split_tx: &self.split_tx,
+        });
+        if head_right_first && let Some(ref env) = right_env {
+            maybe_start_split_probes_for(SplitSide::Right, env, reach, &mut self.probes);
         }
-        maybe_start_split_probes(
-            self.ctx,
-            self.start_prefix,
-            &self.controls,
-            idle,
-            left_policy,
-            reach,
-            &self.flat_high,
-            &self.split_tx,
-            &mut self.probes,
-        );
-        if !head_right_first && let Some(pairs) = self.pairs.as_ref() {
-            maybe_start_right_split_probes(
-                &pairs.right,
-                &pairs.right_prefix,
-                &self.controls,
-                idle,
-                right_policy,
-                reach,
-                &self.right_flat_high,
-                &self.split_tx,
-                &mut self.probes,
-            );
+        maybe_start_split_probes_for(SplitSide::Left, &left_env, reach, &mut self.probes);
+        if !head_right_first && let Some(ref env) = right_env {
+            maybe_start_split_probes_for(SplitSide::Right, env, reach, &mut self.probes);
         }
     }
 
@@ -1369,36 +1286,11 @@ impl<'a> ReactorState<'a> {
                 } else {
                     self.starts.remove(&outcome.index);
                     if self.express_dir_tree_active {
-                        let mut wal_children = Vec::with_capacity(outcome.subdirs.len());
-                        for child_prefix in outcome.subdirs {
-                            if !self.record_express_dir(&child_prefix) {
-                                continue;
-                            }
-                            let child_idx = self.next_child_index;
-                            self.next_child_index += 1;
-                            if self.wal.is_some() {
-                                wal_children.push((child_idx, child_prefix.clone()));
-                            }
-                            self.pending_children.push((
-                                child_idx,
-                                SplitRange {
-                                    parent: outcome.index,
-                                    start: String::new(),
-                                    end: None,
-                                    scoped_prefix: Some(child_prefix),
-                                    resume_start: None,
-                                    end_exclusive: false,
-                                    from_discovery: false,
-                                },
-                            ));
-                        }
-                        if let Some(wal) = &self.wal {
-                            wal.register_express_subdirs_and_finish(
-                                outcome.index,
-                                &wal_children,
-                                outcome.pages_sent,
-                            );
-                        }
+                        self.register_express_subdirs(
+                            outcome.index,
+                            outcome.subdirs,
+                            outcome.pages_sent,
+                        );
                     } else if let Some(wal) = &self.wal
                         && !wal.is_non_resumable()
                     {
@@ -1491,8 +1383,8 @@ impl<'a> ReactorState<'a> {
             self.split_count += 1;
             info!(
                 "Segment split: new child segment from '{}' to '{}'",
-                r.scoped_prefix.as_deref().unwrap_or(&r.start),
-                r.end.as_deref().unwrap_or("<end>"),
+                r.order_key(),
+                r.range.end.as_deref().unwrap_or("<end>"),
             );
         }
         self.link_children_batch(batch);
@@ -1531,36 +1423,7 @@ impl<'a> ReactorState<'a> {
             }
             if self.express_dir_tree_active {
                 for (parent_index, pages_sent, subdirs) in express_finished_on_abort {
-                    let mut wal_children = Vec::with_capacity(subdirs.len());
-                    for child_prefix in subdirs {
-                        if !self.record_express_dir(&child_prefix) {
-                            continue;
-                        }
-                        let child_idx = self.next_child_index;
-                        self.next_child_index += 1;
-                        if self.wal.is_some() {
-                            wal_children.push((child_idx, child_prefix.clone()));
-                        }
-                        self.pending_children.push((
-                            child_idx,
-                            SplitRange {
-                                parent: parent_index,
-                                start: String::new(),
-                                end: None,
-                                scoped_prefix: Some(child_prefix),
-                                resume_start: None,
-                                end_exclusive: false,
-                                from_discovery: false,
-                            },
-                        ));
-                    }
-                    if let Some(wal) = &self.wal {
-                        wal.register_express_subdirs_and_finish(
-                            parent_index,
-                            &wal_children,
-                            pages_sent,
-                        );
-                    }
+                    self.register_express_subdirs(parent_index, subdirs, pages_sent);
                 }
             } else if let Some(wal) = &self.wal
                 && !wal.is_non_resumable()
@@ -1580,11 +1443,8 @@ impl<'a> ReactorState<'a> {
         let mut unstarted: Vec<SplitRange> =
             self.pending_children.into_iter().map(|(_, r)| r).collect();
         unstarted.extend(self.remaining_held.into_iter().map(|pair| SplitRange {
-            start: pair.start,
-            end: pair.end,
-            scoped_prefix: pair.prefix,
+            range: pair.range,
             resume_start: None,
-            end_exclusive: pair.end_exclusive,
             parent: pair.index,
             from_discovery: false,
         }));
@@ -1604,18 +1464,22 @@ impl<'a> ReactorState<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn flat_reactor_task(
     ctx: &S3TaskContext,
     start_prefix: &str,
     flat_concurrency: usize,
     hints: KeySpaceHints,
-    mut merge_head: Option<tokio::sync::watch::Receiver<usize>>,
     mut late: Option<LateBoundaries>,
-    pairs: Option<(Pairs, Arc<crate::data_map::RangeOrder>)>,
-    wal: Option<Arc<crate::checkpoint::WalCommitter>>,
+    mode: ReactorMode,
 ) {
-    let (pairs, ranges) = pairs.map_or((None, None), |(p, o)| (Some(Arc::new(p)), Some(o)));
+    let (pairs, ranges, mut merge_head, wal) = match mode {
+        ReactorMode::List { wal } => (None, None, None, wal),
+        ReactorMode::Diff {
+            pairs,
+            ranges,
+            merge_head,
+        } => (Some(Arc::new(*pairs)), Some(ranges), merge_head, None),
+    };
     // However the reactor ends, a merge waiting on this side is released.
     // Startup discovery still running (`late`) is dropped with the reactor:
     // a listing that finishes first does not wait for it.
@@ -1624,15 +1488,7 @@ async fn flat_reactor_task(
     ctx.start();
 
     if let Some(wal) = &wal {
-        wal.init_list_hints(hints.iter_remaining().map(|p| {
-            (
-                p.index,
-                p.start.clone(),
-                p.end.clone(),
-                p.prefix.clone(),
-                p.end_exclusive,
-            )
-        }));
+        wal.init_list_hints(hints.iter_remaining().map(|p| (p.index, p.range.clone())));
     }
 
     info!("Flat List S3 Task — {} — started", ctx.s3_bucket_name);
@@ -1658,7 +1514,13 @@ async fn flat_reactor_task(
     let mut express_seen_dirs = HashSet::new();
     if ctx.express_dir_tree {
         for p in hints.iter_remaining() {
-            express_seen_dirs.insert(p.prefix.as_deref().unwrap_or(start_prefix).to_string());
+            express_seen_dirs.insert(
+                p.range
+                    .prefix
+                    .as_deref()
+                    .unwrap_or(start_prefix)
+                    .to_string(),
+            );
         }
     }
     let mut state = ReactorState {
@@ -1703,9 +1565,9 @@ async fn flat_reactor_task(
         let mut it = state.hints.iter_remaining();
         match (it.next(), it.next()) {
             (Some(p), None) => {
-                p.start.is_empty()
-                    && p.end.is_none()
-                    && p.prefix.as_deref().unwrap_or("") == start_prefix
+                p.range.start_after.is_empty()
+                    && p.range.end.is_none()
+                    && p.range.prefix.as_deref().unwrap_or("") == start_prefix
             }
             _ => false,
         }
@@ -1911,6 +1773,8 @@ struct RangeTask {
     /// The left side's control (the reactor's), cut with `twin`.
     control: Arc<SegmentControl>,
     twin: Arc<SegmentControl>,
+    left_bound: Arc<core::LiveUpperBound>,
+    right_bound: Arc<core::LiveUpperBound>,
     /// The range's channel in the writer's key order.
     out: tokio::sync::mpsc::UnboundedSender<crate::core::DiffColumnBatch>,
 }
@@ -1934,6 +1798,8 @@ async fn run_range(
         left_prefix,
         control,
         twin,
+        left_bound,
+        right_bound,
         out,
     } = task;
     let (side_tracker, _side_guard) = pairs.side_budget.tracker(index);
@@ -1964,54 +1830,52 @@ async fn run_range(
     let left = async {
         let ctx = left_ctx;
         let (end, end_excl) = control.current_end_spec();
-        if !ctx.s3_client.is_s3_express()
-            && pairs.side_bounds.left.range_is_empty(
-                &start,
-                control.scoped_prefix(),
-                end.as_deref(),
-                end_excl,
-            )
-        {
+        let interval = core::KeyInterval::new(
+            start.clone(),
+            end,
+            control.scoped_prefix().map(str::to_string),
+            end_excl,
+        );
+        if !ctx.s3_client.is_s3_express() && pairs.side_bounds.left.interval_is_empty(&interval) {
             control.mark_finished();
             return true;
         }
-        flat_list_run_to_complete(
-            &ctx,
-            index,
-            &left_prefix,
-            &start,
-            &control,
-            false,
-            None,
-            Some(pairs.side_bounds.left.as_ref()),
-        )
+        flat_list_run_to_complete(SegmentRunSpec {
+            ctx: &ctx,
+            segment_index: index,
+            prefix: &left_prefix,
+            start: &start,
+            control: &control,
+            express_dir_tree: false,
+            express_seed: None,
+            side_bounds: Some(pairs.side_bounds.left.as_ref()),
+        })
         .await
         .completed
     };
     let right = async {
         let ctx = right_ctx;
         let (end, end_excl) = twin.current_end_spec();
-        if !ctx.s3_client.is_s3_express()
-            && pairs.side_bounds.right.range_is_empty(
-                &right_start,
-                twin.scoped_prefix(),
-                end.as_deref(),
-                end_excl,
-            )
-        {
+        let interval = core::KeyInterval::new(
+            right_start.clone(),
+            end,
+            twin.scoped_prefix().map(str::to_string),
+            end_excl,
+        );
+        if !ctx.s3_client.is_s3_express() && pairs.side_bounds.right.interval_is_empty(&interval) {
             twin.mark_finished();
             return true;
         }
-        flat_list_run_to_complete(
-            &ctx,
-            index,
-            &pairs.right_prefix,
-            &right_start,
-            &twin,
-            false,
-            None,
-            Some(pairs.side_bounds.right.as_ref()),
-        )
+        flat_list_run_to_complete(SegmentRunSpec {
+            ctx: &ctx,
+            segment_index: index,
+            prefix: &pairs.right_prefix,
+            start: &right_start,
+            control: &twin,
+            express_dir_tree: false,
+            express_seed: None,
+            side_bounds: Some(pairs.side_bounds.right.as_ref()),
+        })
         .await
         .completed
     };
@@ -2037,11 +1901,15 @@ async fn run_range(
     let merge = crate::data_map::merge_range(
         left_rx,
         right_rx,
-        pairs.strip,
-        same_prefix,
-        pairs.compare,
+        crate::data_map::MergeRangeSpec {
+            strip: pairs.strip,
+            same_prefix,
+            compare: pairs.compare,
+            side_budget: Some(side_tracker),
+            left_bound: Some(left_bound),
+            right_bound: Some(right_bound),
+        },
         &mut out,
-        Some(side_tracker),
         &aborted,
         &failed,
     );
@@ -2134,14 +2002,14 @@ fn hand_over(
             }
         }
         for (child_id, child) in pending_children.iter_mut() {
-            if child.scoped_prefix.is_some() {
+            if child.range.prefix.is_some() {
                 continue;
             }
             let mut cuts: Vec<String> = bounds
                 .iter()
                 .filter(|b| {
-                    b.as_str() > child.start.as_str()
-                        && child.end.as_deref().is_none_or(|e| b.as_str() < e)
+                    b.as_str() > child.range.start_after.as_str()
+                        && child.range.upper_bound().strictly_above(b)
                 })
                 .cloned()
                 .collect();
@@ -2150,25 +2018,22 @@ fn hand_over(
             }
             cuts.sort();
             cuts.dedup();
-            let old_end = child.end.replace(cuts[0].clone());
-            let old_end_exclusive = child.end_exclusive;
-            child.end_exclusive = false;
+            let old_end = child.range.end.replace(cuts[0].clone());
+            let old_end_exclusive = std::mem::replace(&mut child.range.end_exclusive, false);
             let last_idx = cuts.len() - 1;
             // Emit sub-children in descending start order so each
             // `linked.insert_after(child_id, new_id, &start)` leaves the
             // chain in exact key order, matching `apply_cuts_locked`.
             for i in (0..cuts.len()).rev() {
-                let end = if i + 1 < cuts.len() {
-                    Some(cuts[i + 1].clone())
-                } else {
-                    old_end.clone()
-                };
+                let end = cuts.get(i + 1).cloned().or_else(|| old_end.clone());
                 let _ = split_tx.send(SplitRange {
-                    start: cuts[i].clone(),
-                    end,
-                    scoped_prefix: None,
+                    range: core::KeyInterval::new(
+                        cuts[i].clone(),
+                        end,
+                        None,
+                        i == last_idx && old_end_exclusive,
+                    ),
                     resume_start: None,
-                    end_exclusive: i == last_idx && old_end_exclusive,
                     parent: *child_id,
                     from_discovery: true,
                 });
@@ -2193,7 +2058,6 @@ fn resume_progress(
     pending_children: Vec<SplitRange>,
     hints: &mut core::KeySpaceHints,
 ) -> crate::checkpoint::ResumeProgress {
-    use crate::checkpoint::ResumeRange;
     let mut remaining = Vec::new();
     let mut indices: Vec<usize> = controls.keys().copied().collect();
     indices.sort_unstable();
@@ -2202,49 +2066,21 @@ fn resume_progress(
         let sent = control.sent_cursor();
         let start_after = sent.unwrap_or_else(|| starts.get(&index).cloned().unwrap_or_default());
         let (end, end_exclusive) = control.current_end_spec();
-        // A segment whose last sent key reached its end has nothing left.
-        if end
-            .as_deref()
-            .is_some_and(|end| start_after.as_str() >= end)
-        {
-            continue;
-        }
-        remaining.push(ResumeRange {
-            start_after,
+        let interval = core::KeyInterval::new(
+            String::new(),
             end,
-            prefix: control.scoped_prefix().map(str::to_string),
+            control.scoped_prefix().map(str::to_string),
             end_exclusive,
-        });
+        );
+        if let Some(rem) = interval.advance_after(start_after) {
+            remaining.push(rem);
+        }
     }
-    for child in pending_children {
-        remaining.push(ResumeRange {
-            start_after: child.start,
-            end: child.end,
-            prefix: child.scoped_prefix,
-            end_exclusive: child.end_exclusive,
-        });
-    }
+    remaining.extend(pending_children.into_iter().map(|c| c.range));
     while let Some(pair) = hints.next() {
-        remaining.push(ResumeRange {
-            start_after: pair.start,
-            end: pair.end,
-            prefix: pair.prefix,
-            end_exclusive: pair.end_exclusive,
-        });
+        remaining.push(pair.range);
     }
-    remaining.sort_by(|a, b| {
-        let ak = if a.start_after.is_empty() {
-            a.prefix.as_deref().unwrap_or("")
-        } else {
-            a.start_after.as_str()
-        };
-        let bk = if b.start_after.is_empty() {
-            b.prefix.as_deref().unwrap_or("")
-        } else {
-            b.start_after.as_str()
-        };
-        ak.cmp(bk)
-    });
+    remaining.sort_by(|a, b| a.order_key().cmp(b.order_key()));
     crate::checkpoint::ResumeProgress { remaining }
 }
 
