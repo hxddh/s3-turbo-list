@@ -81,11 +81,12 @@ fn shape_page_cuts_after_the_segment_end_inclusively() {
         rows(&["a", "b", "c"]),
         vec![],
         &mut cursor,
-        "",
-        Some("b"),
-        false,
-        false,
-        false,
+        ShapePageSpec {
+            start_after: "",
+            upper: core::UpperBound::Inclusive("b"),
+            emit_common_prefixes: false,
+            allow_unordered: false,
+        },
     )
     .unwrap();
     assert_eq!(
@@ -104,11 +105,12 @@ fn shape_page_cuts_exclusively_before_exact_leaf_prefix() {
         rows(&["p000/", "p000/a", "p001/", "p001/a"]),
         vec![],
         &mut cursor,
-        "",
-        Some("p001/"),
-        true,
-        false,
-        false,
+        ShapePageSpec {
+            start_after: "",
+            upper: core::UpperBound::Exclusive("p001/"),
+            emit_common_prefixes: false,
+            allow_unordered: false,
+        },
     )
     .unwrap();
     assert_eq!(
@@ -128,11 +130,12 @@ fn shape_page_rejects_keys_not_after_the_cursor() {
             rows(&["b", "c"]),
             vec![],
             &mut cursor,
-            "",
-            None,
-            false,
-            false,
-            false,
+            ShapePageSpec {
+                start_after: "",
+                upper: core::UpperBound::Unbounded,
+                emit_common_prefixes: false,
+                allow_unordered: false,
+            },
         )
         .is_err()
     );
@@ -146,11 +149,12 @@ fn shape_page_allows_unordered_keys_for_s3_express_without_sorted_hint() {
         rows(&["z/last", "a/first", "b/second"]),
         vec![],
         &mut cursor,
-        "",
-        None,
-        false,
-        false,
-        true,
+        ShapePageSpec {
+            start_after: "",
+            upper: core::UpperBound::Unbounded,
+            emit_common_prefixes: false,
+            allow_unordered: true,
+        },
     )
     .unwrap();
     assert_eq!(keys(&page), ["z/last", "a/first", "b/second"]);
@@ -168,11 +172,12 @@ fn shape_page_merges_folders_and_skips_the_restart_prefix() {
         rows(&["b.txt"]),
         vec!["a/".into(), "c/".into()],
         &mut cursor,
-        "a/",
-        None,
-        false,
-        true,
-        false,
+        ShapePageSpec {
+            start_after: "a/",
+            upper: core::UpperBound::Unbounded,
+            emit_common_prefixes: true,
+            allow_unordered: false,
+        },
     )
     .unwrap();
     assert_eq!(keys(&page), ["b.txt", "c/"]);
@@ -187,11 +192,12 @@ fn shape_page_advances_over_a_page_of_only_prefixes() {
         ObjectPage::new(),
         vec!["x/".into(), "y/".into()],
         &mut cursor,
-        "",
-        None,
-        false,
-        false,
-        false,
+        ShapePageSpec {
+            start_after: "",
+            upper: core::UpperBound::Unbounded,
+            emit_common_prefixes: false,
+            allow_unordered: false,
+        },
     )
     .unwrap();
     assert!(

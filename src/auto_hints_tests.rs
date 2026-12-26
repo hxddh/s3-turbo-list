@@ -59,17 +59,13 @@ where
     let Some(scale) = crate::flat_cut::RunScale::new(first_prefix, last_prefix, prefix) else {
         return Vec::new();
     };
-    partition_wide_prefix_tail_with_scale_emitting(
-        prefix,
-        first_prefix,
-        last_prefix,
-        page_prefixes,
-        &scale,
-        budget,
-        probe,
-        emit,
-    )
-    .await
+    let tail_run = FlatRun {
+        prefix: prefix.to_string(),
+        first_key: first_prefix.to_string(),
+        last_key: last_prefix.to_string(),
+        keys: page_prefixes,
+    };
+    partition_wide_prefix_tail_with_scale_emitting(&tail_run, &scale, budget, probe, emit).await
 }
 
 fn fake_tree(data: &[(&str, &[&str])]) -> std::collections::HashMap<String, Vec<String>> {
@@ -1603,11 +1599,14 @@ async fn wide_prefix_scale_sample_detects_hex_and_base36_from_full_page1_prefixe
     );
 
     // Verify partition_wide_prefix_tail_with_scale_emitting covers all of 0000/..ffff/!
+    let tail_run = FlatRun {
+        prefix: String::new(),
+        first_key: first.clone(),
+        last_key: last.clone(),
+        keys: count,
+    };
     let cuts = partition_wide_prefix_tail_with_scale_emitting(
-        "",
-        &first,
-        &last,
-        count,
+        &tail_run,
         &scale,
         32,
         |sa| async move {

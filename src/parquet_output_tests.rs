@@ -38,7 +38,8 @@ async fn test_append_preserves_page_hints_custom_storage_class_delete_markers_an
 
     let mut src = ObjectPage::with_capacity(3, 64);
     src.versioned = true;
-    // Row 0: vendor custom storage class (`COLDLINE`, code >= 12) + valid all-zero MD5 ETag.
+    // Row 0: vendor custom storage class (`COLDLINE`, code >= 12 or overflow) + valid all-zero MD5 ETag.
+    let sc_coldline = storage_class_code("COLDLINE");
     src.push_columns_with_md5(
         "k/custom",
         42,
@@ -46,11 +47,16 @@ async fn test_append_preserves_page_hints_custom_storage_class_delete_markers_an
         [0u8; 16],
         0,
         true,
-        storage_class_code("COLDLINE"),
+        sc_coldline,
         ROW_FLAG_LATEST,
         None,
         Some("v1"),
     );
+    if sc_coldline == crate::core::OTHER_STORAGE_CLASS {
+        src.storage_class_other
+            .get_or_insert_with(Default::default)
+            .push(0, "COLDLINE");
+    }
 
     // Row 1: DeleteMarker with missing storage_class, missing ETag, and NULL last_modified.
     src.push_columns_with_md5(
@@ -308,6 +314,11 @@ async fn test_parquet_v2_mixed_rle_literals_builtin_storage_classes_and_key_stat
             None,
             None,
         );
+        if sc_id == crate::core::OTHER_STORAGE_CLASS {
+            page.storage_class_other
+                .get_or_insert_with(Default::default)
+                .push(idx, sc);
+        }
     }
 
     let mut buf = Vec::new();

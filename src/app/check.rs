@@ -163,7 +163,21 @@ fn classify_probe_failure(probe: &crate::compat_probe::CompatProbeReport) -> Opt
         .filter(|t| t.status == "error" && t.test.starts_with("ListObjectsV2"))
         .collect();
     let any_listing_failed = !list_errors.is_empty();
+    let start_after_broken = probe.capabilities.start_after.status == "broken";
     if probe.overall_status != "incompatible" && !any_listing_failed {
+        if start_after_broken {
+            let detail = probe
+                .capabilities
+                .start_after
+                .detail
+                .clone()
+                .unwrap_or_else(|| "endpoint violated start-after ordering contract".to_string());
+            return Some(
+                Failure::setup("compat.start_after_broken", detail).hint(
+                    "Endpoint ignored or misordered start-after; range-based parallel listing is unsafe on this endpoint",
+                ),
+            );
+        }
         return None;
     }
     let primary_errors: Vec<&crate::compat_probe::ProbeTestResult> = if any_listing_failed {
@@ -453,15 +467,18 @@ pub fn run(cli: &Cli) -> Outcome {
                     .clone()
                     .or_else(|| target_url.clone())
                     .unwrap_or_default();
+                let target = crate::compat_probe::ProbeTarget {
+                    endpoint_url: &endpoint,
+                    region: &region,
+                    bucket: &u.bucket,
+                    prefix: &u.prefix,
+                    addressing_style: if side.path_style { "path" } else { "virtual" },
+                    timeout: std::time::Duration::from_secs(cfg.s3.operation_timeout_secs.max(1)),
+                };
                 let probe = crate::compat_probe::run_compat_probe_with_timeout(
                     &client,
-                    &endpoint,
-                    &region,
-                    &u.bucket,
-                    &u.prefix,
-                    side.path_style,
+                    &target,
                     writer.as_ref(),
-                    std::time::Duration::from_secs(cfg.s3.operation_timeout_secs.max(1)),
                 )
                 .await;
                 probe_failure = classify_probe_failure(&probe);

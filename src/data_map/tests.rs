@@ -227,11 +227,15 @@ async fn all_verified_equal_batch_still_advances_diff_progress() {
     let range_tally = super::merge_range(
         l_rx,
         r_rx,
-        (0, 0),
-        true,
-        CompareMode::Checksum,
+        super::MergeRangeSpec {
+            strip: (0, 0),
+            same_prefix: true,
+            compare: CompareMode::Checksum,
+            side_budget: None,
+            left_bound: None,
+            right_bound: None,
+        },
         &mut out,
-        None,
         &|| false,
         &|_| {},
     )
@@ -254,15 +258,17 @@ async fn all_verified_equal_batch_still_advances_diff_progress() {
     super::data_map_task_diff_streaming_with_wal(
         g_state.clone(),
         ranges,
-        None,
-        crate::config::OutputConfig::default(),
         super::DiffOptions {
             verifier: Some(verifier),
             verify_concurrency: 0,
         },
-        0,
-        Some(resume_slot),
-        None,
+        super::DiffStreamOutput {
+            sink: None,
+            output_config: crate::config::OutputConfig::default(),
+            first_part: 0,
+            resume: Some(resume_slot),
+            wal: None,
+        },
     )
     .await;
 
@@ -418,9 +424,11 @@ async fn merge_diff_streams_size_mode_identical_keys_fast_path() {
     merge_diff_streams(
         &mut l_stream,
         &mut r_stream,
-        (0, 0),
-        true,
-        CompareMode::Size,
+        super::diff::DiffMergeConfig {
+            strip: (0, 0),
+            same_prefix: true,
+            compare: CompareMode::Size,
+        },
         &mut out,
         &mut sink,
         &aborted,
@@ -603,9 +611,11 @@ async fn differential_oracle_merge_diff_streams_matches_btreemap_across_modes_an
         merge_diff_streams(
             &mut l_stream,
             &mut r_stream,
-            (lpfx.len(), rpfx.len()),
-            same_prefix,
-            mode,
+            super::diff::DiffMergeConfig {
+                strip: (lpfx.len(), rpfx.len()),
+                same_prefix,
+                compare: mode,
+            },
             &mut out,
             &mut sink,
             &aborted,

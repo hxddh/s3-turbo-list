@@ -5,8 +5,12 @@ use crate::s3::credentials::{
     Credentials, CredentialsCache, CredentialsProvider, CredsError, CredsFuture,
 };
 use crate::s3::endpoint::BucketEndpoint;
-use crate::s3::pool::{OriginPool, PooledBody, RawResponse, S3Transport, TransportError};
-use crate::s3::sigv4::{EMPTY_PAYLOAD_SHA256, ExtraHeader, SigV4Signer, build_path_and_query};
+use crate::s3::pool::{
+    OriginPool, PoolRequest, PoolTarget, PooledBody, RawResponse, S3Transport, TransportError,
+};
+use crate::s3::sigv4::{
+    EMPTY_PAYLOAD_SHA256, ExtraHeader, SigV4Signer, SignRequest, build_path_and_query,
+};
 use crate::s3::xml::{
     CompleteMultipartOutcome, CompleteMultipartStreamParser, ListV2Page, ListV2StreamParser,
     ListVersionsPage, ListVersionsStreamParser, parse_create_session_xml, parse_error_xml,
@@ -454,14 +458,16 @@ impl CredentialsProvider for S3ExpressSessionProvider {
                 let now = SystemTime::now();
                 let base_creds = self.base_credentials.get_at(now).await?;
                 let signed = self.signer.sign(
-                    "GET",
-                    canonical_uri,
-                    canonical_query,
-                    &self.endpoint.host_header,
-                    &self.endpoint.region,
+                    SignRequest {
+                        method: "GET",
+                        canonical_uri,
+                        canonical_query,
+                        host_header: &self.endpoint.host_header,
+                        region: &self.endpoint.region,
+                        payload_sha256: EMPTY_PAYLOAD_SHA256,
+                        extra_headers: &extra,
+                    },
                     &base_creds,
-                    EMPTY_PAYLOAD_SHA256,
-                    &extra,
                     now,
                 );
 
@@ -494,18 +500,22 @@ impl CredentialsProvider for S3ExpressSessionProvider {
                 let resp = self
                     .transport
                     .send_on_pool(
-                        &self.pool,
-                        self.proxy_intercept.as_ref(),
-                        self.endpoint.scheme,
-                        &self.endpoint.uri_scheme,
-                        &self.endpoint.authority,
-                        &self.endpoint.host,
-                        self.endpoint.port,
-                        &self.endpoint.host_header_value,
-                        Method::GET,
-                        &path_and_query,
-                        &headers,
-                        Bytes::new(),
+                        PoolTarget {
+                            pool: &self.pool,
+                            proxy_intercept: self.proxy_intercept.as_ref(),
+                            scheme: self.endpoint.scheme,
+                            uri_scheme: &self.endpoint.uri_scheme,
+                            authority: &self.endpoint.authority,
+                            host: &self.endpoint.host,
+                            port: self.endpoint.port,
+                            host_header_value: &self.endpoint.host_header_value,
+                        },
+                        PoolRequest {
+                            method: Method::GET,
+                            path_and_query: &path_and_query,
+                            headers: &headers,
+                            body: Bytes::new(),
+                        },
                     )
                     .await
                     .map_err(|e| match e {
@@ -749,15 +759,7 @@ impl S3Client {
             return Err(read_service_error(resp).await);
         }
         let resp_headers = resp.headers;
-        let (request_id, request_id_2) = if req.want_trace_headers {
-            (
-                header_str(&resp_headers, "x-amz-request-id"),
-                header_str(&resp_headers, "x-amz-id-2"),
-            )
-        } else {
-            (None, None)
-        };
-
+        let (request_id, request_id_2) = trace_ids(&resp_headers, req.want_trace_headers);
         let mut parser = ListV2StreamParser::new(req.summary_only, req.max_keys);
         stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
         let page = parser.finish().map_err(map_xml_parse_error)?;
@@ -823,15 +825,7 @@ impl S3Client {
             return Err(read_service_error(resp).await);
         }
         let resp_headers = resp.headers;
-        let (request_id, request_id_2) = if req.want_trace_headers {
-            (
-                header_str(&resp_headers, "x-amz-request-id"),
-                header_str(&resp_headers, "x-amz-id-2"),
-            )
-        } else {
-            (None, None)
-        };
-
+        let (request_id, request_id_2) = trace_ids(&resp_headers, req.want_trace_headers);
         let mut parser = ListVersionsStreamParser::new(req.max_keys);
         stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
         let page = parser.finish().map_err(map_xml_parse_error)?;
@@ -861,8 +855,7 @@ impl S3Client {
             .await?;
         let status = resp.status.as_u16();
         let bucket_region = header_str(&resp.headers, "x-amz-bucket-region");
-        let request_id = header_str(&resp.headers, "x-amz-request-id");
-        let request_id_2 = header_str(&resp.headers, "x-amz-id-2");
+        let (request_id, request_id_2) = trace_ids(&resp.headers, true);
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
@@ -929,19 +922,6 @@ impl S3Client {
         Err(read_service_error(resp).await)
     }
 
-    /// Execute `GetObject` for small control-plane artifacts (`_manifest.json`,
-    /// `_checkpoint`), returning `Ok(None)` on 404 and enforcing `max_bytes`.
-    pub async fn get_object_bytes(
-        &self,
-        key: &str,
-        max_bytes: usize,
-    ) -> Result<Option<Bytes>, S3Error> {
-        Ok(self
-            .get_object_bytes_with_etag(key, max_bytes)
-            .await?
-            .map(|(bytes, _)| bytes))
-    }
-
     /// Execute `GetObject` for small control-plane artifacts returning both
     /// body bytes and the response `ETag` header (for optimistic CAS updates).
     pub async fn get_object_bytes_with_etag(
@@ -960,13 +940,7 @@ impl S3Client {
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
-        let etag = resp
-            .headers
-            .get(http::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let etag = header_etag(&resp.headers);
         use http_body::Body as _;
         let mut body = resp.body;
         let mut out = Vec::new();
@@ -1055,13 +1029,7 @@ impl S3Client {
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
-        let etag = resp
-            .headers
-            .get(http::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let etag = header_etag(&resp.headers);
         drain_empty_body(resp.body).await;
         Ok(etag)
     }
@@ -1085,20 +1053,6 @@ impl S3Client {
         )
         .await
         .map(|_| ())
-    }
-
-    /// Execute conditional `PutObject` with `If-None-Match: *` so concurrent
-    /// writers targeting the same S3 prefix cannot silently overwrite `_manifest.json`.
-    pub async fn put_object_if_none_match_with_sha256(
-        &self,
-        key: &str,
-        content_type: &str,
-        body: Bytes,
-        payload_sha256: &str,
-    ) -> Result<(), S3Error> {
-        self.put_object_conditional_with_sha256(key, content_type, body, payload_sha256, None, true)
-            .await
-            .map(|_| ())
     }
 
     /// Execute `CreateMultipartUpload` and return the `UploadId`.
@@ -1348,6 +1302,16 @@ impl S3Client {
         const EMPTY_HDR: (HeaderName, HeaderValue) =
             (HeaderName::from_static("x"), HeaderValue::from_static(""));
 
+        let pool_target = PoolTarget {
+            pool: &self.inner.pool,
+            proxy_intercept: self.inner.proxy_intercept.as_ref(),
+            scheme: ep.scheme,
+            uri_scheme: &ep.uri_scheme,
+            authority: &ep.authority,
+            host: &ep.host,
+            port: ep.port,
+            host_header_value: &ep.host_header_value,
+        };
         if self.inner.shared.no_sign_request {
             let mut headers = [EMPTY_HDR; 10];
             let mut hlen = 0usize;
@@ -1359,18 +1323,13 @@ impl S3Client {
                 .shared
                 .transport
                 .send_on_pool(
-                    &self.inner.pool,
-                    self.inner.proxy_intercept.as_ref(),
-                    ep.scheme,
-                    &ep.uri_scheme,
-                    &ep.authority,
-                    &ep.host,
-                    ep.port,
-                    &ep.host_header_value,
-                    method,
-                    &path_and_query,
-                    &headers[..hlen],
-                    body,
+                    pool_target,
+                    PoolRequest {
+                        method,
+                        path_and_query: &path_and_query,
+                        headers: &headers[..hlen],
+                        body,
+                    },
                 )
                 .await
                 .map_err(map_transport_error);
@@ -1400,14 +1359,16 @@ impl S3Client {
             })?;
 
             let signed = self.inner.signer.sign(
-                method.as_str(),
-                canonical_uri,
-                canonical_query,
-                &ep.host_header,
-                &ep.region,
+                SignRequest {
+                    method: method.as_str(),
+                    canonical_uri,
+                    canonical_query,
+                    host_header: &ep.host_header,
+                    region: &ep.region,
+                    payload_sha256: sha_ref,
+                    extra_headers,
+                },
                 &creds,
-                sha_ref,
-                extra_headers,
                 now,
             );
 
@@ -1456,18 +1417,13 @@ impl S3Client {
                 .shared
                 .transport
                 .send_on_pool(
-                    &self.inner.pool,
-                    self.inner.proxy_intercept.as_ref(),
-                    ep.scheme,
-                    &ep.uri_scheme,
-                    &ep.authority,
-                    &ep.host,
-                    ep.port,
-                    &ep.host_header_value,
-                    method.clone(),
-                    &path_and_query,
-                    &headers[..hlen],
-                    body.clone(),
+                    pool_target,
+                    PoolRequest {
+                        method: method.clone(),
+                        path_and_query: &path_and_query,
+                        headers: &headers[..hlen],
+                        body: body.clone(),
+                    },
                 )
                 .await
                 .map_err(map_transport_error)?;
@@ -1793,6 +1749,28 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
+}
+
+#[inline]
+fn header_etag(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(http::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+#[inline]
+fn trace_ids(headers: &HeaderMap, want: bool) -> (Option<String>, Option<String>) {
+    if want {
+        (
+            header_str(headers, "x-amz-request-id"),
+            header_str(headers, "x-amz-id-2"),
+        )
+    } else {
+        (None, None)
+    }
 }
 
 fn excerpt_of(bytes: &[u8]) -> Option<String> {

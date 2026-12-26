@@ -280,106 +280,107 @@ impl SideState {
                 want_trace_headers: false,
             };
             let mut permit = self.side.window.acquire(Kind::Probe).await;
-            permit.mark_dispatched();
             let sent = Instant::now();
-            let (kind, message) =
-                match tokio::time::timeout(retry.timeout, self.side.client.list_objects_v2(&req))
-                    .await
-                {
-                    Ok(Ok(_)) => {
-                        permit.finish(Outcome::Answered(sent.elapsed()));
-                        self.side.window.mark_answered();
-                        return Ok(());
-                    }
-                    Ok(Err(err)) if !matches!(err, S3Error::Service { .. }) => {
-                        let (kind, cause) = match classify(&err) {
-                            HeadError::Setup(kind, message) => {
-                                permit.finish(Outcome::Abandoned);
-                                return Err(Check::Setup(HeadFailure { kind, message }));
-                            }
-                            HeadError::Transient(kind, cause) => (kind, cause),
-                            _ => (crate::error::ErrorKind::ClientGeneric, err.to_string()),
-                        };
-                        let timed_out = matches!(
-                            kind,
-                            crate::error::ErrorKind::ClientConnectionTimeout
-                                | crate::error::ErrorKind::StreamTimeout
-                        );
-                        if timed_out {
-                            permit.finish(Outcome::TimedOut);
-                            g_state.inc_s3_client_timeout();
-                        } else {
+            let (kind, message) = match tokio::time::timeout(
+                retry.timeout,
+                permit.track(self.side.client.list_objects_v2(&req)),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    permit.finish(Outcome::Answered(sent.elapsed()));
+                    self.side.window.mark_answered();
+                    return Ok(());
+                }
+                Ok(Err(err)) if !matches!(err, S3Error::Service { .. }) => {
+                    let (kind, cause) = match classify(&err) {
+                        HeadError::Setup(kind, message) => {
                             permit.finish(Outcome::Abandoned);
-                            if kind == crate::error::ErrorKind::ClientGeneric {
-                                g_state.inc_s3_client_generic_error();
-                            }
+                            return Err(Check::Setup(HeadFailure { kind, message }));
                         }
-                        (
-                            kind,
-                            format!(
-                                "HTTP {} on HeadObject; the listing that checks it failed: {}",
-                                status, cause
-                            ),
-                        )
+                        HeadError::Transient(kind, cause) => (kind, cause),
+                        _ => (crate::error::ErrorKind::ClientGeneric, err.to_string()),
+                    };
+                    let timed_out = matches!(
+                        kind,
+                        crate::error::ErrorKind::ClientConnectionTimeout
+                            | crate::error::ErrorKind::StreamTimeout
+                    );
+                    permit.finish(if timed_out {
+                        Outcome::TimedOut
+                    } else {
+                        Outcome::Abandoned
+                    });
+                    count_transient(kind, g_state);
+                    (
+                        kind,
+                        format!(
+                            "HTTP {} on HeadObject; the listing that checks it failed: {}",
+                            status, cause
+                        ),
+                    )
+                }
+                Ok(Err(err)) => {
+                    let code = err.code().map(str::to_string);
+                    let http = err.http_status().unwrap_or(0);
+                    if http > 0 {
+                        g_state.get_tracker().inc_sync(http);
                     }
-                    Ok(Err(err)) => {
-                        let code = err.code().map(str::to_string);
-                        let http = err.http_status().unwrap_or(0);
-                        if http > 0 {
-                            g_state.get_tracker().inc_sync(http);
+                    let kind =
+                        crate::error::ErrorKind::from_service_response(code.as_deref(), http);
+                    let message = format!(
+                        "HTTP {} on HeadObject; listing the bucket now fails with {} (HTTP {})",
+                        status,
+                        code.as_deref().unwrap_or("no error code"),
+                        http
+                    );
+                    if kind.is_throttle()
+                        || crate::error::is_throttle_response(code.as_deref(), Some(http))
+                    {
+                        // `Kind::Probe` throttle is credited once via `window.probes_throttled`.
+                        permit.finish(Outcome::Throttled);
+                        (crate::error::ErrorKind::SlowDown, message)
+                    } else {
+                        permit.finish(Outcome::Abandoned);
+                        if kind.is_setup_error() {
+                            return Err(Check::Setup(HeadFailure { kind, message }));
                         }
-                        let kind =
-                            crate::error::ErrorKind::from_service_response(code.as_deref(), http);
-                        let message = format!(
-                            "HTTP {} on HeadObject; listing the bucket now fails with {} (HTTP {})",
-                            status,
-                            code.as_deref().unwrap_or("no error code"),
-                            http
-                        );
-                        if kind.is_throttle()
-                            || crate::error::is_throttle_response(code.as_deref(), Some(http))
-                        {
-                            permit.finish(Outcome::Throttled);
-                            g_state.inc_throttled();
-                            (crate::error::ErrorKind::SlowDown, message)
-                        } else {
-                            permit.finish(Outcome::Abandoned);
-                            if kind.is_setup_error() {
-                                return Err(Check::Setup(HeadFailure { kind, message }));
-                            }
-                            (kind, message)
-                        }
+                        (kind, message)
                     }
-                    Err(_) => {
-                        permit.finish(Outcome::TimedOut);
-                        g_state.inc_s3_client_timeout();
-                        (
-                            crate::error::ErrorKind::StreamTimeout,
-                            format!(
-                                "HTTP {} on HeadObject; the listing that checks it timed out",
-                                status
-                            ),
-                        )
-                    }
-                };
-            let retryable = kind.is_retryable();
-            if !retryable || attempt >= retry.max_attempts.max(1) || g_state.is_quit() {
+                }
+                Err(_) => {
+                    permit.finish(Outcome::TimedOut);
+                    g_state.inc_s3_client_timeout();
+                    (
+                        crate::error::ErrorKind::StreamTimeout,
+                        format!(
+                            "HTTP {} on HeadObject; the listing that checks it timed out",
+                            status
+                        ),
+                    )
+                }
+            };
+            if !kind.is_retryable() || attempt >= retry.max_attempts.max(1) || g_state.is_quit() {
                 return Err(Check::Unsettled(HeadFailure {
                     kind,
                     message: format!("{} after {} attempt(s)", message, attempt),
                 }));
             }
-            let delay = if kind.is_throttle() {
-                crate::window::throttle_backoff(retry.initial_backoff_secs, attempt)
-            } else {
-                crate::window::retry_backoff(retry.initial_backoff_secs, attempt)
-            };
-            if !delay.is_zero() {
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = g_state.quit_signalled() => {}
-                }
-            }
+            sleep_retry_backoff(retry, attempt, kind.is_throttle(), g_state).await;
+        }
+    }
+}
+
+async fn sleep_retry_backoff(retry: &Retry, attempt: u32, throttled: bool, g_state: &GlobalState) {
+    let delay = if throttled {
+        crate::window::throttle_backoff(retry.initial_backoff_secs, attempt)
+    } else {
+        crate::window::retry_backoff(retry.initial_backoff_secs, attempt)
+    };
+    if !delay.is_zero() {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = g_state.quit_signalled() => {}
         }
     }
 }
@@ -509,24 +510,13 @@ async fn head_checksums(
         if g_state.is_quit() {
             return Ok(None);
         }
-        let throttled = kind.is_throttle();
         if attempt >= retry.max_attempts.max(1) {
             return Err(HeadFailure {
                 kind,
                 message: format!("{} after {} attempt(s)", message, attempt),
             });
         }
-        let delay = if throttled {
-            crate::window::throttle_backoff(retry.initial_backoff_secs, attempt)
-        } else {
-            crate::window::retry_backoff(retry.initial_backoff_secs, attempt)
-        };
-        if !delay.is_zero() {
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = g_state.quit_signalled() => {}
-            }
-        }
+        sleep_retry_backoff(retry, attempt, kind.is_throttle(), g_state).await;
         if g_state.is_quit() {
             // The run is stopping for another reason: no verdict.
             return Ok(None);

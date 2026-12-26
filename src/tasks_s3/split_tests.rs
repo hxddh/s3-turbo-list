@@ -30,7 +30,25 @@ impl SegmentControlTestExt for SegmentControl {
         if self.finished.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.apply_cuts_locked(cuts.iter().cloned(), false)
+        self.apply_cuts_locked(cuts.iter().cloned(), false, 0, true)
+    }
+}
+
+trait SplitRangeTestExt {
+    fn start(&self) -> &str;
+    fn end(&self) -> Option<&str>;
+    fn scoped_prefix(&self) -> Option<&str>;
+}
+
+impl SplitRangeTestExt for SplitRange {
+    fn start(&self) -> &str {
+        &self.range.start_after
+    }
+    fn end(&self) -> Option<&str> {
+        self.range.end.as_deref()
+    }
+    fn scoped_prefix(&self) -> Option<&str> {
+        self.range.prefix.as_deref()
     }
 }
 
@@ -55,6 +73,15 @@ fn local_cuts(
 
 fn median_cut(keys: Vec<String>) -> Option<String> {
     quantile_cuts(keys, 1).into_iter().next()
+}
+
+fn select_split_targets_with_budget(
+    controls: &HashMap<usize, Arc<SegmentControl>>,
+    budget: usize,
+    policy: SplitProbePolicy,
+    eligible: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    select_side_split_targets(SplitSide::Left, controls, budget, policy, eligible)
 }
 
 fn select_split_targets(
@@ -172,7 +199,7 @@ fn test_multi_way_split_yields_contiguous_children_last_first() {
     assert_eq!(accepted, 2);
     let mut ranges: Vec<(String, Option<String>)> = Vec::new();
     while let Ok(c) = rx.try_recv() {
-        ranges.push((c.start, c.end));
+        ranges.push((c.start().to_string(), c.end().map(str::to_string)));
     }
     assert_eq!(
         ranges,
@@ -212,7 +239,7 @@ fn test_cuts_before_a_segment_start_are_dropped_before_its_first_page() {
     let accepted = control.accept_split_now_into(0, vec!["b".into(), "f".into(), "p".into()], &tx);
     assert_eq!(accepted, 1);
     let starts: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
-        .map(|c| c.start)
+        .map(|c| c.start().to_string())
         .collect();
     assert_eq!(starts, ["p"]);
     assert_eq!(control.current_end().as_deref(), Some("p"));
@@ -298,7 +325,10 @@ fn test_discovery_apply_cuts_and_runtime_split_preserve_segment_order() {
             .position(|(sid, _, _)| *sid == sr.parent)
             .unwrap();
         // `SegmentOrder::insert_after(parent, child)` inserts immediately after `parent`.
-        order.insert(parent_pos + 1, (id, sr.start, sr.end));
+        order.insert(
+            parent_pos + 1,
+            (id, sr.start().to_string(), sr.end().map(str::to_string)),
+        );
     }
     // Final linked order must be strictly ascending: [a,d), [d,h), [h,m), [m,z).
     let starts: Vec<&str> = order.iter().map(|(_, s, _)| s.as_str()).collect();
@@ -406,8 +436,8 @@ fn test_segment_control_accepts_valid_split() {
         1
     );
     let child = rx.try_recv().expect("split accepted");
-    assert_eq!(child.start, "big/b/");
-    assert_eq!(child.end.as_deref(), Some("small/"));
+    assert_eq!(child.start(), "big/b/");
+    assert_eq!(child.end(), Some("small/"));
     assert_eq!(control.current_end().as_deref(), Some("big/b/"));
     assert!(!control.splitting.load(Ordering::Relaxed));
 }
@@ -522,7 +552,7 @@ fn test_right_side_diff_split_respects_left_final_cursor() {
     // Snapshot floor clamps past left's final cursor (`right/m0000`).
     assert_eq!(
         left.right_snapshot(),
-        Some(("right/m0000".to_string(), Some("right/z".to_string())))
+        Some(("right/m0000".to_string(), Some("right/z".to_string()), true))
     );
 
     let (tx, mut rx) = split_channel(SPLIT_QUEUE_SOFT_CAP);
@@ -547,11 +577,11 @@ fn test_right_side_diff_split_respects_left_final_cursor() {
     let c2 = rx.try_recv().unwrap();
     assert!(rx.try_recv().is_err());
     assert_eq!(
-        (c1.parent, c1.start.as_str(), c1.end.as_deref()),
+        (c1.parent, c1.start(), c1.end()),
         (7, "left/t0000", Some("left/z"))
     );
     assert_eq!(
-        (c2.parent, c2.start.as_str(), c2.end.as_deref()),
+        (c2.parent, c2.start(), c2.end()),
         (7, "left/p0000", Some("left/t0000"))
     );
 }
@@ -590,11 +620,11 @@ fn test_right_heavy_discovery_cuts_delegate_after_left_finishes() {
     assert!(rx.try_recv().is_err());
     assert!(c1.from_discovery && c2.from_discovery);
     assert_eq!(
-        (c1.parent, c1.start.as_str(), c1.end.as_deref()),
+        (c1.parent, c1.start(), c1.end()),
         (3, "left/t0000", Some("left/z"))
     );
     assert_eq!(
-        (c2.parent, c2.start.as_str(), c2.end.as_deref()),
+        (c2.parent, c2.start(), c2.end()),
         (3, "left/m0000", Some("left/t0000"))
     );
 }
@@ -620,19 +650,11 @@ fn test_exact_leaf_prefix_scoping_sets_exclusive_end_and_scoped_children() {
     let c2 = rx.try_recv().unwrap();
     assert!(rx.try_recv().is_err());
     assert_eq!(
-        (
-            c1.start.as_str(),
-            c1.end.as_deref(),
-            c1.scoped_prefix.as_deref()
-        ),
+        (c1.start(), c1.end(), c1.scoped_prefix()),
         ("", None, Some("p002/"))
     );
     assert_eq!(
-        (
-            c2.start.as_str(),
-            c2.end.as_deref(),
-            c2.scoped_prefix.as_deref()
-        ),
+        (c2.start(), c2.end(), c2.scoped_prefix()),
         ("", None, Some("p001/"))
     );
 }
@@ -671,17 +693,17 @@ fn test_left_side_diff_split_succeeds_after_right_side_finishes() {
     assert_eq!(accepted, 2);
     let children: Vec<SplitRange> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert_eq!(left.current_end().as_deref(), Some("left/m0000"));
-    assert_eq!(children[0].start, "left/t0000");
-    assert_eq!(children[0].end.as_deref(), Some("left/z"));
-    assert_eq!(children[1].start, "left/m0000");
-    assert_eq!(children[1].end.as_deref(), Some("left/t0000"));
+    assert_eq!(children[0].start(), "left/t0000");
+    assert_eq!(children[0].end(), Some("left/z"));
+    assert_eq!(children[1].start(), "left/m0000");
+    assert_eq!(children[1].end(), Some("left/t0000"));
 
     // `apply_cuts_now` also works on a left-heavy range after right finishes.
     let startup_children = left.apply_cuts_now(&["left/g0000".to_string()]);
     assert_eq!(startup_children.len(), 1);
     assert_eq!(left.current_end().as_deref(), Some("left/g0000"));
-    assert_eq!(startup_children[0].start, "left/g0000");
-    assert_eq!(startup_children[0].end.as_deref(), Some("left/m0000"));
+    assert_eq!(startup_children[0].start(), "left/g0000");
+    assert_eq!(startup_children[0].end(), Some("left/m0000"));
 }
 
 #[test]
@@ -822,8 +844,8 @@ fn test_asymmetric_right_split_without_left_finished() {
     assert_eq!(left.current_end().as_deref(), Some("l/m000"));
     assert_eq!(right.current_end().as_deref(), Some("r/m000"));
     let child = rx.try_recv().expect("expected split child");
-    assert_eq!(child.start, "l/m000");
-    assert_eq!(child.end.as_deref(), Some("l/z"));
+    assert_eq!(child.start(), "l/m000");
+    assert_eq!(child.end(), Some("l/z"));
 }
 
 #[test]
@@ -843,7 +865,7 @@ fn test_runtime_split_blocks_repeat_halving_until_page_progress() {
     let mid = crate::flat_cut::flat_cut_candidate("dir/b003", "", "dir/zzzz").unwrap();
     assert_eq!(control.accept_split_now_into(0, vec![mid.clone()], &tx), 1);
     let child = rx.try_recv().unwrap();
-    assert_eq!(child.start, mid);
+    assert_eq!(child.start(), mid);
     assert_eq!(control.current_end().as_deref(), Some(mid.as_str()));
 
     // While the slow page is still in flight (pages unchanged), neither
@@ -947,11 +969,11 @@ fn test_diff_exact_leaf_prefix_scoping_syncs_twin_end_exclusive_and_resume_curso
     }
     // Emitted descending so LIFO SegmentOrder::insert_after stays sorted.
     assert_eq!(children.len(), 2);
-    assert_eq!(children[0].scoped_prefix.as_deref(), Some("l/d0/"));
+    assert_eq!(children[0].scoped_prefix(), Some("l/d0/"));
     assert_eq!(children[0].resume_start.as_deref(), Some("l/d0"));
     assert!("l/d/zzz" < children[0].progress_start() && children[0].progress_start() < "l/d0/");
 
-    assert_eq!(children[1].scoped_prefix.as_deref(), Some("l/d/"));
+    assert_eq!(children[1].scoped_prefix(), Some("l/d/"));
     assert_eq!(children[1].resume_start.as_deref(), Some("l/d-10"));
     assert!("l/d-1/zzz" < children[1].progress_start() && children[1].progress_start() < "l/d/");
 }

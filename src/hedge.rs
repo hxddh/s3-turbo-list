@@ -77,8 +77,7 @@ where
         None => Next::Check(Instant::now() + RECHECK),
     };
     let mut next = schedule(started);
-    permit.mark_dispatched();
-    let first_fut = make();
+    let first_fut = permit.track(make());
     tokio::pin!(first_fut);
     let mut first_permit = Some(permit);
 
@@ -88,7 +87,8 @@ where
     };
     let mut fallback: Option<A> = None;
     let mut discarded: Vec<A> = Vec::new();
-    let mut hedges: [Option<Attempt<'_, Fut>>; MAX_HEDGES] = std::array::from_fn(|_| None);
+    let mut hedges: [Option<Attempt<'_, crate::window::WireTracked<Fut>>>; MAX_HEDGES] =
+        std::array::from_fn(|_| None);
     let mut sent_count: usize = 1;
     let mut latest_sent = started;
 
@@ -139,9 +139,9 @@ where
                         let now = Instant::now();
                         latest_sent = now;
                         let slot = sent_count - 1;
-                        permit.mark_dispatched();
+                        let request = Box::pin(permit.track(make()));
                         hedges[slot] = Some(Attempt {
-                            request: Box::pin(make()),
+                            request,
                             permit: Some(permit),
                             sent: now,
                         });

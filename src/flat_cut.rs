@@ -2100,13 +2100,11 @@ pub(crate) async fn size_run_pages_dense_with_scale_erased(
 /// `(from_spans, to_spans)` in pure CPU memory (0 RTTs, 0 probes). Aligning
 /// segment widths to whole pages prevents fractional-page overshoot (e.g.
 /// 5.07 pages/segment forcing 6 RTTs and 1 wasted overshoot request per segment).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn synthesize_scale_cuts_step(
     first: &str,
     last: &str,
     floor: &str,
-    from_spans: f64,
-    to_spans: f64,
+    span: (f64, f64),
     step_pages: f64,
     max_cuts: usize,
     upper_bound: Option<&str>,
@@ -2115,15 +2113,14 @@ pub(crate) fn synthesize_scale_cuts_step(
     Some(synthesize_scale_cuts_step_with_scale(
         &scale,
         first,
-        from_spans,
-        to_spans,
+        span.0,
+        span.1,
         step_pages,
         max_cuts,
         upper_bound,
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn synthesize_scale_cuts_step_with_scale(
     scale: &RunScale,
     first: &str,

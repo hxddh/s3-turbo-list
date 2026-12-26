@@ -328,8 +328,12 @@ pub(super) async fn send_on_h2(
 
     let req = build_http_request(method, abs_uri, None, None, headers, body)
         .map_err(|e| (e, StaleRetry::None))?;
+    crate::window::note_wire_send();
     let resp = sender.try_send_request(req).await.map_err(|try_err| {
         let unsent = try_err.message().is_some();
+        if unsent {
+            crate::window::undo_wire_send();
+        }
         let e = try_err.into_error();
         let msg = format_hyper_error(&e);
         // Typed error inspection: `hyper` unwraps I/O errors directly into
@@ -372,15 +376,18 @@ pub(super) async fn send_on_h2(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct H1Request<'a> {
+    pub method: &'a Method,
+    pub uri: &'a Uri,
+    pub host_header_value: &'a HeaderValue,
+    pub extra_header: Option<&'a (HeaderName, HeaderValue)>,
+    pub headers: &'a [(HeaderName, HeaderValue)],
+    pub body: Bytes,
+}
+
 pub(super) async fn send_on_h1(
     mut h1: H1Conn,
-    method: &Method,
-    uri: &Uri,
-    host_header_value: &HeaderValue,
-    extra_header: Option<&(HeaderName, HeaderValue)>,
-    headers: &[(HeaderName, HeaderValue)],
-    body: Bytes,
+    req: H1Request<'_>,
     pool: Arc<OriginPool>,
 ) -> Result<RawResponse, (TransportError, StaleRetry)> {
     if let Err(e) = h1.sender.ready().await {
@@ -390,14 +397,15 @@ pub(super) async fn send_on_h1(
         ));
     }
     let req = build_http_request(
-        method,
-        uri,
-        Some(host_header_value),
-        extra_header,
-        headers,
-        body,
+        req.method,
+        req.uri,
+        Some(req.host_header_value),
+        req.extra_header,
+        req.headers,
+        req.body,
     )
     .map_err(|e| (e, StaleRetry::None))?;
+    crate::window::note_wire_send();
     match h1.sender.try_send_request(req).await {
         Ok(resp) => {
             h1.requests_served = h1.requests_served.saturating_add(1);
@@ -421,6 +429,9 @@ pub(super) async fn send_on_h1(
         }
         Err(try_err) => {
             let unsent = try_err.message().is_some();
+            if unsent {
+                crate::window::undo_wire_send();
+            }
             let e = try_err.into_error();
             let is_io = e
                 .source()

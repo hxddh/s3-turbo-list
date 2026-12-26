@@ -4,8 +4,8 @@
 //! and honors `AWS_EC2_METADATA_DISABLED` with fast 1s connect/read timeouts.
 
 use super::{
-    Credentials, CredentialsProvider, CredsError, CredsFuture, MAX_AUTH_RESPONSE_BYTES,
-    fetch_auth_http_local, parse_json_credentials,
+    AuthHttpRequest, Credentials, CredentialsProvider, CredsError, CredsFuture,
+    MAX_AUTH_RESPONSE_BYTES, fetch_auth_http, parse_json_credentials,
 };
 use crate::s3::pool::S3Transport;
 use bytes::Bytes;
@@ -129,16 +129,19 @@ impl CredentialsProvider for ContainerCredentialsProvider {
             if let Some(auth) = self.resolve_auth_header()? {
                 headers.push(auth);
             }
-            let (status, body) = fetch_auth_http_local(
+            let (status, body) = fetch_auth_http(
                 &self.transport,
-                Method::GET,
-                self.uri.clone(),
-                &headers,
-                Bytes::new(),
-                CONTAINER_CONNECT_TIMEOUT,
-                CONTAINER_READ_TIMEOUT,
-                MAX_AUTH_RESPONSE_BYTES,
-                "container credentials",
+                AuthHttpRequest {
+                    method: Method::GET,
+                    uri: self.uri.clone(),
+                    headers: &headers,
+                    body: Bytes::new(),
+                    connect_timeout: CONTAINER_CONNECT_TIMEOUT,
+                    read_timeout: CONTAINER_READ_TIMEOUT,
+                    max_bytes: MAX_AUTH_RESPONSE_BYTES,
+                    label: "container credentials",
+                    bypass_local_proxy: true,
+                },
             )
             .await?;
 
@@ -287,16 +290,19 @@ impl ImdsV2Provider {
             .map_err(|_| CredsError::Provider("invalid IMDS endpoint URL".to_string()))?;
         let ttl_val = HeaderValue::from_str(&IMDS_TOKEN_TTL_SECS.to_string()).expect("ASCII ttl");
         let headers = [(H_IMDS_TTL.clone(), ttl_val)];
-        let (status, body) = fetch_auth_http_local(
+        let (status, body) = fetch_auth_http(
             &self.transport,
-            Method::PUT,
-            uri,
-            &headers,
-            Bytes::new(),
-            IMDS_CONNECT_TIMEOUT,
-            IMDS_READ_TIMEOUT,
-            4096,
-            "IMDSv2 token",
+            AuthHttpRequest {
+                method: Method::PUT,
+                uri,
+                headers: &headers,
+                body: Bytes::new(),
+                connect_timeout: IMDS_CONNECT_TIMEOUT,
+                read_timeout: IMDS_READ_TIMEOUT,
+                max_bytes: 4096,
+                label: "IMDSv2 token",
+                bypass_local_proxy: true,
+            },
         )
         .await
         .map_err(|e| self.map_unavailable(e))?;
@@ -333,16 +339,19 @@ impl ImdsV2Provider {
         )
         .parse()
         .map_err(|_| CredsError::Provider("invalid IMDS role URI".to_string()))?;
-        let (status, body) = fetch_auth_http_local(
+        let (status, body) = fetch_auth_http(
             &self.transport,
-            Method::GET,
-            list_uri,
-            &headers,
-            Bytes::new(),
-            IMDS_CONNECT_TIMEOUT,
-            IMDS_READ_TIMEOUT,
-            64 * 1024,
-            "IMDSv2 role list",
+            AuthHttpRequest {
+                method: Method::GET,
+                uri: list_uri,
+                headers: &headers,
+                body: Bytes::new(),
+                connect_timeout: IMDS_CONNECT_TIMEOUT,
+                read_timeout: IMDS_READ_TIMEOUT,
+                max_bytes: 64 * 1024,
+                label: "IMDSv2 role list",
+                bypass_local_proxy: true,
+            },
         )
         .await
         .map_err(|e| self.map_unavailable(e))?;
@@ -384,16 +393,19 @@ impl ImdsV2Provider {
         .parse()
         .map_err(|_| CredsError::Provider("invalid IMDS role credentials URI".to_string()))?;
 
-        let (status, body) = fetch_auth_http_local(
+        let (status, body) = fetch_auth_http(
             &self.transport,
-            Method::GET,
-            creds_uri,
-            &headers,
-            Bytes::new(),
-            IMDS_CONNECT_TIMEOUT,
-            IMDS_READ_TIMEOUT,
-            MAX_AUTH_RESPONSE_BYTES,
-            "IMDSv2 credentials",
+            AuthHttpRequest {
+                method: Method::GET,
+                uri: creds_uri,
+                headers: &headers,
+                body: Bytes::new(),
+                connect_timeout: IMDS_CONNECT_TIMEOUT,
+                read_timeout: IMDS_READ_TIMEOUT,
+                max_bytes: MAX_AUTH_RESPONSE_BYTES,
+                label: "IMDSv2 credentials",
+                bypass_local_proxy: true,
+            },
         )
         .await
         .map_err(|e| self.map_unavailable(e))?;

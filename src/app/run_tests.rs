@@ -21,9 +21,7 @@ fn diff_chunk(
     rows: usize,
     objects: usize,
     bytes: u64,
-    equal: usize,
-    changed: usize,
-    unverified: usize,
+    (equal, changed, unverified): (usize, usize, usize),
 ) -> CommittedChunk {
     CommittedChunk {
         chunk_id,
@@ -338,10 +336,13 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
     let window = crate::window::WindowStats::default();
     let plain_data = core::DataSummary::default();
 
-    let prior_chunk = diff_chunk(1, 0, 10, 100, 1000, 90, 0, 2);
-    let new_chunk_1 = diff_chunk(2, 1, 5, 25, 250, 20, 3, 1);
-    let new_chunk_2 = diff_chunk(3, 2, 7, 25, 250, 20, 2, 2);
-    let mid_wal_chunks = vec![prior_chunk.clone(), diff_chunk(2, 1, 5, 20, 200, 15, 2, 2)];
+    let prior_chunk = diff_chunk(1, 0, 10, 100, 1000, (90, 0, 2));
+    let new_chunk_1 = diff_chunk(2, 1, 5, 25, 250, (20, 3, 1));
+    let new_chunk_2 = diff_chunk(3, 2, 7, 25, 250, (20, 2, 2));
+    let mid_wal_chunks = vec![
+        prior_chunk.clone(),
+        diff_chunk(2, 1, 5, 20, 200, (15, 2, 2)),
+    ];
 
     let run_case = |resumed: bool,
                     refused_heads: usize,
@@ -446,7 +447,7 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
                     if resumed {
                         make_cp(mid_wal_chunks.clone(), 2)
                     } else {
-                        make_cp(vec![diff_chunk(1, 0, 5, 120, 1200, 105, 2, 4)], 2)
+                        make_cp(vec![diff_chunk(1, 0, 5, 120, 1200, (105, 2, 4))], 2)
                     }
                 } else {
                     make_cp(vec![prior_chunk.clone()], 1)
@@ -534,7 +535,10 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
     //    mid-run ledger must preserve the synced ledger and committed parts for `--resume`.
     {
         let mut ops = FaultyCommitOps::new(vec![]);
-        ops.surviving_cp = Some(make_cp(vec![diff_chunk(1, 0, 5, 120, 1200, 105, 2, 4)], 2));
+        ops.surviving_cp = Some(make_cp(
+            vec![diff_chunk(1, 0, 5, 120, 1200, (105, 2, 4))],
+            2,
+        ));
         ops.rollback_outcome = RollbackOutcome::Reverted;
         let res = run_case(
             false,

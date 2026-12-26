@@ -4,12 +4,12 @@
 //! `service = "sts"`), and streaming XML parser — zero AWS SDK crates required.
 
 use super::{
-    Credentials, CredentialsProvider, CredsError, CredsFuture, MAX_AUTH_RESPONSE_BYTES,
-    SharedCredentialsProvider, fetch_auth_http,
+    AuthHttpRequest, Credentials, CredentialsProvider, CredsError, CredsFuture,
+    MAX_AUTH_RESPONSE_BYTES, SharedCredentialsProvider, fetch_auth_http,
 };
 use crate::s3::endpoint::encode_uri_component_into;
 use crate::s3::pool::S3Transport;
-use crate::s3::sigv4::{ExtraHeader, SigV4Signer, sign_for_service};
+use crate::s3::sigv4::{ExtraHeader, SigV4Signer, SignCredentials, SignRequest, sign_for_service};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{Method, Uri};
@@ -83,19 +83,23 @@ impl CredentialsProvider for AssumeRoleProvider {
             let payload_sha = SigV4Signer::payload_sha256(&body_bytes);
             let signed = sign_for_service(
                 "sts",
-                "POST",
-                &canonical_uri,
-                "",
-                &host_header,
-                &self.config.region,
-                &src.access_key_id,
-                &src.secret_access_key,
-                src.session_token.as_deref(),
-                &payload_sha,
-                &[ExtraHeader {
-                    name: "content-type",
-                    value: "application/x-www-form-urlencoded",
-                }],
+                SignRequest {
+                    method: "POST",
+                    canonical_uri: &canonical_uri,
+                    canonical_query: "",
+                    host_header: &host_header,
+                    region: &self.config.region,
+                    payload_sha256: &payload_sha,
+                    extra_headers: &[ExtraHeader {
+                        name: "content-type",
+                        value: "application/x-www-form-urlencoded",
+                    }],
+                },
+                SignCredentials {
+                    access_key_id: &src.access_key_id,
+                    secret_access_key: &src.secret_access_key,
+                    session_token: src.session_token.as_deref(),
+                },
                 SystemTime::now(),
             );
 
@@ -118,14 +122,17 @@ impl CredentialsProvider for AssumeRoleProvider {
 
             let (status, resp) = fetch_auth_http(
                 &self.transport,
-                Method::POST,
-                uri,
-                &headers,
-                body_bytes,
-                STS_CONNECT_TIMEOUT,
-                STS_READ_TIMEOUT,
-                MAX_AUTH_RESPONSE_BYTES,
-                "STS AssumeRole",
+                AuthHttpRequest {
+                    method: Method::POST,
+                    uri,
+                    headers: &headers,
+                    body: body_bytes,
+                    connect_timeout: STS_CONNECT_TIMEOUT,
+                    read_timeout: STS_READ_TIMEOUT,
+                    max_bytes: MAX_AUTH_RESPONSE_BYTES,
+                    label: "STS AssumeRole",
+                    bypass_local_proxy: false,
+                },
             )
             .await?;
 
@@ -204,14 +211,17 @@ impl CredentialsProvider for WebIdentityProvider {
             let headers = [(CONTENT_TYPE, V_FORM_URLENCODED.clone())];
             let (status, resp) = fetch_auth_http(
                 &self.transport,
-                Method::POST,
-                uri,
-                &headers,
-                Bytes::from(form),
-                STS_CONNECT_TIMEOUT,
-                STS_READ_TIMEOUT,
-                MAX_AUTH_RESPONSE_BYTES,
-                "STS AssumeRoleWithWebIdentity",
+                AuthHttpRequest {
+                    method: Method::POST,
+                    uri,
+                    headers: &headers,
+                    body: Bytes::from(form),
+                    connect_timeout: STS_CONNECT_TIMEOUT,
+                    read_timeout: STS_READ_TIMEOUT,
+                    max_bytes: MAX_AUTH_RESPONSE_BYTES,
+                    label: "STS AssumeRoleWithWebIdentity",
+                    bypass_local_proxy: false,
+                },
             )
             .await?;
 

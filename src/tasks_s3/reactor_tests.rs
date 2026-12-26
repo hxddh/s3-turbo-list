@@ -129,11 +129,8 @@ fn children_past_the_merges_reach_do_not_hold_splits_back() {
             index,
             SplitRange {
                 parent: 0,
-                start: format!("k{index}"),
-                end: None,
-                scoped_prefix: None,
+                range: crate::core::KeyInterval::open_after(format!("k{index}")),
                 resume_start: None,
-                end_exclusive: false,
                 from_discovery: false,
             },
         )
@@ -241,11 +238,13 @@ fn hand_over_splits_pending_children_in_descending_order() {
     let mut pending = vec![(
         7usize,
         SplitRange {
-            start: "a/".to_string(),
-            end: Some("z/".to_string()),
-            scoped_prefix: None,
+            range: crate::core::KeyInterval::new(
+                "a/".to_string(),
+                Some("z/".to_string()),
+                None,
+                false,
+            ),
             resume_start: None,
-            end_exclusive: false,
             parent: 0,
             from_discovery: true,
         },
@@ -258,70 +257,86 @@ fn hand_over_splits_pending_children_in_descending_order() {
     ];
     super::hand_over(&bounds, false, &controls, &mut pending, true, &tx);
     // Existing pending child's end shrinks to the first interior cut.
-    assert_eq!(pending[0].1.end.as_deref(), Some("c/"));
+    assert_eq!(pending[0].1.range.end.as_deref(), Some("c/"));
     let mut emitted = Vec::new();
     while let Ok(r) = rx.try_recv() {
         emitted.push(r);
     }
     // Emitted in descending start order so LIFO SegmentOrder::insert_after stays sorted.
     assert_eq!(emitted.len(), 2);
-    assert_eq!(emitted[0].start, "m/");
-    assert_eq!(emitted[0].end.as_deref(), Some("z/"));
+    assert_eq!(emitted[0].range.start_after, "m/");
+    assert_eq!(emitted[0].range.end.as_deref(), Some("z/"));
     assert_eq!(emitted[0].parent, 7);
     assert!(emitted[0].from_discovery);
-    assert_eq!(emitted[1].start, "c/");
-    assert_eq!(emitted[1].end.as_deref(), Some("m/"));
+    assert_eq!(emitted[1].range.start_after, "c/");
+    assert_eq!(emitted[1].range.end.as_deref(), Some("m/"));
     assert_eq!(emitted[1].parent, 7);
     assert!(emitted[1].from_discovery);
 }
 
 #[test]
 fn side_bound_state_short_circuits_only_proven_empty_ranges() {
+    let iv = |start: &str, prefix: Option<&str>, end: Option<&str>, end_exclusive: bool| {
+        crate::core::KeyInterval {
+            start_after: start.to_string(),
+            end: end.map(str::to_string),
+            prefix: prefix.map(str::to_string),
+            end_exclusive,
+        }
+    };
     let bounds = super::SideBoundState::default();
     bounds.note_first_key("b_000000");
     bounds.note_eof_after("b_079999");
 
     // Ranges strictly below `first_key`: empty.
-    assert!(bounds.range_is_empty("a_000000", None, Some("a_099999"), false));
-    assert!(bounds.range_is_empty("a_000000", None, Some("b_000000"), true));
+    assert!(bounds.interval_is_empty(&iv("a_000000", None, Some("a_099999"), false)));
+    assert!(bounds.interval_is_empty(&iv("a_000000", None, Some("b_000000"), true)));
     // Inclusive end == first_key MUST NOT skip (key `b_000000` belongs to it).
-    assert!(!bounds.range_is_empty("a_000000", None, Some("b_000000"), false));
+    assert!(!bounds.interval_is_empty(&iv("a_000000", None, Some("b_000000"), false)));
     // Overlapping range MUST NOT skip.
-    assert!(!bounds.range_is_empty("b_000000", None, Some("b_010000"), false));
+    assert!(!bounds.interval_is_empty(&iv("b_000000", None, Some("b_010000"), false)));
     // Ranges starting at or past `eof_after`: empty.
-    assert!(bounds.range_is_empty("b_079999", None, None, false));
-    assert!(bounds.range_is_empty("c_000000", None, Some("c_099999"), false));
+    assert!(bounds.interval_is_empty(&iv("b_079999", None, None, false)));
+    assert!(bounds.interval_is_empty(&iv("c_000000", None, Some("c_099999"), false)));
 
     // Scoped directory prefixes: `a/` ends strictly before `a0 < b_000000`.
-    assert!(bounds.range_is_empty("", Some("a/"), None, false));
+    assert!(bounds.interval_is_empty(&iv("", Some("a/"), None, false)));
     // `b_079999` is `<= b_08/`, so `b_08/ > eof_after`: empty.
-    assert!(bounds.range_is_empty("", Some("b_08/"), None, false));
+    assert!(bounds.interval_is_empty(&iv("", Some("b_08/"), None, false)));
     // Directory prefix equal to `eof_after` MUST NOT skip (0-byte marker).
     let dir_bounds = super::SideBoundState::default();
     dir_bounds.note_first_key("d005/");
     dir_bounds.note_eof_after("d005/");
-    assert!(!dir_bounds.range_is_empty("", Some("d005/"), None, false));
-    assert!(dir_bounds.range_is_empty("", Some("d004/"), None, false));
-    assert!(dir_bounds.range_is_empty("", Some("d006/"), None, false));
+    assert!(!dir_bounds.interval_is_empty(&iv("", Some("d005/"), None, false)));
+    assert!(dir_bounds.interval_is_empty(&iv("", Some("d004/"), None, false)));
+    assert!(dir_bounds.interval_is_empty(&iv("", Some("d006/"), None, false)));
 }
 
 #[test]
 fn side_bound_state_adjacent_open_gaps_never_erase_boundary_key() {
+    let iv = |start: &str, prefix: Option<&str>, end: Option<&str>, end_exclusive: bool| {
+        crate::core::KeyInterval {
+            start_after: start.to_string(),
+            end: end.map(str::to_string),
+            prefix: prefix.map(str::to_string),
+            end_exclusive,
+        }
+    };
     // [P1-REACTOR-EMPTY-GAP-PUNCTURE] Forward insertion: `(a, b)` then `(b, c)`
     // must remain distinct open intervals so real boundary key `b` is never erased.
     let fwd = super::SideBoundState::default();
     fwd.note_empty_gap("a", "b");
     fwd.note_empty_gap("b", "c");
     assert!(
-        !fwd.range_is_empty("a5", None, Some("b"), false),
+        !fwd.interval_is_empty(&iv("a5", None, Some("b"), false)),
         "forward adjacent gaps must not mark inclusive range containing 'b' empty"
     );
     assert!(
-        fwd.range_is_empty("a5", None, Some("b"), true),
+        fwd.interval_is_empty(&iv("a5", None, Some("b"), true)),
         "strictly inside (a, b) is still empty"
     );
     assert!(
-        fwd.range_is_empty("b", None, Some("b5"), false),
+        fwd.interval_is_empty(&iv("b", None, Some("b5"), false)),
         "strictly inside (b, c) is still empty"
     );
 
@@ -330,7 +345,7 @@ fn side_bound_state_adjacent_open_gaps_never_erase_boundary_key() {
     rev.note_empty_gap("b", "c");
     rev.note_empty_gap("a", "b");
     assert!(
-        !rev.range_is_empty("a5", None, Some("b"), false),
+        !rev.interval_is_empty(&iv("a5", None, Some("b"), false)),
         "reverse adjacent gaps must not mark inclusive range containing 'b' empty"
     );
 
@@ -339,7 +354,7 @@ fn side_bound_state_adjacent_open_gaps_never_erase_boundary_key() {
     dir.note_empty_gap("d004/", "d005/");
     dir.note_empty_gap("d005/", "d006/");
     assert!(
-        !dir.range_is_empty("", Some("d005/"), None, false),
+        !dir.interval_is_empty(&iv("", Some("d005/"), None, false)),
         "adjacent gaps around 0-byte directory marker 'd005/' must not skip it"
     );
 
@@ -349,8 +364,8 @@ fn side_bound_state_adjacent_open_gaps_never_erase_boundary_key() {
     overlap.note_empty_gap("d", "f");
     overlap.note_empty_gap("b", "e");
     assert!(
-        overlap.range_is_empty("a5", None, Some("e5"), false),
+        overlap.interval_is_empty(&iv("a5", None, Some("e5"), false)),
         "strictly overlapping gaps must coalesce into (a, f)"
     );
-    assert!(!overlap.range_is_empty("a5", None, Some("f"), false));
+    assert!(!overlap.interval_is_empty(&iv("a5", None, Some("f"), false)));
 }

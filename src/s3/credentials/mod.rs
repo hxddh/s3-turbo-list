@@ -819,6 +819,11 @@ fn env_web_identity_provider(
     }
 }
 
+#[inline]
+fn profile_val<'a>(profile: &'a ini::ProfileMap, key: &str) -> Option<&'a str> {
+    profile.get(key).map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
 /// Resolve a named profile from parsed `~/.aws/config` + `~/.aws/credentials`
 /// with cycle detection and bounded `source_profile` depth.
 pub fn build_profile_provider(
@@ -844,38 +849,20 @@ pub fn build_profile_provider(
         return Ok(None);
     };
 
-    let eff_region = profile
-        .get("region")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+    let eff_region = profile_val(profile, "region")
         .unwrap_or(fallback_region)
         .to_string();
 
     // A. `role_arn` (AssumeRole or profile WebIdentity).
-    if let Some(role_arn) = profile
-        .get("role_arn")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        let session_name = profile
-            .get("role_session_name")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
+    if let Some(role_arn) = profile_val(profile, "role_arn") {
+        let session_name = profile_val(profile, "role_session_name")
             .unwrap_or("s3tl-session")
             .to_string();
-        let external_id = profile
-            .get("external_id")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let duration_seconds = profile
-            .get("duration_seconds")
-            .and_then(|s| s.trim().parse::<u64>().ok());
+        let external_id = profile_val(profile, "external_id").map(ToString::to_string);
+        let duration_seconds =
+            profile_val(profile, "duration_seconds").and_then(|s| s.parse::<u64>().ok());
 
-        if let Some(tf) = profile
-            .get("web_identity_token_file")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(tf) = profile_val(profile, "web_identity_token_file") {
             return Ok(Some(Arc::new(sts::WebIdentityProvider::new(
                 transport.clone(),
                 sts::WebIdentityConfig {
@@ -889,20 +876,14 @@ pub fn build_profile_provider(
             ))));
         }
 
-        if profile
-            .get("mfa_serial")
-            .map(|s| s.trim())
-            .is_some_and(|s| !s.is_empty())
-        {
+        if profile_val(profile, "mfa_serial").is_some() {
             return Err(CredsError::Provider(format!(
                 "profile '{profile_name}' configures mfa_serial, but interactive MFA prompts are not supported; use credential_process (e.g. aws-vault or `aws configure export-credentials --format process`), AWS SSO, or exported temporary STS credentials"
             )));
         }
 
-        let source_provider: SharedCredentialsProvider = if let Some(src_profile) = profile
-            .get("source_profile")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
+        let source_provider: SharedCredentialsProvider = if let Some(src_profile) =
+            profile_val(profile, "source_profile")
         {
             if src_profile == profile_name {
                 // Self-referencing `source_profile` is only valid if static keys
@@ -914,48 +895,45 @@ pub fn build_profile_provider(
                 })?
             } else {
                 build_profile_provider(
-                    files,
-                    src_profile,
-                    transport,
-                    &eff_region,
-                    visited,
-                    depth + 1,
-                )?
-                .ok_or_else(|| {
-                    CredsError::Provider(format!(
-                        "source_profile '{src_profile}' referenced by profile '{profile_name}' has no credentials"
-                    ))
-                })?
+                        files,
+                        src_profile,
+                        transport,
+                        &eff_region,
+                        visited,
+                        depth + 1,
+                    )?
+                    .ok_or_else(|| {
+                        CredsError::Provider(format!(
+                            "source_profile '{src_profile}' referenced by profile '{profile_name}' has no credentials"
+                        ))
+                    })?
             }
-        } else if let Some(cred_source) = profile
-            .get("credential_source")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
+        } else if let Some(cred_source) = profile_val(profile, "credential_source") {
             match cred_source {
-                "Environment" => env_credentials_provider()?.ok_or_else(|| {
-                    CredsError::Provider(format!(
-                        "profile '{profile_name}' requires credential_source=Environment, but AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY are not set"
-                    ))
-                })?,
-                "Ec2InstanceMetadata" => {
-                    Arc::new(container::ImdsV2Provider::from_env(transport.clone(), true))
+                    "Environment" => env_credentials_provider()?.ok_or_else(|| {
+                        CredsError::Provider(format!(
+                            "profile '{profile_name}' requires credential_source=Environment, but AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY are not set"
+                        ))
+                    })?,
+                    "Ec2InstanceMetadata" => {
+                        Arc::new(container::ImdsV2Provider::from_env(transport.clone(), true))
+                    }
+                    "EcsContainer" => {
+                        let cp =
+                            container::ContainerCredentialsProvider::from_env(transport.clone())?
+                                .ok_or_else(|| {
+                                    CredsError::Provider(format!(
+                                        "profile '{profile_name}' requires credential_source=EcsContainer, but no container credentials URI is set"
+                                    ))
+                                })?;
+                        Arc::new(cp)
+                    }
+                    other => {
+                        return Err(CredsError::Provider(format!(
+                            "profile '{profile_name}' has unsupported credential_source '{other}'"
+                        )));
+                    }
                 }
-                "EcsContainer" => {
-                    let cp = container::ContainerCredentialsProvider::from_env(transport.clone())?
-                        .ok_or_else(|| {
-                            CredsError::Provider(format!(
-                                "profile '{profile_name}' requires credential_source=EcsContainer, but no container credentials URI is set"
-                            ))
-                        })?;
-                    Arc::new(cp)
-                }
-                other => {
-                    return Err(CredsError::Provider(format!(
-                        "profile '{profile_name}' has unsupported credential_source '{other}'"
-                    )));
-                }
-            }
         } else {
             return Err(CredsError::Provider(format!(
                 "profile '{profile_name}' sets role_arn without source_profile, credential_source, or web_identity_token_file"
@@ -982,64 +960,40 @@ pub fn build_profile_provider(
     }
 
     // C. External `credential_process`.
-    if let Some(cmd) = profile
-        .get("credential_process")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(cmd) = profile_val(profile, "credential_process") {
         return Ok(Some(Arc::new(process::CredentialProcessProvider::new(
             cmd.to_string(),
         ))));
     }
 
     // D. AWS SSO (`sso_session` or legacy `sso_start_url`).
-    if let Some(account_id) = profile
-        .get("sso_account_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        && let Some(role_name) = profile
-            .get("sso_role_name")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-    {
-        let (cache_key, sso_region, sso_start_url) = if let Some(sess_name) = profile
-            .get("sso_session")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
+    if let (Some(account_id), Some(role_name)) = (
+        profile_val(profile, "sso_account_id"),
+        profile_val(profile, "sso_role_name"),
+    ) {
+        let (cache_key, sso_region, sso_start_url) = if let Some(sess_name) =
+            profile_val(profile, "sso_session")
         {
             let sess = files.sso_session(sess_name).ok_or_else(|| {
                 CredsError::Provider(format!(
                     "profile '{profile_name}' references missing [sso-session {sess_name}]"
                 ))
             })?;
-            let reg = sess
-                .get("sso_region")
-                .or_else(|| profile.get("sso_region"))
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
+            let reg = profile_val(sess, "sso_region")
+                .or_else(|| profile_val(profile, "sso_region"))
                 .ok_or_else(|| {
                     CredsError::Provider(format!("[sso-session {sess_name}] is missing sso_region"))
                 })?;
-            let start_url = sess
-                .get("sso_start_url")
-                .or_else(|| profile.get("sso_start_url"))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
+            let start_url = profile_val(sess, "sso_start_url")
+                .or_else(|| profile_val(profile, "sso_start_url"))
+                .map(ToString::to_string);
             (sess_name.to_string(), reg.to_string(), start_url)
-        } else if let Some(start_url) = profile
-            .get("sso_start_url")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            let reg = profile
-                .get("sso_region")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CredsError::Provider(format!(
-                        "SSO profile '{profile_name}' is missing sso_region"
-                    ))
-                })?;
+        } else if let Some(start_url) = profile_val(profile, "sso_start_url") {
+            let reg = profile_val(profile, "sso_region").ok_or_else(|| {
+                CredsError::Provider(format!(
+                    "SSO profile '{profile_name}' is missing sso_region"
+                ))
+            })?;
             (
                 start_url.to_string(),
                 reg.to_string(),
@@ -1070,11 +1024,7 @@ pub fn build_profile_provider(
         ))));
     }
 
-    if profile
-        .get("login_session")
-        .map(|s| s.trim())
-        .is_some_and(|s| !s.is_empty())
-    {
+    if profile_val(profile, "login_session").is_some() {
         return Err(CredsError::Provider(format!(
             "profile '{profile_name}' uses AWS CLI login_session (`aws login`), which is not natively supported; configure `credential_process = aws configure export-credentials --profile {profile_name} --format process` or export temporary credentials via `eval \"$(aws configure export-credentials --profile {profile_name} --format env)\"`"
         )));
@@ -1086,17 +1036,11 @@ pub fn build_profile_provider(
 fn static_creds_from_profile(
     profile: &ini::ProfileMap,
 ) -> Result<Option<SharedCredentialsProvider>, CredsError> {
-    let ak = profile
-        .get("aws_access_key_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let ak = profile_val(profile, "aws_access_key_id");
     let sk = profile
         .get("aws_secret_access_key")
         .filter(|s| !s.is_empty());
-    let tok = profile
-        .get("aws_session_token")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let tok = profile_val(profile, "aws_session_token").map(ToString::to_string);
     match (ak, sk) {
         (Some(ak), Some(sk)) => Ok(Some(
             Credentials::new(ak.to_string(), sk.clone(), tok, None).into_provider(),
@@ -1110,98 +1054,48 @@ fn static_creds_from_profile(
 
 // ── Shared bounded HTTP & JSON helpers for native credential providers ──
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct AuthHttpRequest<'a> {
+    pub method: Method,
+    pub uri: Uri,
+    pub headers: &'a [(HeaderName, HeaderValue)],
+    pub body: Bytes,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    pub max_bytes: usize,
+    pub label: &'a str,
+    /// When true, bypass `HTTP_PROXY`/`HTTPS_PROXY` for loopback and link-local
+    /// hosts so container/IMDS tokens never traverse a proxy.
+    pub bypass_local_proxy: bool,
+}
+
 pub(super) async fn fetch_auth_http(
     transport: &S3Transport,
-    method: Method,
-    uri: Uri,
-    headers: &[(HeaderName, HeaderValue)],
-    body: Bytes,
-    connect_timeout: Duration,
-    read_timeout: Duration,
-    max_bytes: usize,
-    label: &str,
+    req: AuthHttpRequest<'_>,
 ) -> Result<(u16, Bytes), CredsError> {
-    fetch_auth_http_inner(
-        transport,
-        method,
-        uri,
-        headers,
-        body,
-        connect_timeout,
-        read_timeout,
-        max_bytes,
-        label,
-        false,
-    )
-    .await
-}
-
-/// Like [`fetch_auth_http`], but bypasses `HTTP_PROXY`/`HTTPS_PROXY` for
-/// loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) as well as AWS link-local
-/// hosts so local container/IMDS credential tokens never traverse a proxy.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn fetch_auth_http_local(
-    transport: &S3Transport,
-    method: Method,
-    uri: Uri,
-    headers: &[(HeaderName, HeaderValue)],
-    body: Bytes,
-    connect_timeout: Duration,
-    read_timeout: Duration,
-    max_bytes: usize,
-    label: &str,
-) -> Result<(u16, Bytes), CredsError> {
-    fetch_auth_http_inner(
-        transport,
-        method,
-        uri,
-        headers,
-        body,
-        connect_timeout,
-        read_timeout,
-        max_bytes,
-        label,
-        true,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fetch_auth_http_inner(
-    transport: &S3Transport,
-    method: Method,
-    uri: Uri,
-    headers: &[(HeaderName, HeaderValue)],
-    body: Bytes,
-    connect_timeout: Duration,
-    read_timeout: Duration,
-    max_bytes: usize,
-    label: &str,
-    bypass_local_proxy: bool,
-) -> Result<(u16, Bytes), CredsError> {
-    let scoped = transport.with_connect_timeout(connect_timeout);
-    let header_budget = connect_timeout.saturating_add(read_timeout);
+    let scoped = transport.with_connect_timeout(req.connect_timeout);
+    let header_budget = req.connect_timeout.saturating_add(req.read_timeout);
     let req_fut = async {
-        if bypass_local_proxy {
+        if req.bypass_local_proxy {
             scoped
-                .send_uri_bypass_local_proxy(method, uri, headers, body)
+                .send_uri_bypass_local_proxy(req.method, req.uri, req.headers, req.body)
                 .await
         } else {
-            scoped.send_uri(method, uri, headers, body).await
+            scoped
+                .send_uri(req.method, req.uri, req.headers, req.body)
+                .await
         }
     };
     let raw = tokio::time::timeout(header_budget, req_fut)
         .await
-        .map_err(|_| CredsError::Transient(format!("{label} request timed out")))?
-        .map_err(|e| classify_transport_error(e, label))?;
+        .map_err(|_| CredsError::Transient(format!("{} request timed out", req.label)))?
+        .map_err(|e| classify_transport_error(e, req.label))?;
 
     let resp_bytes = tokio::time::timeout(
-        read_timeout,
-        read_bounded_auth_body(raw.body, max_bytes, label),
+        req.read_timeout,
+        read_bounded_auth_body(raw.body, req.max_bytes, req.label),
     )
     .await
-    .map_err(|_| CredsError::Transient(format!("{label} response body timed out")))??;
+    .map_err(|_| CredsError::Transient(format!("{} response body timed out", req.label)))??;
 
     Ok((raw.status.as_u16(), resp_bytes))
 }

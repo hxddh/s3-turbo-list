@@ -147,25 +147,40 @@ impl StartupDiscovery {
     }
 }
 
+/// Parameters for [`discover_startup_boundaries_sized`].
+pub struct DiscoveryRequest<'a> {
+    pub client: &'a crate::s3::S3Client,
+    pub bucket: &'a str,
+    pub prefix: &'a str,
+    pub start_after: Option<&'a str>,
+    pub target_boundaries: usize,
+    pub latency_sized: bool,
+    pub timeout_secs: u64,
+    pub window: &'a std::sync::Arc<crate::window::Window>,
+    pub versions: bool,
+    pub head_progress: Option<&'a crate::core::HeadProgress>,
+}
+
 /// Discover key-space boundaries by probing real CommonPrefixes, scaling the
 /// structural boundary cap dynamically with `window.latency_target()` when
 /// `latency_sized` is true (auto-concurrency mode on high-latency WAN endpoints)
 /// once Page 1 reveals the endpoint's real RTT.
-#[allow(clippy::too_many_arguments)]
 pub async fn discover_startup_boundaries_sized(
-    client: &crate::s3::S3Client,
-    bucket: &str,
-    prefix: &str,
-    start_after: Option<&str>,
-    target_boundaries: usize,
-    latency_sized: bool,
-    timeout_secs: u64,
-    window: &std::sync::Arc<crate::window::Window>,
+    req: DiscoveryRequest<'_>,
     emit: &(dyn Fn(&[String]) + Sync),
-    versions: bool,
-    head_progress: Option<&crate::core::HeadProgress>,
 ) -> StartupDiscovery {
-    let root_prefix = prefix.to_string();
+    let DiscoveryRequest {
+        client,
+        bucket,
+        prefix,
+        start_after,
+        target_boundaries,
+        latency_sized,
+        timeout_secs,
+        window,
+        versions,
+        head_progress,
+    } = req;
     let root_start_after = start_after.filter(|s| !s.is_empty()).map(str::to_string);
     let target_window = std::sync::Arc::clone(window);
     let dynamic_target = move || -> usize {
@@ -202,7 +217,6 @@ pub async fn discover_startup_boundaries_sized(
             }
         }
     };
-    let _ = root_prefix;
     discover_with_paged_probe(
         prefix,
         &dynamic_target,
@@ -231,13 +245,15 @@ pub async fn discover_startup_boundaries_sized(
                 };
                 if versions {
                     return versions_probe_page(
-                        &client,
-                        &bucket,
-                        &window,
+                        &VersionsProbeEnv {
+                            client: &client,
+                            bucket: &bucket,
+                            window: &window,
+                            timeout_secs,
+                        },
                         &p,
                         page_start_after.as_deref(),
                         max_pages,
-                        timeout_secs,
                         &|first_page_prefixes| {
                             let mut early_bounds = first_page_prefixes.to_vec();
                             early_bounds.sort();
@@ -335,20 +351,23 @@ pub async fn discover_startup_boundaries_sized(
     .await
 }
 
+struct VersionsProbeEnv<'a> {
+    client: &'a crate::s3::S3Client,
+    bucket: &'a str,
+    window: &'a crate::window::Window,
+    timeout_secs: u64,
+}
+
 /// The structural probe of a `list --versions` run: the same pages over
 /// ListObjectVersions, whose keys include those with only a delete marker
 /// left (a namespace of deleted keys is empty to ListObjectsV2, and would
 /// list as one segment). Keys are counted in versions, as its listing pages
 /// are.
-#[allow(clippy::too_many_arguments)]
 async fn versions_probe_page(
-    client: &crate::s3::S3Client,
-    bucket: &str,
-    window: &crate::window::Window,
+    env: &VersionsProbeEnv<'_>,
     prefix: &str,
     start_after: Option<&str>,
     max_pages: usize,
-    timeout_secs: u64,
     early_emit: &(dyn Fn(&[String]) + Sync),
 ) -> Result<ProbePage, String> {
     let mut page = ProbePage {
@@ -365,10 +384,10 @@ async fn versions_probe_page(
     );
     for pages in 1.. {
         let got = crate::probe::versions_page(
-            window,
-            timeout_secs,
-            client,
-            bucket,
+            env.window,
+            env.timeout_secs,
+            env.client,
+            env.bucket,
             crate::probe::VersionsQuery {
                 prefix,
                 delimiter: Some("/"),
@@ -1492,23 +1511,42 @@ async fn size_flat_runs(
     (spans, proven_miss_key, sizes)
 }
 
+struct RunPartitionCtx<'a, 'b> {
+    run: &'b FlatRun,
+    tail_probe: Option<TailPageProbe<'a>>,
+    probe: PrefixKeyProbe<'a>,
+    scoped: crate::flat_cut::KeyProbe<'b>,
+    collector: &'b CutCollector<'b>,
+}
+
+struct DenseCutState<'a> {
+    share: usize,
+    scope_pages_est: usize,
+    scope_budget: &'a mut usize,
+    post_share: &'a mut usize,
+    post_scope_key: Option<&'a str>,
+}
+
 /// Phase A Path 1: Zero-RTT integer-page-aligned synthetic cuts for proven
 /// contiguous numeric/hex/UUID runs, overlapping tail refinement with optional
 /// post-scope tail probing in the same RTT.
-#[allow(clippy::too_many_arguments)]
 async fn phase_a_synthetic_dense_cuts(
-    run: &FlatRun,
+    ctx: &RunPartitionCtx<'_, '_>,
     dense: &crate::flat_cut::DenseRunSizing,
     last_hit: &str,
-    share: usize,
-    scope_pages_est: usize,
-    scope_budget: &mut usize,
-    post_share: &mut usize,
-    post_scope_key: Option<&str>,
-    tail_probe: Option<TailPageProbe<'_>>,
-    scoped: crate::flat_cut::KeyProbe<'_>,
-    collector: &CutCollector<'_>,
+    st: DenseCutState<'_>,
 ) -> (Vec<String>, bool, Option<Option<FlatRun>>) {
+    let run = ctx.run;
+    let tail_probe = ctx.tail_probe;
+    let scoped = ctx.scoped;
+    let collector = ctx.collector;
+    let DenseCutState {
+        share,
+        scope_pages_est,
+        scope_budget,
+        post_share,
+        post_scope_key,
+    } = st;
     let reached_f = dense.reached as f64;
     let next_f = dense.next as f64;
     let mut main_budget = (*scope_budget).max(1);
@@ -1529,8 +1567,7 @@ async fn phase_a_synthetic_dense_cuts(
         &run.first_key,
         &run.last_key,
         &run.prefix,
-        0.0,
-        reached_f,
+        (0.0, reached_f),
         main_step,
         max_main_cuts.saturating_sub(1),
         Some(last_hit),
@@ -1610,8 +1647,7 @@ async fn phase_a_synthetic_dense_cuts(
             &run.first_key,
             &run.last_key,
             &run.prefix,
-            last_hit_pos,
-            tail_pos,
+            (last_hit_pos, tail_pos),
             tail_step,
             tail_added_budget.saturating_sub(1),
             Some(tail_key.as_str()),
@@ -1829,16 +1865,14 @@ async fn phase_a_scale_probe_cuts(
 }
 
 /// Phase A Path 3: Monotonic residual-range bisection over uncovered gaps.
-#[allow(clippy::too_many_arguments)]
 async fn phase_a_residual_bisection(
-    run: &FlatRun,
+    ctx: &RunPartitionCtx<'_, '_>,
     span: Option<&RunSpan>,
     scope_budget: usize,
     post_scope_key: Option<&str>,
     phase_a_cuts: &mut Vec<String>,
-    probe: PrefixKeyProbe<'_>,
-    collector: &CutCollector<'_>,
 ) {
+    let run = ctx.run;
     let remaining = scope_budget.saturating_sub(phase_a_cuts.len());
     if remaining == 0 {
         return;
@@ -1867,10 +1901,10 @@ async fn phase_a_residual_bisection(
         frontier.push((lo, upper_bound));
     }
     let run_probe = |start_after: Option<String>| -> OptKeyProbeFut<'_> {
-        probe(run.prefix.clone(), start_after)
+        (ctx.probe)(run.prefix.clone(), start_after)
     };
     let emit_collected = |cuts: &[String]| {
-        collector.push_and_emit(cuts);
+        ctx.collector.push_and_emit(cuts);
     };
     let residual = discover_flat_boundaries_from_frontier_erased(
         &run.prefix,
@@ -1880,28 +1914,24 @@ async fn phase_a_residual_bisection(
         &emit_collected,
     )
     .await;
-    collector.push_and_emit(&residual);
+    ctx.collector.push_and_emit(&residual);
     phase_a_cuts.extend(residual);
 }
 
 /// Phase B: Post-scope tail sizing, scale cuts, or bounded bisection (at most once).
-#[allow(clippy::too_many_arguments)]
 async fn phase_b_post_scope_tail(
-    run: &FlatRun,
+    ctx: &RunPartitionCtx<'_, '_>,
     post_first: &str,
     post_share: usize,
     mut tail_page_outcome: Option<Option<FlatRun>>,
-    tail_probe: Option<TailPageProbe<'_>>,
-    probe: PrefixKeyProbe<'_>,
-    scoped: crate::flat_cut::KeyProbe<'_>,
-    collector: &CutCollector<'_>,
 ) {
-    collector.push_one_and_emit(post_first);
+    let run = ctx.run;
+    ctx.collector.push_one_and_emit(post_first);
     if post_share <= 1 {
         return;
     }
     if tail_page_outcome.is_none()
-        && let Some(tp) = tail_probe
+        && let Some(tp) = ctx.tail_probe
     {
         tail_page_outcome = Some(tp(run.prefix.clone(), post_first.to_string()).await);
     }
@@ -1916,7 +1946,7 @@ async fn phase_b_post_scope_tail(
                 &tail_run.first_key,
                 &tail_run.last_key,
                 &tail_run.prefix,
-                scoped,
+                ctx.scoped,
             )
             .await
                 && tail_span.post_scope_key.is_none()
@@ -1935,7 +1965,7 @@ async fn phase_b_post_scope_tail(
                     tail_span.next,
                     effective_post_budget,
                     crate::flat_cut::scale_candidates(effective_post_budget),
-                    scoped,
+                    ctx.scoped,
                 )
                 .await
                     && !tc.is_empty()
@@ -1945,7 +1975,7 @@ async fn phase_b_post_scope_tail(
                     if tc.len() > effective_post_budget {
                         tc = cap_boundaries(tc, effective_post_budget);
                     }
-                    collector.push_and_emit(&tc);
+                    ctx.collector.push_and_emit(&tc);
                     post_done = true;
                 }
             }
@@ -1954,9 +1984,9 @@ async fn phase_b_post_scope_tail(
     }
     if !post_done && effective_post_budget > 0 {
         let run_probe =
-            |sa: Option<String>| -> OptKeyProbeFut<'_> { probe(run.prefix.clone(), sa) };
+            |sa: Option<String>| -> OptKeyProbeFut<'_> { (ctx.probe)(run.prefix.clone(), sa) };
         let emit_collected = |cuts: &[String]| {
-            collector.push_and_emit(cuts);
+            ctx.collector.push_and_emit(cuts);
         };
         let post_cuts = discover_flat_boundaries_emitting_erased(
             &run.prefix,
@@ -1966,17 +1996,17 @@ async fn phase_b_post_scope_tail(
             &emit_collected,
         )
         .await;
-        collector.push_and_emit(&post_cuts);
+        ctx.collector.push_and_emit(&post_cuts);
     }
 }
 
-async fn partition_single_flat_run(
+async fn partition_single_flat_run<'a>(
     run: &FlatRun,
     share: usize,
     span: Option<RunSpan>,
     permits: &tokio::sync::Semaphore,
-    probe: PrefixKeyProbe<'_>,
-    tail_probe: Option<TailPageProbe<'_>>,
+    probe: PrefixKeyProbe<'a>,
+    tail_probe: Option<TailPageProbe<'a>>,
     emit: CutEmit<'_>,
 ) -> Vec<String> {
     let prefix = run.prefix.clone();
@@ -1988,6 +2018,13 @@ async fn partition_single_flat_run(
         })
     };
     let collector = CutCollector::new(share, emit);
+    let ctx = RunPartitionCtx {
+        run,
+        tail_probe,
+        probe,
+        scoped: &scoped,
+        collector: &collector,
+    };
     let post_scope_key: Option<String> = span
         .as_ref()
         .and_then(RunSpan::post_scope_key)
@@ -2015,17 +2052,16 @@ async fn partition_single_flat_run(
         && let Some(ref last_hit) = dense.last_hit_key
     {
         let (cuts, done, checked) = phase_a_synthetic_dense_cuts(
-            run,
+            &ctx,
             dense,
             last_hit,
-            share,
-            scope_pages_est,
-            &mut scope_budget,
-            &mut post_share,
-            post_scope_key.as_deref(),
-            tail_probe,
-            &scoped,
-            &collector,
+            DenseCutState {
+                share,
+                scope_pages_est,
+                scope_budget: &mut scope_budget,
+                post_share: &mut post_share,
+                post_scope_key: post_scope_key.as_deref(),
+            },
         )
         .await;
         phase_a_cuts = cuts;
@@ -2056,13 +2092,11 @@ async fn partition_single_flat_run(
 
     if !first_done {
         phase_a_residual_bisection(
-            run,
+            &ctx,
             span.as_ref(),
             scope_budget,
             post_scope_key.as_deref(),
             &mut phase_a_cuts,
-            probe,
-            &collector,
         )
         .await;
     }
@@ -2073,28 +2107,18 @@ async fn partition_single_flat_run(
         phase_a_cuts.sort();
         phase_a_cuts.dedup();
         if phase_a_cuts.last().is_none_or(|c| c.as_str() < post_first) {
-            phase_b_post_scope_tail(
-                run,
-                post_first,
-                post_share,
-                tail_page_outcome,
-                tail_probe,
-                probe,
-                &scoped,
-                &collector,
-            )
-            .await;
+            phase_b_post_scope_tail(&ctx, post_first, post_share, tail_page_outcome).await;
         }
     }
 
     collector.into_sorted_vec()
 }
 
-async fn partition_flat_runs_erased(
+async fn partition_flat_runs_erased<'a>(
     runs: &[FlatRun],
     budget: usize,
-    probe: PrefixKeyProbe<'_>,
-    tail_probe: Option<TailPageProbe<'_>>,
+    probe: PrefixKeyProbe<'a>,
+    tail_probe: Option<TailPageProbe<'a>>,
     emit: CutEmit<'_>,
 ) -> (Vec<String>, Option<String>) {
     if budget == 0 || runs.is_empty() {
@@ -2129,12 +2153,8 @@ async fn partition_flat_runs_erased(
     (boundaries, proven_miss_key)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn partition_wide_prefix_tail_with_scale_emitting<F, Fut, E>(
-    prefix: &str,
-    first_prefix: &str,
-    last_prefix: &str,
-    page_prefixes: usize,
+    tail_run: &FlatRun,
     scale: &crate::flat_cut::RunScale,
     budget: usize,
     probe: F,
@@ -2146,25 +2166,11 @@ where
     E: Fn(&[String]) + Send + Sync,
 {
     let probe_erased = |sa: Option<String>| -> OptKeyProbeFut<'_> { Box::pin(probe(sa)) };
-    partition_wide_prefix_tail_erased(
-        prefix,
-        first_prefix,
-        last_prefix,
-        page_prefixes,
-        scale,
-        budget,
-        &probe_erased,
-        &emit,
-    )
-    .await
+    partition_wide_prefix_tail_erased(tail_run, scale, budget, &probe_erased, &emit).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn partition_wide_prefix_tail_erased(
-    prefix: &str,
-    first_prefix: &str,
-    last_prefix: &str,
-    page_prefixes: usize,
+    tail_run: &FlatRun,
     scale: &crate::flat_cut::RunScale,
     budget: usize,
     probe: OptKeyProbe<'_>,
@@ -2173,6 +2179,10 @@ async fn partition_wide_prefix_tail_erased(
     if budget == 0 {
         return Vec::new();
     }
+    let prefix = tail_run.prefix.as_str();
+    let first_prefix = tail_run.first_key.as_str();
+    let last_prefix = tail_run.last_key.as_str();
+    let page_prefixes = tail_run.keys;
     let scoped = |sa: String| -> crate::flat_cut::KeyProbeFut<'_> { probe(Some(sa)) };
     let dense =
         match crate::flat_cut::size_run_pages_dense_with_scale_erased(scale, first_prefix, &scoped)

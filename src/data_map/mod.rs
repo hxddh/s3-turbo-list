@@ -5,8 +5,8 @@ mod ndjson;
 
 pub(crate) use diff::DIFF_ORDER_VIOLATION;
 pub use diff::{
-    ChecksumVerifier, DiffOptions, DiffProgress, DiffRanges, DiffTally, RangeOrder, RangeOut,
-    data_map_task_diff_streaming_with_wal, merge_range,
+    ChecksumVerifier, DiffOptions, DiffProgress, DiffRanges, DiffStreamOutput, DiffTally,
+    MergeRangeSpec, RangeOrder, RangeOut, data_map_task_diff_streaming_with_wal, merge_range,
 };
 #[cfg(feature = "bench-internals")]
 pub use ndjson::data_map_task_list_blocking_writer_with;

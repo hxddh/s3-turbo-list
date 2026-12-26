@@ -12,7 +12,6 @@
     clippy::new_without_default,
     clippy::result_large_err,
     clippy::should_implement_trait,
-    clippy::too_many_arguments,
     clippy::type_complexity
 )]
 
@@ -69,7 +68,7 @@ pub mod __bench {
         storage_class_code,
     };
     pub use crate::data_map::{
-        DiffOptions, DiffRanges, DiffTally, RangeOrder, RangeOut,
+        DiffOptions, DiffRanges, DiffStreamOutput, DiffTally, MergeRangeSpec, RangeOrder, RangeOut,
         data_map_task_diff_streaming_with_wal, data_map_task_list_blocking_writer_with,
         data_map_task_list_streaming_with_wal, merge_range,
     };
