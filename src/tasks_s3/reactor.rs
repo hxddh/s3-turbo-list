@@ -223,23 +223,30 @@ impl SideBoundState {
             return;
         }
         let mut inner = self.inner.lock().unwrap();
-        // Coalesce overlapping/adjacent gaps; if already covered, no-op.
-        for (lo, hi) in &mut inner.gaps {
-            if after >= lo.as_str() && next_key <= hi.as_str() {
+        let mut new_lo = after.to_string();
+        let mut new_hi = next_key.to_string();
+        let mut i = 0usize;
+        while i < inner.gaps.len() {
+            let (lo, hi) = &inner.gaps[i];
+            if new_lo.as_str() >= lo.as_str() && new_hi.as_str() <= hi.as_str() {
                 return;
             }
-            if after <= hi.as_str() && next_key >= lo.as_str() {
-                if after < lo.as_str() {
-                    *lo = after.to_string();
+            // Merge ONLY open intervals with a strict intersection; adjacent
+            // intervals `(a, b)` and `(b, c)` are separated by real key `b`.
+            if new_lo.as_str() < hi.as_str() && new_hi.as_str() > lo.as_str() {
+                if lo.as_str() < new_lo.as_str() {
+                    new_lo = lo.clone();
                 }
-                if next_key > hi.as_str() {
-                    *hi = next_key.to_string();
+                if hi.as_str() > new_hi.as_str() {
+                    new_hi = hi.clone();
                 }
-                return;
+                inner.gaps.swap_remove(i);
+            } else {
+                i += 1;
             }
         }
         if inner.gaps.len() < MAX_SIDE_BOUND_GAPS {
-            inner.gaps.push((after.to_string(), next_key.to_string()));
+            inner.gaps.push((new_lo, new_hi));
         }
     }
 

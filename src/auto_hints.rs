@@ -61,13 +61,22 @@ pub struct StartupDiscovery {
     /// entry seen holds structure discovery never saw, and without these it
     /// would be one segment however large.
     pub tails: Vec<TailRun>,
-    /// `true` when the root delimiter probe returned `keys == 0 && !truncated`
-    /// and every returned CommonPrefix fit within `boundaries` without capping
-    /// — proving every object in the listing lives inside one of these exact
-    /// leaf prefixes so segments can scope `prefix = boundary` with zero
-    /// boundary overshoot.
+    /// `true` when discovery proved a complete, untruncated cover of the key
+    /// space by pairwise prefix-free leaf directories (`boundaries`) plus all
+    /// direct keys at expanded ancestors (`exact_direct_keys`) without capping
+    /// — allowing segments to scope `prefix = boundary` with zero boundary
+    /// overshoot.
     pub exact_leaf_prefixes: bool,
+    /// Direct non-prefix keys observed at the root or expanded ancestor levels
+    /// when `exact_leaf_prefixes` is `true` (or on a small untruncated
+    /// prefix-free root page), capped at `MAX_EXACT_DIRECT_KEYS` so exact leaf
+    /// scoping never misses root/ancestor files like `_SUCCESS` or `README.md`.
+    pub exact_direct_keys: Vec<String>,
 }
+
+/// Maximum number of direct root/ancestor keys captured for exact leaf-prefix
+/// scoping before falling back to open-range listing.
+pub(crate) const MAX_EXACT_DIRECT_KEYS: usize = 64;
 
 /// The unseen rest of a truncated delimiter probe: every key under `prefix`
 /// after `after` (the last CommonPrefix or key the probe returned).
@@ -240,6 +249,7 @@ pub async fn discover_startup_boundaries_sized(
                 }
                 let mut prefixes: Vec<String> = Vec::new();
                 let mut total_keys = 0usize;
+                let mut direct_keys: Vec<String> = Vec::new();
                 let mut first: Option<String> = None;
                 let mut last: Option<String> = None;
                 let mut token: Option<String> = None;
@@ -269,6 +279,13 @@ pub async fn discover_startup_boundaries_sized(
                     let first_key = page.objects.first_key().map(str::to_string);
                     let last_key = page.objects.last_key().map(str::to_string);
                     total_keys += keys;
+                    if total_keys <= MAX_EXACT_DIRECT_KEYS {
+                        for i in 0..keys {
+                            direct_keys.push(page.objects.key(i).to_string());
+                        }
+                    } else if !direct_keys.is_empty() {
+                        direct_keys.clear();
+                    }
                     if first.is_none() {
                         first = first_key;
                     }
@@ -298,12 +315,16 @@ pub async fn discover_startup_boundaries_sized(
                     if will_continue {
                         continue;
                     }
+                    if truncated {
+                        direct_keys.clear();
+                    }
                     break Ok(ProbePage {
                         prefixes,
                         truncated,
                         keys: total_keys,
                         first_key: first,
                         last_key: last,
+                        direct_keys,
                     });
                 }
             }
@@ -336,6 +357,7 @@ async fn versions_probe_page(
         keys: 0,
         first_key: None,
         last_key: None,
+        direct_keys: Vec::new(),
     };
     let (mut key_marker, mut version_marker): (Option<String>, Option<String>) = (
         start_after.filter(|s| !s.is_empty()).map(str::to_string),
@@ -357,6 +379,11 @@ async fn versions_probe_page(
         )
         .await?;
         page.keys += got.rows;
+        if page.keys <= MAX_EXACT_DIRECT_KEYS {
+            page.direct_keys.extend(got.keys.iter().cloned());
+        } else if !page.direct_keys.is_empty() {
+            page.direct_keys.clear();
+        }
         if page.first_key.is_none() {
             page.first_key = got.keys.first().cloned();
         }
@@ -383,6 +410,12 @@ async fn versions_probe_page(
         key_marker = got.next_key_marker;
         version_marker = got.next_version_marker;
     }
+    if page.truncated {
+        page.direct_keys.clear();
+    } else {
+        page.direct_keys.sort();
+        page.direct_keys.dedup();
+    }
     Ok(page)
 }
 
@@ -396,6 +429,9 @@ pub struct ProbePage {
     pub first_key: Option<String>,
     /// Last `<Contents>` key of the page, if any.
     pub last_key: Option<String>,
+    /// Direct non-prefix keys returned on an untruncated page when
+    /// `keys <= MAX_EXACT_DIRECT_KEYS`.
+    pub direct_keys: Vec<String>,
 }
 
 /// The flat run a probed page shows, if it is worth bisecting: the page was
@@ -450,6 +486,10 @@ where
     FKFut: std::future::Future<Output = Result<Option<String>, String>>,
 {
     let mut boundaries: BTreeSet<String> = BTreeSet::new();
+    let mut expanded_ancestors: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut exact_direct_keys: BTreeSet<String> = BTreeSet::new();
+    let mut tree_complete = true;
     let mut frontier: Vec<String> = vec![prefix.to_string()];
     let mut probed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut fast_forwarded = false;
@@ -488,6 +528,9 @@ where
                 frontier
                     .retain(|p| p.as_str() >= cursor.as_str() || cursor.starts_with(p.as_str()));
                 let passed = before.saturating_sub(frontier.len());
+                if passed > 0 {
+                    tree_complete = false;
+                }
                 if frontier.is_empty() {
                     boundaries.retain(|b| b.as_str() > cursor.as_str());
                     small_tree_cap = Some(2);
@@ -508,16 +551,27 @@ where
         }
         let max_probes_this_level =
             if depth >= 2 && !was_fast_forward_wave && prev_branching_factor >= 4 {
-                let need = target_boundaries.saturating_sub(boundaries.len());
-                need.div_ceil(prev_branching_factor)
-                    .clamp(4, 16)
-                    .min(STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL)
+                if tree_complete && !root_page_truncated && frontier.len() <= 16 {
+                    // Complete small intermediate level (e.g. 10 months under a single
+                    // year): probe all siblings in 1 RTT so exact leaf scoping covers
+                    // 100% of the tree with zero boundary overshoot.
+                    frontier.len()
+                } else {
+                    let need = target_boundaries.saturating_sub(boundaries.len());
+                    need.div_ceil(prev_branching_factor)
+                        .clamp(4, 16)
+                        .min(STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL)
+                }
             } else {
                 STARTUP_DISCOVERY_MAX_PROBES_PER_LEVEL
             };
         // Probe a spread of the level, not its first prefixes: those all sit
         // at the start of the key space.
+        let pre_spread_len = frontier.len();
         let level = spread(std::mem::take(&mut frontier), max_probes_this_level);
+        if level.len() < pre_spread_len {
+            tree_complete = false;
+        }
         for p in &level {
             probed.insert(p.clone());
         }
@@ -570,8 +624,12 @@ where
             }
         }
         drop(in_flight);
+        if answered < level_len {
+            tree_complete = false;
+        }
         for (parent, result) in level.iter().zip(results) {
             let Some(result) = result else {
+                tree_complete = false;
                 continue;
             };
             match result {
@@ -616,6 +674,27 @@ where
                             });
                         }
                     }
+                    if page.truncated || wide_scale_root {
+                        tree_complete = false;
+                    } else if depth == 0 || !page.prefixes.is_empty() {
+                        // This node is being replaced by its child prefixes (or
+                        // is the root); capture all direct keys here so exact
+                        // leaf scoping never omits direct root/ancestor files.
+                        if page.keys > MAX_EXACT_DIRECT_KEYS || page.direct_keys.len() != page.keys
+                        {
+                            tree_complete = false;
+                        } else if tree_complete {
+                            for k in &page.direct_keys {
+                                exact_direct_keys.insert(k.clone());
+                            }
+                            if exact_direct_keys.len() > MAX_EXACT_DIRECT_KEYS {
+                                tree_complete = false;
+                            }
+                            if depth > 0 && !page.prefixes.is_empty() {
+                                expanded_ancestors.insert(parent.clone());
+                            }
+                        }
+                    }
                     if wide_scale_root {
                         // Wide numeric/hex top-level prefix series (e.g.
                         // `0000/`..`ffff/`): emit a light spread of Page-1
@@ -638,6 +717,7 @@ where
                     }
                 }
                 Err(e) => {
+                    tree_complete = false;
                     log::warn!(
                         "Startup discovery probe failed at depth {} for prefix '{}': {}",
                         depth,
@@ -685,6 +765,7 @@ where
             if !chain.is_empty() {
                 fast_forwarded = true;
                 fast_forward_wave = true;
+                tree_complete = false;
                 frontier.extend(chain);
             }
         }
@@ -707,6 +788,9 @@ where
                 frontier
                     .retain(|p| p.as_str() >= cursor.as_str() || cursor.starts_with(p.as_str()));
                 let passed = before.saturating_sub(frontier.len());
+                if passed > 0 {
+                    tree_complete = false;
+                }
                 if frontier.is_empty() {
                     boundaries.retain(|b| b.as_str() > cursor.as_str());
                     small_tree_cap = Some(2);
@@ -725,13 +809,15 @@ where
                 }
             }
         }
+        let leaf_count = boundaries.len().saturating_sub(expanded_ancestors.len());
         let depth0_early_stop = 16.min(target_boundaries);
         let done_here = frontier.is_empty()
-            || boundaries.len() >= target_boundaries
+            || leaf_count >= target_boundaries
             || (depth == 0
                 && !root_page_truncated
-                && root_page_keys == 0
-                && boundaries.len() >= depth0_early_stop)
+                && tree_complete
+                && root_page_keys <= MAX_EXACT_DIRECT_KEYS
+                && leaf_count >= depth0_early_stop)
             || (depth + 1 >= STARTUP_DISCOVERY_MAX_DEPTH
                 && frontier.len() > STARTUP_DISCOVERY_NARROW_WIDTH)
             || depth + 1 >= STARTUP_DISCOVERY_NARROW_MAX_DEPTH;
@@ -740,8 +826,21 @@ where
         }
         // Never emit a single boundary while still descending (e.g. `["y=2026/"]`):
         // 1 boundary gives zero parallelism while prematurely truncating Segment 0's
-        // first page and starving `head_progress`.
-        if boundaries.len() >= 2 && boundaries.len() > emitted {
+        // first page and starving `head_progress`. Also hold emitting a medium
+        // complete intermediate frontier (4..=16 dirs, e.g. 10–12 months with
+        // 1 RTT left) so the final leaf wave arrives with `split_count == 0` and
+        // enables exact leaf scoping, without delaying 2–3 dir roots whose
+        // directories may each contain large flat runs.
+        let hold_for_exact_leaves = !done_here
+            && tree_complete
+            && !root_page_truncated
+            && !fast_forwarded
+            && flat_runs.is_empty()
+            && tails.is_empty()
+            && frontier.len() >= 4
+            && frontier.len() <= 16
+            && leaf_count < target_boundaries;
+        if !hold_for_exact_leaves && boundaries.len() >= 2 && boundaries.len() > emitted {
             emitted = boundaries.len();
             let emit_cap = if root_page_truncated && !tails.is_empty() && boundaries.len() >= 1000 {
                 (target_boundaries / 4).clamp(8, 24).min(target_boundaries)
@@ -759,8 +858,6 @@ where
     }
 
     let final_target = target_fn();
-    let total_found = boundaries.len();
-    let all_boundaries: Vec<String> = boundaries.into_iter().collect();
     let exact_leaf_limit = if final_target >= crate::window::AUTO_START * 2 {
         crate::window::AUTO_CEILING
     } else {
@@ -768,15 +865,33 @@ where
             .saturating_mul(2)
             .min(crate::window::AUTO_CEILING)
     };
-    let all_exact_leaf = small_tree_cap.is_none()
+    let leaf_boundaries: Vec<String> = if tree_complete && !expanded_ancestors.is_empty() {
+        boundaries
+            .iter()
+            .filter(|b| !expanded_ancestors.contains(b.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        boundaries.iter().cloned().collect()
+    };
+    let min_exact_leaves = 16.min(final_target).max(4);
+    let all_exact_leaf = tree_complete
+        && !fast_forwarded
+        && small_tree_cap.is_none()
         && !root_page_truncated
-        && root_page_keys == 0
-        && all_boundaries.len() >= 2
-        && all_boundaries.len() <= exact_leaf_limit
+        && exact_direct_keys.len() <= MAX_EXACT_DIRECT_KEYS
+        && leaf_boundaries.len() >= min_exact_leaves
+        && leaf_boundaries.len() <= exact_leaf_limit
         && flat_runs.is_empty()
         && tails.is_empty()
-        && all_boundaries.iter().all(|b| b.ends_with('/'))
-        && all_boundaries.windows(2).all(|w| !w[1].starts_with(&w[0]));
+        && leaf_boundaries.iter().all(|b| b.ends_with('/'))
+        && leaf_boundaries.windows(2).all(|w| !w[1].starts_with(&w[0]));
+    let all_boundaries: Vec<String> = if all_exact_leaf {
+        leaf_boundaries
+    } else {
+        boundaries.into_iter().collect()
+    };
+    let total_found = all_boundaries.len();
     // Keep all exact leaf prefixes when they fit within `exact_leaf_limit`
     // (e.g. a single untruncated root page of 1,000 leaf directories in auto
     // or high-concurrency mode): dropping a few to match a smaller structural
@@ -796,6 +911,15 @@ where
     }
     let capped = cap_boundaries(all_boundaries, cap_limit);
     let exact_leaf_prefixes = all_exact_leaf && capped.len() == total_found;
+    let exact_direct_keys = if tree_complete
+        && !root_page_truncated
+        && exact_direct_keys.len() <= MAX_EXACT_DIRECT_KEYS
+        && (exact_leaf_prefixes || capped.is_empty())
+    {
+        exact_direct_keys.into_iter().collect()
+    } else {
+        Vec::new()
+    };
     StartupDiscovery {
         boundaries: capped,
         root_page_truncated,
@@ -805,6 +929,7 @@ where
         root_last_key,
         tails,
         exact_leaf_prefixes,
+        exact_direct_keys,
     }
 }
 

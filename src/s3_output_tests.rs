@@ -402,11 +402,19 @@ mod whitebox_s3_mock {
                                     drop(stream);
                                     return;
                                 }
-                                let mut hdr = format!(
-                                    "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
-                                    resp.status,
-                                    resp.body.len()
-                                );
+                                let has_content_length = resp
+                                    .headers
+                                    .iter()
+                                    .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+                                let mut hdr = if has_content_length {
+                                    format!("HTTP/1.1 {} OK\r\nConnection: close\r\n", resp.status)
+                                } else {
+                                    format!(
+                                        "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                                        resp.status,
+                                        resp.body.len()
+                                    )
+                                };
                                 for (k, v) in &resp.headers {
                                     hdr.push_str(&format!("{k}: {v}\r\n"));
                                 }
@@ -1092,5 +1100,292 @@ mod whitebox_s3_mock {
                 "weak ETag must never be sent in If-Match"
             );
         });
+    }
+
+    #[test]
+    fn multipart_complete_ambiguous_self_404_heals_commit_and_single_part() {
+        // [P1-S3OUT-MP-SELF-404] Both `commit()` and `commit_single_part()` must
+        // self-heal via HeadObject(Content-Length) when attempt 1 of
+        // CompleteMultipartUpload persists the object then returns 500, and
+        // attempt 2 receives self-404 NoSuchUpload.
+        for use_single_part in [false, true] {
+            let objects = Arc::new(Mutex::new(
+                std::collections::BTreeMap::<String, Vec<u8>>::new(),
+            ));
+            let uploads = Arc::new(Mutex::new(
+                std::collections::BTreeMap::<String, Vec<Vec<u8>>>::new(),
+            ));
+            let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
+            let complete_calls = Arc::new(AtomicUsize::new(0));
+            let head_calls = Arc::new(AtomicUsize::new(0));
+            let obj_srv = Arc::clone(&objects);
+            let up_srv = Arc::clone(&uploads);
+            let del_srv = Arc::clone(&deleted);
+            let comp_srv = Arc::clone(&complete_calls);
+            let head_srv = Arc::clone(&head_calls);
+
+            let server = MockS3Server::start(move |request, seq| {
+                let key = request
+                    .path
+                    .trim_start_matches('/')
+                    .split_once('/')
+                    .map(|(_, k)| k.to_string())
+                    .unwrap_or_default();
+                match request.method.as_str() {
+                    "POST" if request.query.contains_key("uploads") => {
+                        let uid = format!("uid-{seq}");
+                        up_srv.lock().unwrap().insert(uid.clone(), Vec::new());
+                        MockResponse::ok_xml(format!(
+                            "<?xml version=\"1.0\"?><InitiateMultipartUploadResult><Bucket>bkt</Bucket><Key>{key}</Key><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"
+                        ))
+                    }
+                    "PUT" if request.query.contains_key("uploadId") => {
+                        let uid = request.query.get("uploadId").cloned().unwrap_or_default();
+                        if let Some(parts) = up_srv.lock().unwrap().get_mut(&uid) {
+                            parts.push(request.body.clone());
+                        }
+                        MockResponse {
+                            status: 200,
+                            headers: vec![("ETag".to_string(), format!("\"part-{seq}\""))],
+                            body: Vec::new(),
+                            drop_conn: false,
+                        }
+                    }
+                    "POST" if request.query.contains_key("uploadId") => {
+                        let uid = request.query.get("uploadId").cloned().unwrap_or_default();
+                        let call = comp_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(parts) = up_srv.lock().unwrap().remove(&uid) {
+                            let merged: Vec<u8> = parts.into_iter().flatten().collect();
+                            obj_srv.lock().unwrap().insert(key.clone(), merged);
+                            if call == 1 {
+                                // Attempt 1 merged & persisted the object, then failed with 500.
+                                return MockResponse::error(
+                                    500,
+                                    "InternalError",
+                                    "response lost after merge",
+                                );
+                            }
+                            return MockResponse::ok_xml(format!(
+                                "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><Key>{key}</Key><ETag>\"merged-2\"</ETag></CompleteMultipartUploadResult>"
+                            ));
+                        }
+                        // Attempt 2 sees uploadId already consumed by attempt 1 -> 404 NoSuchUpload.
+                        MockResponse::error(404, "NoSuchUpload", "upload already completed")
+                    }
+                    "HEAD" => {
+                        head_srv.fetch_add(1, Ordering::SeqCst);
+                        match obj_srv.lock().unwrap().get(&key) {
+                            Some(bytes) => MockResponse {
+                                status: 200,
+                                headers: vec![
+                                    ("Content-Length".to_string(), bytes.len().to_string()),
+                                    ("ETag".to_string(), "\"merged-2\"".to_string()),
+                                ],
+                                body: Vec::new(),
+                                drop_conn: false,
+                            },
+                            None => MockResponse::error(404, "NoSuchKey", "missing"),
+                        }
+                    }
+                    "DELETE" => {
+                        del_srv.lock().unwrap().push(key);
+                        MockResponse::empty_ok()
+                    }
+                    _ => MockResponse::empty_ok(),
+                }
+            });
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                use crate::parquet_output::AsyncByteSink;
+                let creds = Arc::new(crate::s3::credentials::CredentialsCache::new(Some(
+                    crate::s3::credentials::Credentials::new("k", "s", None, None).into_provider(),
+                )));
+                let shared = crate::s3::S3Shared {
+                    transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
+                    credentials: creds,
+                    default_region: Some("us-east-1".to_string()),
+                    no_sign_request: false,
+                };
+                let client = crate::s3::S3Client::new(
+                    &shared,
+                    "bkt",
+                    Some("us-east-1"),
+                    Some(&server.endpoint()),
+                    true,
+                )
+                .unwrap();
+                // 64-byte multipart part threshold so a 128-byte part uses Multipart Upload.
+                let out =
+                    crate::s3_output::S3Output::new_with_retry(client, "bkt", "out/", 5, 64, 3, 0);
+                let sink = crate::s3_output::PartSink::S3(Arc::clone(&out));
+                let mut writer = sink.open(0).await.unwrap();
+                let payload = bytes::Bytes::from(vec![b'P'; 128]);
+                writer.write(payload.clone()).await.unwrap();
+                writer.complete().await.unwrap();
+
+                if use_single_part {
+                    let (name, bytes) = out
+                        .commit_single_part(0)
+                        .await
+                        .expect("commit_single_part must self-heal on ambiguous self-404");
+                    assert_eq!(bytes, 128);
+                    let key = format!("out/{name}");
+                    assert_eq!(objects.lock().unwrap().get(&key), Some(&payload.to_vec()));
+                } else {
+                    let committed = out
+                        .commit(&[crate::core::OutputPart {
+                            index: 0,
+                            rows: 10,
+                            objects: 10,
+                            folders: 0,
+                            data_bytes: 128,
+                            min_key: Some("a".to_string()),
+                            max_key: Some("z".to_string()),
+                            diff: crate::core::DiffCounts::default(),
+                            prefix_sketch: Vec::new(),
+                        }])
+                        .await
+                        .expect("commit must self-heal on ambiguous self-404");
+                    assert_eq!(committed.len(), 1);
+                    assert_eq!(committed[0].bytes, 128);
+                    let key = committed[0]
+                        .url
+                        .strip_prefix("s3://bkt/")
+                        .unwrap()
+                        .to_string();
+                    assert_eq!(objects.lock().unwrap().get(&key), Some(&payload.to_vec()));
+                }
+                assert_eq!(
+                    complete_calls.load(Ordering::SeqCst),
+                    2,
+                    "expected attempt 1 (500) + attempt 2 (self-404)"
+                );
+                assert!(
+                    head_calls.load(Ordering::SeqCst) >= 1,
+                    "expected HeadObject verification after ambiguous self-404"
+                );
+                assert!(
+                    deleted.lock().unwrap().is_empty(),
+                    "healed multipart part must NEVER be deleted: {:?}",
+                    deleted.lock().unwrap()
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn put_checkpoint_501_fallback_runs_fail_closed_head_check() {
+        // [P1-S3OUT-501-DEADCODE] HTTP 501 must NOT be marked ever_ambiguous:
+        // when `_checkpoint` is absent, HEAD 404 -> unconditional PUT succeeds;
+        // when `_checkpoint` already exists, HEAD 200 -> fail-closed rejection.
+        for already_exists in [false, true] {
+            let objects = Arc::new(Mutex::new(
+                std::collections::BTreeMap::<String, Vec<u8>>::new(),
+            ));
+            if already_exists {
+                objects
+                    .lock()
+                    .unwrap()
+                    .insert("out/_checkpoint".to_string(), b"existing".to_vec());
+            }
+            let head_calls = Arc::new(AtomicUsize::new(0));
+            let obj_srv = Arc::clone(&objects);
+            let head_srv = Arc::clone(&head_calls);
+
+            let server = MockS3Server::start(move |request, _| {
+                let key = request
+                    .path
+                    .trim_start_matches('/')
+                    .split_once('/')
+                    .map(|(_, k)| k.to_string())
+                    .unwrap_or_default();
+                match request.method.as_str() {
+                    "PUT" => {
+                        if request.header("if-none-match").is_some()
+                            || request.header("if-match").is_some()
+                        {
+                            return MockResponse::error(
+                                501,
+                                "NotImplemented",
+                                "conditional headers unsupported",
+                            );
+                        }
+                        obj_srv.lock().unwrap().insert(key, request.body.clone());
+                        MockResponse::empty_ok()
+                    }
+                    "HEAD" => {
+                        head_srv.fetch_add(1, Ordering::SeqCst);
+                        if obj_srv.lock().unwrap().contains_key(&key) {
+                            MockResponse::empty_ok()
+                        } else {
+                            MockResponse::error(404, "NoSuchKey", "missing")
+                        }
+                    }
+                    _ => MockResponse::empty_ok(),
+                }
+            });
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let creds = Arc::new(crate::s3::credentials::CredentialsCache::new(Some(
+                    crate::s3::credentials::Credentials::new("k", "s", None, None).into_provider(),
+                )));
+                let shared = crate::s3::S3Shared {
+                    transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
+                    credentials: creds,
+                    default_region: Some("us-east-1".to_string()),
+                    no_sign_request: false,
+                };
+                let client = crate::s3::S3Client::new(
+                    &shared,
+                    "bkt",
+                    Some("us-east-1"),
+                    Some(&server.endpoint()),
+                    true,
+                )
+                .unwrap();
+                let out = crate::s3_output::S3Output::new_with_retry(
+                    client,
+                    "bkt",
+                    "out/",
+                    5,
+                    1024 * 1024,
+                    2,
+                    0,
+                );
+                let cp = crate::checkpoint::Checkpoint::new(
+                    "run1".into(),
+                    test_checkpoint_identity(),
+                    vec![],
+                    vec![],
+                )
+                .with_seq(1);
+                let res = out.put_checkpoint(&cp).await;
+                assert_eq!(head_calls.load(Ordering::SeqCst), 1);
+                if already_exists {
+                    assert!(
+                        matches!(
+                            res,
+                            Err(crate::s3_output::PutCheckpointError::NotPersisted(_))
+                        ),
+                        "501 fallback must fail closed when HEAD sees existing _checkpoint: {res:?}"
+                    );
+                    assert_eq!(
+                        objects.lock().unwrap().get("out/_checkpoint"),
+                        Some(&b"existing".to_vec())
+                    );
+                } else {
+                    res.expect("501 fallback must succeed after HEAD 404");
+                    assert!(objects.lock().unwrap().contains_key("out/_checkpoint"));
+                }
+            });
+        }
     }
 }

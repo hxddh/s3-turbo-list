@@ -279,7 +279,8 @@ impl SideState {
                 summary_only: true,
                 want_trace_headers: false,
             };
-            let permit = self.side.window.acquire(Kind::Probe).await;
+            let mut permit = self.side.window.acquire(Kind::Probe).await;
+            permit.mark_dispatched();
             let sent = Instant::now();
             let (kind, message) =
                 match tokio::time::timeout(retry.timeout, self.side.client.list_objects_v2(&req))

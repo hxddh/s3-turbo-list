@@ -61,7 +61,7 @@ fn text_rows_match_serde_renderings_byte_for_byte() {
                     sod % 60
                 )
             };
-            let mut want = serde_json::to_vec(&Row {
+            let mut want_str = serde_json::to_string(&Row {
                 key,
                 size,
                 last_modified: (ms != crate::core::LAST_MODIFIED_NULL).then(|| format_ms(ms)),
@@ -69,10 +69,15 @@ fn text_rows_match_serde_renderings_byte_for_byte() {
                 storage_class: (!class.is_empty()).then_some(class),
             })
             .unwrap();
-            want.push(b'\n');
+            // NDJSON escapes U+2028/U+2029 so line-splitting parsers (Python
+            // splitlines(), JS/jq streams) never split a single record.
+            want_str = want_str
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            want_str.push('\n');
             assert_eq!(
                 String::from_utf8_lossy(&ndjson),
-                String::from_utf8_lossy(&want),
+                want_str,
                 "ndjson row for {key:?}"
             );
         }

@@ -512,6 +512,18 @@ async fn flat_list(
     let window = &ctx.window;
     loop {
         let token_ref = page_token.as_deref();
+        let req_max_keys = if !express_dir_tree
+            && delimiter_opt.is_none()
+            && start_after.is_empty()
+            && token_ref.is_none()
+            && control.scoped_prefix().is_some_and(|p| {
+                let (until, excl) = control.current_end_spec();
+                !excl && until.as_deref() == Some(p)
+            }) {
+            Some(1)
+        } else {
+            ctx.max_keys
+        };
         let (response, traced) = fetch_hedged_page(
             ctx,
             window,
@@ -531,7 +543,7 @@ async fn flat_list(
                     },
                     continuation_token: token_ref,
                     delimiter: delimiter_opt,
-                    max_keys: ctx.max_keys,
+                    max_keys: req_max_keys,
                     summary_only: ctx.summary_only,
                     want_trace_headers: ctx.trace_writer.is_some(),
                 };

@@ -83,12 +83,25 @@ impl SplitRange {
 /// Strict upper bound for all keys under a `/`-terminated directory prefix `dir`
 /// that lies strictly before any lexicographically greater non-nested sibling
 /// directory prefix: replaces trailing `'/'` (`0x2F`) with `'0'` (`0x30`).
-pub(super) fn prev_dir_resume_cursor(dir: &str) -> Option<String> {
+pub(crate) fn prev_dir_resume_cursor(dir: &str) -> Option<String> {
     let stem = dir.strip_suffix('/')?;
     let mut out = String::with_capacity(dir.len());
     out.push_str(stem);
     out.push('0');
     Some(out)
+}
+
+/// Exclusive `DiffProgress` resume cursor immediately following an exact-leaf
+/// predecessor `pred` (either a `/`-terminated directory prefix or an exact
+/// direct-file key).
+fn exact_pred_resume_cursor(pred: &str) -> Option<String> {
+    if pred.ends_with('/') {
+        prev_dir_resume_cursor(pred)
+    } else if !pred.is_empty() {
+        Some(pred.to_string())
+    } else {
+        None
+    }
 }
 
 /// Soft queue watermark above which new speculative runtime split probes pause
@@ -891,7 +904,8 @@ impl SegmentControl {
             // both sides so even a 0-byte directory marker equal to `cuts[i]`
             // is owned exclusively by child `i` (`prefix = cuts[i]`,
             // `start_after = None`), finishing with `IsTruncated = false` at
-            // zero boundary overshoot.
+            // zero boundary overshoot. Direct root/ancestor files (not ending
+            // with `/`) set `end = Some(key)` so S3 matches only that exact key.
             inner.end_exclusive = true;
             if let Some(ti) = twin_inner.as_mut() {
                 ti.end_exclusive = true;
@@ -903,11 +917,12 @@ impl SegmentControl {
                 } else {
                     Some(cuts[i - 1].as_str())
                 };
+                let end = (!prefix.ends_with('/')).then(|| prefix.clone());
                 children.push(SplitRange {
                     start: String::new(),
-                    end: None,
+                    end,
                     scoped_prefix: Some(prefix.clone()),
-                    resume_start: pred.and_then(prev_dir_resume_cursor),
+                    resume_start: pred.and_then(exact_pred_resume_cursor),
                     end_exclusive: false,
                     parent: 0,
                     from_discovery: true,
@@ -1034,11 +1049,12 @@ impl SegmentControl {
                 } else {
                     Some(cuts_left[i - 1].as_str())
                 };
+                let end = (!prefix.ends_with('/')).then(|| prefix.clone());
                 children.push(SplitRange {
                     start: String::new(),
-                    end: None,
+                    end,
                     scoped_prefix: Some(prefix.clone()),
-                    resume_start: pred.and_then(prev_dir_resume_cursor),
+                    resume_start: pred.and_then(exact_pred_resume_cursor),
                     end_exclusive: false,
                     parent: index,
                     from_discovery: true,

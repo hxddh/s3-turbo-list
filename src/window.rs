@@ -533,20 +533,35 @@ pub struct Permit<'a> {
     kind: Kind,
     quiet: bool,
     done: bool,
+    dispatched: bool,
 }
 
 impl Permit<'_> {
+    /// Mark that the underlying HTTP request has been dispatched on the wire.
+    /// For `Kind::Probe`, counts the probe immediately so mid-flight
+    /// cancellation (e.g. discovery abort or quorum cutoff) still reflects
+    /// actual wire probes 1:1 without double-counting on `finish()`.
+    #[inline]
+    pub fn mark_dispatched(&mut self) {
+        if self.kind == Kind::Probe && !self.dispatched {
+            self.dispatched = true;
+            self.window.probes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Release the slot and report how the request went.
     pub fn finish(mut self, outcome: Outcome) {
         self.done = true;
-        self.window.release(self.kind, self.quiet, Some(outcome));
+        self.window
+            .release(self.kind, self.quiet, self.dispatched, Some(outcome));
     }
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.window.release(self.kind, self.quiet, None);
+            self.window
+                .release(self.kind, self.quiet, self.dispatched, None);
         }
     }
 }
@@ -809,6 +824,7 @@ impl Window {
             kind,
             quiet,
             done: false,
+            dispatched: false,
         })
     }
 
@@ -849,7 +865,7 @@ impl Window {
         }
     }
 
-    fn release(&self, kind: Kind, quiet: bool, outcome: Option<Outcome>) {
+    fn release(&self, kind: Kind, quiet: bool, dispatched: bool, outcome: Option<Outcome>) {
         let cost = kind.units();
         let prev_units = self.units.fetch_sub(cost, Ordering::AcqRel);
         self.tick_occupancy(prev_units);
@@ -857,11 +873,13 @@ impl Window {
         if kind == Kind::List {
             self.pages_in_flight.fetch_sub(1, Ordering::Relaxed);
         }
-        if kind == Kind::Probe && outcome.is_some() {
-            // Count probes only once a probe request actually executed and
-            // resolved (not when a speculative permit was cancelled before
-            // dispatch), keeping `stats.probes` 1:1 with real HTTP probes.
-            self.probes.fetch_add(1, Ordering::Relaxed);
+        if kind == Kind::Probe {
+            if !dispatched && outcome.is_some() {
+                // Count probes that resolved without calling `mark_dispatched`
+                // (e.g. direct unit tests), while `mark_dispatched` already
+                // counted wire-dispatched probes 1:1 even if cancelled mid-flight.
+                self.probes.fetch_add(1, Ordering::Relaxed);
+            }
             if outcome == Some(Outcome::Throttled) {
                 self.probes_throttled.fetch_add(1, Ordering::Relaxed);
             }

@@ -586,3 +586,42 @@ fn redact_error_body_sanitizes_all_aws_key_prefixes_and_json_credentials() {
     assert!(out.contains("\"SecretAccessKey\":\"<redacted>\""));
     assert!(out.contains("\"SessionToken\":\"<redacted>\""));
 }
+
+#[test]
+fn redact_sensitive_text_covers_xml_attrs_kv_json_and_embedded_urls() {
+    let raw = concat!(
+        r#"<Error><AWSAccessKeyId attr="1">CUSTOMKEYID123456</AWSAccessKeyId>"#,
+        r#"<AccessKeyId ns="s3">PLAINKEY987654</AccessKeyId>"#,
+        r#"<Signature alg="v4">deadbeefcafebabe00112233</Signature>"#,
+        r#"<StringToSign>AWS4-HMAC-SHA256\n20261225T000000Z\nSECRET_STS_PAYLOAD</StringToSign>"#,
+        r#"<SelfClosed attr="1"/>"#,
+        r#"<Message>AWSAccessKeyId=RAWAKID99&aws_access_key_id=ENVKEY88 Signature=SIGVAL77 password=PASSVAL66 "#,
+        r#"endpoint http://alice:UrlPass55@minio.local:9000/b, "#,
+        r#"{"x-amz-security-token":"HDRTOK44","signature":"JSONSIG33","password":"JSONPASS22"}</Message></Error>"#
+    );
+    let out = super::redact_sensitive_text(raw);
+    for leaked in [
+        "CUSTOMKEYID123456",
+        "PLAINKEY987654",
+        "deadbeefcafebabe00112233",
+        "SECRET_STS_PAYLOAD",
+        "RAWAKID99",
+        "ENVKEY88",
+        "SIGVAL77",
+        "PASSVAL66",
+        "UrlPass55",
+        "HDRTOK44",
+        "JSONSIG33",
+        "JSONPASS22",
+    ] {
+        assert!(
+            !out.contains(leaked),
+            "redact_sensitive_text leaked '{leaked}' in: {out}"
+        );
+    }
+    assert!(
+        out.contains("http://<redacted>@minio.local:9000/b"),
+        "expected redacted URL host/path preserved in: {out}"
+    );
+    assert!(out.contains(r#"<SelfClosed attr="1"/>"#));
+}

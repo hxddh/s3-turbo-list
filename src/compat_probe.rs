@@ -535,9 +535,29 @@ impl ProbeCallError {
         }
     }
 
+    fn sanitized_bucket_region(&self) -> Option<&str> {
+        let Self::S3(e) = self else {
+            return None;
+        };
+        let raw = e.bucket_region()?.trim();
+        (!raw.is_empty() && crate::s3::endpoint::validate_region(raw).is_ok()).then_some(raw)
+    }
+
     fn concise(&self) -> String {
         match self {
-            Self::S3(e) => e.to_string(),
+            Self::S3(e) => {
+                let mut msg = e.to_string();
+                if matches!(
+                    self.classified_kind(),
+                    crate::error::ErrorKind::PermanentRedirect
+                        | crate::error::ErrorKind::AuthHeaderMalformed
+                ) && let Some(region) = self.sanitized_bucket_region()
+                    && !msg.contains(region)
+                {
+                    msg = format!("{msg} (bucket region: {region}; retry with --region {region})");
+                }
+                msg
+            }
             Self::Timeout(dur) => format!("request timed out after {}s", dur.as_secs()),
         }
     }
@@ -935,8 +955,20 @@ fn probe_result_from<T>(
             let http_status = http_status_option(event.http_status);
             let error_kind = e.error_kind();
             let classified_kind = e.classified_kind();
-            let (diagnostic_code, recommendation) =
+            let (diagnostic_code, base_recommendation) =
                 diagnostic_for(error_kind, http_status, event.s3_error_code.as_deref());
+            let recommendation = if matches!(
+                classified_kind,
+                crate::error::ErrorKind::PermanentRedirect
+                    | crate::error::ErrorKind::AuthHeaderMalformed
+            ) && let Some(region) = e.sanitized_bucket_region()
+            {
+                format!(
+                    "Bucket is in region '{region}'; retry with --region {region} (or omit --region to auto-detect)"
+                )
+            } else {
+                base_recommendation.to_string()
+            };
             ProbeTestResult {
                 test: test_name.to_string(),
                 status: "error".to_string(),
@@ -946,7 +978,7 @@ fn probe_result_from<T>(
                 error_message: Some(e.concise()),
                 error_kind: error_kind.map(str::to_string),
                 diagnostic_code: Some(diagnostic_code.to_string()),
-                recommendation: Some(recommendation.to_string()),
+                recommendation: Some(recommendation),
                 request_id: event.request_id,
                 request_id_2: event.request_id_2,
                 is_truncated: None,
@@ -1042,7 +1074,9 @@ fn diagnostic_for(
                 "Endpoint does not implement this S3 operation or option; inspect which probe test failed before full listing",
             );
         }
-        Some("PermanentRedirect") | Some("AuthorizationHeaderMalformed") => {
+        Some("PermanentRedirect")
+        | Some("TemporaryRedirect")
+        | Some("AuthorizationHeaderMalformed") => {
             return (
                 "region_or_endpoint_mismatch",
                 "Check region, endpoint URL, and provider-specific region requirements",

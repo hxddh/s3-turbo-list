@@ -23,6 +23,7 @@ pub use reactor::{
     EarlyBoundaries, LateBoundaries, SideBoundState, diff_ranges_task, flat_list_main_task,
 };
 pub use split::KeyMap;
+pub(crate) use split::prev_dir_resume_cursor;
 
 /// What a segment task's `JoinError` means for the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
