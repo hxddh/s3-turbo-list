@@ -132,6 +132,7 @@ fn children_past_the_merges_reach_do_not_hold_splits_back() {
                 range: crate::core::KeyInterval::open_after(format!("k{index}")),
                 resume_start: None,
                 from_discovery: false,
+                first_page_max_keys: None,
             },
         )
     };
@@ -247,6 +248,7 @@ fn hand_over_splits_pending_children_in_descending_order() {
             resume_start: None,
             parent: 0,
             from_discovery: true,
+            first_page_max_keys: None,
         },
     )];
     let bounds = vec![
@@ -255,7 +257,14 @@ fn hand_over_splits_pending_children_in_descending_order() {
         "m/".to_string(),
         "z/".to_string(),
     ];
-    super::hand_over(&bounds, false, &controls, &mut pending, true, &tx);
+    super::hand_over(
+        &bounds,
+        super::CutHandover::default(),
+        &controls,
+        &mut pending,
+        true,
+        &tx,
+    );
     // Existing pending child's end shrinks to the first interior cut.
     assert_eq!(pending[0].1.range.end.as_deref(), Some("c/"));
     let mut emitted = Vec::new();

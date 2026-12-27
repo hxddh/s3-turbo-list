@@ -662,3 +662,51 @@ fn redact_sensitive_text_handles_escaped_json_in_nested_trace_bodies() {
         "expected escaped SecretAccessKey redaction: {out}"
     );
 }
+
+#[test]
+fn redact_sensitive_text_normalizes_stems_unicode_escapes_and_json_containers() {
+    // [P2-1] Unified stem-normalized redactor covering snake_case, KV forms,
+    // JSON `\u00XX` escaped key names, JSON `authorization`, and array/object values.
+    let raw = concat!(
+        r#"kv: client_secret=CS_KV_11 refresh_token=RT_KV_22 access_token=AT_KV_33 "#,
+        r#"id_token=IT_KV_44 token=GEN_TOK_55 secret=GEN_SEC_66 "#,
+        r#"json: {"client_secret":"CS_JSON_11","refresh_token":"RT_JSON_22","#,
+        r#""access_token":"AT_JSON_33","id_token":"IT_JSON_44","#,
+        r#""\u0070assword":"UNI_PASS_77","secret\u0041ccessKey":"UNI_SAK_88","#,
+        r#""authorization":"Bearer AUTH_HDR_99","#,
+        r#""token":["ARR_TOK_A","ARR_\"QUOTED\"_B"],"#,
+        r#""secret":{"nested":"OBJ_SECRET_C","inner":["OBJ_ARR_D"]},"#,
+        r#""credentials":{"found":true},"#,
+        r#""safe_field":"keep-me"}"#
+    );
+    let out = super::redact_sensitive_text(raw);
+    for leaked in [
+        "CS_KV_11",
+        "RT_KV_22",
+        "AT_KV_33",
+        "IT_KV_44",
+        "GEN_TOK_55",
+        "GEN_SEC_66",
+        "CS_JSON_11",
+        "RT_JSON_22",
+        "AT_JSON_33",
+        "IT_JSON_44",
+        "UNI_PASS_77",
+        "UNI_SAK_88",
+        "AUTH_HDR_99",
+        "ARR_TOK_A",
+        "QUOTED",
+        "OBJ_SECRET_C",
+        "OBJ_ARR_D",
+    ] {
+        assert!(
+            !out.contains(leaked),
+            "secret '{leaked}' leaked after stem-normalized redaction: {out}"
+        );
+    }
+    assert!(
+        out.contains(r#""credentials":{"found":true}"#)
+            && out.contains(r#""safe_field":"keep-me""#),
+        "non-secret JSON field was altered: {out}"
+    );
+}

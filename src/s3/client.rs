@@ -387,6 +387,7 @@ pub struct HeadChecksumsResponse {
 pub struct HeadObjectMeta {
     pub content_length: Option<u64>,
     pub etag: Option<String>,
+    pub run_id: Option<String>,
 }
 
 /// One completed part for `CompleteMultipartUpload`.
@@ -431,6 +432,23 @@ impl std::fmt::Debug for S3ExpressSessionProvider {
             .field("bucket", &self.endpoint.bucket)
             .field("mode", &self.mode)
             .finish()
+    }
+}
+
+fn endpoint_pool_target<'a>(
+    ep: &'a BucketEndpoint,
+    pool: &'a Arc<OriginPool>,
+    proxy_intercept: Option<&'a Intercept>,
+) -> PoolTarget<'a> {
+    PoolTarget {
+        pool,
+        proxy_intercept,
+        scheme: ep.scheme,
+        uri_scheme: &ep.uri_scheme,
+        authority: &ep.authority,
+        host: &ep.host,
+        port: ep.port,
+        host_header_value: &ep.host_header_value,
     }
 }
 
@@ -500,16 +518,11 @@ impl CredentialsProvider for S3ExpressSessionProvider {
                 let resp = self
                     .transport
                     .send_on_pool(
-                        PoolTarget {
-                            pool: &self.pool,
-                            proxy_intercept: self.proxy_intercept.as_ref(),
-                            scheme: self.endpoint.scheme,
-                            uri_scheme: &self.endpoint.uri_scheme,
-                            authority: &self.endpoint.authority,
-                            host: &self.endpoint.host,
-                            port: self.endpoint.port,
-                            host_header_value: &self.endpoint.host_header_value,
-                        },
+                        endpoint_pool_target(
+                            &self.endpoint,
+                            &self.pool,
+                            self.proxy_intercept.as_ref(),
+                        ),
                         PoolRequest {
                             method: Method::GET,
                             path_and_query: &path_and_query,
@@ -519,13 +532,6 @@ impl CredentialsProvider for S3ExpressSessionProvider {
                     )
                     .await
                     .map_err(|e| match e {
-                        TransportError::ConnectTimeout(m)
-                        | TransportError::DnsTransient(m)
-                        | TransportError::Tls(m)
-                        | TransportError::Proxy(m)
-                        | TransportError::Http(m) => {
-                            CredsError::Transient(format!("S3 Express CreateSession failed: {m}"))
-                        }
                         TransportError::Connect(io_err) => CredsError::Transient(format!(
                             "S3 Express CreateSession connect failed: {io_err}"
                         )),
@@ -536,6 +542,9 @@ impl CredentialsProvider for S3ExpressSessionProvider {
                         | TransportError::InvalidRequest(m) => {
                             CredsError::Provider(format!("S3 Express CreateSession failed: {m}"))
                         }
+                        other => CredsError::Transient(format!(
+                            "S3 Express CreateSession failed: {other}"
+                        )),
                     })?;
 
                 let status = resp.status.as_u16();
@@ -556,10 +565,11 @@ impl CredentialsProvider for S3ExpressSessionProvider {
                         continue;
                     }
                     let msg = format!("S3 Express CreateSession failed: {err}");
-                    if status == 429 || status >= 500 {
-                        return Err(CredsError::Transient(msg));
-                    }
-                    return Err(CredsError::Provider(msg));
+                    return Err(if status == 429 || status >= 500 {
+                        CredsError::Transient(msg)
+                    } else {
+                        CredsError::Provider(msg)
+                    });
                 }
 
                 let body = read_bounded_body(resp.body, MAX_SMALL_BODY_BYTES)
@@ -572,32 +582,23 @@ impl CredentialsProvider for S3ExpressSessionProvider {
                 let parsed = parse_create_session_xml(&body).map_err(|e| {
                     CredsError::Provider(format!("S3 Express CreateSession XML invalid: {e}"))
                 })?;
-                let akid = parsed
-                    .access_key_id
-                    .filter(|s| !s.trim().is_empty())
+                let req_field = |val: Option<String>, trim: bool, name: &str| {
+                    val.filter(|s| {
+                        if trim {
+                            !s.trim().is_empty()
+                        } else {
+                            !s.is_empty()
+                        }
+                    })
                     .ok_or_else(|| {
-                        CredsError::Provider(
-                            "S3 Express CreateSession response missing AccessKeyId".to_string(),
-                        )
-                    })?;
-                let secret = parsed
-                    .secret_access_key
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        CredsError::Provider(
-                            "S3 Express CreateSession response missing SecretAccessKey".to_string(),
-                        )
-                    })?;
-                let session_token =
-                    parsed
-                        .session_token
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            CredsError::Provider(
-                                "S3 Express CreateSession response missing SessionToken"
-                                    .to_string(),
-                            )
-                        })?;
+                        CredsError::Provider(format!(
+                            "S3 Express CreateSession response missing {name}"
+                        ))
+                    })
+                };
+                let akid = req_field(parsed.access_key_id, true, "AccessKeyId")?;
+                let secret = req_field(parsed.secret_access_key, false, "SecretAccessKey")?;
+                let session_token = req_field(parsed.session_token, false, "SessionToken")?;
                 let expiry = parsed
                     .expiration
                     .as_deref()
@@ -707,6 +708,39 @@ impl S3Client {
         self.inner.endpoint.is_s3_express
     }
 
+    async fn send_list_xml<P, T>(
+        &self,
+        params: &[(&str, &str)],
+        want_trace_headers: bool,
+        mut parser: P,
+        feed: impl FnMut(&mut P, &[u8]) -> Result<(), String>,
+        finish: impl FnOnce(P) -> Result<(T, Option<crate::s3::xml::S3ErrorXml>), String>,
+    ) -> Result<(T, u16, Option<String>, Option<String>), S3Error> {
+        let resp = self
+            .send_signed(
+                Method::GET,
+                self.inner.endpoint.bucket_path(),
+                params,
+                &[],
+                Bytes::new(),
+                None,
+            )
+            .await?;
+        let status = resp.status.as_u16();
+        if !resp.status.is_success() {
+            return Err(read_service_error(resp).await);
+        }
+        let resp_headers = resp.headers;
+        let (request_id, request_id_2) = trace_ids(&resp_headers, want_trace_headers);
+        let mut feed = feed;
+        stream_into_parser(resp.body, |chunk| feed(&mut parser, chunk)).await?;
+        let (page, embedded_error) = finish(parser).map_err(map_xml_parse_error)?;
+        if let Some(err) = embedded_error {
+            return Err(embedded_xml_error_to_s3_error(err, &resp_headers));
+        }
+        Ok((page, status, request_id, request_id_2))
+    }
+
     /// Execute one `ListObjectsV2` request and stream-parse the response body
     /// directly into an [`ObjectPage`].
     pub async fn list_objects_v2(
@@ -718,54 +752,40 @@ impl S3Client {
         // single-allocation zero-sort fast path.
         let mut params: [(&str, &str); 7] = [("", ""); 7];
         let mut plen = 0usize;
-        if let Some(tok) = req.continuation_token.filter(|s| !s.is_empty()) {
-            params[plen] = ("continuation-token", tok);
+        let mut push = |k, v| {
+            params[plen] = (k, v);
             plen += 1;
+        };
+        if let Some(tok) = req.continuation_token.filter(|s| !s.is_empty()) {
+            push("continuation-token", tok);
         }
         if let Some(delim) = req.delimiter.filter(|s| !s.is_empty()) {
-            params[plen] = ("delimiter", delim);
-            plen += 1;
+            push("delimiter", delim);
         }
-        params[plen] = ("encoding-type", "url");
-        plen += 1;
-        params[plen] = ("list-type", "2");
-        plen += 1;
+        push("encoding-type", "url");
+        push("list-type", "2");
         if let Some(mk) = req.max_keys {
-            params[plen] = ("max-keys", max_keys_buf.format(mk));
-            plen += 1;
+            push("max-keys", max_keys_buf.format(mk));
         }
         if !req.prefix.is_empty() {
-            params[plen] = ("prefix", req.prefix);
-            plen += 1;
+            push("prefix", req.prefix);
         }
         if let Some(sa) = req.start_after.filter(|s| !s.is_empty()) {
-            params[plen] = ("start-after", sa);
-            plen += 1;
+            push("start-after", sa);
         }
-
-        let resp = self
-            .send_signed(
-                Method::GET,
-                self.inner.endpoint.bucket_path(),
+        let (page, status, request_id, request_id_2) = self
+            .send_list_xml(
                 &params[..plen],
-                &[],
-                Bytes::new(),
-                None,
+                req.want_trace_headers,
+                ListV2StreamParser::new(req.summary_only, req.max_keys),
+                ListV2StreamParser::feed,
+                |p| {
+                    let mut page = p.finish()?;
+                    let err = page.embedded_error.take();
+                    Ok((page, err))
+                },
             )
             .await?;
-
-        let status = resp.status.as_u16();
-        if !resp.status.is_success() {
-            return Err(read_service_error(resp).await);
-        }
-        let resp_headers = resp.headers;
-        let (request_id, request_id_2) = trace_ids(&resp_headers, req.want_trace_headers);
-        let mut parser = ListV2StreamParser::new(req.summary_only, req.max_keys);
-        stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
-        let page = parser.finish().map_err(map_xml_parse_error)?;
-        if let Some(err) = page.embedded_error {
-            return Err(embedded_xml_error_to_s3_error(err, &resp_headers));
-        }
         Ok(ListObjectsV2Response {
             page,
             status,
@@ -784,54 +804,40 @@ impl S3Client {
         // Strict alphabetical order for zero-sort canonical query fast path.
         let mut params: [(&str, &str); 7] = [("", ""); 7];
         let mut plen = 0usize;
+        let mut push = |k, v| {
+            params[plen] = (k, v);
+            plen += 1;
+        };
         if let Some(delim) = req.delimiter.filter(|s| !s.is_empty()) {
-            params[plen] = ("delimiter", delim);
-            plen += 1;
+            push("delimiter", delim);
         }
-        params[plen] = ("encoding-type", "url");
-        plen += 1;
+        push("encoding-type", "url");
         if let Some(km) = req.key_marker.filter(|s| !s.is_empty()) {
-            params[plen] = ("key-marker", km);
-            plen += 1;
+            push("key-marker", km);
         }
         if let Some(mk) = req.max_keys {
-            params[plen] = ("max-keys", max_keys_buf.format(mk));
-            plen += 1;
+            push("max-keys", max_keys_buf.format(mk));
         }
         if !req.prefix.is_empty() {
-            params[plen] = ("prefix", req.prefix);
-            plen += 1;
+            push("prefix", req.prefix);
         }
         if let Some(vm) = req.version_id_marker.filter(|s| !s.is_empty()) {
-            params[plen] = ("version-id-marker", vm);
-            plen += 1;
+            push("version-id-marker", vm);
         }
-        params[plen] = ("versions", "");
-        plen += 1;
-
-        let resp = self
-            .send_signed(
-                Method::GET,
-                self.inner.endpoint.bucket_path(),
+        push("versions", "");
+        let (page, status, request_id, request_id_2) = self
+            .send_list_xml(
                 &params[..plen],
-                &[],
-                Bytes::new(),
-                None,
+                req.want_trace_headers,
+                ListVersionsStreamParser::new(req.max_keys),
+                ListVersionsStreamParser::feed,
+                |p| {
+                    let mut page = p.finish()?;
+                    let err = page.embedded_error.take();
+                    Ok((page, err))
+                },
             )
             .await?;
-
-        let status = resp.status.as_u16();
-        if !resp.status.is_success() {
-            return Err(read_service_error(resp).await);
-        }
-        let resp_headers = resp.headers;
-        let (request_id, request_id_2) = trace_ids(&resp_headers, req.want_trace_headers);
-        let mut parser = ListVersionsStreamParser::new(req.max_keys);
-        stream_into_parser(resp.body, |chunk| parser.feed(chunk)).await?;
-        let page = parser.finish().map_err(map_xml_parse_error)?;
-        if let Some(err) = page.embedded_error {
-            return Err(embedded_xml_error_to_s3_error(err, &resp_headers));
-        }
         Ok(ListVersionsResponse {
             page,
             status,
@@ -899,7 +905,7 @@ impl S3Client {
         Ok(self.head_object_meta(key).await?.is_some())
     }
 
-    /// Execute `HeadObject` and extract `Content-Length` / `ETag` (`Ok(None)` on 404).
+    /// Execute `HeadObject` and extract `Content-Length` / `ETag` / `x-amz-meta-s3tl-run-id`.
     pub async fn head_object_meta(&self, key: &str) -> Result<Option<HeadObjectMeta>, S3Error> {
         let path = self.inner.endpoint.object_path(key);
         let resp = self
@@ -908,11 +914,15 @@ impl S3Client {
         if resp.status.is_success() {
             let content_length = header_str(&resp.headers, "content-length")
                 .and_then(|v| v.trim().parse::<u64>().ok());
-            let etag = header_str(&resp.headers, "etag");
+            let etag = header_etag(&resp.headers);
+            let run_id = header_str(&resp.headers, "x-amz-meta-s3tl-run-id")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
             drain_empty_body(resp.body).await;
             return Ok(Some(HeadObjectMeta {
                 content_length,
                 etag,
+                run_id,
             }));
         }
         if resp.status.as_u16() == 404 {
@@ -979,6 +989,29 @@ impl S3Client {
         SigV4Signer::payload_sha256(body)
     }
 
+    fn content_type_headers<'a>(
+        content_type: &'a str,
+        second: Option<(&'static str, &'a str)>,
+    ) -> ([ExtraHeader<'a>; 2], usize) {
+        let mut extra = [
+            ExtraHeader {
+                name: "content-type",
+                value: content_type,
+            },
+            ExtraHeader {
+                name: "",
+                value: "",
+            },
+        ];
+        match second {
+            Some((name, value)) => {
+                extra[1] = ExtraHeader { name, value };
+                (extra, 2)
+            }
+            None => (extra, 1),
+        }
+    }
+
     /// Execute `PutObject` with optional conditional headers (`If-None-Match: *`
     /// or `If-Match: <etag>`), returning the response `ETag` header when present.
     pub async fn put_object_conditional_with_sha256(
@@ -990,41 +1023,26 @@ impl S3Client {
         if_match: Option<&str>,
         if_none_match_star: bool,
     ) -> Result<Option<String>, S3Error> {
-        let path = self.inner.endpoint.object_path(key);
-        let mut extra_buf = [
-            ExtraHeader {
-                name: "content-type",
-                value: content_type,
-            },
-            ExtraHeader {
-                name: "",
-                value: "",
-            },
-        ];
-        let extra_len = if if_none_match_star {
-            extra_buf[1] = ExtraHeader {
-                name: "if-none-match",
-                value: "*",
-            };
-            2
-        } else if let Some(etag) = if_match {
-            extra_buf[1] = ExtraHeader {
-                name: "if-match",
-                value: etag,
-            };
-            2
+        let cond = if if_none_match_star {
+            Some(("if-none-match", "*"))
         } else {
-            1
+            if_match.map(|etag| ("if-match", etag))
         };
+        let (extra, len) = Self::content_type_headers(content_type, cond);
+        self.put_object_signed(key, body, payload_sha256, &extra[..len])
+            .await
+    }
+
+    async fn put_object_signed(
+        &self,
+        key: &str,
+        body: Bytes,
+        payload_sha256: &str,
+        extra: &[ExtraHeader<'_>],
+    ) -> Result<Option<String>, S3Error> {
+        let path = self.inner.endpoint.object_path(key);
         let resp = self
-            .send_signed(
-                Method::PUT,
-                &path,
-                &[],
-                &extra_buf[..extra_len],
-                body,
-                Some(payload_sha256),
-            )
+            .send_signed(Method::PUT, &path, &[], extra, body, Some(payload_sha256))
             .await?;
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
@@ -1035,43 +1053,47 @@ impl S3Client {
     }
 
     /// Execute single-shot `PutObject` with a precomputed `payload_sha256`
-    /// (avoids re-hashing multi-MiB Parquet buffers across retries).
+    /// and optional `x-amz-meta-s3tl-run-id`.
     pub async fn put_object_with_sha256(
         &self,
         key: &str,
         content_type: &str,
         body: Bytes,
         payload_sha256: &str,
+        run_id: Option<&str>,
     ) -> Result<(), S3Error> {
-        self.put_object_conditional_with_sha256(
-            key,
+        let (extra, len) = Self::content_type_headers(
             content_type,
-            body,
-            payload_sha256,
-            None,
-            false,
-        )
-        .await
-        .map(|_| ())
+            run_id
+                .filter(|s| !s.is_empty())
+                .map(|id| ("x-amz-meta-s3tl-run-id", id)),
+        );
+        self.put_object_signed(key, body, payload_sha256, &extra[..len])
+            .await
+            .map(|_| ())
     }
 
-    /// Execute `CreateMultipartUpload` and return the `UploadId`.
+    /// Execute `CreateMultipartUpload` with optional `x-amz-meta-s3tl-run-id`
+    /// and return the `UploadId`.
     pub async fn create_multipart_upload(
         &self,
         key: &str,
         content_type: &str,
+        run_id: Option<&str>,
     ) -> Result<String, S3Error> {
         let path = self.inner.endpoint.object_path(key);
-        let extra = [ExtraHeader {
-            name: "content-type",
-            value: content_type,
-        }];
+        let (extra, len) = Self::content_type_headers(
+            content_type,
+            run_id
+                .filter(|s| !s.is_empty())
+                .map(|id| ("x-amz-meta-s3tl-run-id", id)),
+        );
         let resp = self
             .send_signed(
                 Method::POST,
                 &path,
                 &[("uploads", "")],
-                &extra,
+                &extra[..len],
                 Bytes::new(),
                 None,
             )
@@ -1104,13 +1126,11 @@ impl S3Client {
         if !resp.status.is_success() {
             return Err(read_service_error(resp).await);
         }
-        let etag = header_str(&resp.headers, "etag")
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                S3Error::Transport(format!(
-                    "UploadPart {part_number} for '{key}' returned no ETag header"
-                ))
-            })?;
+        let etag = header_etag(&resp.headers).ok_or_else(|| {
+            S3Error::Transport(format!(
+                "UploadPart {part_number} for '{key}' returned no valid ETag header"
+            ))
+        })?;
         drain_empty_body(resp.body).await;
         Ok(etag)
     }
@@ -1302,16 +1322,8 @@ impl S3Client {
         const EMPTY_HDR: (HeaderName, HeaderValue) =
             (HeaderName::from_static("x"), HeaderValue::from_static(""));
 
-        let pool_target = PoolTarget {
-            pool: &self.inner.pool,
-            proxy_intercept: self.inner.proxy_intercept.as_ref(),
-            scheme: ep.scheme,
-            uri_scheme: &ep.uri_scheme,
-            authority: &ep.authority,
-            host: &ep.host,
-            port: ep.port,
-            host_header_value: &ep.host_header_value,
-        };
+        let pool_target =
+            endpoint_pool_target(ep, &self.inner.pool, self.inner.proxy_intercept.as_ref());
         if self.inner.shared.no_sign_request {
             let mut headers = [EMPTY_HDR; 10];
             let mut hlen = 0usize;
@@ -1757,7 +1769,7 @@ fn header_etag(headers: &HeaderMap) -> Option<String> {
         .get(http::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim_matches('"').trim().is_empty())
         .map(ToString::to_string)
 }
 

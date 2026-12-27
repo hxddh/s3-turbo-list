@@ -612,6 +612,21 @@ impl RunResult {
         }
     }
 
+    /// Append a diagnostic warning when keys discarded past segment upper bounds
+    /// exceed accepted keys (`read_amp > 2.0x`), gated by `accepted >= 1000` so
+    /// tiny runs do not trigger false-positive warnings.
+    pub fn check_read_amplification_warning(&mut self, accepted: usize, discarded_oob: usize) {
+        if self.ok && accepted >= 1000 && discarded_oob > accepted {
+            let amp = (accepted + discarded_oob) as f64 / accepted as f64;
+            let msg = format!(
+                "boundary read amplification ({amp:.2}x): discarded {discarded_oob} out-of-bounds keys vs {accepted} accepted keys"
+            );
+            if !self.warnings.iter().any(|w| w == &msg) {
+                self.warnings.push(msg);
+            }
+        }
+    }
+
     /// Build a manifest copy (`_manifest.json`) carrying exact `run_tag` & `identity`
     /// for 100% deterministic idempotent `--resume` (`already_completed` vs `mismatch`).
     pub fn to_manifest_json(&self, run_tag: String, identity: CheckpointIdentity) -> String {

@@ -100,6 +100,24 @@ impl DirectLocalFileWriter {
     fn new(file: std::fs::File) -> Self {
         Self { file: Some(file) }
     }
+
+    async fn run_blocking(
+        &mut self,
+        f: impl FnOnce(&mut std::fs::File) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<(), String> {
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| "local file writer already closed".to_string())?;
+        let (file, res) = tokio::task::spawn_blocking(move || {
+            let res = f(&mut file);
+            (file, res)
+        })
+        .await
+        .map_err(|e| format!("local file write task failed: {e}"))?;
+        self.file = Some(file);
+        res.map_err(|e| e.to_string())
+    }
 }
 
 impl AsyncByteSink for DirectLocalFileWriter {
@@ -109,18 +127,7 @@ impl AsyncByteSink for DirectLocalFileWriter {
             if bs.is_empty() {
                 return Ok(());
             }
-            let mut file = self
-                .file
-                .take()
-                .ok_or_else(|| "local file writer already closed".to_string())?;
-            let (file, res) = tokio::task::spawn_blocking(move || {
-                let res = file.write_all(&bs);
-                (file, res)
-            })
-            .await
-            .map_err(|e| format!("local file write task failed: {e}"))?;
-            self.file = Some(file);
-            res.map_err(|e| e.to_string())
+            self.run_blocking(move |file| file.write_all(&bs)).await
         })
     }
 
@@ -129,18 +136,8 @@ impl AsyncByteSink for DirectLocalFileWriter {
             if chunks.is_empty() {
                 return Ok(());
             }
-            let mut file = self
-                .file
-                .take()
-                .ok_or_else(|| "local file writer already closed".to_string())?;
-            let (file, res) = tokio::task::spawn_blocking(move || {
-                let res = write_all_vectored(&mut file, &chunks);
-                (file, res)
-            })
-            .await
-            .map_err(|e| format!("local file write task failed: {e}"))?;
-            self.file = Some(file);
-            res.map_err(|e| e.to_string())
+            self.run_blocking(move |file| write_all_vectored(file, &chunks))
+                .await
         })
     }
 
@@ -368,7 +365,10 @@ enum CheckpointCas {
 fn checkpoint_cas_from_etag(etag: Option<String>) -> CheckpointCas {
     match etag.and_then(|raw| {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        if trimmed.trim_matches('"').trim().is_empty()
+            || trimmed.starts_with("W/")
+            || trimmed.starts_with("w/")
+        {
             None
         } else {
             Some(trimmed.to_string())
@@ -479,6 +479,16 @@ struct RetryPolicy<'a> {
     pre_send_only: bool,
 }
 
+impl RetryPolicy<'static> {
+    const fn control(cancel_on_quit: bool) -> Self {
+        Self {
+            cancel_on_quit,
+            abort: None,
+            pre_send_only: false,
+        }
+    }
+}
+
 /// Whether an `S3Error` from `PutObject` or `CompleteMultipartUpload` leaves
 /// the server-side commit state ambiguous (so rollback MUST unpublish).
 fn commit_error_may_have_committed(err: &S3Error, retried: bool) -> bool {
@@ -568,6 +578,10 @@ impl S3Output {
     /// Set this process's unique attempt tag for newly written parts.
     pub fn set_run_tag(&self, tag: String) {
         *self.run_tag.write().unwrap() = tag;
+    }
+
+    fn run_tag(&self) -> String {
+        self.run_tag.read().unwrap().clone()
     }
 
     /// Seed the `_checkpoint` CAS ETag after loading an existing checkpoint on `--resume`.
@@ -693,16 +707,8 @@ impl S3Output {
         F: FnMut() -> Fut + Send,
         Fut: std::future::Future<Output = Result<T, S3Error>> + Send,
     {
-        self.retry_call_inner(
-            timeout,
-            RetryPolicy {
-                cancel_on_quit: true,
-                abort: None,
-                pre_send_only: false,
-            },
-            make,
-        )
-        .await
+        self.retry_call_inner(timeout, RetryPolicy::control(true), make)
+            .await
     }
 
     /// Non-cancellable retry loop used for rollback/cleanup calls (`abort_upload`,
@@ -717,16 +723,8 @@ impl S3Output {
         F: FnMut() -> Fut + Send,
         Fut: std::future::Future<Output = Result<T, S3Error>> + Send,
     {
-        self.retry_call_inner(
-            timeout,
-            RetryPolicy {
-                cancel_on_quit: false,
-                abort: None,
-                pre_send_only: false,
-            },
-            make,
-        )
-        .await
+        self.retry_call_inner(timeout, RetryPolicy::control(false), make)
+            .await
     }
 
     async fn retry_call_inner<T, F, Fut>(
@@ -1001,6 +999,7 @@ impl S3Output {
     }
 
     async fn start_multipart(&self, index: usize, key: &str) -> Result<String, String> {
+        let run_id = self.run_tag();
         let upload_id = self
             .retry_call_inner(
                 self.timeout,
@@ -1010,8 +1009,11 @@ impl S3Output {
                     pre_send_only: true,
                 },
                 || {
-                    self.client
-                        .create_multipart_upload(key, "application/vnd.apache.parquet")
+                    self.client.create_multipart_upload(
+                        key,
+                        "application/vnd.apache.parquet",
+                        Some(run_id.as_str()),
+                    )
                 },
             )
             .await
@@ -1248,15 +1250,11 @@ impl S3Output {
         enum CommitOutcome {
             Ok(usize, CommittedObject),
             Skipped(Upload),
-            AbortedBySibling {
+            Failed {
                 message: String,
                 upload: Upload,
                 maybe_committed: bool,
-            },
-            Err {
-                message: String,
-                upload: Upload,
-                maybe_committed: bool,
+                sibling_abort: bool,
             },
         }
 
@@ -1275,16 +1273,12 @@ impl S3Output {
                     if commit_abort.0.load(Ordering::Acquire) {
                         return CommitOutcome::Skipped(upload);
                     }
-                    let (key, bytes, res) = self
-                        .commit_upload(
-                            &upload,
-                            RetryPolicy {
-                                cancel_on_quit: false,
-                                abort: Some(&commit_abort),
-                                pre_send_only: false,
-                            },
-                        )
-                        .await;
+                    let policy = RetryPolicy {
+                        cancel_on_quit: false,
+                        abort: Some(&commit_abort),
+                        pre_send_only: false,
+                    };
+                    let (key, bytes, res) = self.commit_upload(&upload, policy).await;
                     match res {
                         Ok(_) => CommitOutcome::Ok(
                             order,
@@ -1294,32 +1288,33 @@ impl S3Output {
                                 bytes,
                             },
                         ),
+                        Err(OutputCallError::Interrupted { attempted }) => CommitOutcome::Failed {
+                            message: format!("committing {} interrupted", self.url(&key)),
+                            upload,
+                            maybe_committed: attempted,
+                            sibling_abort: true,
+                        },
                         Err(OutputCallError::S3 {
                             err,
                             attempts,
                             ever_ambiguous,
                         }) => {
                             signal_commit_failed(&commit_abort);
-                            CommitOutcome::Err {
+                            CommitOutcome::Failed {
                                 message: format!("cannot commit {}: {}", self.url(&key), err),
                                 upload,
                                 maybe_committed: ever_ambiguous
                                     || commit_error_may_have_committed(&err, attempts > 1),
-                            }
-                        }
-                        Err(OutputCallError::Interrupted { attempted }) => {
-                            CommitOutcome::AbortedBySibling {
-                                message: format!("committing {} interrupted", self.url(&key)),
-                                upload,
-                                maybe_committed: attempted,
+                                sibling_abort: false,
                             }
                         }
                         Err(OutputCallError::TimedOut) => {
                             signal_commit_failed(&commit_abort);
-                            CommitOutcome::Err {
+                            CommitOutcome::Failed {
                                 message: format!("committing {} timed out", self.url(&key)),
                                 upload,
                                 maybe_committed: true,
+                                sibling_abort: false,
                             }
                         }
                     }
@@ -1337,27 +1332,18 @@ impl S3Output {
             match outcome {
                 CommitOutcome::Ok(order, obj) => published.push((order, obj)),
                 CommitOutcome::Skipped(upload) => to_abort.push(upload),
-                CommitOutcome::AbortedBySibling {
+                CommitOutcome::Failed {
                     message,
                     upload,
                     maybe_committed,
+                    sibling_abort,
                 } => {
-                    if fallback_aborted.is_none() {
-                        fallback_aborted = Some(message);
-                    }
-                    if maybe_committed {
-                        maybe_keys.push(upload.key().to_string());
-                    }
-                    to_abort.push(upload);
-                }
-                CommitOutcome::Err {
-                    message,
-                    upload,
-                    maybe_committed,
-                } => {
-                    if failed.is_none() {
-                        failed = Some(message);
-                    }
+                    let slot = if sibling_abort {
+                        &mut fallback_aborted
+                    } else {
+                        &mut failed
+                    };
+                    slot.get_or_insert(message);
                     if maybe_committed {
                         maybe_keys.push(upload.key().to_string());
                     }
@@ -1398,19 +1384,23 @@ impl S3Output {
         policy: RetryPolicy<'_>,
     ) -> (String, u64, Result<(), OutputCallError>) {
         match upload {
-            Upload::Small { key, body, sha256 } => (
-                key.clone(),
-                body.len() as u64,
-                self.retry_call_inner(self.upload_timeout, policy, || {
-                    self.client.put_object_with_sha256(
-                        key,
-                        "application/vnd.apache.parquet",
-                        body.clone(),
-                        sha256,
-                    )
-                })
-                .await,
-            ),
+            Upload::Small { key, body, sha256 } => {
+                let run_id = self.run_tag();
+                (
+                    key.clone(),
+                    body.len() as u64,
+                    self.retry_call_inner(self.upload_timeout, policy, || {
+                        self.client.put_object_with_sha256(
+                            key,
+                            "application/vnd.apache.parquet",
+                            body.clone(),
+                            sha256,
+                            Some(run_id.as_str()),
+                        )
+                    })
+                    .await,
+                )
+            }
             Upload::Multipart {
                 key,
                 upload_id,
@@ -1424,7 +1414,7 @@ impl S3Output {
                     .await;
                 if let Err(ref err) = res
                     && output_call_was_ambiguous(err)
-                    && self.verify_multipart_landed(key, *bytes).await
+                    && self.verify_multipart_landed(key, *bytes, parts).await
                 {
                     res = Ok(());
                 }
@@ -1434,16 +1424,42 @@ impl S3Output {
     }
 
     /// Verify via `HeadObject` whether an ambiguous `CompleteMultipartUpload`
-    /// actually merged and persisted the target part object on S3.
-    /// Fails closed unless `Content-Length` matches `expected_bytes` strictly.
-    async fn verify_multipart_landed(&self, key: &str, expected_bytes: u64) -> bool {
-        match self
+    /// actually merged and persisted THIS run's target part object on S3.
+    /// Fails closed unless `Content-Length == expected_bytes` AND identity matches
+    /// (`x-amz-meta-s3tl-run-id` when returned by HEAD, otherwise standard S3
+    /// multipart ETag computed from the uploaded parts).
+    async fn verify_multipart_landed(
+        &self,
+        key: &str,
+        expected_bytes: u64,
+        parts: &[CompletedPart],
+    ) -> bool {
+        let Ok(Some(meta)) = self
             .retry_cleanup_call(self.timeout, || self.client.head_object_meta(key))
             .await
-        {
-            Ok(Some(meta)) => meta.content_length == Some(expected_bytes),
-            _ => false,
+        else {
+            return false;
+        };
+        if meta.content_length != Some(expected_bytes) {
+            return false;
         }
+        if let Some(got_run_id) = meta.run_id.as_deref() {
+            return got_run_id == self.run_tag();
+        }
+        let mut sorted: Vec<(i32, &str)> = parts
+            .iter()
+            .map(|p| (p.part_number, p.etag.as_str()))
+            .collect();
+        sorted.sort_by_key(|(n, _)| *n);
+        let etags: Vec<&str> = sorted.into_iter().map(|(_, e)| e).collect();
+        let Some(expected_etag) = crate::utils::s3_multipart_etag(&etags) else {
+            return false;
+        };
+        meta.etag.as_deref().is_some_and(|got| {
+            got.trim()
+                .trim_matches('"')
+                .eq_ignore_ascii_case(expected_etag.trim_matches('"'))
+        })
     }
 
     /// Commit a single closed part (`part-<run_tag>-NNNNN.parquet`) mid-run for
@@ -1461,14 +1477,7 @@ impl S3Output {
         };
         let part_name = self.part_name(index);
         let (key, bytes, res) = self
-            .commit_upload(
-                &upload,
-                RetryPolicy {
-                    cancel_on_quit: false,
-                    abort: None,
-                    pre_send_only: false,
-                },
-            )
+            .commit_upload(&upload, RetryPolicy::control(false))
             .await;
         match res {
             Ok(()) => Ok((part_name, bytes)),
@@ -1511,6 +1520,7 @@ impl S3Output {
     ) -> Result<(), PutCheckpointError> {
         let max_bytes = expected.len().max(16 * 1024 * 1024);
         let url = self.url(key);
+        let orig = format_output_call_err(orig_err);
         match self
             .retry_cleanup_call(self.timeout, || {
                 self.client.get_object_bytes_with_etag(key, max_bytes)
@@ -1536,30 +1546,43 @@ impl S3Output {
                     && remote_cp.chunks.iter().any(|c| c.part_name == part_name)
                 {
                     return Err(PutCheckpointError::Indeterminate(format!(
-                        "concurrent checkpoint conflict writing {} ({}): remote checkpoint already references '{}'; keeping committed part intact",
-                        url,
-                        format_output_call_err(orig_err),
-                        part_name,
+                        "concurrent checkpoint conflict writing {url} ({orig}): remote checkpoint already references '{part_name}'; keeping committed part intact"
                     )));
                 }
                 Err(PutCheckpointError::NotPersisted(format!(
-                    "cannot write {}: {} (verified remote checkpoint holds different state)",
-                    url,
-                    format_output_call_err(orig_err)
+                    "cannot write {url}: {orig} (verified remote checkpoint holds different state)"
                 )))
             }
             Ok(None) => Err(PutCheckpointError::NotPersisted(format!(
-                "cannot write {}: {} (verified remote checkpoint absent)",
-                url,
-                format_output_call_err(orig_err)
+                "cannot write {url}: {orig} (verified remote checkpoint absent)"
             ))),
             Err(get_err) => Err(PutCheckpointError::Indeterminate(format!(
-                "cannot verify {} after ambiguous write ({}): GET failed ({}); keeping newly committed part(s) intact to avoid dangling checkpoint references",
-                url,
-                format_output_call_err(orig_err),
+                "cannot verify {url} after ambiguous write ({orig}): GET failed ({}); keeping newly committed part(s) intact to avoid dangling checkpoint references",
                 format_output_call_err(get_err),
             ))),
         }
+    }
+
+    async fn put_control_attempt(
+        &self,
+        key: &str,
+        content_type: &'static str,
+        body: &Bytes,
+        sha: &str,
+        cond: (Option<&str>, bool),
+        policy: RetryPolicy<'_>,
+    ) -> Result<Option<String>, OutputCallError> {
+        self.retry_call_inner(self.timeout, policy, || {
+            self.client.put_object_conditional_with_sha256(
+                key,
+                content_type,
+                body.clone(),
+                sha,
+                cond.0,
+                cond.1,
+            )
+        })
+        .await
     }
 
     /// Unified conditional control-object PUT (`_checkpoint` / `_manifest.json`)
@@ -1581,16 +1604,14 @@ impl S3Output {
             CheckpointCas::Unconditional => (None, false),
         };
         let res = self
-            .retry_call_inner(self.timeout, policy, || {
-                self.client.put_object_conditional_with_sha256(
-                    &key,
-                    content_type,
-                    body.clone(),
-                    &sha,
-                    if_match,
-                    if_none_match_star,
-                )
-            })
+            .put_control_attempt(
+                &key,
+                content_type,
+                &body,
+                &sha,
+                (if_match, if_none_match_star),
+                policy,
+            )
             .await;
         match res {
             Ok(etag) => Ok((etag, false)),
@@ -1612,19 +1633,10 @@ impl S3Output {
                         }
                     }
                 }
-                self.retry_call_inner(self.timeout, policy, || {
-                    self.client.put_object_conditional_with_sha256(
-                        &key,
-                        content_type,
-                        body.clone(),
-                        &sha,
-                        None,
-                        false,
-                    )
-                })
-                .await
-                .map(|etag| (etag, true))
-                .map_err(ControlPutError::Call)
+                self.put_control_attempt(&key, content_type, &body, &sha, (None, false), policy)
+                    .await
+                    .map(|etag| (etag, true))
+                    .map_err(ControlPutError::Call)
             }
             Err(OutputCallError::S3 {
                 err:
@@ -1652,18 +1664,13 @@ impl S3Output {
                 .map_err(PutCheckpointError::NotPersisted)?,
         );
         let cas = self.checkpoint_cas.lock().unwrap().clone();
-        let policy = RetryPolicy {
-            cancel_on_quit: false,
-            abort: None,
-            pre_send_only: false,
-        };
         match self
             .put_control_conditional(
                 crate::checkpoint::CHECKPOINT_FILE,
                 "application/octet-stream",
                 bytes.clone(),
                 &cas,
-                policy,
+                RetryPolicy::control(false),
             )
             .await
         {
@@ -1706,18 +1713,13 @@ impl S3Output {
     /// Atomically publish `_manifest.json` using conditional `If-None-Match: *`.
     pub async fn put_manifest(&self, body: Vec<u8>) -> Result<Option<String>, PutResultError> {
         let url = self.url(&self.manifest_key());
-        let policy = RetryPolicy {
-            cancel_on_quit: true,
-            abort: None,
-            pre_send_only: false,
-        };
         match self
             .put_control_conditional(
                 crate::checkpoint::MANIFEST_FILE,
                 "application/json",
                 Bytes::from(body),
                 &CheckpointCas::Absent,
-                policy,
+                RetryPolicy::control(true),
             )
             .await
         {

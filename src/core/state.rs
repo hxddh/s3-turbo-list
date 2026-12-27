@@ -47,6 +47,10 @@ struct RunState {
     diff_merge_complete: AtomicBool,
     /// A list run flushed and closed all output parts without discarding any.
     list_output_complete: AtomicBool,
+    /// Keys accepted across data listing pages (for read-amplification telemetry).
+    accepted_keys: AtomicUsize,
+    /// Keys discarded past segment `UpperBound` (for read-amplification telemetry).
+    discarded_oob_keys: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -189,6 +193,8 @@ impl GlobalState {
                 data: Mutex::new(DataSummary::default()),
                 diff_merge_complete: AtomicBool::new(false),
                 list_output_complete: AtomicBool::new(false),
+                accepted_keys: AtomicUsize::new(0),
+                discarded_oob_keys: AtomicUsize::new(0),
             }),
         }
     }
@@ -213,6 +219,24 @@ impl GlobalState {
     }
     pub fn segments_started(&self) -> usize {
         self.inner.segments_started.load(Ordering::Relaxed)
+    }
+    pub fn add_read_amp_counts(&self, accepted: usize, discarded_oob: usize) {
+        if accepted > 0 {
+            self.inner
+                .accepted_keys
+                .fetch_add(accepted, Ordering::Relaxed);
+        }
+        if discarded_oob > 0 {
+            self.inner
+                .discarded_oob_keys
+                .fetch_add(discarded_oob, Ordering::Relaxed);
+        }
+    }
+    pub fn read_amp_counts(&self) -> (usize, usize) {
+        (
+            self.inner.accepted_keys.load(Ordering::Relaxed),
+            self.inner.discarded_oob_keys.load(Ordering::Relaxed),
+        )
     }
     pub fn inc_task_next_stream_timeout(&self) {
         self.inner
@@ -265,6 +289,15 @@ impl GlobalState {
     /// count it: callers already decide when a failure is an output error.
     pub fn note_output_error(&self, message: String) {
         log::error!("{}", message);
+        self.record_first_output_error(message);
+    }
+    /// Record an expected output failure (e.g., downstream stdout `BrokenPipe`)
+    /// at `debug` level so stderr carries only the contract JSON without `ERROR` spam.
+    pub fn note_output_error_quiet(&self, message: String) {
+        log::debug!("{}", message);
+        self.record_first_output_error(message);
+    }
+    fn record_first_output_error(&self, message: String) {
         let mut first = self.inner.first_output_error.lock().unwrap();
         if first.is_none() {
             *first = Some(message);

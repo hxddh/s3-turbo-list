@@ -595,6 +595,23 @@ impl Contexts<'_> {
     }
 }
 
+pub(super) fn creds_error_to_failure(err: crate::s3::credentials::CredsError) -> Failure {
+    match err {
+        crate::s3::credentials::CredsError::Missing(_) => Failure::from_error_kind(
+            crate::error::ErrorKind::MissingCredentials,
+            crate::error::MISSING_CREDENTIALS_MESSAGE,
+        ),
+        crate::s3::credentials::CredsError::Provider(m) => Failure::from_error_kind(
+            crate::error::ErrorKind::CredentialsProvider,
+            format!("credential provider failed: {m}"),
+        ),
+        crate::s3::credentials::CredsError::Transient(m) => Failure::from_error_kind(
+            crate::error::ErrorKind::CredentialsTransient,
+            format!("credential provider failed transiently: {m}"),
+        ),
+    }
+}
+
 async fn run_listing(
     job: &mut Job,
     cfg: &EngineConfig,
@@ -625,24 +642,7 @@ async fn run_listing(
         };
         match warmed {
             Ok(Ok(_)) => {}
-            Ok(Err(crate::s3::credentials::CredsError::Missing(_))) => {
-                return Err(Failure::from_error_kind(
-                    crate::error::ErrorKind::MissingCredentials,
-                    crate::error::MISSING_CREDENTIALS_MESSAGE,
-                ));
-            }
-            Ok(Err(crate::s3::credentials::CredsError::Provider(m))) => {
-                return Err(Failure::from_error_kind(
-                    crate::error::ErrorKind::CredentialsProvider,
-                    format!("credential provider failed: {m}"),
-                ));
-            }
-            Ok(Err(crate::s3::credentials::CredsError::Transient(m))) => {
-                return Err(Failure::from_error_kind(
-                    crate::error::ErrorKind::CredentialsTransient,
-                    format!("credential provider failed transiently: {m}"),
-                ));
-            }
+            Ok(Err(e)) => return Err(creds_error_to_failure(e)),
             Err(_) => {
                 return Err(Failure::from_error_kind(
                     crate::error::ErrorKind::ClientConnectionTimeout,
@@ -693,33 +693,27 @@ async fn run_listing(
     };
 
     let timeout = cfg.s3.operation_timeout_secs;
+    async fn resolve_side(
+        shared: &crate::s3::S3Shared,
+        side: &mut SideSpec,
+        timeout: u64,
+        g_state: &core::GlobalState,
+    ) -> Result<String, Failure> {
+        let region = resolve_region(shared, side, timeout, Some(g_state)).await?;
+        probe_custom_endpoint_path_style(shared, side, &region, timeout, Some(g_state)).await?;
+        Ok(region)
+    }
     let (source_region, target_region) = match &mut job.target {
-        None => {
-            let sr = resolve_region(&shared, &job.source, timeout, Some(g_state)).await?;
-            probe_custom_endpoint_path_style(&shared, &mut job.source, &sr, timeout, Some(g_state))
-                .await?;
-            (sr, None)
-        }
+        None => (
+            resolve_side(&shared, &mut job.source, timeout, g_state).await?,
+            None,
+        ),
         Some(target) => {
             let (s, t) = tokio::join!(
-                resolve_region(&shared, &job.source, timeout, Some(g_state)),
-                resolve_region(&shared, target, timeout, Some(g_state))
+                resolve_side(&shared, &mut job.source, timeout, g_state),
+                resolve_side(&shared, target, timeout, g_state)
             );
-            let sr = s?;
-            let tr = t?;
-            let (ps, pt) = tokio::join!(
-                probe_custom_endpoint_path_style(
-                    &shared,
-                    &mut job.source,
-                    &sr,
-                    timeout,
-                    Some(g_state)
-                ),
-                probe_custom_endpoint_path_style(&shared, target, &tr, timeout, Some(g_state))
-            );
-            ps?;
-            pt?;
-            (sr, Some(tr))
+            (s?, Some(t?))
         }
     };
 
@@ -733,42 +727,34 @@ async fn run_listing(
     };
     let is_express = crate::s3::parse_s3_express_az_id(&job.source.url.bucket).is_some();
     let express_dir_tree = job.uses_express_dir_tree();
-    let initial_seq = job.resume_from.as_ref().map_or(0, |cp| cp.seq);
-    let existing_chunks = job
-        .resume_from
-        .as_ref()
-        .map_or_else(Vec::new, |cp| cp.chunks.clone());
-    let wal = if is_express && !express_dir_tree {
-        // Single-chain S3 Express listings cannot resume mid-stream (no `start-after`).
-        None
-    } else {
-        match &job.output {
-            Output::Dir(dir) => Some(Arc::new(
-                crate::checkpoint::WalCommitter::new(
-                    dir.clone(),
-                    job.run_tag.clone(),
-                    job.identity(),
-                    job.first_part,
-                    initial_seq,
-                    existing_chunks,
-                    crate::checkpoint::wal_part_rows_from_env(),
-                )
-                .with_express_dir_tree(express_dir_tree),
-            )),
-            Output::S3(_) => Some(Arc::new(
-                crate::checkpoint::WalCommitter::new_s3(
-                    job.run_tag.clone(),
-                    job.identity(),
-                    job.first_part,
-                    initial_seq,
-                    existing_chunks,
-                    crate::s3_output::s3_part_rows_from_env(),
-                )
-                .with_express_dir_tree(express_dir_tree),
-            )),
-            _ => None,
-        }
+    let wal_cfg = match &job.output {
+        _ if is_express && !express_dir_tree => None,
+        Output::Dir(dir) => Some((
+            Some(dir.clone()),
+            crate::checkpoint::wal_part_rows_from_env(),
+        )),
+        Output::S3(_) => Some((None, crate::s3_output::s3_part_rows_from_env())),
+        _ => None,
     };
+    let wal = wal_cfg.map(|(dir, rotate_rows)| {
+        let initial_seq = job.resume_from.as_ref().map_or(0, |cp| cp.seq);
+        let existing_chunks = job
+            .resume_from
+            .as_ref()
+            .map_or_else(Vec::new, |cp| cp.chunks.clone());
+        Arc::new(
+            crate::checkpoint::WalCommitter::build(
+                dir,
+                job.run_tag.clone(),
+                job.identity(),
+                job.first_part,
+                initial_seq,
+                existing_chunks,
+                rotate_rows,
+            )
+            .with_express_dir_tree(express_dir_tree),
+        )
+    });
     if g_state.is_quit() {
         return Err(Failure::interrupted("interrupted by a signal"));
     }
@@ -960,6 +946,14 @@ async fn open_s3_output(
     );
     out.set_quit_signal(g_state.quit_flag(), g_state.quit_notify());
 
+    let not_empty_err = |msg: String, has_cp: bool, no_cp_hint: &str| {
+        let f = Failure::usage("usage.output_not_empty", msg);
+        if has_cp {
+            f.hint("it holds an interrupted run: add --resume to continue it")
+        } else {
+            f.hint(no_cp_hint)
+        }
+    };
     match out.list_sample_keys(16).await {
         Ok(keys) => {
             let prefix_len = if spec.url.prefix.is_empty() || spec.url.prefix.ends_with('/') {
@@ -967,27 +961,24 @@ async fn open_s3_output(
             } else {
                 spec.url.prefix.len() + 1
             };
-            let has_non_temp = keys.iter().any(|k| {
-                let rel = k.get(prefix_len..).unwrap_or(k.as_str());
-                !crate::checkpoint::is_temp_control_file(rel)
-            });
-            if !has_non_temp {
+            fn rel_of(k: &str, prefix_len: usize) -> &str {
+                k.get(prefix_len..).unwrap_or(k)
+            }
+            if !keys
+                .iter()
+                .any(|k| !crate::checkpoint::is_temp_control_file(rel_of(k, prefix_len)))
+            {
                 return Ok(S3Preflight::Fresh(out));
             }
             if !job.resume_requested {
-                let has_cp = keys.iter().any(|k| {
-                    let rel = k.get(prefix_len..).unwrap_or(k.as_str());
-                    rel == crate::checkpoint::CHECKPOINT_FILE
-                });
-                let f = Failure::usage(
-                    "usage.output_not_empty",
+                let has_cp = keys
+                    .iter()
+                    .any(|k| rel_of(k, prefix_len) == crate::checkpoint::CHECKPOINT_FILE);
+                return Err(not_empty_err(
                     format!("output '{}' is not empty", out.root_url()),
-                );
-                return Err(if has_cp {
-                    f.hint("it holds an interrupted run: add --resume to continue it")
-                } else {
-                    f.hint("write to a new prefix, or delete the objects under this one")
-                });
+                    has_cp,
+                    "write to a new prefix, or delete the objects under this one",
+                ));
             }
             resolve_s3_resume(out, job, g_state).await
         }
@@ -1016,18 +1007,14 @@ async fn open_s3_output(
                 return Ok(S3Preflight::Fresh(out));
             }
             if !job.resume_requested {
-                let f = Failure::usage(
-                    "usage.output_not_empty",
+                return Err(not_empty_err(
                     format!(
                         "output '{}' already contains a dataset or checkpoint",
                         out.root_url()
                     ),
-                );
-                return Err(if has_cp {
-                    f.hint("it holds an interrupted run: add --resume to continue it")
-                } else {
-                    f.hint("write to a new prefix, or add --resume to verify completion")
-                });
+                    has_cp,
+                    "write to a new prefix, or add --resume to verify completion",
+                ));
             }
             resolve_s3_resume(out, job, g_state).await
         }
@@ -1279,32 +1266,40 @@ async fn spawn_diff(
     // startup discovery runs alongside and splits that segment as boundaries
     // arrive (single-primary flat discovery when both sides are flat, merged
     // structural discovery otherwise). Each side keeps its own request window.
-    let left_window = open_window(job, contexts.trace.clone());
-    let right_window = open_window(job, contexts.trace.clone());
+    let open_diff_window = || {
+        if job.auto_concurrency && job.compare == core::CompareMode::Checksum {
+            crate::window::open_auto_with_trace(
+                crate::window::AUTO_CEILING / 2,
+                contexts.trace.clone(),
+            )
+        } else {
+            open_window(job, contexts.trace.clone())
+        }
+    };
+    let left_window = open_diff_window();
+    let right_window = open_diff_window();
     let (left_prefix, right_prefix) = (job.source.url.prefix.clone(), target.url.prefix.clone());
     let key_map = tasks_s3::KeyMap::new(&left_prefix, &right_prefix);
     let left_start = (!start.is_empty()).then(|| start.clone());
     let right_start = left_start.as_deref().map(|k| key_map.to_right(k));
     let side_bounds = Arc::new(tasks_s3::DiffSideBounds::default());
+    let make_side = |s: &SideSpec,
+                     region: &str,
+                     start_after: Option<String>,
+                     window: &Arc<crate::window::Window>| {
+        startup::DiffDiscoverySide {
+            bucket: s.url.bucket.clone(),
+            region: region.to_string(),
+            endpoint: s.endpoint.clone(),
+            force_path_style: s.path_style,
+            prefix: s.url.prefix.clone(),
+            start_after,
+            window: Arc::clone(window),
+        }
+    };
     let discovery = startup::diff_boundaries_pair(startup::DiffDiscoverySpec {
-        left: startup::DiffDiscoverySide {
-            bucket: job.source.url.bucket.clone(),
-            region: source_region.to_string(),
-            endpoint: job.source.endpoint.clone(),
-            force_path_style: job.source.path_style,
-            prefix: left_prefix.clone(),
-            start_after: left_start,
-            window: Arc::clone(&left_window),
-        },
-        right: startup::DiffDiscoverySide {
-            bucket: target.url.bucket.clone(),
-            region: target_region.to_string(),
-            endpoint: target.endpoint.clone(),
-            force_path_style: target.path_style,
-            prefix: right_prefix.clone(),
-            start_after: right_start,
-            window: Arc::clone(&right_window),
-        },
+        left: make_side(&job.source, source_region, left_start, &left_window),
+        right: make_side(target, target_region, right_start, &right_window),
         keys: key_map,
         cfg: contexts.cfg.clone(),
         no_auto_hints: job.no_auto_hints,
@@ -1841,6 +1836,7 @@ struct RunProjectionInput<'a> {
     window: &'a crate::window::WindowStats,
     segments_started: usize,
     refused_heads: usize,
+    read_amp: (usize, usize),
 }
 
 enum DatasetProjection<'a> {
@@ -2043,6 +2039,7 @@ fn project_result(input: &RunProjectionInput<'_>, projection: DatasetProjection<
     }
 
     result.check_probe_overhead_warning();
+    result.check_read_amplification_warning(input.read_amp.0, input.read_amp.1);
     result
 }
 
@@ -2099,6 +2096,82 @@ fn preserve_surviving_wal_or_rollback(
     }
 }
 
+fn committed_part_state(
+    chunks: &[crate::checkpoint::CommittedChunk],
+) -> (std::collections::HashSet<usize>, u64) {
+    let already = chunks
+        .iter()
+        .filter(|c| !c.part_name.is_empty())
+        .map(|c| c.part_index)
+        .collect();
+    let next_id = chunks
+        .iter()
+        .map(|c| c.chunk_id.saturating_add(1))
+        .max()
+        .unwrap_or(1);
+    (already, next_id)
+}
+
+fn push_chunk(
+    chunks: &mut Vec<crate::checkpoint::CommittedChunk>,
+    next_id: &mut u64,
+    part: &core::OutputPart,
+    name: String,
+    bytes: u64,
+) {
+    let cid = *next_id;
+    *next_id = next_id.saturating_add(1);
+    chunks.push(crate::checkpoint::CommittedChunk::from_output_part(
+        cid, part, name, bytes,
+    ));
+}
+
+fn project_local_ledger(
+    proj_input: &RunProjectionInput<'_>,
+    dir: &Path,
+    chunks: &[crate::checkpoint::CommittedChunk],
+    checkpoint_left: Option<(String, usize)>,
+    output_kept: bool,
+    warnings: Vec<String>,
+    failure: Option<Failure>,
+) -> RunResult {
+    let folded = crate::checkpoint::fold_chunks(chunks);
+    project_result(
+        proj_input,
+        DatasetProjection::Ledger {
+            chunks,
+            files: folded_files_for_local(dir, &folded),
+            checkpoint_left,
+            output_kept,
+            warnings,
+            failure,
+        },
+    )
+}
+
+fn project_s3_ledger(
+    proj_input: &RunProjectionInput<'_>,
+    out: &S3Output,
+    chunks: &[crate::checkpoint::CommittedChunk],
+    checkpoint_left: Option<(String, usize)>,
+    output_kept: bool,
+    warnings: Vec<String>,
+    failure: Option<Failure>,
+) -> RunResult {
+    let folded = crate::checkpoint::fold_chunks(chunks);
+    project_result(
+        proj_input,
+        DatasetProjection::Ledger {
+            chunks,
+            files: folded_files_for_s3(out, &folded),
+            checkpoint_left,
+            output_kept,
+            warnings,
+            failure,
+        },
+    )
+}
+
 fn finalize_local(
     ops: &mut impl LocalCommitOps,
     ctx: LocalFinalizeContext<'_>,
@@ -2113,19 +2186,7 @@ fn finalize_local(
             ctx.progress.is_some(),
         )
     });
-
-    let already_committed: std::collections::HashSet<usize> = ctx
-        .committed_chunks_so_far
-        .iter()
-        .filter(|c| !c.part_name.is_empty())
-        .map(|c| c.part_index)
-        .collect();
-    let next_chunk_id = ctx
-        .committed_chunks_so_far
-        .iter()
-        .map(|c| c.chunk_id.saturating_add(1))
-        .max()
-        .unwrap_or(1);
+    let (already_committed, next_chunk_id) = committed_part_state(&ctx.committed_chunks_so_far);
 
     let state = if !keep {
         let failure = initial_failure.expect("keep is always true when initial_failure is None");
@@ -2150,17 +2211,14 @@ fn finalize_local(
                 all_chunks.extend(new_chunks);
                 match initial_failure {
                     None => {
-                        let folded = crate::checkpoint::fold_chunks(&all_chunks);
-                        let committed_result = project_result(
+                        let committed_result = project_local_ledger(
                             proj_input,
-                            DatasetProjection::Ledger {
-                                chunks: &all_chunks,
-                                files: folded_files_for_local(ctx.dir, &folded),
-                                checkpoint_left: None,
-                                output_kept: true,
-                                warnings: Vec::new(),
-                                failure: None,
-                            },
+                            ctx.dir,
+                            &all_chunks,
+                            None,
+                            true,
+                            Vec::new(),
+                            None,
                         );
                         match ops.write_manifest(
                             ctx.dir,
@@ -2170,12 +2228,15 @@ fn finalize_local(
                         ) {
                             Err(e) => {
                                 let rb = rollback_local(ops, &ctx, &published, &[], false);
-                                let failure = Failure::output(format!(
-                                    "cannot write {}: {}",
-                                    super::RESULT_FILE,
-                                    e
-                                ));
-                                state_from_rollback(rb, ctx.prior_chunks.clone(), failure)
+                                state_from_rollback(
+                                    rb,
+                                    ctx.prior_chunks.clone(),
+                                    Failure::output(format!(
+                                        "cannot write {}: {}",
+                                        super::RESULT_FILE,
+                                        e
+                                    )),
+                                )
                             }
                             Ok(()) => {
                                 ops.close_wal_handle();
@@ -2186,19 +2247,16 @@ fn finalize_local(
                                     Ok(crate::checkpoint::WalRemoveOutcome::RemovedSyncFailed(
                                         e,
                                     )) => {
-                                        let warning = format!(
-                                            "checkpoint removed but syncing output directory failed ({e})"
-                                        );
-                                        let warned_result = project_result(
+                                        let warned_result = project_local_ledger(
                                             proj_input,
-                                            DatasetProjection::Ledger {
-                                                chunks: &all_chunks,
-                                                files: folded_files_for_local(ctx.dir, &folded),
-                                                checkpoint_left: None,
-                                                output_kept: true,
-                                                warnings: vec![warning],
-                                                failure: None,
-                                            },
+                                            ctx.dir,
+                                            &all_chunks,
+                                            None,
+                                            true,
+                                            vec![format!(
+                                                "checkpoint removed but syncing output directory failed ({e})"
+                                            )],
+                                            None,
                                         );
                                         let _ = ops.write_manifest(
                                             ctx.dir,
@@ -2210,11 +2268,13 @@ fn finalize_local(
                                     }
                                     Err(e) => {
                                         let rb = rollback_local(ops, &ctx, &published, &[], true);
-                                        let failure = Failure::output(format!(
-                                            "the listing finished but its checkpoint could not be removed ({})",
-                                            e
-                                        ));
-                                        state_from_rollback(rb, ctx.prior_chunks.clone(), failure)
+                                        state_from_rollback(
+                                            rb,
+                                            ctx.prior_chunks.clone(),
+                                            Failure::output(format!(
+                                                "the listing finished but its checkpoint could not be removed ({e})"
+                                            )),
+                                        )
                                     }
                                 }
                             }
@@ -2244,11 +2304,13 @@ fn finalize_local(
                             },
                             Err(e) => {
                                 let rb = rollback_local(ops, &ctx, &published, &[], false);
-                                let failure = Failure::output(format!(
-                                    "the run stopped, and the checkpoint could not be saved ({})",
-                                    e
-                                ));
-                                state_from_rollback(rb, ctx.prior_chunks.clone(), failure)
+                                state_from_rollback(
+                                    rb,
+                                    ctx.prior_chunks.clone(),
+                                    Failure::output(format!(
+                                        "the run stopped, and the checkpoint could not be saved ({e})"
+                                    )),
+                                )
                             }
                         }
                     }
@@ -2261,41 +2323,30 @@ fn finalize_local(
         LocalCommitState::Resumable {
             checkpoint,
             failure,
-        } => {
-            let folded = checkpoint.fold();
-            let cp_left = Some((
+        } => project_local_ledger(
+            proj_input,
+            ctx.dir,
+            &checkpoint.chunks,
+            Some((
                 Checkpoint::path(ctx.dir).display().to_string(),
                 checkpoint.remaining.len(),
-            ));
-            project_result(
-                proj_input,
-                DatasetProjection::Ledger {
-                    chunks: &checkpoint.chunks,
-                    files: folded_files_for_local(ctx.dir, &folded),
-                    checkpoint_left: cp_left,
-                    output_kept: true,
-                    warnings: Vec::new(),
-                    failure: Some(failure),
-                },
-            )
-        }
+            )),
+            true,
+            Vec::new(),
+            Some(failure),
+        ),
         LocalCommitState::Discarded {
             prior_chunks,
             failure,
-        } => {
-            let folded = crate::checkpoint::fold_chunks(&prior_chunks);
-            project_result(
-                proj_input,
-                DatasetProjection::Ledger {
-                    chunks: &prior_chunks,
-                    files: folded_files_for_local(ctx.dir, &folded),
-                    checkpoint_left: None,
-                    output_kept: false,
-                    warnings: Vec::new(),
-                    failure: Some(failure),
-                },
-            )
-        }
+        } => project_local_ledger(
+            proj_input,
+            ctx.dir,
+            &prior_chunks,
+            None,
+            false,
+            Vec::new(),
+            Some(failure),
+        ),
     }
 }
 
@@ -2408,6 +2459,7 @@ fn finish(
         window: &window,
         segments_started: g_state.segments_started(),
         refused_heads,
+        read_amp: g_state.read_amp_counts(),
     };
 
     let final_result = if let Some(dir) = dir_buf.as_deref() {
@@ -2515,36 +2567,24 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
         committed_chunks_so_far,
         initial_failure,
     } = ctx;
-    let already_committed: std::collections::HashSet<usize> = committed_chunks_so_far
-        .iter()
-        .filter(|c| !c.part_name.is_empty())
-        .map(|c| c.part_index)
-        .collect();
+    let (already_committed, mut next_chunk_id) = committed_part_state(&committed_chunks_so_far);
     let tail_parts: Vec<core::OutputPart> = data
         .parts
         .iter()
         .filter(|p| !already_committed.contains(&p.index))
         .cloned()
         .collect();
-    let mut next_chunk_id = committed_chunks_so_far
-        .iter()
-        .map(|c| c.chunk_id.saturating_add(1))
-        .max()
-        .unwrap_or(1);
 
     let project_prior_failure =
         |checkpoint_left: Option<(String, usize)>, warnings: Vec<String>, failure: Failure| {
-            let folded = crate::checkpoint::fold_chunks(&prior_chunks);
-            project_result(
+            project_s3_ledger(
                 proj_input,
-                DatasetProjection::Ledger {
-                    chunks: &prior_chunks,
-                    files: folded_files_for_s3(out, &folded),
-                    checkpoint_left,
-                    output_kept: false,
-                    warnings,
-                    failure: Some(failure),
-                },
+                out,
+                &prior_chunks,
+                checkpoint_left,
+                false,
+                warnings,
+                Some(failure),
             )
         };
 
@@ -2572,14 +2612,7 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
                 && !parts_to_commit.iter().any(|c| c.index == p.index)
                 && (p.objects > 0 || !p.diff.is_zero())
             {
-                let cid = next_chunk_id;
-                next_chunk_id = next_chunk_id.saturating_add(1);
-                all_chunks.push(crate::checkpoint::CommittedChunk::from_output_part(
-                    cid,
-                    p,
-                    String::new(),
-                    0,
-                ));
+                push_chunk(&mut all_chunks, &mut next_chunk_id, p, String::new(), 0);
             }
         }
 
@@ -2588,25 +2621,11 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
                 for (part, obj) in parts_to_commit.iter().zip(objects.iter()) {
                     let name = out.part_name(part.index);
                     newly_committed_names.push(name.clone());
-                    let cid = next_chunk_id;
-                    next_chunk_id = next_chunk_id.saturating_add(1);
-                    all_chunks.push(crate::checkpoint::CommittedChunk::from_output_part(
-                        cid, part, name, obj.bytes,
-                    ));
+                    push_chunk(&mut all_chunks, &mut next_chunk_id, part, name, obj.bytes);
                 }
 
-                let folded = crate::checkpoint::fold_chunks(&all_chunks);
-                let mut committed = project_result(
-                    proj_input,
-                    DatasetProjection::Ledger {
-                        chunks: &all_chunks,
-                        files: folded_files_for_s3(out, &folded),
-                        checkpoint_left: None,
-                        output_kept: true,
-                        warnings: Vec::new(),
-                        failure: None,
-                    },
-                );
+                let mut committed =
+                    project_s3_ledger(proj_input, out, &all_chunks, None, true, Vec::new(), None);
 
                 // Single-point atomic publish fence: conditional `If-None-Match: *`
                 // on `_manifest.json`.
@@ -2623,7 +2642,11 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
                     .map_or_else(Vec::new, |w| w.parts_committed_this_run());
                 own_this_run_parts.extend(newly_committed_names);
 
-                let conflict_failure = |detail: String| {
+                let rollback_and_fail = |make_err: &dyn Fn(&str) -> Failure| {
+                    let (warnings, note) = rollback_s3_parts(rt, out, &own_this_run_parts);
+                    project_prior_failure(None, warnings, make_err(&note))
+                };
+                let conflict_err = |detail: String| {
                     Failure::output_conflict(detail).hint(
                         "another concurrent run already published _manifest.json under this prefix",
                     )
@@ -2644,15 +2667,12 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
                         committed
                     }
                     Err(crate::s3_output::PutResultError::Conflict(e)) => {
-                        let (warnings, _) = rollback_s3_parts(rt, out, &own_this_run_parts);
-                        project_prior_failure(
-                            None,
-                            warnings,
-                            conflict_failure(format!(
-                                "{}; this run's isolated parts (run_tag={}) were cleaned up",
-                                e, job.run_tag
-                            )),
-                        )
+                        rollback_and_fail(&|_| {
+                            conflict_err(format!(
+                                "{e}; this run's isolated parts (run_tag={}) were cleaned up",
+                                job.run_tag
+                            ))
+                        })
                     }
                     Err(crate::s3_output::PutResultError::Ambiguous(e)) => {
                         // GET `_manifest.json` and verify exact ownership via `run_tag`.
@@ -2671,26 +2691,16 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
                                     let _ = rt.block_on(out.delete_checkpoint());
                                     committed
                                 } else {
-                                    let (warnings, _) =
-                                        rollback_s3_parts(rt, out, &own_this_run_parts);
-                                    project_prior_failure(
-                                        None,
-                                        warnings,
-                                        conflict_failure(format!(
-                                            "{}; another concurrent run already published _manifest.json and this run's isolated parts (run_tag={}) were cleaned up",
-                                            e, job.run_tag
-                                        )),
-                                    )
+                                    rollback_and_fail(&|_| {
+                                        conflict_err(format!(
+                                            "{e}; another concurrent run already published _manifest.json and this run's isolated parts (run_tag={}) were cleaned up",
+                                            job.run_tag
+                                        ))
+                                    })
                                 }
                             }
                             Ok(None) => {
-                                let (warnings, note) =
-                                    rollback_s3_parts(rt, out, &own_this_run_parts);
-                                project_prior_failure(
-                                    None,
-                                    warnings,
-                                    Failure::output(format!("{}; {}", e, note)),
-                                )
+                                rollback_and_fail(&|note| Failure::output(format!("{e}; {note}")))
                             }
                             Err(read_err) => {
                                 let warnings = vec![format!(
@@ -2702,20 +2712,14 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
                                     None,
                                     warnings,
                                     Failure::output(format!(
-                                        "{}; manifest verification failed: {}",
-                                        e, read_err
+                                        "{e}; manifest verification failed: {read_err}"
                                     )),
                                 )
                             }
                         }
                     }
                     Err(crate::s3_output::PutResultError::Failed(e)) => {
-                        let (warnings, note) = rollback_s3_parts(rt, out, &own_this_run_parts);
-                        project_prior_failure(
-                            None,
-                            warnings,
-                            Failure::output(format!("{}; {}", e, note)),
-                        )
+                        rollback_and_fail(&|note| Failure::output(format!("{e}; {note}")))
                     }
                 }
             }
@@ -2759,11 +2763,7 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
                 match rt.block_on(out.commit_single_part(p.index)) {
                     Ok((name, file_bytes)) => {
                         newly_committed_tail.push(name.clone());
-                        let cid = next_chunk_id;
-                        next_chunk_id = next_chunk_id.saturating_add(1);
-                        all_chunks.push(crate::checkpoint::CommittedChunk::from_output_part(
-                            cid, p, name, file_bytes,
-                        ));
+                        push_chunk(&mut all_chunks, &mut next_chunk_id, p, name, file_bytes);
                     }
                     Err(_) => {
                         commit_ok = false;
@@ -2771,14 +2771,7 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
                     }
                 }
             } else if p.objects > 0 || !p.diff.is_zero() {
-                let cid = next_chunk_id;
-                next_chunk_id = next_chunk_id.saturating_add(1);
-                all_chunks.push(crate::checkpoint::CommittedChunk::from_output_part(
-                    cid,
-                    p,
-                    String::new(),
-                    0,
-                ));
+                push_chunk(&mut all_chunks, &mut next_chunk_id, p, String::new(), 0);
             }
         }
         rt.block_on(out.abort_all());
@@ -2813,20 +2806,17 @@ fn finish_s3(ctx: S3FinalizeContext<'_>) -> RunResult {
         }
         signal_state.can_force_exit.store(true, Ordering::Release);
         if cp_saved {
-            let folded = cp.fold();
-            return project_result(
+            return project_s3_ledger(
                 proj_input,
-                DatasetProjection::Ledger {
-                    chunks: &cp.chunks,
-                    files: folded_files_for_s3(out, &folded),
-                    checkpoint_left: Some((
-                        out.url_for_name(crate::checkpoint::CHECKPOINT_FILE),
-                        cp.remaining.len(),
-                    )),
-                    output_kept: true,
-                    warnings: Vec::new(),
-                    failure: Some(failure),
-                },
+                out,
+                &cp.chunks,
+                Some((
+                    out.url_for_name(crate::checkpoint::CHECKPOINT_FILE),
+                    cp.remaining.len(),
+                )),
+                true,
+                Vec::new(),
+                Some(failure),
             );
         }
         return project_prior_failure(surviving_cp(), rollback_warnings, failure);

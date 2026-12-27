@@ -73,21 +73,15 @@ impl AsyncByteSink for Vec<u8> {
 
 impl AsyncByteSink for &mut Vec<u8> {
     fn write(&mut self, bs: Bytes) -> BoxFuture<'_, Result<(), String>> {
-        self.extend_from_slice(&bs);
-        Box::pin(std::future::ready(Ok(())))
+        (**self).write(bs)
     }
 
     fn write_chunks(&mut self, chunks: Vec<Bytes>) -> BoxFuture<'_, Result<(), String>> {
-        let total: usize = chunks.iter().map(Bytes::len).sum();
-        self.reserve(total);
-        for bs in chunks {
-            self.extend_from_slice(&bs);
-        }
-        Box::pin(std::future::ready(Ok(())))
+        (**self).write_chunks(chunks)
     }
 
     fn complete(&mut self) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(std::future::ready(Ok(())))
+        (**self).complete()
     }
 }
 
@@ -241,24 +235,37 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
         Ok(())
     }
 
-    async fn encode_list_pages(
-        &mut self,
-        pages: Vec<ObjectPage>,
-        layout: Layout,
-        approx_input_bytes: usize,
-    ) -> Result<(), String> {
+    async fn spawn_rg<F>(&mut self, approx_input_bytes: usize, f: F) -> Result<(), String>
+    where
+        F: FnOnce(
+                CompressionConfig,
+                &std::sync::atomic::AtomicBool,
+            ) -> Result<EncodedRowGroup, String>
+            + Send
+            + 'static,
+    {
         self.ensure_header().await?;
         self.drain_ready_or_full(approx_input_bytes).await?;
         let compression = self.compression;
         let cancelled = Arc::clone(&self.cancelled);
         self.in_flight_bytes = self.in_flight_bytes.saturating_add(approx_input_bytes);
         self.in_flight.push_back((
-            tokio::task::spawn_blocking(move || {
-                encode_list_row_group(pages, layout, compression, &cancelled)
-            }),
+            tokio::task::spawn_blocking(move || f(compression, &cancelled)),
             approx_input_bytes,
         ));
         Ok(())
+    }
+
+    async fn encode_list_pages(
+        &mut self,
+        pages: Vec<ObjectPage>,
+        layout: Layout,
+        approx_input_bytes: usize,
+    ) -> Result<(), String> {
+        self.spawn_rg(approx_input_bytes, move |c, x| {
+            encode_list_row_group(pages, layout, c, x)
+        })
+        .await
     }
 
     async fn encode_diff_batches(
@@ -266,18 +273,10 @@ impl<W: AsyncByteSink> ParallelRowGroups<W> {
         batches: Vec<DiffColumnBatch>,
         approx_input_bytes: usize,
     ) -> Result<(), String> {
-        self.ensure_header().await?;
-        self.drain_ready_or_full(approx_input_bytes).await?;
-        let compression = self.compression;
-        let cancelled = Arc::clone(&self.cancelled);
-        self.in_flight_bytes = self.in_flight_bytes.saturating_add(approx_input_bytes);
-        self.in_flight.push_back((
-            tokio::task::spawn_blocking(move || {
-                encode_diff_row_group(batches, compression, &cancelled)
-            }),
-            approx_input_bytes,
-        ));
-        Ok(())
+        self.spawn_rg(approx_input_bytes, move |c, x| {
+            encode_diff_row_group(batches, c, x)
+        })
+        .await
     }
 
     async fn append_oldest(&mut self) -> Result<(), String> {

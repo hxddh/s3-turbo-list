@@ -54,7 +54,7 @@ All top-level keys are always present (`null` when not applicable):
 | `resume` | object \| null | `{resumed, checkpoint, remaining_ranges}` |
 | `plan` | object \| null | `--dry-run` only: `{partitioning, partitioning_reason, concurrency, compare, versions, no_sign_request, request_url, max_keys, resume_ranges, first_part, already_complete, region}` |
 | `check` | object \| null | `check` only: `{credentials, region, endpoint_url, path_style, request_url, proxy, probe}` |
-| `warnings` | string[] | Non-fatal warnings (including probe overhead warnings when `probes > requests` on successful runs) |
+| `warnings` | string[] | Non-fatal warnings (including probe overhead warnings when `probes > requests` and high XML read-amplification warnings) |
 
 `check.probe` (when a URL is passed) contains `{endpoint_url, region, bucket,
 addressing_style, overall_status: compatible|partial|incompatible, tests,
@@ -88,20 +88,20 @@ With `--no-sign-request`, `check.credentials` reports `{"found": null, "skipped"
 | `config.missing_region` | 3 | Region could not be resolved. |
 | `config.no_such_bucket` | 3 | Bucket does not exist or bucket name is invalid (`NoSuchBucket` / `InvalidBucketName`). |
 | `config.clock_skew` | 3 | System clock outside S3 skew window. |
-| `endpoint.inconsistent_listing` | 3 | Keys returned out of order or duplicated. |
+| `endpoint.inconsistent_listing` | 3 | Keys returned out of order/duplicated, or `check` detected `delimiter=/` returning `0` objects and `0` common prefixes on a non-empty prefix (`delimiter_broken`). |
 | `endpoint.tls_error` | 3 | TLS certificate verification or handshake configuration failure (non-retryable). |
 | `endpoint.unsupported` | 3 | Operation not supported (HTTP 405/501/505 / `NotImplemented` / `NotSupported` / unexpected XML root). |
 | `endpoint.bad_request` | 3 | Endpoint rejected request parameters (HTTP 400 / `InvalidArgument` / `BadRequest`). |
 | `endpoint.malformed_response` | 3 | Endpoint returned syntactically or semantically corrupt XML (e.g. illegal char ref, negative/overflow `<Size>`, invalid `<LastModified>`), failing fast without retries. |
 | `endpoint.unreachable` | 3 | DNS, proxy, or TCP connect failure before any response. |
-| `compat.pagination_broken` | 3 | `IsTruncated=true` with missing, repeating, or ignored pagination tokens/markers. |
-| `compat.start_after_broken` | 3 | `check` detected that the endpoint ignores or misfilters `start-after` (`overall_status: "partial"`, `capabilities.start_after.status: "broken"`); `list`/`diff` fall back to single-stream listing. |
+| `compat.pagination_broken` | 3 | `IsTruncated=true` with missing/repeating/ignored pagination tokens or markers, or `check` detected `max-keys=1` returning `> 1` objects (`max_keys_ignored`). |
+| `compat.start_after_broken` | 3 | `check` detected that the endpoint ignores, misorders, or silently truncates `start-after` (`overall_status: "partial"`, `capabilities.start_after.status: "broken"`); empty and single-object prefixes report `"skipped"`. |
 | `net.throttled` | 4 | Rate-limited past retry budget (429/503/`SlowDown`). |
 | `net.timeout` | 4 | Requests timed out past retry budget. |
 | `net.unavailable` | 4 | Repeated 5xx server errors. |
 | `net.error` | 4 | Other transient transport, service, or credential-refresh failure. |
 | `output.conflict` | 5 | Concurrent writer published `_manifest.json` first (`412 PreconditionFailed`); loser's isolated parts rolled back cleanly. |
-| `output.write_failed` | 5 | Local file, result JSON (`stdout` or `-o -` `stderr`)/pipe write, or S3 multipart upload failed. |
+| `output.write_failed` | 5 | Local file, result JSON (`stdout` or `-o -` `stderr`)/pipe write (closing `-o -` exits cleanly without `ERROR` log spam), or S3 multipart upload failed. |
 | `internal.error`, `internal.panic` | 1 | Unexpected internal failure. |
 | `interrupted` | 130 | Stopped by `SIGINT` / `SIGTERM`. |
 
@@ -131,13 +131,17 @@ lakehouse-clean file naming (all control/temp files start with `_` or `._`):
 - **Fail-Closed S3 preflight, optimistic CAS & Run-Tag isolation**: `-o s3://`
   verifies prefix emptiness fail-closed (if `ListObjectsV2` returns `403`, falls
   back to `HEAD _manifest.json` + `HEAD _checkpoint`; if still unreadable,
-  refuses). `_checkpoint` updates use optimistic CAS (`If-None-Match: *` on
-  creation, `If-Match: <etag>` on updates, with HTTP 501 fallback), and
-  `_manifest.json` publishes with conditional `If-None-Match: *` (ambiguous
-  transport drops verify manifest ownership via `GET _manifest.json` and never
-  delete an unverified manifest). On `412` conflict, the losing run deletes
-  **only** its own newly created `part-<attempt_tag>-*` objects — zero damage to
-  historical checkpoint parts or the winning run.
+  refuses). Multipart parts tag `CreateMultipartUpload` with
+  `x-amz-meta-s3tl-run-id`, reject empty `UploadPart` ETags fail-closed, and
+  verify both exact `Content-Length` and identity (`run_id` or precomputed S3
+  multipart ETag) on ambiguous `CompleteMultipartUpload` responses before
+  certifying a part. `_checkpoint` updates use optimistic CAS
+  (`If-None-Match: *` on creation, `If-Match: <etag>` on updates, with HTTP 501
+  fallback), and `_manifest.json` publishes with conditional `If-None-Match: *`
+  (ambiguous transport drops verify manifest ownership via `GET _manifest.json`
+  and never delete an unverified manifest). On `412` conflict, the losing run
+  deletes **only** its own newly created `part-<attempt_tag>-*` objects — zero
+  damage to historical checkpoint parts or the winning run.
 - **Parquet `s3tl.*/3` metadata**: `s3tl.schema` = `s3tl.list/3`,
   `s3tl.list-versions/3`, or `s3tl.diff/3`; `created_by` =
   `s3tl version <version>`; native `ColumnIndex` + `OffsetIndex` (16,384-row

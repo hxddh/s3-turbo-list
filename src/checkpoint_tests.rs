@@ -242,8 +242,8 @@ fn torn_multibyte_utf8_tail_and_corrupt_crc_tail_recover_and_self_heal() {
 #[test]
 fn wal_committer_list_publish_and_rollback() {
     let dir = tempfile::tempdir().unwrap();
-    let wal = WalCommitter::new(
-        dir.path().to_path_buf(),
+    let wal = WalCommitter::build(
+        Some(dir.path().to_path_buf()),
         TAG.to_string(),
         identity(),
         0,
@@ -283,8 +283,8 @@ fn wal_committer_list_publish_and_rollback() {
 #[test]
 fn wal_list_link_children_preserves_scoped_leaf_cuts_and_end_exclusive() {
     let dir = tempfile::tempdir().unwrap();
-    let wal = WalCommitter::new(
-        dir.path().to_path_buf(),
+    let wal = WalCommitter::build(
+        Some(dir.path().to_path_buf()),
         TAG.to_string(),
         identity(),
         0,
@@ -412,8 +412,8 @@ fn rollback_preserves_published_parts_when_wal_cannot_be_removed() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = tempfile::tempdir().unwrap();
-    let wal = WalCommitter::new(
-        dir.path().to_path_buf(),
+    let wal = WalCommitter::build(
+        Some(dir.path().to_path_buf()),
         TAG.to_string(),
         identity(),
         0,
@@ -545,8 +545,8 @@ fn ledger_prefix_sketches_fold_losslessly_across_resume() {
     let prior_chunk = prior_chunk.seal();
     std::fs::write(dir.path().join(part_file_name(TAG, 0)), b"PAR1").unwrap();
 
-    let wal = WalCommitter::new(
-        dir.path().to_path_buf(),
+    let wal = WalCommitter::build(
+        Some(dir.path().to_path_buf()),
         TAG.to_string(),
         id.clone(),
         1,
@@ -588,8 +588,8 @@ fn ledger_prefix_sketches_fold_losslessly_across_resume() {
 #[test]
 fn tainted_express_final_part_on_resume_with_zero_new_parts_returns_none() {
     let dir = tempfile::tempdir().unwrap();
-    let wal = WalCommitter::new(
-        dir.path().to_path_buf(),
+    let wal = WalCommitter::build(
+        Some(dir.path().to_path_buf()),
         TAG.to_string(),
         identity(),
         1,

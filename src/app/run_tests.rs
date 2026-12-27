@@ -382,6 +382,7 @@ fn fault_injection_matrix_enforces_local_commit_and_projection_invariants() {
             window: &window,
             segments_started: 2,
             refused_heads,
+            read_amp: (0, 0),
         };
         let ctx = LocalFinalizeContext {
             dir,

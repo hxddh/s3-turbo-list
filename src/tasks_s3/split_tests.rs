@@ -30,7 +30,7 @@ impl SegmentControlTestExt for SegmentControl {
         if self.finished.load(Ordering::Acquire) {
             return Vec::new();
         }
-        self.apply_cuts_locked(cuts.iter().cloned(), false, 0, true)
+        self.apply_cuts_locked(cuts.iter().cloned(), CutHandover::default(), 0, true)
     }
 }
 
@@ -310,7 +310,8 @@ fn test_discovery_apply_cuts_and_runtime_split_preserve_segment_order() {
     assert_eq!(accepted, 1);
 
     // Discovery handover arrives next on the same parent (now [a, m)) with ["d", "h"].
-    let cuts = parent.apply_cuts_now_into(0, &["d".into(), "h".into()], false, &tx);
+    let cuts =
+        parent.apply_cuts_now_into(0, &["d".into(), "h".into()], CutHandover::default(), &tx);
     assert_eq!(cuts, 2);
 
     // Drain FIFO and link into SegmentOrder just like `reactor.rs`.
@@ -609,7 +610,7 @@ fn test_right_heavy_discovery_cuts_delegate_after_left_finishes() {
             "left/m0000".to_string(),
             "left/t0000".to_string(),
         ],
-        false,
+        CutHandover::default(),
         &tx,
     );
     assert_eq!(accepted, 2);
@@ -641,7 +642,10 @@ fn test_exact_leaf_prefix_scoping_sets_exclusive_end_and_scoped_children() {
             "p001/".to_string(),
             "p002/".to_string(),
         ],
-        true,
+        CutHandover {
+            exact_leaf_prefixes: true,
+            first_page_max_keys: None,
+        },
         &tx,
     );
     assert_eq!(accepted, 2);
@@ -958,7 +962,18 @@ fn test_diff_exact_leaf_prefix_scoping_syncs_twin_end_exclusive_and_resume_curso
         "l/d/".to_string(),
         "l/d0/".to_string(),
     ];
-    assert_eq!(left.apply_cuts_now_into(0, &cuts, true, &tx), 2);
+    assert_eq!(
+        left.apply_cuts_now_into(
+            0,
+            &cuts,
+            CutHandover {
+                exact_leaf_prefixes: true,
+                first_page_max_keys: None,
+            },
+            &tx,
+        ),
+        2
+    );
     // Both left and twin must stop strictly BEFORE `l/d/` (`r/d/`).
     assert_eq!(left.current_end_spec(), (Some("l/d/".to_string()), true));
     assert_eq!(right.current_end_spec(), (Some("r/d/".to_string()), true));

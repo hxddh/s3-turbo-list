@@ -461,21 +461,7 @@ impl XmlState {
         gt: usize,
         sink: &mut impl XmlSink,
     ) -> Result<(), String> {
-        let tag_inner = &data[start + 1..gt];
-        validate_xml_bytes(tag_inner)?;
-        let (tag_body, self_closing) = match tag_inner.last() {
-            Some(&b'/') => (&tag_inner[..tag_inner.len() - 1], true),
-            _ => (tag_inner, false),
-        };
-        let name_end = tag_body
-            .iter()
-            .position(|b| b.is_ascii_whitespace())
-            .unwrap_or(tag_body.len());
-        let raw_name = &tag_body[..name_end];
-        if raw_name.is_empty() {
-            return Err("empty XML start tag".to_string());
-        }
-        let name = local_name(raw_name);
+        let (raw_name, name, self_closing) = parse_start_tag_header(&data[start + 1..gt])?;
         if self.depth == 0 && self.saw_root {
             return Err("multiple root XML elements".to_string());
         }
@@ -500,6 +486,34 @@ impl XmlState {
         Ok(())
     }
 
+    fn check_pending_tag_limit<S: XmlSink>(&self, chunk: &[u8]) -> Result<(), String> {
+        if matches!(
+            self.pending,
+            PendingConstruct::StartTag { .. } | PendingConstruct::EndTag { .. }
+        ) {
+            let carry_cap = match S::MAX_XML_BYTES {
+                Some(limit) => {
+                    MAX_XML_CARRY_BYTES.min(limit.saturating_sub(self.xml_bytes_charged))
+                }
+                None => MAX_XML_CARRY_BYTES,
+            };
+            let avail = carry_cap.saturating_sub(self.carry.len());
+            if chunk.len() > avail && memchr(b'>', &chunk[..avail]).is_none() {
+                return Err(format!("XML tag exceeded maximum of {carry_cap} bytes"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_carry_limit<S: XmlSink>(&self, rem: usize) -> Result<(), String> {
+        if rem > MAX_XML_CARRY_BYTES {
+            return Err(format!(
+                "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
+            ));
+        }
+        self.check_xml_budget::<S>(rem)
+    }
+
     fn feed<S: XmlSink>(&mut self, chunk: &[u8], sink: &mut S) -> Result<(), String> {
         if chunk.is_empty() {
             return Ok(());
@@ -507,21 +521,7 @@ impl XmlState {
         let mut rest = chunk;
         if !self.carry.is_empty() {
             // Fast fail before copying an oversized chunk onto a pending unclosed tag.
-            if matches!(
-                self.pending,
-                PendingConstruct::StartTag { .. } | PendingConstruct::EndTag { .. }
-            ) {
-                let carry_cap = match S::MAX_XML_BYTES {
-                    Some(limit) => {
-                        MAX_XML_CARRY_BYTES.min(limit.saturating_sub(self.xml_bytes_charged))
-                    }
-                    None => MAX_XML_CARRY_BYTES,
-                };
-                let avail = carry_cap.saturating_sub(self.carry.len());
-                if chunk.len() > avail && memchr(b'>', &chunk[..avail]).is_none() {
-                    return Err(format!("XML tag exceeded maximum of {carry_cap} bytes"));
-                }
-            }
+            self.check_pending_tag_limit::<S>(chunk)?;
             // Stitch only enough of `chunk` to finish BOM detection or the split
             // construct in `carry` (up to the next `>`), then parse the remainder
             // zero-copy without copying whole socket buffers. Skip stitching while
@@ -536,9 +536,6 @@ impl XmlState {
                 self.saw_bom = true;
                 if self.carry.starts_with(b"\xEF\xBB\xBF") {
                     self.carry.drain(..3);
-                }
-                if self.carry.is_empty() {
-                    // Pure 3-byte BOM resolved; fall through to parse `rest` zero-copy.
                 }
             } else if self.pending == PendingConstruct::None && chunk.len() > 256 {
                 let stitch = match memchr(b'>', chunk) {
@@ -556,43 +553,18 @@ impl XmlState {
                 let consumed = self.parse_available(&buf, false, sink)?;
                 if consumed < buf.len() {
                     let rem = buf.len() - consumed;
-                    if rem > MAX_XML_CARRY_BYTES {
-                        return Err(format!(
-                            "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
-                        ));
-                    }
-                    self.check_xml_budget::<S>(rem)?;
+                    self.check_carry_limit::<S>(rem)?;
                     buf.copy_within(consumed.., 0);
                     buf.truncate(rem);
                     self.carry = buf;
                     if !rest.is_empty() {
-                        if matches!(
-                            self.pending,
-                            PendingConstruct::StartTag { .. } | PendingConstruct::EndTag { .. }
-                        ) {
-                            let carry_cap = match S::MAX_XML_BYTES {
-                                Some(limit) => MAX_XML_CARRY_BYTES
-                                    .min(limit.saturating_sub(self.xml_bytes_charged)),
-                                None => MAX_XML_CARRY_BYTES,
-                            };
-                            let avail = carry_cap.saturating_sub(self.carry.len());
-                            if rest.len() > avail && memchr(b'>', &rest[..avail]).is_none() {
-                                return Err(format!(
-                                    "XML tag exceeded maximum of {carry_cap} bytes"
-                                ));
-                            }
-                        }
+                        self.check_pending_tag_limit::<S>(rest)?;
                         self.carry.extend_from_slice(rest);
                         let mut buf2 = std::mem::take(&mut self.carry);
                         let consumed2 = self.parse_available(&buf2, false, sink)?;
                         if consumed2 < buf2.len() {
                             let rem2 = buf2.len() - consumed2;
-                            if rem2 > MAX_XML_CARRY_BYTES {
-                                return Err(format!(
-                                    "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
-                                ));
-                            }
-                            self.check_xml_budget::<S>(rem2)?;
+                            self.check_carry_limit::<S>(rem2)?;
                             buf2.copy_within(consumed2.., 0);
                             buf2.truncate(rem2);
                         } else {
@@ -624,13 +596,7 @@ impl XmlState {
         }
         let consumed = self.parse_available(slice, false, sink)?;
         if consumed < slice.len() {
-            let rem = slice.len() - consumed;
-            if rem > MAX_XML_CARRY_BYTES {
-                return Err(format!(
-                    "XML construct exceeded maximum carry of {MAX_XML_CARRY_BYTES} bytes"
-                ));
-            }
-            self.check_xml_budget::<S>(rem)?;
+            self.check_carry_limit::<S>(slice.len() - consumed)?;
             self.carry.extend_from_slice(&slice[consumed..]);
         }
         Ok(())
@@ -685,6 +651,84 @@ impl XmlState {
         Ok(consumed)
     }
 
+    /// Scan a delimited XML construct (`<!--...-->`, `<![CDATA[...]]>`, or `<?...?>`)
+    /// starting at `body_start` inside `data`. Returns `Ok(Ok(next_pos))` when closed,
+    /// or `Ok(Err(safe_pos))` when still open across chunks (with `self.pending` set).
+    #[inline]
+    fn scan_delimited_construct<S: XmlSink>(
+        &mut self,
+        kind: PendingConstruct,
+        data: &[u8],
+        body_start: usize,
+        top_level_ws: usize,
+        eof: bool,
+    ) -> Result<Result<usize, usize>, String> {
+        let is_comment = kind == PendingConstruct::Comment;
+        let is_cdata = kind == PendingConstruct::Cdata;
+        let (delim, trail_byte, trail_keep, err_msg): (&[u8], u8, usize, &str) = if is_comment {
+            (b"-->", b'-', 2, "unclosed XML comment")
+        } else if is_cdata {
+            (b"]]>", b']', 2, "unclosed XML CDATA section")
+        } else {
+            (b"?>", b'?', 1, "unclosed XML processing instruction")
+        };
+        let body = &data[body_start..];
+        let collecting = is_cdata && self.collect_depth == Some(self.depth);
+        let scan_end = match S::MAX_XML_BYTES {
+            Some(limit) => {
+                let already = self
+                    .xml_bytes_charged
+                    .saturating_add(body_start.saturating_sub(top_level_ws));
+                limit
+                    .saturating_sub(already)
+                    .saturating_add(1)
+                    .min(body.len())
+            }
+            None => body.len(),
+        };
+        let Some(end_rel) = memmem::find(&body[..scan_end], delim) else {
+            if scan_end < body.len() {
+                self.check_xml_budget::<S>((body_start + scan_end).saturating_sub(top_level_ws))?;
+                return Ok(Err(0));
+            }
+            if eof {
+                return Err(err_msg.to_string());
+            }
+            self.check_xml_budget::<S>(data.len().saturating_sub(top_level_ws))?;
+            if collecting {
+                self.unescape_raw_text_tail()?;
+            }
+            let safe = safe_delim_flush_end(body, trail_byte, trail_keep);
+            if safe > 0 {
+                let prefix = &body[..safe];
+                if is_comment && memmem::find(prefix, b"--").is_some() {
+                    return Err("illegal '--' inside XML comment".to_string());
+                }
+                validate_xml_bytes(prefix)?;
+                if collecting {
+                    self.push_text_bytes(prefix)?;
+                    self.text_unescaped_prefix = self.text_buf.len();
+                }
+            }
+            self.pending = kind;
+            return Ok(Err(body_start + safe));
+        };
+        let next_pos = body_start + end_rel + delim.len();
+        self.check_xml_budget::<S>(next_pos.saturating_sub(top_level_ws))?;
+        let slice = &body[..end_rel];
+        if is_comment && memmem::find(slice, b"--").is_some() {
+            return Err("illegal '--' inside XML comment".to_string());
+        }
+        validate_xml_bytes(slice)?;
+        if collecting {
+            self.unescape_raw_text_tail()?;
+            self.push_text_bytes(slice)?;
+            self.text_unescaped_prefix = self.text_buf.len();
+        }
+        self.pending = PendingConstruct::None;
+        Ok(Ok(next_pos))
+    }
+
     fn parse_available_inner<S: XmlSink>(
         &mut self,
         data: &[u8],
@@ -699,101 +743,12 @@ impl XmlState {
         if self.pending != PendingConstruct::None {
             match self.pending {
                 PendingConstruct::None => {}
-                PendingConstruct::Comment => {
-                    let scan_end = match S::MAX_XML_BYTES {
-                        Some(limit) => limit
-                            .saturating_sub(self.xml_bytes_charged)
-                            .saturating_add(1)
-                            .min(len),
-                        None => len,
-                    };
-                    if let Some(end_rel) = memmem::find(&data[..scan_end], b"-->") {
-                        self.check_xml_budget::<S>(end_rel + 3)?;
-                        let comment_body = &data[..end_rel];
-                        if memmem::find(comment_body, b"--").is_some() {
-                            return Err("illegal '--' inside XML comment".to_string());
-                        }
-                        validate_xml_bytes(comment_body)?;
-                        self.pending = PendingConstruct::None;
-                        pos = end_rel + 3;
-                    } else if scan_end < len {
-                        return self.check_xml_budget::<S>(scan_end).map(|()| 0);
-                    } else if eof {
-                        return Err("unclosed XML comment".to_string());
-                    } else {
-                        self.check_xml_budget::<S>(len)?;
-                        let safe = safe_delim_flush_end(data, b'-', 2);
-                        if safe > 0 {
-                            let prefix = &data[..safe];
-                            if memmem::find(prefix, b"--").is_some() {
-                                return Err("illegal '--' inside XML comment".to_string());
-                            }
-                            validate_xml_bytes(prefix)?;
-                        }
-                        return Ok(safe);
-                    }
-                }
-                PendingConstruct::Cdata => {
-                    let collecting = self.collect_depth == Some(self.depth);
-                    let scan_end = match S::MAX_XML_BYTES {
-                        Some(limit) => limit
-                            .saturating_sub(self.xml_bytes_charged)
-                            .saturating_add(1)
-                            .min(len),
-                        None => len,
-                    };
-                    if let Some(end_rel) = memmem::find(&data[..scan_end], b"]]>") {
-                        self.check_xml_budget::<S>(end_rel + 3)?;
-                        let cdata = &data[..end_rel];
-                        validate_xml_bytes(cdata)?;
-                        if collecting {
-                            self.push_text_bytes(cdata)?;
-                            self.text_unescaped_prefix = self.text_buf.len();
-                        }
-                        self.pending = PendingConstruct::None;
-                        pos = end_rel + 3;
-                    } else if scan_end < len {
-                        return self.check_xml_budget::<S>(scan_end).map(|()| 0);
-                    } else if eof {
-                        return Err("unclosed XML CDATA section".to_string());
-                    } else {
-                        self.check_xml_budget::<S>(len)?;
-                        let safe = safe_delim_flush_end(data, b']', 2);
-                        if safe > 0 {
-                            let prefix = &data[..safe];
-                            validate_xml_bytes(prefix)?;
-                            if collecting {
-                                self.push_text_bytes(prefix)?;
-                                self.text_unescaped_prefix = self.text_buf.len();
-                            }
-                        }
-                        return Ok(safe);
-                    }
-                }
-                PendingConstruct::Pi => {
-                    let scan_end = match S::MAX_XML_BYTES {
-                        Some(limit) => limit
-                            .saturating_sub(self.xml_bytes_charged)
-                            .saturating_add(1)
-                            .min(len),
-                        None => len,
-                    };
-                    if let Some(end_rel) = memmem::find(&data[..scan_end], b"?>") {
-                        self.check_xml_budget::<S>(end_rel + 2)?;
-                        validate_xml_bytes(&data[..end_rel])?;
-                        self.pending = PendingConstruct::None;
-                        pos = end_rel + 2;
-                    } else if scan_end < len {
-                        return self.check_xml_budget::<S>(scan_end).map(|()| 0);
-                    } else if eof {
-                        return Err("unclosed XML processing instruction".to_string());
-                    } else {
-                        self.check_xml_budget::<S>(len)?;
-                        let safe = safe_delim_flush_end(data, b'?', 1);
-                        if safe > 0 {
-                            validate_xml_bytes(&data[..safe])?;
-                        }
-                        return Ok(safe);
+                kind @ (PendingConstruct::Comment
+                | PendingConstruct::Cdata
+                | PendingConstruct::Pi) => {
+                    match self.scan_delimited_construct::<S>(kind, data, 0, 0, eof)? {
+                        Ok(next_pos) => pos = next_pos,
+                        Err(safe) => return Ok(safe),
                     }
                 }
                 PendingConstruct::StartTag { scan_pos, quote } => {
@@ -921,149 +876,31 @@ impl XmlState {
                     self.finish_end_tag(data, pos, gt, sink)?;
                     pos = gt + 1;
                 }
-                b'!' => {
-                    if data[pos..].starts_with(b"<!--") {
-                        let body = &data[pos + 4..];
-                        let scan_end = match S::MAX_XML_BYTES {
-                            Some(limit) => {
-                                let already = self
-                                    .xml_bytes_charged
-                                    .saturating_add((pos + 4).saturating_sub(*top_level_ws));
-                                limit
-                                    .saturating_sub(already)
-                                    .saturating_add(1)
-                                    .min(body.len())
-                            }
-                            None => body.len(),
-                        };
-                        let Some(end_rel) = memmem::find(&body[..scan_end], b"-->") else {
-                            if scan_end < body.len() {
-                                return self
-                                    .check_xml_budget::<S>(
-                                        (pos + 4 + scan_end).saturating_sub(*top_level_ws),
-                                    )
-                                    .map(|()| 0);
-                            }
-                            if eof {
-                                return Err("unclosed XML comment".to_string());
-                            }
-                            self.check_xml_budget::<S>(len.saturating_sub(*top_level_ws))?;
-                            let safe = safe_delim_flush_end(body, b'-', 2);
-                            if safe > 0 {
-                                let prefix = &body[..safe];
-                                if memmem::find(prefix, b"--").is_some() {
-                                    return Err("illegal '--' inside XML comment".to_string());
-                                }
-                                validate_xml_bytes(prefix)?;
-                            }
-                            self.pending = PendingConstruct::Comment;
-                            pos = pos + 4 + safe;
-                            break;
-                        };
-                        let next_pos = pos + 4 + end_rel + 3;
-                        self.check_xml_budget::<S>(next_pos.saturating_sub(*top_level_ws))?;
-                        let comment_body = &body[..end_rel];
-                        if memmem::find(comment_body, b"--").is_some() {
-                            return Err("illegal '--' inside XML comment".to_string());
-                        }
-                        validate_xml_bytes(comment_body)?;
-                        pos = next_pos;
+                b'!' | b'?' => {
+                    let (kind, open_len) = if data[pos + 1] == b'?' {
+                        (PendingConstruct::Pi, 2)
+                    } else if data[pos..].starts_with(b"<!--") {
+                        (PendingConstruct::Comment, 4)
                     } else if data[pos..].starts_with(b"<![CDATA[") {
-                        let body = &data[pos + 9..];
-                        let scan_end = match S::MAX_XML_BYTES {
-                            Some(limit) => {
-                                let already = self
-                                    .xml_bytes_charged
-                                    .saturating_add((pos + 9).saturating_sub(*top_level_ws));
-                                limit
-                                    .saturating_sub(already)
-                                    .saturating_add(1)
-                                    .min(body.len())
-                            }
-                            None => body.len(),
-                        };
-                        let Some(end_rel) = memmem::find(&body[..scan_end], b"]]>") else {
-                            if scan_end < body.len() {
-                                return self
-                                    .check_xml_budget::<S>(
-                                        (pos + 9 + scan_end).saturating_sub(*top_level_ws),
-                                    )
-                                    .map(|()| 0);
-                            }
-                            if eof {
-                                return Err("unclosed XML CDATA section".to_string());
-                            }
-                            self.check_xml_budget::<S>(len.saturating_sub(*top_level_ws))?;
-                            if collecting {
-                                self.unescape_raw_text_tail()?;
-                            }
-                            let safe = safe_delim_flush_end(body, b']', 2);
-                            if safe > 0 {
-                                let prefix = &body[..safe];
-                                validate_xml_bytes(prefix)?;
-                                if collecting {
-                                    self.push_text_bytes(prefix)?;
-                                    self.text_unescaped_prefix = self.text_buf.len();
-                                }
-                            }
-                            self.pending = PendingConstruct::Cdata;
-                            pos = pos + 9 + safe;
-                            break;
-                        };
-                        let next_pos = pos + 9 + end_rel + 3;
-                        self.check_xml_budget::<S>(next_pos.saturating_sub(*top_level_ws))?;
-                        let cdata = &body[..end_rel];
-                        validate_xml_bytes(cdata)?;
-                        if collecting {
-                            self.unescape_raw_text_tail()?;
-                            self.push_text_bytes(cdata)?;
-                            self.text_unescaped_prefix = self.text_buf.len();
-                        }
-                        pos = next_pos;
+                        (PendingConstruct::Cdata, 9)
                     } else if pos + 9 > len && !eof {
                         break;
                     } else {
                         return Err("unsupported XML declaration or DOCTYPE".to_string());
+                    };
+                    match self.scan_delimited_construct::<S>(
+                        kind,
+                        data,
+                        pos + open_len,
+                        *top_level_ws,
+                        eof,
+                    )? {
+                        Ok(next_pos) => pos = next_pos,
+                        Err(safe_pos) => {
+                            pos = safe_pos;
+                            break;
+                        }
                     }
-                }
-                b'?' => {
-                    let body = &data[pos + 2..];
-                    let scan_end = match S::MAX_XML_BYTES {
-                        Some(limit) => {
-                            let already = self
-                                .xml_bytes_charged
-                                .saturating_add((pos + 2).saturating_sub(*top_level_ws));
-                            limit
-                                .saturating_sub(already)
-                                .saturating_add(1)
-                                .min(body.len())
-                        }
-                        None => body.len(),
-                    };
-                    let Some(end_rel) = memmem::find(&body[..scan_end], b"?>") else {
-                        if scan_end < body.len() {
-                            return self
-                                .check_xml_budget::<S>(
-                                    (pos + 2 + scan_end).saturating_sub(*top_level_ws),
-                                )
-                                .map(|()| 0);
-                        }
-                        if eof {
-                            return Err("unclosed XML processing instruction".to_string());
-                        }
-                        self.check_xml_budget::<S>(len.saturating_sub(*top_level_ws))?;
-                        let safe = safe_delim_flush_end(body, b'?', 1);
-                        if safe > 0 {
-                            validate_xml_bytes(&body[..safe])?;
-                        }
-                        self.pending = PendingConstruct::Pi;
-                        pos = pos + 2 + safe;
-                        break;
-                    };
-                    let next_pos = pos + 2 + end_rel + 2;
-                    self.check_xml_budget::<S>(next_pos.saturating_sub(*top_level_ws))?;
-                    validate_xml_bytes(&body[..end_rel])?;
-                    pos = next_pos;
                 }
                 _ => {
                     // Single-pass fast path for plain ASCII `<TagName>` (99.9% of S3 tags).
@@ -1108,21 +945,9 @@ impl XmlState {
                                 break;
                             }
                         };
-                        let tag_inner = &data[pos + 1..gt];
-                        validate_xml_bytes(tag_inner)?;
-                        let (tag_body, self_closing) = match tag_inner.last() {
-                            Some(&b'/') => (&tag_inner[..tag_inner.len() - 1], true),
-                            _ => (tag_inner, false),
-                        };
-                        let name_end = tag_body
-                            .iter()
-                            .position(|b| b.is_ascii_whitespace())
-                            .unwrap_or(tag_body.len());
-                        let raw_name = &tag_body[..name_end];
-                        if raw_name.is_empty() {
-                            return Err("empty XML start tag".to_string());
-                        }
-                        (gt, raw_name, local_name(raw_name), self_closing)
+                        let (raw_name, name, self_closing) =
+                            parse_start_tag_header(&data[pos + 1..gt])?;
+                        (gt, raw_name, name, self_closing)
                     };
 
                     if self.depth == 0 && self.saw_root {
@@ -1148,32 +973,23 @@ impl XmlState {
 
                     // Zero-copy inline leaf fast path: `<Name>text</Name>` entirely inside `data`.
                     if want_collect {
-                        if let Some(lt_rel) = memchr(b'<', &data[body_start..]) {
-                            let lt = body_start + lt_rel;
-                            let close_start = lt + 2;
-                            if close_start < len && data[lt + 1] == b'/' {
-                                let expect_gt = close_start + raw_name.len();
-                                if expect_gt < len
-                                    && data[expect_gt] == b'>'
-                                    && &data[close_start..expect_gt] == raw_name
-                                {
-                                    self.check_xml_budget::<S>(
-                                        (expect_gt + 1).saturating_sub(*top_level_ws),
-                                    )?;
-                                    let raw_leaf = &data[body_start..lt];
-                                    if let Some(res) =
-                                        sink.on_inline_leaf_bytes(next_depth, name, raw_leaf)
-                                    {
-                                        res?;
-                                        pos = expect_gt + 1;
-                                        continue;
-                                    }
-                                    let (text, has_amp) = scan_leaf_text_no_cdata(raw_leaf)?;
-                                    sink.on_end(next_depth, name, text, !has_amp)?;
-                                    pos = expect_gt + 1;
-                                    continue;
-                                }
+                        if let Some((lt, expect_gt)) =
+                            match_inline_close_tag(data, body_start, raw_name)
+                        {
+                            self.check_xml_budget::<S>(
+                                (expect_gt + 1).saturating_sub(*top_level_ws),
+                            )?;
+                            let raw_leaf = &data[body_start..lt];
+                            if let Some(res) = sink.on_inline_leaf_bytes(next_depth, name, raw_leaf)
+                            {
+                                res?;
+                                pos = expect_gt + 1;
+                                continue;
                             }
+                            let (text, has_amp) = scan_leaf_text_no_cdata(raw_leaf)?;
+                            sink.on_end(next_depth, name, text, !has_amp)?;
+                            pos = expect_gt + 1;
+                            continue;
                         }
                         self.check_xml_budget::<S>(body_start.saturating_sub(*top_level_ws))?;
                         self.push_tag(raw_name)?;
@@ -1189,24 +1005,13 @@ impl XmlState {
                     // `summary_only` mode or `<ChecksumType>`).
                     if self.collect_depth.is_none()
                         && next_depth >= 3
-                        && let Some(lt_rel) = memchr(b'<', &data[body_start..])
+                        && let Some((lt, expect_gt)) =
+                            match_inline_close_tag(data, body_start, raw_name)
                     {
-                        let lt = body_start + lt_rel;
-                        let close_start = lt + 2;
-                        if close_start < len && data[lt + 1] == b'/' {
-                            let expect_gt = close_start + raw_name.len();
-                            if expect_gt < len
-                                && data[expect_gt] == b'>'
-                                && &data[close_start..expect_gt] == raw_name
-                            {
-                                self.check_xml_budget::<S>(
-                                    (expect_gt + 1).saturating_sub(*top_level_ws),
-                                )?;
-                                validate_xml_bytes_no_cdata(&data[body_start..lt])?;
-                                pos = expect_gt + 1;
-                                continue;
-                            }
-                        }
+                        self.check_xml_budget::<S>((expect_gt + 1).saturating_sub(*top_level_ws))?;
+                        validate_xml_bytes_no_cdata(&data[body_start..lt])?;
+                        pos = expect_gt + 1;
+                        continue;
                     }
 
                     self.check_xml_budget::<S>(body_start.saturating_sub(*top_level_ws))?;
@@ -1218,6 +1023,40 @@ impl XmlState {
         }
         Ok(pos)
     }
+}
+
+#[inline(always)]
+fn match_inline_close_tag(
+    data: &[u8],
+    body_start: usize,
+    raw_name: &[u8],
+) -> Option<(usize, usize)> {
+    let lt = body_start + memchr(b'<', &data[body_start..])?;
+    let close_start = lt + 2;
+    let expect_gt = close_start + raw_name.len();
+    (expect_gt < data.len()
+        && data[lt + 1] == b'/'
+        && data[expect_gt] == b'>'
+        && &data[close_start..expect_gt] == raw_name)
+        .then_some((lt, expect_gt))
+}
+
+#[inline]
+fn parse_start_tag_header(tag_inner: &[u8]) -> Result<(&[u8], &[u8], bool), String> {
+    validate_xml_bytes(tag_inner)?;
+    let (tag_body, self_closing) = match tag_inner.last() {
+        Some(&b'/') => (&tag_inner[..tag_inner.len() - 1], true),
+        _ => (tag_inner, false),
+    };
+    let name_end = tag_body
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(tag_body.len());
+    let raw_name = &tag_body[..name_end];
+    if raw_name.is_empty() {
+        return Err("empty XML start tag".to_string());
+    }
+    Ok((raw_name, local_name(raw_name), self_closing))
 }
 
 /// Find the closing `>` of a start tag starting from `start` with active attribute
@@ -1570,55 +1409,8 @@ fn unescape_into_scratch<'a>(
     Ok(scratch.as_str())
 }
 
-/// Decode an S3 `encoding-type=url` form-encoded key (`+` -> space, `%XX` -> byte).
-/// Returns `None` when no decoding is needed or if the bytes are not valid UTF-8.
-pub fn url_decode_key(encoded: &str) -> Option<String> {
-    let bytes = encoded.as_bytes();
-    memchr2(b'%', b'+', bytes)?;
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' => match (
-                bytes.get(i + 1).copied().and_then(crate::utils::hex_nibble),
-                bytes.get(i + 2).copied().and_then(crate::utils::hex_nibble),
-            ) {
-                (Some(hi), Some(lo)) => {
-                    out.push(hi << 4 | lo);
-                    i += 3;
-                }
-                _ => {
-                    out.push(b'%');
-                    i += 1;
-                }
-            },
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// Zero-allocation direct URL-decode into `dst` (for `ObjectPage::key_data`).
-/// Falls back to pushing the raw UTF-8 `text` unchanged if decoded bytes are not valid UTF-8.
 #[inline]
-fn push_key_decoded(dst: &mut Vec<u8>, text: &str, url_encoded: bool) {
-    let bytes = text.as_bytes();
-    if !url_encoded {
-        dst.extend_from_slice(bytes);
-        return;
-    }
-    let Some(first) = memchr2(b'%', b'+', bytes) else {
-        dst.extend_from_slice(bytes);
-        return;
-    };
-    let orig_len = dst.len();
+fn append_url_decoded(dst: &mut Vec<u8>, bytes: &[u8], first: usize) {
     dst.reserve(bytes.len());
     dst.extend_from_slice(&bytes[..first]);
     let mut i = first;
@@ -1647,6 +1439,29 @@ fn push_key_decoded(dst: &mut Vec<u8>, text: &str, url_encoded: bool) {
             }
         }
     }
+}
+
+/// Decode an S3 `encoding-type=url` form-encoded key (`+` -> space, `%XX` -> byte).
+/// Returns `None` when no decoding is needed or if the bytes are not valid UTF-8.
+pub fn url_decode_key(encoded: &str) -> Option<String> {
+    let bytes = encoded.as_bytes();
+    let first = memchr2(b'%', b'+', bytes)?;
+    let mut out = Vec::new();
+    append_url_decoded(&mut out, bytes, first);
+    String::from_utf8(out).ok()
+}
+
+/// Zero-allocation direct URL-decode into `dst` (for `ObjectPage::key_data`).
+/// Falls back to pushing the raw UTF-8 `text` unchanged if decoded bytes are not valid UTF-8.
+#[inline]
+fn push_key_decoded(dst: &mut Vec<u8>, text: &str, url_encoded: bool) {
+    let bytes = text.as_bytes();
+    let Some(first) = url_encoded.then(|| memchr2(b'%', b'+', bytes)).flatten() else {
+        dst.extend_from_slice(bytes);
+        return;
+    };
+    let orig_len = dst.len();
+    append_url_decoded(dst, bytes, first);
     if std::str::from_utf8(&dst[orig_len..]).is_err() {
         dst.truncate(orig_len);
         dst.extend_from_slice(bytes);
@@ -1710,15 +1525,7 @@ fn parse_timestamp_millis(s: &str, cache: &mut DateCache) -> Result<i64, String>
     Err(format!("invalid LastModified timestamp '{s}'"))
 }
 
-#[inline]
-fn parse_2digits(hi: u8, lo: u8) -> Option<i64> {
-    let d0 = hi.wrapping_sub(b'0');
-    let d1 = lo.wrapping_sub(b'0');
-    if d0 > 9 || d1 > 9 {
-        return None;
-    }
-    Some(i64::from(d0) * 10 + i64::from(d1))
-}
+use crate::time_util::parse_2digits;
 
 #[inline]
 fn parse_canonical_timestamp(b: &[u8], cache: &mut DateCache) -> Option<i64> {
@@ -1756,30 +1563,13 @@ fn parse_or_cached_day_ms(ymd: &[u8], cache: &mut DateCache) -> Option<i64> {
     if cache.valid && ymd == cache.ymd {
         return Some(cache.day_ms);
     }
-    let y_hi = parse_2digits(ymd[0], ymd[1])?;
-    let y_lo = parse_2digits(ymd[2], ymd[3])?;
-    let year = y_hi * 100 + y_lo;
-    let month = parse_2digits(ymd[5], ymd[6])?;
-    let day = parse_2digits(ymd[8], ymd[9])?;
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if year < 1970 || day < 1 || day > days_in_month {
+    let year = parse_2digits(ymd[0], ymd[1])? * 100 + parse_2digits(ymd[2], ymd[3])?;
+    if year < 1970 {
         return None;
     }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let day_ms = days * 86_400_000;
+    let month = parse_2digits(ymd[5], ymd[6])?;
+    let day = parse_2digits(ymd[8], ymd[9])?;
+    let day_ms = crate::time_util::checked_civil_days(year, month, day)? * 86_400_000;
     cache.ymd.copy_from_slice(ymd);
     cache.day_ms = day_ms;
     cache.valid = true;
@@ -1897,9 +1687,8 @@ fn parse_u64_trimmed(s: &str) -> Result<u64, String> {
 
 // ── ListObjectsV2 Sink ─────────────────────────────────────
 
-struct ActiveObject {
+struct ActiveEntry {
     has_key: bool,
-    key_start: usize,
     size: u64,
     last_modified: i64,
     etag_md5: [u8; 16],
@@ -1908,15 +1697,12 @@ struct ActiveObject {
     etag_other: Option<String>,
     storage_class: u8,
     storage_class_other: Option<String>,
-    checksum_mask: u8,
-    checksum_unknown: bool,
 }
 
-impl Default for ActiveObject {
+impl Default for ActiveEntry {
     fn default() -> Self {
         Self {
             has_key: false,
-            key_start: 0,
             size: 0,
             last_modified: LAST_MODIFIED_NULL,
             etag_md5: [0u8; 16],
@@ -1925,10 +1711,85 @@ impl Default for ActiveObject {
             etag_other: None,
             storage_class: 0,
             storage_class_other: None,
-            checksum_mask: 0,
-            checksum_unknown: false,
         }
     }
+}
+
+impl ActiveEntry {
+    #[inline(always)]
+    fn clear_etag(&mut self) {
+        self.etag_md5 = [0u8; 16];
+        self.etag_parts = 0;
+        self.etag_has_md5 = false;
+        self.etag_other = None;
+    }
+
+    #[inline(always)]
+    fn parse_etag_inline(&mut self, raw: &[u8]) -> Option<Result<(), String>> {
+        let inner = raw
+            .strip_prefix(b"&quot;")
+            .and_then(|r| r.strip_suffix(b"&quot;"))
+            .or_else(|| raw.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")))?;
+        let (md5, parts) = parse_etag_inner(inner)?;
+        let parts_u16 = u16::try_from(parts).ok()?;
+        self.etag_md5 = md5;
+        self.etag_parts = parts_u16;
+        self.etag_has_md5 = true;
+        self.etag_other = None;
+        Some(Ok(()))
+    }
+
+    #[inline(always)]
+    fn parse_etag_slow(
+        &mut self,
+        text: &str,
+        already_unescaped: bool,
+        scratch: &mut String,
+    ) -> Result<(), String> {
+        let (md5, parts, has_md5, other) = parse_etag_fast(text, already_unescaped, scratch)?;
+        self.etag_md5 = md5;
+        self.etag_parts = parts;
+        self.etag_has_md5 = has_md5;
+        self.etag_other = other;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn parse_storage_class_slow(&mut self, s: &str) {
+        if s.is_empty() {
+            self.storage_class = 0;
+            self.storage_class_other = None;
+        } else {
+            let code = storage_class_code(s);
+            self.storage_class = code;
+            self.storage_class_other =
+                (code == crate::core::OTHER_STORAGE_CLASS).then(|| s.to_string());
+        }
+    }
+
+    #[inline(always)]
+    fn commit_into(&self, page: &mut ObjectPage, flags: u8, version_id: Option<&str>) {
+        page.commit_columns(
+            self.size,
+            self.last_modified,
+            self.etag_md5,
+            self.etag_parts,
+            self.etag_has_md5,
+            self.storage_class,
+            self.storage_class_other.as_deref(),
+            flags,
+            self.etag_other.as_deref(),
+            version_id,
+        );
+    }
+}
+
+#[derive(Default)]
+struct ActiveObject {
+    entry: ActiveEntry,
+    key_start: usize,
+    checksum_mask: u8,
+    checksum_unknown: bool,
 }
 
 impl ActiveObject {
@@ -1938,6 +1799,15 @@ impl ActiveObject {
             key_start,
             ..Self::default()
         };
+    }
+}
+
+fn unexpected_root_err(name: &[u8], op: &str, empty: bool) -> String {
+    let tag = String::from_utf8_lossy(name);
+    if empty {
+        format!("unexpected empty root element <{tag}/> for {op}")
+    } else {
+        format!("unexpected root element <{tag}> for {op}")
     }
 }
 
@@ -1953,12 +1823,7 @@ fn check_list_root(
         return Ok(());
     }
     if name != expected {
-        let tag = String::from_utf8_lossy(name);
-        return Err(if empty {
-            format!("unexpected empty root element <{tag}/> for {op}")
-        } else {
-            format!("unexpected root element <{tag}> for {op}")
-        });
+        return Err(unexpected_root_err(name, op, empty));
     }
     Ok(())
 }
@@ -2148,20 +2013,15 @@ impl XmlSink for ListV2Sink {
         } else if depth == 3 {
             match self.container {
                 ListV2Container::Contents if name == b"Key" => {
-                    if self.active.has_key {
+                    if self.active.entry.has_key {
                         self.objects.key_buf_mut().truncate(self.active.key_start);
                     }
-                    self.active.has_key = true;
+                    self.active.entry.has_key = true;
                 }
                 ListV2Container::Contents if name == b"StorageClass" => {
-                    self.active.storage_class = 0;
+                    self.active.entry.storage_class = 0;
                 }
-                ListV2Container::Contents if name == b"ETag" => {
-                    self.active.etag_md5 = [0u8; 16];
-                    self.active.etag_parts = 0;
-                    self.active.etag_has_md5 = false;
-                    self.active.etag_other = None;
-                }
+                ListV2Container::Contents if name == b"ETag" => self.active.entry.clear_etag(),
                 ListV2Container::CommonPrefixes if name == b"Prefix" => {
                     self.common_prefixes.push(String::new());
                     if !self.encoding_type_url {
@@ -2190,7 +2050,7 @@ impl XmlSink for ListV2Sink {
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
-                if self.active.has_key {
+                if self.active.entry.has_key {
                     self.objects.key_buf_mut().truncate(self.active.key_start);
                 }
                 if !has_amp {
@@ -2208,35 +2068,21 @@ impl XmlSink for ListV2Sink {
                     };
                     push_key_decoded(self.objects.key_buf_mut(), s, self.encoding_type_url);
                 }
-                self.active.has_key = true;
+                self.active.entry.has_key = true;
                 Some(Ok(()))
             }
             b"Size" => {
-                let n = parse_u64_ascii_fast(raw)?;
-                self.active.size = n;
+                self.active.entry.size = parse_u64_ascii_fast(raw)?;
                 Some(Ok(()))
             }
             b"LastModified" if !self.summary_only => {
-                let ms = parse_canonical_timestamp(raw, &mut self.date_cache)?;
-                self.active.last_modified = ms;
+                self.active.entry.last_modified =
+                    parse_canonical_timestamp(raw, &mut self.date_cache)?;
                 Some(Ok(()))
             }
-            b"ETag" if !self.summary_only => {
-                let inner = raw
-                    .strip_prefix(b"&quot;")
-                    .and_then(|r| r.strip_suffix(b"&quot;"))
-                    .or_else(|| raw.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")))?;
-                let (md5, parts) = parse_etag_inner(inner)?;
-                let parts_u16 = u16::try_from(parts).ok()?;
-                self.active.etag_md5 = md5;
-                self.active.etag_parts = parts_u16;
-                self.active.etag_has_md5 = true;
-                self.active.etag_other = None;
-                Some(Ok(()))
-            }
+            b"ETag" if !self.summary_only => self.active.entry.parse_etag_inline(raw),
             b"StorageClass" if !self.summary_only => {
-                let code = parse_storage_class_ascii_fast(raw)?;
-                self.active.storage_class = code;
+                self.active.entry.storage_class = parse_storage_class_ascii_fast(raw)?;
                 Some(Ok(()))
             }
             b"ChecksumAlgorithm" if !self.summary_only => {
@@ -2274,20 +2120,13 @@ impl XmlSink for ListV2Sink {
         match depth {
             2 => match name {
                 b"Contents" => {
-                    if self.active.has_key {
+                    if self.active.entry.has_key {
                         if self.summary_only {
-                            self.objects.commit_summary_row(self.active.size);
+                            self.objects.commit_summary_row(self.active.entry.size);
                         } else {
-                            self.objects.commit_columns(
-                                self.active.size,
-                                self.active.last_modified,
-                                self.active.etag_md5,
-                                self.active.etag_parts,
-                                self.active.etag_has_md5,
-                                self.active.storage_class,
-                                self.active.storage_class_other.as_deref(),
+                            self.active.entry.commit_into(
+                                &mut self.objects,
                                 self.active.checksum_mask,
-                                self.active.etag_other.as_deref(),
                                 None,
                             );
                         }
@@ -2307,9 +2146,7 @@ impl XmlSink for ListV2Sink {
                     }
                     self.container = ListV2Container::None;
                 }
-                b"CommonPrefixes" => {
-                    self.container = ListV2Container::None;
-                }
+                b"CommonPrefixes" => self.container = ListV2Container::None,
                 b"IsTruncated" => {
                     let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
                     let val = s.trim().eq_ignore_ascii_case("true");
@@ -2338,40 +2175,31 @@ impl XmlSink for ListV2Sink {
                 ListV2Container::Contents => match name {
                     b"Key" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        if self.active.has_key {
+                        if self.active.entry.has_key {
                             self.objects.key_buf_mut().truncate(self.active.key_start);
                         }
                         push_key_decoded(self.objects.key_buf_mut(), s, self.encoding_type_url);
-                        self.active.has_key = true;
+                        self.active.entry.has_key = true;
                     }
                     b"Size" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        self.active.size = parse_u64_trimmed(s)?;
+                        self.active.entry.size = parse_u64_trimmed(s)?;
                     }
                     b"LastModified" if !self.summary_only => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        let ms = parse_timestamp_millis(s.trim(), &mut self.date_cache)?;
-                        self.active.last_modified = ms;
+                        self.active.entry.last_modified =
+                            parse_timestamp_millis(s.trim(), &mut self.date_cache)?;
                     }
                     b"ETag" if !self.summary_only => {
-                        let (md5, parts, has_md5, other) =
-                            parse_etag_fast(text, already_unescaped, &mut self.scratch)?;
-                        self.active.etag_md5 = md5;
-                        self.active.etag_parts = parts;
-                        self.active.etag_has_md5 = has_md5;
-                        self.active.etag_other = other;
+                        self.active.entry.parse_etag_slow(
+                            text,
+                            already_unescaped,
+                            &mut self.scratch,
+                        )?;
                     }
                     b"StorageClass" if !self.summary_only => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        if s.is_empty() {
-                            self.active.storage_class = 0;
-                            self.active.storage_class_other = None;
-                        } else {
-                            let code = storage_class_code(s);
-                            self.active.storage_class = code;
-                            self.active.storage_class_other =
-                                (code == crate::core::OTHER_STORAGE_CLASS).then(|| s.to_string());
-                        }
+                        self.active.entry.parse_storage_class_slow(s);
                     }
                     b"ChecksumAlgorithm" if !self.summary_only => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
@@ -2412,16 +2240,8 @@ enum VersionsContainer {
 }
 
 struct ActiveVersion {
-    has_key: bool,
-    size: u64,
-    last_modified: i64,
+    entry: ActiveEntry,
     raw_ms: i64,
-    etag_md5: [u8; 16],
-    etag_parts: u16,
-    etag_has_md5: bool,
-    etag_other: Option<String>,
-    storage_class: u8,
-    storage_class_other: Option<String>,
     is_latest: bool,
     has_version_id: bool,
 }
@@ -2429,16 +2249,8 @@ struct ActiveVersion {
 impl Default for ActiveVersion {
     fn default() -> Self {
         Self {
-            has_key: false,
-            size: 0,
-            last_modified: LAST_MODIFIED_NULL,
+            entry: ActiveEntry::default(),
             raw_ms: LAST_MODIFIED_NULL,
-            etag_md5: [0u8; 16],
-            etag_parts: 0,
-            etag_has_md5: false,
-            etag_other: None,
-            storage_class: 0,
-            storage_class_other: None,
             is_latest: false,
             has_version_id: false,
         }
@@ -2625,21 +2437,16 @@ impl XmlSink for ListVersionsSink {
             match self.container {
                 VersionsContainer::Version | VersionsContainer::DeleteMarker => match name {
                     b"Key" => {
-                        self.active.has_key = true;
+                        self.active.entry.has_key = true;
                         self.key_scratch.clear();
                     }
                     b"VersionId" => {
                         self.active.has_version_id = true;
                         self.version_id_scratch.clear();
                     }
-                    b"ETag" => {
-                        self.active.etag_md5 = [0u8; 16];
-                        self.active.etag_has_md5 = false;
-                        self.active.etag_parts = 0;
-                        self.active.etag_other = None;
-                    }
+                    b"ETag" => self.active.entry.clear_etag(),
                     b"IsLatest" => self.active.is_latest = false,
-                    b"StorageClass" => self.active.storage_class = 0,
+                    b"StorageClass" => self.active.entry.storage_class = 0,
                     _ => {}
                 },
                 VersionsContainer::CommonPrefixes if name == b"Prefix" => {
@@ -2685,7 +2492,7 @@ impl XmlSink for ListVersionsSink {
                     };
                     self.key_scratch.push_str(s);
                 }
-                self.active.has_key = true;
+                self.active.entry.has_key = true;
                 Some(Ok(()))
             }
             b"VersionId" => {
@@ -2718,32 +2525,18 @@ impl XmlSink for ListVersionsSink {
                 _ => None,
             },
             b"Size" => {
-                let n = parse_u64_ascii_fast(raw)?;
-                self.active.size = n;
+                self.active.entry.size = parse_u64_ascii_fast(raw)?;
                 Some(Ok(()))
             }
             b"LastModified" => {
                 let ms = parse_canonical_timestamp(raw, &mut self.date_cache)?;
                 self.active.raw_ms = ms;
-                self.active.last_modified = ms;
+                self.active.entry.last_modified = ms;
                 Some(Ok(()))
             }
-            b"ETag" => {
-                let inner = raw
-                    .strip_prefix(b"&quot;")
-                    .and_then(|r| r.strip_suffix(b"&quot;"))
-                    .or_else(|| raw.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")))?;
-                let (md5, parts) = parse_etag_inner(inner)?;
-                let parts_u16 = u16::try_from(parts).ok()?;
-                self.active.etag_md5 = md5;
-                self.active.etag_parts = parts_u16;
-                self.active.etag_has_md5 = true;
-                self.active.etag_other = None;
-                Some(Ok(()))
-            }
+            b"ETag" => self.active.entry.parse_etag_inline(raw),
             b"StorageClass" => {
-                let code = parse_storage_class_ascii_fast(raw)?;
-                self.active.storage_class = code;
+                self.active.entry.storage_class = parse_storage_class_ascii_fast(raw)?;
                 Some(Ok(()))
             }
             _ => None,
@@ -2766,73 +2559,52 @@ impl XmlSink for ListVersionsSink {
         }
         match depth {
             2 => match name {
-                b"Version" => {
-                    if self.active.has_key {
-                        let rf = if self.active.is_latest {
-                            ROW_FLAG_LATEST
-                        } else {
-                            0
-                        };
-                        push_key_decoded(
-                            self.versions.key_buf_mut(),
-                            &self.key_scratch,
-                            self.encoding_type_url,
-                        );
-                        let vid = self
-                            .active
-                            .has_version_id
-                            .then_some(self.version_id_scratch.as_str());
-                        self.versions.commit_columns(
-                            self.active.size,
-                            self.active.last_modified,
-                            self.active.etag_md5,
-                            self.active.etag_parts,
-                            self.active.etag_has_md5,
-                            self.active.storage_class,
-                            self.active.storage_class_other.as_deref(),
-                            rf,
-                            self.active.etag_other.as_deref(),
-                            vid,
-                        );
-                        self.versions_raw_ms.push(self.active.raw_ms);
-                        if !self.encoding_type_url {
-                            self.versions_before_encoding = self.versions.len();
-                        }
-                    }
-                    self.container = VersionsContainer::None;
-                }
-                b"DeleteMarker" => {
-                    if self.active.has_key {
-                        let rf = ROW_FLAG_DELETE_MARKER
+                b"Version" | b"DeleteMarker" => {
+                    if self.active.entry.has_key {
+                        let is_dm = name == b"DeleteMarker";
+                        let rf = (if is_dm { ROW_FLAG_DELETE_MARKER } else { 0 })
                             | if self.active.is_latest {
                                 ROW_FLAG_LATEST
                             } else {
                                 0
                             };
-                        push_key_decoded(
-                            self.markers.key_buf_mut(),
-                            &self.key_scratch,
-                            self.encoding_type_url,
-                        );
                         let vid = self
                             .active
                             .has_version_id
                             .then_some(self.version_id_scratch.as_str());
-                        self.markers.commit_columns(
-                            0,
-                            self.active.last_modified,
-                            [0u8; 16],
-                            0,
-                            false,
-                            0,
-                            None,
-                            rf,
-                            None,
-                            vid,
-                        );
-                        self.markers_raw_ms.push(self.active.raw_ms);
-                        if !self.encoding_type_url {
-                            self.markers_before_encoding = self.markers.len();
+                        if is_dm {
+                            push_key_decoded(
+                                self.markers.key_buf_mut(),
+                                &self.key_scratch,
+                                self.encoding_type_url,
+                            );
+                            self.markers.commit_columns(
+                                0,
+                                self.active.entry.last_modified,
+                                [0u8; 16],
+                                0,
+                                false,
+                                0,
+                                None,
+                                rf,
+                                None,
+                                vid,
+                            );
+                            self.markers_raw_ms.push(self.active.raw_ms);
+                            if !self.encoding_type_url {
+                                self.markers_before_encoding = self.markers.len();
+                            }
+                        } else {
+                            push_key_decoded(
+                                self.versions.key_buf_mut(),
+                                &self.key_scratch,
+                                self.encoding_type_url,
+                            );
+                            self.active.entry.commit_into(&mut self.versions, rf, vid);
+                            self.versions_raw_ms.push(self.active.raw_ms);
+                            if !self.encoding_type_url {
+                                self.versions_before_encoding = self.versions.len();
+                            }
                         }
                     }
                     self.container = VersionsContainer::None;
@@ -2863,7 +2635,7 @@ impl XmlSink for ListVersionsSink {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
                         self.key_scratch.clear();
                         self.key_scratch.push_str(s);
-                        self.active.has_key = true;
+                        self.active.entry.has_key = true;
                     }
                     b"VersionId" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
@@ -2879,31 +2651,22 @@ impl XmlSink for ListVersionsSink {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
                         let ms = parse_timestamp_millis(s.trim(), &mut self.date_cache)?;
                         self.active.raw_ms = ms;
-                        self.active.last_modified = ms;
+                        self.active.entry.last_modified = ms;
                     }
                     b"Size" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        self.active.size = parse_u64_trimmed(s)?;
+                        self.active.entry.size = parse_u64_trimmed(s)?;
                     }
                     b"ETag" => {
-                        let (md5, parts, has_md5, other) =
-                            parse_etag_fast(text, already_unescaped, &mut self.scratch)?;
-                        self.active.etag_md5 = md5;
-                        self.active.etag_parts = parts;
-                        self.active.etag_has_md5 = has_md5;
-                        self.active.etag_other = other;
+                        self.active.entry.parse_etag_slow(
+                            text,
+                            already_unescaped,
+                            &mut self.scratch,
+                        )?;
                     }
                     b"StorageClass" => {
                         let s = unescape_into_scratch(text, already_unescaped, &mut self.scratch)?;
-                        if s.is_empty() {
-                            self.active.storage_class = 0;
-                            self.active.storage_class_other = None;
-                        } else {
-                            let code = storage_class_code(s);
-                            self.active.storage_class = code;
-                            self.active.storage_class_other =
-                                (code == crate::core::OTHER_STORAGE_CLASS).then(|| s.to_string());
-                        }
+                        self.active.entry.parse_storage_class_slow(s);
                     }
                     _ => {}
                 },
@@ -3010,10 +2773,7 @@ impl XmlSink for UploadIdSink {
     fn on_start(&mut self, depth: usize, name: &[u8]) -> Result<bool, String> {
         if depth == 1 {
             if name != b"InitiateMultipartUploadResult" {
-                return Err(format!(
-                    "unexpected root element <{}> for CreateMultipartUpload",
-                    String::from_utf8_lossy(name)
-                ));
+                return Err(unexpected_root_err(name, "CreateMultipartUpload", false));
             }
             self.is_init_root = true;
             return Ok(false);
@@ -3023,10 +2783,7 @@ impl XmlSink for UploadIdSink {
 
     fn on_empty(&mut self, depth: usize, name: &[u8]) -> Result<(), String> {
         if depth == 1 && name != b"InitiateMultipartUploadResult" {
-            return Err(format!(
-                "unexpected empty root element <{}/> for CreateMultipartUpload",
-                String::from_utf8_lossy(name)
-            ));
+            return Err(unexpected_root_err(name, "CreateMultipartUpload", true));
         }
         Ok(())
     }
@@ -3066,14 +2823,7 @@ impl CompleteMultipartSink {
         match name {
             b"CompleteMultipartUploadResult" => self.kind = CompleteMultipartKind::Result,
             b"Error" => self.kind = CompleteMultipartKind::Error,
-            _ => {
-                let tag = String::from_utf8_lossy(name);
-                return Err(if empty {
-                    format!("unexpected empty root element <{tag}/> for CompleteMultipartUpload")
-                } else {
-                    format!("unexpected root element <{tag}> for CompleteMultipartUpload")
-                });
-            }
+            _ => return Err(unexpected_root_err(name, "CompleteMultipartUpload", empty)),
         }
         Ok(())
     }

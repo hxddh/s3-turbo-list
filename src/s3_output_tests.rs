@@ -711,7 +711,7 @@ mod whitebox_s3_mock {
             .unwrap();
 
             let upload_id = client
-                .create_multipart_upload("out/part-00000.parquet", "application/octet-stream")
+                .create_multipart_upload("out/part-00000.parquet", "application/octet-stream", None)
                 .await
                 .expect("POST CreateMultipartUpload must refresh ExpiredToken and retry once");
             assert_eq!(upload_id, "up-1");
@@ -1114,12 +1114,14 @@ mod whitebox_s3_mock {
         // CompleteMultipartUpload persists the object then returns 500, and
         // attempt 2 receives self-404 NoSuchUpload.
         for use_single_part in [false, true] {
-            let objects = Arc::new(Mutex::new(
-                std::collections::BTreeMap::<String, Vec<u8>>::new(),
-            ));
-            let uploads = Arc::new(Mutex::new(
-                std::collections::BTreeMap::<String, Vec<Vec<u8>>>::new(),
-            ));
+            let objects = Arc::new(Mutex::new(std::collections::BTreeMap::<
+                String,
+                (Vec<u8>, Option<String>, String),
+            >::new()));
+            let uploads = Arc::new(Mutex::new(std::collections::BTreeMap::<
+                String,
+                (Option<String>, Vec<(Vec<u8>, String)>),
+            >::new()));
             let deleted = Arc::new(Mutex::new(Vec::<String>::new()));
             let complete_calls = Arc::new(AtomicUsize::new(0));
             let head_calls = Arc::new(AtomicUsize::new(0));
@@ -1139,19 +1141,30 @@ mod whitebox_s3_mock {
                 match request.method.as_str() {
                     "POST" if request.query.contains_key("uploads") => {
                         let uid = format!("uid-{seq}");
-                        up_srv.lock().unwrap().insert(uid.clone(), Vec::new());
+                        let run_id = request
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("x-amz-meta-s3tl-run-id"))
+                            .map(|(_, v)| v.clone());
+                        up_srv
+                            .lock()
+                            .unwrap()
+                            .insert(uid.clone(), (run_id, Vec::new()));
                         MockResponse::ok_xml(format!(
                             "<?xml version=\"1.0\"?><InitiateMultipartUploadResult><Bucket>bkt</Bucket><Key>{key}</Key><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>"
                         ))
                     }
                     "PUT" if request.query.contains_key("uploadId") => {
                         let uid = request.query.get("uploadId").cloned().unwrap_or_default();
-                        if let Some(parts) = up_srv.lock().unwrap().get_mut(&uid) {
-                            parts.push(request.body.clone());
+                        let digest = crate::utils::md5_digest(&request.body);
+                        let hex_bytes = crate::utils::encode_md5_hex_32(&digest);
+                        let etag = format!("\"{}\"", std::str::from_utf8(&hex_bytes).unwrap());
+                        if let Some((_, parts)) = up_srv.lock().unwrap().get_mut(&uid) {
+                            parts.push((request.body.clone(), etag.clone()));
                         }
                         MockResponse {
                             status: 200,
-                            headers: vec![("ETag".to_string(), format!("\"part-{seq}\""))],
+                            headers: vec![("ETag".to_string(), etag)],
                             body: Vec::new(),
                             drop_conn: false,
                         }
@@ -1159,9 +1172,15 @@ mod whitebox_s3_mock {
                     "POST" if request.query.contains_key("uploadId") => {
                         let uid = request.query.get("uploadId").cloned().unwrap_or_default();
                         let call = comp_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                        if let Some(parts) = up_srv.lock().unwrap().remove(&uid) {
-                            let merged: Vec<u8> = parts.into_iter().flatten().collect();
-                            obj_srv.lock().unwrap().insert(key.clone(), merged);
+                        if let Some((run_id, parts)) = up_srv.lock().unwrap().remove(&uid) {
+                            let etags: Vec<&str> = parts.iter().map(|(_, e)| e.as_str()).collect();
+                            let merged_etag = crate::utils::s3_multipart_etag(&etags)
+                                .unwrap_or_else(|| "\"merged\"".to_string());
+                            let merged: Vec<u8> = parts.into_iter().flat_map(|(b, _)| b).collect();
+                            obj_srv
+                                .lock()
+                                .unwrap()
+                                .insert(key.clone(), (merged, run_id, merged_etag.clone()));
                             if call == 1 {
                                 // Attempt 1 merged & persisted the object, then failed with 500.
                                 return MockResponse::error(
@@ -1171,7 +1190,7 @@ mod whitebox_s3_mock {
                                 );
                             }
                             return MockResponse::ok_xml(format!(
-                                "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><Key>{key}</Key><ETag>\"merged-2\"</ETag></CompleteMultipartUploadResult>"
+                                "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><Key>{key}</Key><ETag>{merged_etag}</ETag></CompleteMultipartUploadResult>"
                             ));
                         }
                         // Attempt 2 sees uploadId already consumed by attempt 1 -> 404 NoSuchUpload.
@@ -1180,15 +1199,22 @@ mod whitebox_s3_mock {
                     "HEAD" => {
                         head_srv.fetch_add(1, Ordering::SeqCst);
                         match obj_srv.lock().unwrap().get(&key) {
-                            Some(bytes) => MockResponse {
-                                status: 200,
-                                headers: vec![
+                            Some((bytes, run_id, etag)) => {
+                                let mut headers = vec![
                                     ("Content-Length".to_string(), bytes.len().to_string()),
-                                    ("ETag".to_string(), "\"merged-2\"".to_string()),
-                                ],
-                                body: Vec::new(),
-                                drop_conn: false,
-                            },
+                                    ("ETag".to_string(), etag.clone()),
+                                ];
+                                if let Some(rid) = run_id {
+                                    headers
+                                        .push(("x-amz-meta-s3tl-run-id".to_string(), rid.clone()));
+                                }
+                                MockResponse {
+                                    status: 200,
+                                    headers,
+                                    body: Vec::new(),
+                                    drop_conn: false,
+                                }
+                            }
                             None => MockResponse::error(404, "NoSuchKey", "missing"),
                         }
                     }
@@ -1239,7 +1265,10 @@ mod whitebox_s3_mock {
                         .expect("commit_single_part must self-heal on ambiguous self-404");
                     assert_eq!(bytes, 128);
                     let key = format!("out/{name}");
-                    assert_eq!(objects.lock().unwrap().get(&key), Some(&payload.to_vec()));
+                    assert_eq!(
+                        objects.lock().unwrap().get(&key).map(|v| &v.0),
+                        Some(&payload.to_vec())
+                    );
                 } else {
                     let committed = out
                         .commit(&[crate::core::OutputPart {
@@ -1262,7 +1291,10 @@ mod whitebox_s3_mock {
                         .strip_prefix("s3://bkt/")
                         .unwrap()
                         .to_string();
-                    assert_eq!(objects.lock().unwrap().get(&key), Some(&payload.to_vec()));
+                    assert_eq!(
+                        objects.lock().unwrap().get(&key).map(|v| &v.0),
+                        Some(&payload.to_vec())
+                    );
                 }
                 assert_eq!(
                     complete_calls.load(Ordering::SeqCst),
@@ -1395,42 +1427,70 @@ mod whitebox_s3_mock {
     }
 
     #[test]
-    fn verify_multipart_landed_requires_exact_content_length() {
-        // [P3-MP-HEAD-NO-LENGTH] HEAD without Content-Length (even with ETag) or
-        // mismatched Content-Length must NOT falsely certify a multipart upload.
+    fn verify_multipart_landed_requires_exact_content_length_and_identity() {
+        // [P3-MP-HEAD-NO-LENGTH] & [P1-1]: HEAD must prove BOTH exact Content-Length
+        // AND identity (`x-amz-meta-s3tl-run-id` match, or standard multipart ETag
+        // match when run_id is absent) before certifying an ambiguous upload.
+        let part1 = "0123456789abcdef0123456789abcdef";
+        let part2 = "fedcba9876543210fedcba9876543210";
+        let valid_mp_etag = crate::utils::s3_multipart_etag(&[part1, part2]).unwrap();
+        let parts = vec![
+            crate::s3::CompletedPart {
+                part_number: 1,
+                etag: format!("\"{part1}\""),
+            },
+            crate::s3::CompletedPart {
+                part_number: 2,
+                etag: format!("\"{part2}\""),
+            },
+        ];
         for (mode, expect_landed) in [
             ("missing_length_with_etag", false),
             ("wrong_length", false),
-            ("exact_length", true),
+            ("same_length_stale_etag_no_run_id", false),
+            ("same_length_wrong_run_id_even_if_etag_matches", false),
+            ("same_length_matching_run_id", true),
+            ("same_length_matching_mp_etag_no_run_id", true),
         ] {
+            let valid_mp_etag_srv = valid_mp_etag.clone();
             let server = MockS3Server::start(move |request, _| {
                 if request.method == "HEAD" {
-                    return match mode {
-                        "missing_length_with_etag" => MockResponse {
-                            status: 200,
-                            headers: vec![("ETag".to_string(), "\"abc-2\"".to_string())],
-                            body: Vec::new(),
-                            drop_conn: false,
-                        },
-                        "wrong_length" => MockResponse {
-                            status: 200,
-                            headers: vec![
-                                ("Content-Length".to_string(), "123".to_string()),
-                                ("ETag".to_string(), "\"abc-2\"".to_string()),
-                            ],
-                            body: Vec::new(),
-                            drop_conn: false,
-                        },
-                        "exact_length" => MockResponse {
-                            status: 200,
-                            headers: vec![
-                                ("Content-Length".to_string(), "4096".to_string()),
-                                ("ETag".to_string(), "\"abc-2\"".to_string()),
-                            ],
-                            body: Vec::new(),
-                            drop_conn: false,
-                        },
+                    let headers = match mode {
+                        "missing_length_with_etag" => {
+                            vec![("ETag".to_string(), valid_mp_etag_srv.clone())]
+                        }
+                        "wrong_length" => vec![
+                            ("Content-Length".to_string(), "123".to_string()),
+                            ("ETag".to_string(), valid_mp_etag_srv.clone()),
+                        ],
+                        "same_length_stale_etag_no_run_id" => vec![
+                            ("Content-Length".to_string(), "4096".to_string()),
+                            (
+                                "ETag".to_string(),
+                                "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2\"".to_string(),
+                            ),
+                        ],
+                        "same_length_wrong_run_id_even_if_etag_matches" => vec![
+                            ("Content-Length".to_string(), "4096".to_string()),
+                            ("ETag".to_string(), valid_mp_etag_srv.clone()),
+                            ("x-amz-meta-s3tl-run-id".to_string(), "deadbeef".to_string()),
+                        ],
+                        "same_length_matching_run_id" => vec![
+                            ("Content-Length".to_string(), "4096".to_string()),
+                            ("ETag".to_string(), "\"opaque-kms-etag\"".to_string()),
+                            ("x-amz-meta-s3tl-run-id".to_string(), "abcd1234".to_string()),
+                        ],
+                        "same_length_matching_mp_etag_no_run_id" => vec![
+                            ("Content-Length".to_string(), "4096".to_string()),
+                            ("ETag".to_string(), valid_mp_etag_srv.clone()),
+                        ],
                         _ => unreachable!(),
+                    };
+                    return MockResponse {
+                        status: 200,
+                        headers,
+                        body: Vec::new(),
+                        drop_conn: false,
                     };
                 }
                 MockResponse::empty_ok()
@@ -1467,8 +1527,9 @@ mod whitebox_s3_mock {
                     2,
                     0,
                 );
+                out.set_run_tag("abcd1234".to_string());
                 let landed = out
-                    .verify_multipart_landed("out/part-abcd1234-00000.parquet", 4096)
+                    .verify_multipart_landed("out/part-abcd1234-00000.parquet", 4096, &parts)
                     .await;
                 assert_eq!(
                     landed, expect_landed,
@@ -1476,5 +1537,100 @@ mod whitebox_s3_mock {
                 );
             });
         }
+    }
+
+    #[test]
+    fn upload_part_empty_quoted_etag_fails_closed_and_aborts_upload() {
+        // [P3-1]: UploadPart returning `ETag: ""` (empty quoted ETag) must be
+        // rejected fail-closed and trigger AbortMultipartUpload instead of
+        // forwarding an empty ETag into CompleteMultipartUpload.
+        use crate::parquet_output::AsyncByteSink as _;
+
+        let aborts = Arc::new(AtomicUsize::new(0));
+        let completes = Arc::new(AtomicUsize::new(0));
+        let aborts_srv = Arc::clone(&aborts);
+        let completes_srv = Arc::clone(&completes);
+        let server = MockS3Server::start(move |req, _| {
+            if req.method == "POST" && req.query.contains_key("uploads") {
+                return MockResponse::ok_xml(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Bucket>bkt</Bucket><Key>out/part-00000.parquet</Key><UploadId>up-empty-etag</UploadId></InitiateMultipartUploadResult>"#
+                        .to_string(),
+                );
+            }
+            if req.method == "PUT" && req.query.contains_key("partNumber") {
+                return MockResponse {
+                    status: 200,
+                    headers: vec![("ETag".to_string(), "\"\"".to_string())],
+                    body: Vec::new(),
+                    drop_conn: false,
+                };
+            }
+            if req.method == "POST" && req.query.contains_key("uploadId") {
+                completes_srv.fetch_add(1, Ordering::SeqCst);
+                return MockResponse::ok_xml(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><ETag>"bad"</ETag></CompleteMultipartUploadResult>"#
+                        .to_string(),
+                );
+            }
+            if req.method == "DELETE" && req.query.contains_key("uploadId") {
+                aborts_srv.fetch_add(1, Ordering::SeqCst);
+                return MockResponse {
+                    status: 204,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    drop_conn: false,
+                };
+            }
+            MockResponse::empty_ok()
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let creds = Arc::new(crate::s3::credentials::CredentialsCache::new(Some(
+                crate::s3::credentials::Credentials::new("k", "s", None, None).into_provider(),
+            )));
+            let shared = crate::s3::S3Shared {
+                transport: crate::s3::S3Transport::new(Duration::from_secs(5)),
+                credentials: creds,
+                default_region: Some("us-east-1".to_string()),
+                no_sign_request: false,
+            };
+            let client = crate::s3::S3Client::new(
+                &shared,
+                "bkt",
+                Some("us-east-1"),
+                Some(&server.endpoint()),
+                true,
+            )
+            .unwrap();
+            let out =
+                crate::s3_output::S3Output::new_with_retry(client, "bkt", "out/", 5, 64, 2, 0);
+            let sink = crate::s3_output::PartSink::S3(Arc::clone(&out));
+            let mut writer = sink.open(0).await.unwrap();
+            let payload = bytes::Bytes::from(vec![b'X'; 128]);
+            let write_res = writer.write(payload).await;
+            let comp_res = if write_res.is_ok() {
+                writer.complete().await
+            } else {
+                write_res
+            };
+            assert!(
+                comp_res.is_err(),
+                "UploadPart with empty quoted ETag \"\" must fail closed"
+            );
+            out.abort_all().await;
+            assert_eq!(
+                completes.load(Ordering::SeqCst),
+                0,
+                "CompleteMultipartUpload must never be called when UploadPart ETag is empty"
+            );
+            assert!(
+                aborts.load(Ordering::SeqCst) >= 1,
+                "AbortMultipartUpload must be called after empty UploadPart ETag"
+            );
+        });
     }
 }

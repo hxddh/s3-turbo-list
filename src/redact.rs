@@ -474,105 +474,204 @@ fn find_xml_close_tag(haystack: &str, close_prefix_lower: &str, from: usize) -> 
     None
 }
 
-/// Shared case-insensitive span redactor: scans `input` for each needle,
-/// delegates span selection `(val_start, val_end)` to `find_span`, and only
-/// allocates when at least one secret span is redacted.
-fn replace_ci_spans(
-    input: &str,
-    needles: &[&str],
-    mut find_span: impl FnMut(&str, &str, usize, usize) -> Option<(usize, usize)>,
-) -> String {
-    let mut cur = input.to_string();
-    for &needle in needles {
-        let mut out = String::new();
-        let mut pos = 0;
-        let mut search = 0;
-        let mut changed = false;
-        while let Some(start) = find_ascii_ci(&cur, needle, search) {
-            let after = start + needle.len();
-            if let Some((val_start, val_end)) = find_span(&cur, needle, start, after) {
-                if !changed {
-                    out.reserve(cur.len());
-                    changed = true;
-                }
-                out.push_str(&cur[pos..val_start]);
-                out.push_str("<redacted>");
-                pos = val_end;
-                search = val_end;
-                if val_end >= cur.len() {
-                    break;
-                }
-            } else {
-                search = after;
-            }
+/// Normalize a raw key/header/tag name (ASCII-lowercase, strip `_`/`-`, and
+/// optionally decode JSON `\u00XX` escapes at `key_slashes` backslash depth)
+/// into `buf`, returning the normalized slice (`None` if too long or non-ASCII).
+fn normalize_key_stem<'a>(
+    raw: &[u8],
+    decode_json_u00: bool,
+    key_slashes: usize,
+    buf: &'a mut [u8; 40],
+) -> Option<&'a [u8]> {
+    let mut len = 0usize;
+    let mut i = 0usize;
+    let u_slashes = key_slashes + 1;
+    while i < raw.len() {
+        let b = if decode_json_u00
+            && i + u_slashes + 5 <= raw.len()
+            && raw[i..i + u_slashes].iter().all(|&c| c == b'\\')
+            && matches!(raw[i + u_slashes], b'u' | b'U')
+            && raw[i + u_slashes + 1] == b'0'
+            && raw[i + u_slashes + 2] == b'0'
+            && let (Some(hi), Some(lo)) = (
+                crate::utils::hex_nibble(raw[i + u_slashes + 3]),
+                crate::utils::hex_nibble(raw[i + u_slashes + 4]),
+            ) {
+            i += u_slashes + 5;
+            (hi << 4) | lo
+        } else {
+            let b = raw[i];
+            i += 1;
+            b
+        };
+        if b == b'_' || b == b'-' {
+            continue;
         }
-        if changed {
-            out.push_str(&cur[pos..]);
-            cur = out;
+        if !b.is_ascii_alphanumeric() || len >= buf.len() {
+            return None;
+        }
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    (len > 0).then_some(&buf[..len])
+}
+
+#[derive(Clone, Copy)]
+enum StemScope {
+    Common,
+    Header,
+    Xml,
+}
+
+fn is_sensitive_stem(raw: &[u8], scope: StemScope, decode_json_u00: bool, slashes: usize) -> bool {
+    let mut buf = [0u8; 40];
+    let Some(norm) = normalize_key_stem(raw, decode_json_u00, slashes, &mut buf) else {
+        return false;
+    };
+    let stem = norm
+        .strip_prefix(b"xamz")
+        .or_else(|| norm.strip_prefix(b"aws"))
+        .unwrap_or(norm);
+    matches!(
+        stem,
+        b"password"
+            | b"secret"
+            | b"token"
+            | b"clientsecret"
+            | b"refreshtoken"
+            | b"accesstoken"
+            | b"idtoken"
+            | b"apikey"
+            | b"privatekey"
+            | b"secretaccesskey"
+            | b"accesskeyid"
+            | b"sessiontoken"
+            | b"securitytoken"
+            | b"s3sessiontoken"
+            | b"ssobearertoken"
+            | b"authorization"
+            | b"proxyauthorization"
+            | b"signature"
+            | b"credential"
+    ) || matches!(
+        (scope, norm),
+        (StemScope::Header, b"cookie" | b"setcookie")
+            | (StemScope::Xml, b"signatureprovided" | b"stringtosign")
+    )
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+struct RedactBuf<'a> {
+    input: &'a str,
+    out: String,
+    pos: usize,
+}
+
+impl<'a> RedactBuf<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            out: String::new(),
+            pos: 0,
         }
     }
-    cur
+
+    fn push_span(&mut self, start: usize, end: usize, repl: &str) {
+        if self.out.is_empty() {
+            self.out.reserve(self.input.len());
+        }
+        self.out.push_str(&self.input[self.pos..start]);
+        self.out.push_str(repl);
+        self.pos = end;
+    }
+
+    fn finish(mut self) -> String {
+        if self.out.is_empty() {
+            return self.input.to_string();
+        }
+        self.out.push_str(&self.input[self.pos..]);
+        self.out
+    }
 }
 
 fn redact_xml_sensitive_tags(input: &str) -> String {
-    const OPEN_TAGS: &[&str] = &[
-        "<awsaccesskeyid",
-        "<accesskeyid",
-        "<secretaccesskey",
-        "<sessiontoken",
-        "<securitytoken",
-        "<signatureprovided",
-        "<signature",
-        "<stringtosign",
-    ];
-    replace_ci_spans(input, OPEN_TAGS, |cur, needle, _start, after_name| {
-        let bytes = cur.as_bytes();
-        if after_name >= bytes.len()
-            || !(bytes[after_name] == b'>' || bytes[after_name].is_ascii_whitespace())
+    let bytes = input.as_bytes();
+    let mut buf = RedactBuf::new(input);
+    let mut i = 0;
+    while let Some(rel) = input[i..].find('<') {
+        let name_start = i + rel + 1;
+        if name_start >= bytes.len() || bytes[name_start] == b'/' {
+            i = name_start;
+            continue;
+        }
+        let mut name_end = name_start;
+        while name_end < bytes.len() && is_ident_byte(bytes[name_end]) {
+            name_end += 1;
+        }
+        if name_end > name_start
+            && name_end < bytes.len()
+            && (bytes[name_end] == b'>' || bytes[name_end].is_ascii_whitespace())
+            && is_sensitive_stem(&bytes[name_start..name_end], StemScope::Xml, false, 0)
+            && let Some(gt_rel) = input[name_end..].find('>')
         {
-            return None;
+            let gt = name_end + gt_rel;
+            if gt > name_end && bytes[gt - 1] == b'/' {
+                i = gt + 1;
+                continue;
+            }
+            let val_start = gt + 1;
+            let close_prefix = format!("</{}", input[name_start..name_end].to_ascii_lowercase());
+            let val_end =
+                find_xml_close_tag(input, &close_prefix, val_start).unwrap_or(bytes.len());
+            buf.push_span(val_start, val_end, "<redacted>");
+            i = val_end;
+        } else {
+            i = name_end.max(name_start);
         }
-        let gt = after_name + cur[after_name..].find('>')?;
-        if gt > after_name && bytes[gt - 1] == b'/' {
-            return None;
-        }
-        let val_start = gt + 1;
-        let close_prefix = format!("</{}", &needle[1..]);
-        let val_end = find_xml_close_tag(cur, &close_prefix, val_start).unwrap_or(cur.len());
-        Some((val_start, val_end))
-    })
+    }
+    buf.finish()
 }
 
 fn redact_header_lines(input: &str) -> String {
-    const HEADERS: &[&str] = &[
-        "authorization:",
-        "proxy-authorization:",
-        "x-amz-security-token:",
-        "x-amz-s3session-token:",
-        "x-amz-sso_bearer_token:",
-        "cookie:",
-        "set-cookie:",
-    ];
-    replace_ci_spans(input, HEADERS, |cur, _needle, start, after| {
-        let bytes = cur.as_bytes();
+    let bytes = input.as_bytes();
+    let mut buf = RedactBuf::new(input);
+    let mut i = 0;
+    while let Some(rel) = input[i..].find(':') {
+        let colon = i + rel;
+        let mut start = colon;
+        while start > buf.pos && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
         let prev_ok = start == 0
             || matches!(
                 bytes[start - 1],
                 b'\n' | b'\r' | b' ' | b'\t' | b'>' | b'"' | b'\'' | b'{' | b','
             );
-        if !prev_ok {
-            return None;
+        if start < colon
+            && prev_ok
+            && is_sensitive_stem(&bytes[start..colon], StemScope::Header, false, 0)
+        {
+            let mut val_start = colon + 1;
+            if val_start < bytes.len() && bytes[val_start] == b' ' {
+                val_start += 1;
+            }
+            let mut end = val_start;
+            while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n' | b'<') {
+                end += 1;
+            }
+            if !input[val_start..].starts_with("<redacted>") {
+                buf.push_span(val_start, end, "<redacted>");
+            }
+            i = end;
+        } else {
+            i = colon + 1;
         }
-        let mut val_start = after;
-        let mut end = after;
-        while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n' | b'<') {
-            end += 1;
-        }
-        if val_start < end && bytes[val_start] == b' ' {
-            val_start += 1;
-        }
-        Some((val_start, end))
-    })
+    }
+    buf.finish()
 }
 
 fn redact_embedded_urls(input: &str) -> String {
@@ -611,37 +710,50 @@ fn redact_embedded_urls(input: &str) -> String {
 }
 
 fn redact_sensitive_kv(input: &str) -> String {
-    const KEYS: &[&str] = &[
-        "x-amz-security-token=",
-        "x-amz-s3session-token=",
-        "x-amz-signature=",
-        "x-amz-credential=",
-        "aws_secret_access_key=",
-        "aws_session_token=",
-        "aws_access_key_id=",
-        "awsaccesskeyid=",
-        "signature=",
-        "password=",
-    ];
-    replace_ci_spans(input, KEYS, |cur, _needle, start, after| {
-        let bytes = cur.as_bytes();
-        let prev_ok =
-            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        if !prev_ok {
-            return None;
+    let bytes = input.as_bytes();
+    let mut buf = RedactBuf::new(input);
+    let mut i = 0;
+    while let Some(rel) = input[i..].find('=') {
+        let eq = i + rel;
+        let mut start = eq;
+        while start > buf.pos && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
         }
-        let mut end = after;
-        while end < bytes.len()
-            && !bytes[end].is_ascii_whitespace()
-            && !matches!(
-                bytes[end],
-                b'&' | b'<' | b'>' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
-            )
+        let val_start = eq + 1;
+        if start < eq
+            && (start == 0 || !is_ident_byte(bytes[start - 1]))
+            && is_sensitive_stem(&bytes[start..eq], StemScope::Common, false, 0)
+            && !input[val_start..].starts_with("<redacted>")
         {
-            end += 1;
+            let mut end = val_start;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[end],
+                    b'&' | b'<' | b'>' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                )
+            {
+                end += 1;
+            }
+            if end > val_start {
+                buf.push_span(val_start, end, "<redacted>");
+            }
+            i = end;
+        } else {
+            i = val_start;
         }
-        Some((after, end))
-    })
+    }
+    buf.finish()
+}
+
+/// Count consecutive backslashes immediately preceding `quote_idx`.
+#[inline]
+fn preceding_slashes(bytes: &[u8], limit: usize, quote_idx: usize) -> usize {
+    let mut s = 0;
+    while quote_idx > limit + s && bytes[quote_idx - 1 - s] == b'\\' {
+        s += 1;
+    }
+    s
 }
 
 /// Match `slashes` consecutive backslashes followed by `"` at `bytes[idx..]`,
@@ -649,98 +761,137 @@ fn redact_sensitive_kv(input: &str) -> String {
 #[inline]
 fn match_escaped_quote(bytes: &[u8], idx: usize, slashes: usize) -> Option<usize> {
     let end = idx.checked_add(slashes)?.checked_add(1)?;
-    if end <= bytes.len()
+    (end <= bytes.len()
         && bytes[idx..idx + slashes].iter().all(|&b| b == b'\\')
-        && bytes[idx + slashes] == b'"'
-    {
-        Some(end)
-    } else {
-        None
+        && bytes[idx + slashes] == b'"')
+        .then_some(end)
+}
+
+/// Scan a JSON string body starting at `val_start` (immediately after its opening
+/// quote at `key_slashes` escape depth), returning `(inner_end, after_close_quote)`.
+fn scan_json_string_end(bytes: &[u8], val_start: usize, key_slashes: usize) -> (usize, usize) {
+    let mut j = val_start;
+    if key_slashes == 0 {
+        let mut escaped = false;
+        while j < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[j] == b'\\' {
+                escaped = true;
+            } else if bytes[j] == b'"' {
+                return (j, j + 1);
+            }
+            j += 1;
+        }
+        return (bytes.len(), bytes.len());
     }
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let slashes = preceding_slashes(bytes, val_start, j);
+            if slashes <= key_slashes {
+                let inner_end = j - slashes;
+                return (
+                    inner_end,
+                    if slashes == key_slashes {
+                        j + 1
+                    } else {
+                        inner_end
+                    },
+                );
+            }
+        }
+        j += 1;
+    }
+    (bytes.len(), bytes.len())
+}
+
+/// Scan a balanced JSON array (`[...]`) or object (`{...}`) starting at `start`,
+/// respecting nested brackets/braces and quoted strings at `key_slashes` escape depth.
+fn scan_json_container_end(bytes: &[u8], start: usize, key_slashes: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let slashes = preceding_slashes(bytes, start, i);
+                if key_slashes == 0 {
+                    if slashes.is_multiple_of(2) {
+                        i = scan_json_string_end(bytes, i + 1, 0).1;
+                        continue;
+                    }
+                } else if slashes < key_slashes {
+                    return i - slashes;
+                } else if slashes == key_slashes {
+                    i = scan_json_string_end(bytes, i + 1, key_slashes).1;
+                    continue;
+                }
+            }
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
 }
 
 fn redact_json_secret_fields(input: &str) -> String {
-    const FIELDS: &[&str] = &[
-        "secretaccesskey",
-        "sessiontoken",
-        "accesskeyid",
-        "accesstoken",
-        "clientsecret",
-        "refreshtoken",
-        "idtoken",
-        "token",
-        "secret",
-        "x-amz-security-token",
-        "x-amz-s3session-token",
-        "signature",
-        "password",
-        "aws_access_key_id",
-        "aws_secret_access_key",
-        "aws_session_token",
-    ];
-    replace_ci_spans(input, FIELDS, |cur, _needle, start, after_name| {
-        let bytes = cur.as_bytes();
-        // Require opening quote immediately before field name, with matching
-        // backslash escape depth (0 for `"password"`, 1 for `\"password\"`, etc.).
-        if start == 0 || bytes[start - 1] != b'"' {
-            return None;
-        }
-        let mut key_slashes = 0usize;
-        while start - 1 > key_slashes && bytes[start - 2 - key_slashes] == b'\\' {
-            key_slashes += 1;
-        }
+    let bytes = input.as_bytes();
+    let mut buf = RedactBuf::new(input);
+    let mut i = 0;
+    while let Some(rel) = input[i..].find('"') {
+        let open_q = i + rel;
+        let key_slashes = preceding_slashes(bytes, buf.pos, open_q);
         if key_slashes > 0 && key_slashes.is_multiple_of(2) {
-            return None;
+            i = open_q + 1;
+            continue;
         }
-        let mut i = match_escaped_quote(bytes, after_name, key_slashes)?;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        let key_start = open_q + 1;
+        let (key_end, after_key_q) = scan_json_string_end(bytes, key_start, key_slashes);
+        if after_key_q <= key_end || key_end == key_start {
+            i = open_q + 1;
+            continue;
         }
-        if i >= bytes.len() || bytes[i] != b':' {
-            return None;
+        let mut cur = after_key_q;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
         }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        if cur >= bytes.len() || bytes[cur] != b':' {
+            i = open_q + 1;
+            continue;
         }
-        let val_start = match_escaped_quote(bytes, i, key_slashes)?;
-        let mut j = val_start;
-        if key_slashes == 0 {
-            let mut escaped = false;
-            while j < bytes.len() {
-                if escaped {
-                    escaped = false;
-                } else if bytes[j] == b'\\' {
-                    escaped = true;
-                } else if bytes[j] == b'"' {
-                    break;
-                }
-                j += 1;
-            }
-            Some((val_start, j))
+        if !is_sensitive_stem(
+            &bytes[key_start..key_end],
+            StemScope::Common,
+            true,
+            key_slashes,
+        ) {
+            i = after_key_q;
+            continue;
+        }
+        cur += 1;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if let Some(val_start) = match_escaped_quote(bytes, cur, key_slashes) {
+            let (val_end, after_val) = scan_json_string_end(bytes, val_start, key_slashes);
+            buf.push_span(val_start, val_end, "<redacted>");
+            i = after_val;
+        } else if cur < bytes.len() && matches!(bytes[cur], b'[' | b'{') {
+            let val_end = scan_json_container_end(bytes, cur, key_slashes);
+            let bs = "\\".repeat(key_slashes);
+            buf.push_span(cur, val_end, &format!("{bs}\"<redacted>{bs}\""));
+            i = val_end;
         } else {
-            // Escaped JSON string (e.g. `\"password\":\"secret\"` inside a JSON
-            // trace field): stop at a quote preceded by `key_slashes` backslashes
-            // (preserving the closing `\"`) or fail-closed before an unescaped
-            // outer quote (`slashes < key_slashes`).
-            while j < bytes.len() {
-                if bytes[j] == b'"' {
-                    let mut slashes = 0usize;
-                    while j > val_start + slashes && bytes[j - 1 - slashes] == b'\\' {
-                        slashes += 1;
-                    }
-                    if slashes == key_slashes {
-                        return Some((val_start, j - slashes));
-                    }
-                    if slashes < key_slashes {
-                        return Some((val_start, j - slashes));
-                    }
-                }
-                j += 1;
-            }
-            Some((val_start, bytes.len()))
+            i = cur;
         }
-    })
+    }
+    buf.finish()
 }
 
 fn redact_aws_key_ids(input: &str) -> String {

@@ -120,21 +120,8 @@ impl CredentialsProvider for AssumeRoleProvider {
                 headers.push((H_AMZ_SECURITY_TOKEN.clone(), tok_val));
             }
 
-            let (status, resp) = fetch_auth_http(
-                &self.transport,
-                AuthHttpRequest {
-                    method: Method::POST,
-                    uri,
-                    headers: &headers,
-                    body: body_bytes,
-                    connect_timeout: STS_CONNECT_TIMEOUT,
-                    read_timeout: STS_READ_TIMEOUT,
-                    max_bytes: MAX_AUTH_RESPONSE_BYTES,
-                    label: "STS AssumeRole",
-                    bypass_local_proxy: false,
-                },
-            )
-            .await?;
+            let (status, resp) =
+                post_sts_form(&self.transport, uri, &headers, body_bytes, "STS AssumeRole").await?;
 
             parse_sts_response(status, &resp, "STS AssumeRole")
         })
@@ -169,23 +156,19 @@ impl WebIdentityProvider {
 impl CredentialsProvider for WebIdentityProvider {
     fn provide_credentials(&self) -> CredsFuture<'_> {
         Box::pin(async move {
-            let meta = std::fs::metadata(&self.config.token_file).map_err(|e| {
+            let read_err = |e: std::io::Error| {
                 CredsError::Provider(format!(
                     "failed to read web identity token file '{}': {e}",
                     self.config.token_file.display()
                 ))
-            })?;
+            };
+            let meta = std::fs::metadata(&self.config.token_file).map_err(read_err)?;
             if meta.len() as usize > MAX_WEB_IDENTITY_TOKEN_BYTES {
                 return Err(CredsError::Provider(
                     "web identity token file exceeds 1 MiB limit".to_string(),
                 ));
             }
-            let raw_token = std::fs::read_to_string(&self.config.token_file).map_err(|e| {
-                CredsError::Provider(format!(
-                    "failed to read web identity token file '{}': {e}",
-                    self.config.token_file.display()
-                ))
-            })?;
+            let raw_token = std::fs::read_to_string(&self.config.token_file).map_err(read_err)?;
             let token = raw_token.trim();
             if token.is_empty() {
                 return Err(CredsError::Provider(
@@ -209,25 +192,42 @@ impl CredentialsProvider for WebIdentityProvider {
             }
 
             let headers = [(CONTENT_TYPE, V_FORM_URLENCODED.clone())];
-            let (status, resp) = fetch_auth_http(
+            let (status, resp) = post_sts_form(
                 &self.transport,
-                AuthHttpRequest {
-                    method: Method::POST,
-                    uri,
-                    headers: &headers,
-                    body: Bytes::from(form),
-                    connect_timeout: STS_CONNECT_TIMEOUT,
-                    read_timeout: STS_READ_TIMEOUT,
-                    max_bytes: MAX_AUTH_RESPONSE_BYTES,
-                    label: "STS AssumeRoleWithWebIdentity",
-                    bypass_local_proxy: false,
-                },
+                uri,
+                &headers,
+                Bytes::from(form),
+                "STS AssumeRoleWithWebIdentity",
             )
             .await?;
 
             parse_sts_response(status, &resp, "STS AssumeRoleWithWebIdentity")
         })
     }
+}
+
+async fn post_sts_form(
+    transport: &S3Transport,
+    uri: Uri,
+    headers: &[(HeaderName, HeaderValue)],
+    body: Bytes,
+    label: &'static str,
+) -> Result<(u16, Bytes), CredsError> {
+    fetch_auth_http(
+        transport,
+        AuthHttpRequest {
+            method: Method::POST,
+            uri,
+            headers,
+            body,
+            connect_timeout: STS_CONNECT_TIMEOUT,
+            read_timeout: STS_READ_TIMEOUT,
+            max_bytes: MAX_AUTH_RESPONSE_BYTES,
+            label,
+            bypass_local_proxy: false,
+        },
+    )
+    .await
 }
 
 fn append_form_param(out: &mut String, key: &str, value: &str) {
@@ -243,40 +243,16 @@ fn resolve_sts_endpoint(
     region: &str,
     explicit_override: Option<&str>,
 ) -> Result<(Uri, String, String), CredsError> {
-    let explicit = explicit_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let configured = if explicit.is_some()
-        || super::ini::resolve_ignore_configured_endpoint_urls().map_err(CredsError::Provider)?
-    {
-        None
-    } else {
-        std::env::var("AWS_ENDPOINT_URL_STS")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::var("AWS_ENDPOINT_URL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-    };
-    let raw = match explicit.or(configured) {
-        Some(ep) => ep,
-        None => {
-            let use_fips = super::ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;
-            let eff_region = if region.trim().is_empty() {
-                "us-east-1"
-            } else {
-                region.trim()
-            };
-            let suffix = crate::s3::endpoint::aws_dns_suffix(eff_region);
-            let host_prefix = if use_fips { "sts-fips" } else { "sts" };
-            format!("https://{host_prefix}.{eff_region}.{suffix}/")
-        }
-    };
+    let raw = super::resolve_service_endpoint(explicit_override, "AWS_ENDPOINT_URL_STS", |fips| {
+        let eff_region = if region.trim().is_empty() {
+            "us-east-1"
+        } else {
+            region.trim()
+        };
+        let suffix = crate::s3::endpoint::aws_dns_suffix(eff_region);
+        let host_prefix = if fips { "sts-fips" } else { "sts" };
+        format!("https://{host_prefix}.{eff_region}.{suffix}/")
+    })?;
 
     let uri: Uri = raw
         .parse()

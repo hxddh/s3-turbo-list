@@ -901,6 +901,8 @@ mod full_pipeline_chaos_dst {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    use std::sync::atomic::AtomicU8;
+
     #[derive(Clone, Debug)]
     struct ChaosObj {
         size: u64,
@@ -910,12 +912,16 @@ mod full_pipeline_chaos_dst {
         etag_raw: String,
         storage_class: String,
         body: Vec<u8>,
+        user_meta: BTreeMap<String, String>,
+        checksum_sha256: Option<String>,
     }
 
     struct MultipartUpload {
         bucket: String,
         key: String,
         parts: BTreeMap<u32, Vec<u8>>,
+        part_etags: BTreeMap<u32, String>,
+        user_meta: BTreeMap<String, String>,
     }
 
     struct ChaosFaults {
@@ -925,6 +931,10 @@ mod full_pipeline_chaos_dst {
         not_implemented_501: bool,
         inject_ambiguous_checkpoint_once: AtomicBool,
         inject_ambiguous_mp_complete_once: AtomicBool,
+        /// 0 = normal, 1 = HTTP 500 without persisting, 2 = HTTP 200 embedded `<Error>` without persisting.
+        fail_mp_complete_without_persisting_mode: AtomicU8,
+        head_503_mod: u64,
+        head_404_keys: BTreeSet<String>,
         jitter_mod: u64,
     }
 
@@ -934,6 +944,11 @@ mod full_pipeline_chaos_dst {
         next_id: AtomicU64,
         wire_list_src: AtomicU64,
         wire_list_dst: AtomicU64,
+        wire_head_src: AtomicU64,
+        wire_head_dst: AtomicU64,
+        head_in_flight: AtomicU64,
+        head_peak: AtomicU64,
+        abort_uploads: AtomicU64,
         req_seq: AtomicU64,
         faults: ChaosFaults,
     }
@@ -954,6 +969,11 @@ mod full_pipeline_chaos_dst {
                 next_id: AtomicU64::new(1),
                 wire_list_src: AtomicU64::new(0),
                 wire_list_dst: AtomicU64::new(0),
+                wire_head_src: AtomicU64::new(0),
+                wire_head_dst: AtomicU64::new(0),
+                head_in_flight: AtomicU64::new(0),
+                head_peak: AtomicU64::new(0),
+                abort_uploads: AtomicU64::new(0),
                 req_seq: AtomicU64::new(0),
                 faults,
             })
@@ -1353,24 +1373,74 @@ mod full_pipeline_chaos_dst {
                     }
                 }
                 ("HEAD", false) => {
-                    let meta = state
-                        .buckets
-                        .lock()
-                        .unwrap()
-                        .get(&bucket)
-                        .and_then(|m| m.get(&key))
-                        .map(|o| (o.body.len(), o.etag_raw.clone()));
-                    match meta {
-                        Some((len, etag)) => {
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nETag: \"{etag}\"\r\nConnection: keep-alive\r\n\r\n"
-                            );
-                            stream.write_all(head.as_bytes()).await
+                    let is_data_side = bucket == "src" || bucket == "dst";
+                    if is_data_side {
+                        if bucket == "src" {
+                            state.wire_head_src.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            state.wire_head_dst.fetch_add(1, Ordering::Relaxed);
                         }
-                        None => {
-                            write_http_response(&mut stream, 404, "Not Found", &[], &[], true).await
+                        let cur = state.head_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        state.head_peak.fetch_max(cur, Ordering::SeqCst);
+                        if state.faults.jitter_mod > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                         }
                     }
+                    let head_res = if is_data_side
+                        && state.faults.head_503_mod > 0
+                        && seq > 0
+                        && seq.is_multiple_of(state.faults.head_503_mod)
+                    {
+                        write_http_response(&mut stream, 503, "Service Unavailable", &[], &[], true)
+                            .await
+                    } else if is_data_side && state.faults.head_404_keys.contains(&key) {
+                        write_http_response(&mut stream, 404, "Not Found", &[], &[], true).await
+                    } else {
+                        let meta = state
+                            .buckets
+                            .lock()
+                            .unwrap()
+                            .get(&bucket)
+                            .and_then(|m| m.get(&key))
+                            .map(|o| {
+                                let len = if !o.body.is_empty() {
+                                    o.body.len() as u64
+                                } else {
+                                    o.size
+                                };
+                                (
+                                    len,
+                                    o.etag_raw.clone(),
+                                    o.user_meta.clone(),
+                                    o.checksum_sha256.clone(),
+                                )
+                            });
+                        match meta {
+                            Some((len, etag, user_meta, cs_sha256)) => {
+                                let mut head = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nETag: \"{etag}\"\r\nConnection: keep-alive\r\n"
+                                );
+                                for (mk, mv) in &user_meta {
+                                    head.push_str(&format!("{mk}: {mv}\r\n"));
+                                }
+                                if let Some(cs) = cs_sha256 {
+                                    head.push_str(&format!(
+                                        "x-amz-checksum-sha256: {cs}\r\nx-amz-checksum-type: FULL_OBJECT\r\n"
+                                    ));
+                                }
+                                head.push_str("\r\n");
+                                stream.write_all(head.as_bytes()).await
+                            }
+                            None => {
+                                write_http_response(&mut stream, 404, "Not Found", &[], &[], true)
+                                    .await
+                            }
+                        }
+                    };
+                    if is_data_side {
+                        state.head_in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    head_res
                 }
                 ("GET", false) => {
                     let found = state
@@ -1411,17 +1481,22 @@ mod full_pipeline_chaos_dst {
                         .get("partNumber")
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(1);
+                    let md5 = crate::utils::md5_digest(&body);
+                    let part_etag_raw = std::str::from_utf8(&crate::utils::encode_md5_hex_32(&md5))
+                        .unwrap()
+                        .to_string();
                     let ok = {
                         let mut ups = state.uploads.lock().unwrap();
                         if let Some(up) = ups.get_mut(&uid) {
                             up.parts.insert(pnum, body);
+                            up.part_etags.insert(pnum, part_etag_raw.clone());
                             true
                         } else {
                             false
                         }
                     };
                     if ok {
-                        let etag = format!("\"part-{uid}-{pnum}\"");
+                        let etag = format!("\"{part_etag_raw}\"");
                         write_http_response(&mut stream, 200, "OK", &[("ETag", etag)], &[], false)
                             .await
                     } else {
@@ -1439,6 +1514,11 @@ mod full_pipeline_chaos_dst {
                 ("PUT", false) => {
                     let if_none_match = headers.get("if-none-match").cloned();
                     let if_match = headers.get("if-match").cloned();
+                    let user_meta: BTreeMap<String, String> = headers
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("x-amz-meta-"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
                     if state.faults.not_implemented_501
                         && (if_none_match.is_some() || if_match.is_some())
                     {
@@ -1468,8 +1548,11 @@ mod full_pipeline_chaos_dst {
                             if conflict {
                                 Err(())
                             } else {
-                                let id = state.next_id.fetch_add(1, Ordering::Relaxed);
-                                let etag_raw = format!("{id:032x}");
+                                let md5 = crate::utils::md5_digest(&body);
+                                let etag_raw =
+                                    std::str::from_utf8(&crate::utils::encode_md5_hex_32(&md5))
+                                        .unwrap()
+                                        .to_string();
                                 map.insert(
                                     key.clone(),
                                     ChaosObj {
@@ -1480,6 +1563,8 @@ mod full_pipeline_chaos_dst {
                                         etag_raw: etag_raw.clone(),
                                         storage_class: "STANDARD".to_string(),
                                         body,
+                                        user_meta,
+                                        checksum_sha256: None,
                                     },
                                 );
                                 Ok(etag_raw)
@@ -1533,12 +1618,19 @@ mod full_pipeline_chaos_dst {
                 ("POST", false) if q.contains_key("uploads") => {
                     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
                     let uid = format!("up-{id}");
+                    let user_meta: BTreeMap<String, String> = headers
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("x-amz-meta-"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
                     state.uploads.lock().unwrap().insert(
                         uid.clone(),
                         MultipartUpload {
                             bucket: bucket.clone(),
                             key: key.clone(),
                             parts: BTreeMap::new(),
+                            part_etags: BTreeMap::new(),
+                            user_meta,
                         },
                     );
                     let xml = format!(
@@ -1558,77 +1650,127 @@ mod full_pipeline_chaos_dst {
                 }
                 ("POST", false) if q.contains_key("uploadId") => {
                     let uid = q.get("uploadId").cloned().unwrap_or_default();
-                    let removed = state.uploads.lock().unwrap().remove(&uid);
-                    match removed {
-                        None => {
+                    let fail_mode = state
+                        .faults
+                        .fail_mp_complete_without_persisting_mode
+                        .load(Ordering::Acquire);
+                    if fail_mode != 0 {
+                        // Fail CompleteMultipartUpload WITHOUT persisting the object or
+                        // removing the upload, so HEAD sees any pre-existing stale object
+                        // and client must fail-closed + AbortMultipartUpload.
+                        if fail_mode == 2 {
                             write_http_response(
                                 &mut stream,
-                                404,
-                                "Not Found",
+                                200,
+                                "OK",
                                 &[("Content-Type", "application/xml".to_string())],
-                                &xml_error("NoSuchUpload", "upload already completed or missing"),
+                                &xml_error(
+                                    "InternalError",
+                                    "200 OK embedded CompleteMultipart error",
+                                ),
+                                false,
+                            )
+                            .await
+                        } else {
+                            write_http_response(
+                                &mut stream,
+                                500,
+                                "Internal Server Error",
+                                &[("Content-Type", "application/xml".to_string())],
+                                &xml_error(
+                                    "InternalError",
+                                    "CompleteMultipart failed without persist",
+                                ),
                                 false,
                             )
                             .await
                         }
-                        Some(up) => {
-                            let mut merged = Vec::new();
-                            let n_parts = up.parts.len();
-                            for part in up.parts.values() {
-                                merged.extend_from_slice(part);
-                            }
-                            let id = state.next_id.fetch_add(1, Ordering::Relaxed);
-                            let etag_raw = format!("{id:032x}-{n_parts}");
-                            {
-                                let mut guard = state.buckets.lock().unwrap();
-                                guard.entry(up.bucket).or_default().insert(
-                                    up.key,
-                                    ChaosObj {
-                                        size: merged.len() as u64,
-                                        last_modified_xml: "2026-12-25T12:00:00.000Z".to_string(),
-                                        expected_lm_ms: 0,
-                                        etag_xml: format!("&quot;{etag_raw}&quot;"),
-                                        etag_raw: etag_raw.clone(),
-                                        storage_class: "STANDARD".to_string(),
-                                        body: merged,
-                                    },
-                                );
-                            }
-                            // Inject ambiguous 500 AFTER completing multipart upload once:
-                            // retry will receive 404 NoSuchUpload and must self-heal via HEAD!
-                            if state
-                                .faults
-                                .inject_ambiguous_mp_complete_once
-                                .swap(false, Ordering::AcqRel)
-                            {
+                    } else {
+                        let removed = state.uploads.lock().unwrap().remove(&uid);
+                        match removed {
+                            None => {
                                 write_http_response(
                                     &mut stream,
-                                    500,
-                                    "Internal Server Error",
+                                    404,
+                                    "Not Found",
                                     &[("Content-Type", "application/xml".to_string())],
-                                    &xml_error("InternalError", "ambiguous post-complete 500"),
+                                    &xml_error(
+                                        "NoSuchUpload",
+                                        "upload already completed or missing",
+                                    ),
                                     false,
                                 )
                                 .await
-                            } else {
-                                let xml = format!(
-                                    r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><ETag>"{etag_raw}"</ETag></CompleteMultipartUploadResult>"#
-                                );
-                                write_http_response(
-                                    &mut stream,
-                                    200,
-                                    "OK",
-                                    &[("Content-Type", "application/xml".to_string())],
-                                    xml.as_bytes(),
-                                    false,
-                                )
-                                .await
+                            }
+                            Some(up) => {
+                                let mut merged = Vec::new();
+                                let n_parts = up.parts.len();
+                                for part in up.parts.values() {
+                                    merged.extend_from_slice(part);
+                                }
+                                let etag_refs: Vec<&str> =
+                                    up.part_etags.values().map(String::as_str).collect();
+                                let etag_raw = crate::utils::s3_multipart_etag(&etag_refs)
+                                    .map(|s| s.trim_matches('"').to_string())
+                                    .unwrap_or_else(|| {
+                                        let id = state.next_id.fetch_add(1, Ordering::Relaxed);
+                                        format!("{id:032x}-{n_parts}")
+                                    });
+                                {
+                                    let mut guard = state.buckets.lock().unwrap();
+                                    guard.entry(up.bucket).or_default().insert(
+                                        up.key,
+                                        ChaosObj {
+                                            size: merged.len() as u64,
+                                            last_modified_xml: "2026-12-25T12:00:00.000Z"
+                                                .to_string(),
+                                            expected_lm_ms: 0,
+                                            etag_xml: format!("&quot;{etag_raw}&quot;"),
+                                            etag_raw: etag_raw.clone(),
+                                            storage_class: "STANDARD".to_string(),
+                                            body: merged,
+                                            user_meta: up.user_meta,
+                                            checksum_sha256: None,
+                                        },
+                                    );
+                                }
+                                // Inject ambiguous 500 AFTER completing multipart upload once:
+                                // retry will receive 404 NoSuchUpload and must self-heal via HEAD!
+                                if state
+                                    .faults
+                                    .inject_ambiguous_mp_complete_once
+                                    .swap(false, Ordering::AcqRel)
+                                {
+                                    write_http_response(
+                                        &mut stream,
+                                        500,
+                                        "Internal Server Error",
+                                        &[("Content-Type", "application/xml".to_string())],
+                                        &xml_error("InternalError", "ambiguous post-complete 500"),
+                                        false,
+                                    )
+                                    .await
+                                } else {
+                                    let xml = format!(
+                                        r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><ETag>"{etag_raw}"</ETag></CompleteMultipartUploadResult>"#
+                                    );
+                                    write_http_response(
+                                        &mut stream,
+                                        200,
+                                        "OK",
+                                        &[("Content-Type", "application/xml".to_string())],
+                                        xml.as_bytes(),
+                                        false,
+                                    )
+                                    .await
+                                }
                             }
                         }
                     }
                 }
                 ("DELETE", false) if q.contains_key("uploadId") => {
                     let uid = q.get("uploadId").cloned().unwrap_or_default();
+                    state.abort_uploads.fetch_add(1, Ordering::Relaxed);
                     state.uploads.lock().unwrap().remove(&uid);
                     write_http_response(&mut stream, 204, "No Content", &[], &[], false).await
                 }
@@ -1678,6 +1820,7 @@ mod full_pipeline_chaos_dst {
             2 => format!("opaque-etag-{}", rng.next_u64() % 10_000),
             _ => format!("{:032x}", rng.next_u64() as u128),
         };
+        let cs = format!("sha256{:016x}", rng.next_u64());
         ChaosObj {
             size,
             last_modified_xml: lm_xml,
@@ -1686,6 +1829,8 @@ mod full_pipeline_chaos_dst {
             etag_raw,
             storage_class,
             body: Vec::new(),
+            user_meta: BTreeMap::new(),
+            checksum_sha256: Some(cs),
         }
     }
 
@@ -1848,7 +1993,7 @@ mod full_pipeline_chaos_dst {
         }
         let mut dst = BTreeMap::new();
         for (i, (k, o)) in src.iter().enumerate() {
-            match i % 5 {
+            match i % 6 {
                 0 => {
                     // left_only: omit from dst
                 }
@@ -1858,8 +2003,31 @@ mod full_pipeline_chaos_dst {
                     m.size = m.size.wrapping_add(17);
                     dst.insert(k.clone(), m);
                 }
+                2 => {
+                    // same size, different ETag, MATCHING checksum -> verified_equal in Checksum mode
+                    let mut m = o.clone();
+                    m.etag_raw = format!("{:032x}-2", rng.next_u64() as u128 | 1);
+                    m.etag_xml = format!("&quot;{}&quot;", m.etag_raw);
+                    dst.insert(k.clone(), m);
+                }
+                3 => {
+                    // same size, different ETag, DIFFERENT checksum -> changed in Checksum mode
+                    let mut m = o.clone();
+                    m.etag_raw = format!("{:032x}-4", rng.next_u64() as u128 | 1);
+                    m.etag_xml = format!("&quot;{}&quot;", m.etag_raw);
+                    m.checksum_sha256 = Some(format!("sha256diff{:016x}", rng.next_u64()));
+                    dst.insert(k.clone(), m);
+                }
+                4 => {
+                    // same size, different ETag, MISSING checksum -> unverified + changed in Checksum mode
+                    let mut m = o.clone();
+                    m.etag_raw = format!("{:032x}-5", rng.next_u64() as u128 | 1);
+                    m.etag_xml = format!("&quot;{}&quot;", m.etag_raw);
+                    m.checksum_sha256 = None;
+                    dst.insert(k.clone(), m);
+                }
                 _ => {
-                    // equal
+                    // equal across Size/Etag/Checksum
                     dst.insert(k.clone(), o.clone());
                 }
             }
@@ -1871,6 +2039,32 @@ mod full_pipeline_chaos_dst {
             dst.insert(k, make_chaos_obj(rng, sz, "STANDARD".into()));
         }
         dst
+    }
+
+    fn wrap_bucket_with_prefix_and_distractors(
+        objs: BTreeMap<String, ChaosObj>,
+        prefix: &str,
+        rng: &mut Rng,
+    ) -> BTreeMap<String, ChaosObj> {
+        if prefix.is_empty() {
+            return objs;
+        }
+        let mut out = BTreeMap::new();
+        for (k, v) in objs {
+            out.insert(format!("{prefix}{k}"), v);
+        }
+        // Out-of-prefix distractors before, adjacent, and after the prefix must
+        // never leak into the diff.
+        for d in [
+            "00_distractor_before.bin".to_string(),
+            format!("{}0_adjacent_distractor.bin", prefix.trim_end_matches('/')),
+            format!("{}_sibling/distractor.bin", prefix.trim_end_matches('/')),
+            "zz_distractor_after.bin".to_string(),
+        ] {
+            let sz = rng.next_u64() % 4096;
+            out.insert(d, make_chaos_obj(rng, sz, "STANDARD".into()));
+        }
+        out
     }
 
     fn read_parquet_list_rows(
@@ -2089,7 +2283,8 @@ mod full_pipeline_chaos_dst {
                 if is_resume {
                     out.set_checkpoint_etag(resume_etag.clone());
                 }
-                let wal = Arc::new(WalCommitter::new_s3(
+                let wal = Arc::new(WalCommitter::build(
+                    None,
                     run_tag.clone(),
                     identity.clone(),
                     first_part,
@@ -2099,8 +2294,8 @@ mod full_pipeline_chaos_dst {
                 ));
                 (PartSink::S3(Arc::clone(&out)), Some(out), wal)
             } else {
-                let wal = Arc::new(WalCommitter::new(
-                    local_dir.path().to_path_buf(),
+                let wal = Arc::new(WalCommitter::build(
+                    Some(local_dir.path().to_path_buf()),
                     run_tag.clone(),
                     identity.clone(),
                     first_part,
@@ -2453,6 +2648,9 @@ mod full_pipeline_chaos_dst {
         run: &SeedRunCtx<'_>,
         src: &BTreeMap<String, ChaosObj>,
         dst: &BTreeMap<String, ChaosObj>,
+        compare: CompareMode,
+        left_prefix: &str,
+        right_prefix: &str,
     ) {
         let SeedRunCtx {
             seed,
@@ -2462,19 +2660,24 @@ mod full_pipeline_chaos_dst {
             inject_interrupt,
         } = *run;
         let cfg = test_engine_config(8);
+        let compare_str = match compare {
+            CompareMode::Size => "size",
+            CompareMode::Etag => "etag",
+            CompareMode::Checksum => "checksum",
+        };
         let identity = CheckpointIdentity {
             bucket: "src".to_string(),
-            prefix: String::new(),
+            prefix: left_prefix.to_string(),
             endpoint_url: Some(server.endpoint.clone()),
             delimiter: String::new(),
             max_keys: None,
             versions: false,
             target: Some(crate::checkpoint::CheckpointTarget {
                 bucket: "dst".to_string(),
-                prefix: String::new(),
+                prefix: right_prefix.to_string(),
                 endpoint_url: Some(server.endpoint.clone()),
             }),
-            compare: Some("size".to_string()),
+            compare: Some(compare_str.to_string()),
         };
         let local_dir = tempfile::tempdir().unwrap();
         let out_prefix = format!("diff-seed-{seed}/");
@@ -2483,8 +2686,15 @@ mod full_pipeline_chaos_dst {
         let mut resume_etag: Option<String> = None;
         let mut total_left_win = 0u64;
         let mut total_right_win = 0u64;
+        let mut total_left_heads = 0u64;
+        let mut total_right_heads = 0u64;
         let mut any_interrupted_wave = false;
         let mut final_chunks: Vec<CommittedChunk> = Vec::new();
+        let verify_cap: usize = if compare == CompareMode::Checksum {
+            4
+        } else {
+            0
+        };
 
         for wave in 0..2 {
             let g_state = GlobalState::new(Arc::new(AtomicBool::new(false)));
@@ -2520,7 +2730,8 @@ mod full_pipeline_chaos_dst {
                 if is_resume {
                     out.set_checkpoint_etag(resume_etag.clone());
                 }
-                let wal = Arc::new(WalCommitter::new_s3(
+                let wal = Arc::new(WalCommitter::build(
+                    None,
                     run_tag.clone(),
                     identity.clone(),
                     first_part,
@@ -2530,8 +2741,8 @@ mod full_pipeline_chaos_dst {
                 ));
                 (PartSink::S3(Arc::clone(&out)), Some(out), wal)
             } else {
-                let wal = Arc::new(WalCommitter::new(
-                    local_dir.path().to_path_buf(),
+                let wal = Arc::new(WalCommitter::build(
+                    Some(local_dir.path().to_path_buf()),
                     run_tag.clone(),
                     identity.clone(),
                     first_part,
@@ -2549,18 +2760,20 @@ mod full_pipeline_chaos_dst {
                 )
             };
 
-            let progress = Arc::new(DiffProgress::new("", &start));
+            let progress = Arc::new(DiffProgress::new(left_prefix, &start));
             let resume_slot = Arc::new(Mutex::new(None));
             let side_bounds = Arc::new(DiffSideBounds::default());
+            let key_map = KeyMap::new(left_prefix, right_prefix);
             let left_sa = (!start.is_empty()).then(|| start.clone());
+            let right_sa = left_sa.as_deref().map(|k| key_map.to_right(k));
             let discovery = diff_boundaries_pair(DiffDiscoverySpec {
                 left: DiffDiscoverySide {
                     bucket: "src".to_string(),
                     region: "us-east-1".to_string(),
                     endpoint: Some(server.endpoint.clone()),
                     force_path_style: true,
-                    prefix: String::new(),
-                    start_after: left_sa.clone(),
+                    prefix: left_prefix.to_string(),
+                    start_after: left_sa,
                     window: Arc::clone(&left_win),
                 },
                 right: DiffDiscoverySide {
@@ -2568,11 +2781,11 @@ mod full_pipeline_chaos_dst {
                     region: "us-east-1".to_string(),
                     endpoint: Some(server.endpoint.clone()),
                     force_path_style: true,
-                    prefix: String::new(),
-                    start_after: left_sa,
+                    prefix: right_prefix.to_string(),
+                    start_after: right_sa,
                     window: Arc::clone(&right_win),
                 },
-                keys: KeyMap::new("", ""),
+                keys: key_map,
                 cfg: cfg.clone(),
                 no_auto_hints: false,
                 max_keys: None,
@@ -2618,11 +2831,48 @@ mod full_pipeline_chaos_dst {
                 versions: false,
                 window: Arc::clone(&right_win),
             });
+            let verifier = if compare == CompareMode::Checksum {
+                let (v, _) = crate::checksum::verifier(
+                    crate::checksum::Side {
+                        client: build_s3_client(
+                            shared,
+                            "src",
+                            Some("us-east-1"),
+                            Some(&server.endpoint),
+                            true,
+                        ),
+                        bucket: "src".to_string(),
+                        prefix: left_prefix.to_string(),
+                        window: Arc::clone(&left_win),
+                    },
+                    crate::checksum::Side {
+                        client: build_s3_client(
+                            shared,
+                            "dst",
+                            Some("us-east-1"),
+                            Some(&server.endpoint),
+                            true,
+                        ),
+                        bucket: "dst".to_string(),
+                        prefix: right_prefix.to_string(),
+                        window: Arc::clone(&right_win),
+                    },
+                    crate::checksum::Retry {
+                        max_attempts: 6,
+                        initial_backoff_secs: 0,
+                        timeout: std::time::Duration::from_secs(5),
+                    },
+                    g_state.clone(),
+                );
+                Some(v)
+            } else {
+                None
+            };
             let (head_tx, head_rx) = tokio::sync::watch::channel(0usize);
             let right = DiffRight {
                 ctx: right_ctx,
-                prefix: String::new(),
-                compare: CompareMode::Size,
+                prefix: right_prefix.to_string(),
+                compare,
                 ranges: DiffRanges {
                     order: Arc::clone(&ranges),
                     head: None,
@@ -2636,10 +2886,11 @@ mod full_pipeline_chaos_dst {
             g_state.data_map_task_start();
 
             let start_owned = start.clone();
+            let lp_owned = left_prefix.to_string();
             let diff_handle = tokio::spawn(async move {
                 diff_ranges_task(
                     &left_ctx,
-                    "",
+                    &lp_owned,
                     &start_owned,
                     8,
                     right,
@@ -2661,8 +2912,8 @@ mod full_pipeline_chaos_dst {
                         progress: Some(progress),
                     },
                     DiffOptions {
-                        verifier: None,
-                        verify_concurrency: 0,
+                        verifier,
+                        verify_concurrency: verify_cap,
                     },
                     DiffStreamOutput {
                         sink: Some(sink),
@@ -2702,6 +2953,8 @@ mod full_pipeline_chaos_dst {
             let rws = right_win.stats();
             total_left_win += lws.list_requests + lws.probes;
             total_right_win += rws.list_requests + rws.probes;
+            total_left_heads += lws.head_requests;
+            total_right_heads += rws.head_requests;
 
             assert_eq!(
                 g_state.read_output_error(),
@@ -2822,9 +3075,9 @@ mod full_pipeline_chaos_dst {
                     let tmp = tmp_part_path(local_dir.path(), &run_tag, p.index);
                     if p.rows > 0 || (total_rows == 0 && !has_file && i == 0) {
                         let name = part_file_name(&run_tag, p.index);
-                        let dst = local_dir.path().join(&name);
-                        std::fs::rename(&tmp, &dst).expect("rename local diff tail part");
-                        let fbytes = std::fs::metadata(&dst).unwrap().len();
+                        let dst_path = local_dir.path().join(&name);
+                        std::fs::rename(&tmp, &dst_path).expect("rename local diff tail part");
+                        let fbytes = std::fs::metadata(&dst_path).unwrap().len();
                         all_chunks
                             .push(CommittedChunk::from_output_part(next_cid, p, name, fbytes));
                         next_cid += 1;
@@ -2847,29 +3100,89 @@ mod full_pipeline_chaos_dst {
             break;
         }
 
-        // Compute golden diff oracle from BTreeMaps.
+        // Compute golden diff oracle from BTreeMaps (stripping asymmetric prefixes
+        // and ignoring out-of-prefix distractors).
+        let src_rel: BTreeMap<&str, &ChaosObj> = src
+            .iter()
+            .filter_map(|(k, o)| k.strip_prefix(left_prefix).map(|rk| (rk, o)))
+            .collect();
+        let dst_rel: BTreeMap<&str, &ChaosObj> = dst
+            .iter()
+            .filter_map(|(k, o)| k.strip_prefix(right_prefix).map(|rk| (rk, o)))
+            .collect();
         let mut golden_rows: BTreeMap<String, (&'static str, Option<u64>, Option<u64>)> =
             BTreeMap::new();
         let mut golden_counts = DiffCounts::default();
-        for (k, lo) in src {
-            match dst.get(k) {
+        for (&rk, &lo) in &src_rel {
+            match dst_rel.get(rk) {
                 None => {
                     golden_counts.left_only += 1;
-                    golden_rows.insert(k.clone(), ("left_only", Some(lo.size), None));
+                    golden_rows.insert(rk.to_string(), ("left_only", Some(lo.size), None));
                 }
-                Some(ro) if lo.size != ro.size => {
+                Some(&ro) if lo.size != ro.size => {
                     golden_counts.changed += 1;
-                    golden_rows.insert(k.clone(), ("changed", Some(lo.size), Some(ro.size)));
+                    golden_rows.insert(rk.to_string(), ("changed", Some(lo.size), Some(ro.size)));
                 }
-                Some(_) => {
-                    golden_counts.equal += 1;
-                }
+                Some(&ro) => match compare {
+                    CompareMode::Size => {
+                        golden_counts.equal += 1;
+                    }
+                    CompareMode::Etag => {
+                        if lo.etag_raw == ro.etag_raw {
+                            golden_counts.equal += 1;
+                        } else {
+                            golden_counts.changed += 1;
+                            golden_rows
+                                .insert(rk.to_string(), ("changed", Some(lo.size), Some(ro.size)));
+                        }
+                    }
+                    CompareMode::Checksum => {
+                        if lo.etag_raw == ro.etag_raw {
+                            golden_counts.equal += 1;
+                        } else {
+                            let l_full = format!("{left_prefix}{rk}");
+                            let r_full = format!("{right_prefix}{rk}");
+                            let forced_404 = server.state.faults.head_404_keys.contains(&l_full)
+                                || server.state.faults.head_404_keys.contains(&r_full);
+                            let verdict = if forced_404 {
+                                None
+                            } else {
+                                match (lo.checksum_sha256.as_deref(), ro.checksum_sha256.as_deref())
+                                {
+                                    (Some(a), Some(b)) => Some(a == b),
+                                    _ => None,
+                                }
+                            };
+                            match verdict {
+                                Some(true) => {
+                                    golden_counts.equal += 1;
+                                    golden_counts.verified_equal += 1;
+                                }
+                                Some(false) => {
+                                    golden_counts.changed += 1;
+                                    golden_rows.insert(
+                                        rk.to_string(),
+                                        ("changed", Some(lo.size), Some(ro.size)),
+                                    );
+                                }
+                                None => {
+                                    golden_counts.changed += 1;
+                                    golden_counts.unverified += 1;
+                                    golden_rows.insert(
+                                        rk.to_string(),
+                                        ("changed", Some(lo.size), Some(ro.size)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                },
             }
         }
-        for (k, ro) in dst {
-            if !src.contains_key(k) {
+        for (&rk, &ro) in &dst_rel {
+            if !src_rel.contains_key(rk) {
                 golden_counts.right_only += 1;
-                golden_rows.insert(k.clone(), ("right_only", None, Some(ro.size)));
+                golden_rows.insert(rk.to_string(), ("right_only", None, Some(ro.size)));
             }
         }
 
@@ -2911,29 +3224,32 @@ mod full_pipeline_chaos_dst {
         assert_eq!(
             observed.len(),
             golden_rows.len(),
-            "diff seed {seed}: diff row count mismatch vs golden"
+            "diff seed {seed} ({compare_str}): diff row count mismatch vs golden"
         );
         for (k, (exp_st, exp_ls, exp_rs)) in &golden_rows {
-            let (got_st, got_ls, got_rs) = observed
-                .get(k)
-                .unwrap_or_else(|| panic!("diff seed {seed}: missing diff key {k}"));
-            assert_eq!(got_st, exp_st, "diff seed {seed}: status mismatch for {k}");
+            let (got_st, got_ls, got_rs) = observed.get(k).unwrap_or_else(|| {
+                panic!("diff seed {seed} ({compare_str}): missing diff key {k}")
+            });
+            assert_eq!(
+                got_st, exp_st,
+                "diff seed {seed} ({compare_str}): status mismatch for {k}"
+            );
             assert_eq!(
                 got_ls, exp_ls,
-                "diff seed {seed}: left_size mismatch for {k}"
+                "diff seed {seed} ({compare_str}): left_size mismatch for {k}"
             );
             assert_eq!(
                 got_rs, exp_rs,
-                "diff seed {seed}: right_size mismatch for {k}"
+                "diff seed {seed} ({compare_str}): right_size mismatch for {k}"
             );
         }
         let folded = fold_chunks(&final_chunks);
         assert_eq!(
             folded.diff, golden_counts,
-            "diff seed {seed}: folded DiffCounts mismatch"
+            "diff seed {seed} ({compare_str}): folded DiffCounts mismatch"
         );
 
-        // Invariant 2: Wire telemetry conservation on both sides!
+        // Invariant 2: Wire telemetry conservation on both sides (List + HEAD)!
         let wire_src = server.state.wire_list_src.load(Ordering::Relaxed);
         let wire_dst = server.state.wire_list_dst.load(Ordering::Relaxed);
         if !any_interrupted_wave {
@@ -2949,6 +3265,21 @@ mod full_pipeline_chaos_dst {
             assert!(
                 total_left_win >= wire_src && total_right_win >= wire_dst,
                 "diff seed {seed}: interrupted diff wire undercount: L=({total_left_win},{wire_src}), R=({total_right_win},{wire_dst})"
+            );
+        }
+        if compare == CompareMode::Checksum {
+            let wire_head_src = server.state.wire_head_src.load(Ordering::Relaxed);
+            let wire_head_dst = server.state.wire_head_dst.load(Ordering::Relaxed);
+            let head_peak = server.state.head_peak.load(Ordering::Relaxed);
+            // Each in-flight checksum pair issues at most 2 concurrent HEADs (left + right),
+            // plus up to 1 speculative hedge per side.
+            assert!(
+                head_peak <= (verify_cap as u64) * 2 + 4,
+                "diff seed {seed}: HEAD concurrency exceeded bound: peak={head_peak}, verify_cap={verify_cap}"
+            );
+            assert!(
+                total_left_heads >= wire_head_src && total_right_heads >= wire_head_dst,
+                "diff seed {seed}: HEAD telemetry undercount: L=({total_left_heads},{wire_head_src}), R=({total_right_heads},{wire_head_dst})"
             );
         }
 
@@ -2976,13 +3307,35 @@ mod full_pipeline_chaos_dst {
                     .expect("reload anonymous S3Shared");
             }
             let mut rng = Rng::new(seed ^ 0x5100_CAFE_BABE_1234);
-            let src = build_adversarial_bucket(seed, &mut rng);
+            let raw_src = build_adversarial_bucket(seed, &mut rng);
             let is_diff = seed % 2 == 1;
-            let dst = if is_diff {
-                build_diff_target_bucket(seed, &src, &mut rng)
+            let raw_dst = if is_diff {
+                build_diff_target_bucket(seed, &raw_src, &mut rng)
             } else {
                 BTreeMap::new()
             };
+            let compare = match (seed / 2) % 3 {
+                0 => CompareMode::Size,
+                1 => CompareMode::Etag,
+                _ => CompareMode::Checksum,
+            };
+            let asym_prefix = is_diff && (seed / 6) % 2 == 1;
+            let (left_prefix, right_prefix) = if asym_prefix {
+                ("l/v1/", "r/mirror/v2/")
+            } else {
+                ("", "")
+            };
+            let src = wrap_bucket_with_prefix_and_distractors(raw_src, left_prefix, &mut rng);
+            let dst = wrap_bucket_with_prefix_and_distractors(raw_dst, right_prefix, &mut rng);
+            let mut head_404_keys = BTreeSet::new();
+            if is_diff && compare == CompareMode::Checksum && seed % 4 == 3 {
+                // Inject deterministic HEAD 404 on a subset of right keys.
+                for (i, k) in dst.keys().enumerate() {
+                    if i % 17 == 3 && k.starts_with(right_prefix) {
+                        head_404_keys.insert(k.clone());
+                    }
+                }
+            }
             let use_s3_output = (seed / 2) % 2 == 1;
             let inject_interrupt = (seed / 4) % 2 == 1;
             let faults = ChaosFaults {
@@ -2996,6 +3349,13 @@ mod full_pipeline_chaos_dst {
                 inject_ambiguous_mp_complete_once: AtomicBool::new(
                     use_s3_output && seed.is_multiple_of(4),
                 ),
+                fail_mp_complete_without_persisting_mode: AtomicU8::new(0),
+                head_503_mod: if is_diff && compare == CompareMode::Checksum && seed % 2 == 1 {
+                    11
+                } else {
+                    0
+                },
+                head_404_keys,
                 jitter_mod: if seed % 4 == 0 { 7 } else { 0 },
             };
             let state = ChaosS3State::new(src.clone(), dst.clone(), faults);
@@ -3009,11 +3369,160 @@ mod full_pipeline_chaos_dst {
                 inject_interrupt,
             };
             if is_diff {
-                run_diff_seed(&run, &src, &dst).await;
+                run_diff_seed(&run, &src, &dst, compare, left_prefix, right_prefix).await;
             } else {
                 run_list_seed(&run, &src).await;
             }
 
+            server.stop();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dst_multipart_ambiguous_complete_rejects_same_size_stale_object_and_recovers() {
+        use crate::parquet_output::AsyncByteSink as _;
+
+        let cfg = test_engine_config(4);
+        let shared = S3TaskContext::try_load_s3_shared(&cfg.s3, Some("us-east-1"), true)
+            .await
+            .expect("load anonymous S3Shared");
+
+        let payload_bytes: Vec<u8> = (0..1536).map(|i| (i % 251) as u8).collect();
+        let stale_bytes: Vec<u8> = vec![0xAA; payload_bytes.len()];
+        assert_eq!(stale_bytes.len(), payload_bytes.len());
+
+        // Test all combinations of:
+        //   - fault_mode 1 (HTTP 500 without persisting) & 2 (HTTP 200 embedded <Error> without persisting)
+        //   - stale object with mismatched x-amz-meta-s3tl-run-id vs no run_id & mismatched ETag
+        for (case_idx, (fault_mode, with_wrong_run_id)) in
+            [(1u8, true), (1u8, false), (2u8, true), (2u8, false)]
+                .into_iter()
+                .enumerate()
+        {
+            let faults = ChaosFaults {
+                server_max_keys: 100,
+                url_encode_mod: 0,
+                transient_503_mod: 0,
+                not_implemented_501: false,
+                inject_ambiguous_checkpoint_once: AtomicBool::new(false),
+                inject_ambiguous_mp_complete_once: AtomicBool::new(false),
+                fail_mp_complete_without_persisting_mode: AtomicU8::new(fault_mode),
+                head_503_mod: 0,
+                head_404_keys: BTreeSet::new(),
+                jitter_mod: 0,
+            };
+            let state = ChaosS3State::new(BTreeMap::new(), BTreeMap::new(), faults);
+            let run_tag = format!("mpcase{case_idx}");
+            let out_prefix = format!("stale-mp-{case_idx}/");
+            let target_key = format!("{out_prefix}part-{run_tag}-00000.parquet");
+            {
+                let mut user_meta = BTreeMap::new();
+                if with_wrong_run_id {
+                    user_meta.insert(
+                        "x-amz-meta-s3tl-run-id".to_string(),
+                        "stale-other-run".to_string(),
+                    );
+                }
+                let stale_etag = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-2".to_string();
+                let mut guard = state.buckets.lock().unwrap();
+                guard.entry("out".to_string()).or_default().insert(
+                    target_key.clone(),
+                    ChaosObj {
+                        size: stale_bytes.len() as u64,
+                        last_modified_xml: "2026-12-20T00:00:00.000Z".to_string(),
+                        expected_lm_ms: 0,
+                        etag_xml: format!("&quot;{stale_etag}&quot;"),
+                        etag_raw: stale_etag,
+                        storage_class: "STANDARD".to_string(),
+                        body: stale_bytes.clone(),
+                        user_meta,
+                        checksum_sha256: None,
+                    },
+                );
+            }
+            let server = ChaosS3Server::start(Arc::clone(&state)).await;
+            let out_client = build_s3_client(
+                &shared,
+                "out",
+                Some("us-east-1"),
+                Some(&server.endpoint),
+                true,
+            );
+            let out = S3Output::new_with_retry(out_client, "out", &out_prefix, 10, 512, 2, 0);
+            out.set_run_tag(run_tag.clone());
+            let sink = PartSink::S3(Arc::clone(&out));
+            let mut writer = sink.open(0).await.unwrap();
+            writer
+                .write(bytes::Bytes::from(payload_bytes.clone()))
+                .await
+                .unwrap();
+            writer.complete().await.unwrap();
+
+            let part = crate::core::OutputPart {
+                index: 0,
+                rows: 42,
+                objects: 42,
+                folders: 0,
+                data_bytes: payload_bytes.len() as u64,
+                min_key: Some("a".to_string()),
+                max_key: Some("z".to_string()),
+                diff: DiffCounts::default(),
+                prefix_sketch: Vec::new(),
+            };
+            let err = out.commit(std::slice::from_ref(&part)).await.expect_err(
+                "ambiguous CompleteMultipartUpload MUST fail closed against same-size stale object",
+            );
+            assert!(
+                !err.message.is_empty(),
+                "case {case_idx}: expected descriptive commit error"
+            );
+            assert!(
+                state.abort_uploads.load(Ordering::Relaxed) >= 1,
+                "case {case_idx}: expected AbortMultipartUpload after rejecting stale object"
+            );
+            assert!(
+                state.uploads.lock().unwrap().is_empty(),
+                "case {case_idx}: upload table must have no leaked active multipart uploads"
+            );
+            assert!(
+                !state
+                    .buckets
+                    .lock()
+                    .unwrap()
+                    .get("out")
+                    .unwrap()
+                    .contains_key(&format!("{out_prefix}{MANIFEST_FILE}")),
+                "case {case_idx}: _manifest.json must not exist after failed commit"
+            );
+
+            // Clear the fault and verify clean retry lands real bytes + real multipart ETag + x-amz-meta-s3tl-run-id.
+            state
+                .faults
+                .fail_mp_complete_without_persisting_mode
+                .store(0, Ordering::Release);
+            let mut writer2 = sink.open(0).await.unwrap();
+            writer2
+                .write(bytes::Bytes::from(payload_bytes.clone()))
+                .await
+                .unwrap();
+            writer2.complete().await.unwrap();
+            let committed = out
+                .commit(&[part])
+                .await
+                .expect("clean retry must succeed and overwrite stale object");
+            assert_eq!(committed.len(), 1);
+            assert_eq!(committed[0].bytes, payload_bytes.len() as u64);
+            {
+                let guard = state.buckets.lock().unwrap();
+                let obj = guard.get("out").unwrap().get(&target_key).unwrap();
+                assert_eq!(obj.body, payload_bytes);
+                assert_eq!(
+                    obj.user_meta
+                        .get("x-amz-meta-s3tl-run-id")
+                        .map(String::as_str),
+                    Some(run_tag.as_str())
+                );
+            }
             server.stop();
         }
     }

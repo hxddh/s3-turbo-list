@@ -1274,7 +1274,7 @@ async fn test_checksum_verification_stops_when_the_run_aborts() {
     assert!(err.contains("aborted"), "{}", err);
     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     let calls = calls.load(Ordering::SeqCst);
-    assert_eq!(calls, 1024, "every slot taken, none after the abort");
+    assert_eq!(calls, 512, "every slot taken, none after the abort");
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         calls,

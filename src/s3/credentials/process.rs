@@ -172,7 +172,11 @@ fn run_credential_process(command: &str, timeout: Duration) -> Result<Credential
     ))
 }
 
-fn read_bounded<R: Read>(reader: Option<R>, limit: usize) -> Result<Vec<u8>, String> {
+fn read_stream_bounded<R: Read>(
+    reader: Option<R>,
+    limit: usize,
+    drain_excess: bool,
+) -> Result<Vec<u8>, String> {
     let Some(mut r) = reader else {
         return Ok(Vec::new());
     };
@@ -183,33 +187,27 @@ fn read_bounded<R: Read>(reader: Option<R>, limit: usize) -> Result<Vec<u8>, Str
         if n == 0 {
             break;
         }
-        if out.len().saturating_add(n) > limit {
+        if drain_excess {
+            if out.len() < limit {
+                out.extend_from_slice(&buf[..(limit - out.len()).min(n)]);
+            }
+        } else if out.len().saturating_add(n) > limit {
             return Err(format!("credential_process output exceeded {limit} bytes"));
+        } else {
+            out.extend_from_slice(&buf[..n]);
         }
-        out.extend_from_slice(&buf[..n]);
     }
     Ok(out)
+}
+
+fn read_bounded<R: Read>(reader: Option<R>, limit: usize) -> Result<Vec<u8>, String> {
+    read_stream_bounded(reader, limit, false)
 }
 
 /// Capture up to `limit` bytes of stderr for diagnostics while draining any
 /// remaining output to EOF so chatty helpers never hit `EPIPE` / `SIGPIPE`.
 fn read_and_drain_bounded<R: Read>(reader: Option<R>, limit: usize) -> Result<Vec<u8>, String> {
-    let Some(mut r) = reader else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = r.read(&mut buf).map_err(|e| format!("read error: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        if out.len() < limit {
-            let take = (limit - out.len()).min(n);
-            out.extend_from_slice(&buf[..take]);
-        }
-    }
-    Ok(out)
+    read_stream_bounded(reader, limit, true)
 }
 
 /// Redact any URI-like tokens (which may contain userinfo or query tokens) and

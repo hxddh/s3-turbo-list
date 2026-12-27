@@ -10,8 +10,8 @@ use super::chain::{
     flat_list_run_to_complete,
 };
 use super::split::{
-    FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SPLIT_QUEUE_SOFT_CAP, SegmentControl, SplitProbeEnv,
-    SplitProbePolicy, SplitRange, SplitReceiver, SplitSender, SplitSide, SplitWake,
+    CutHandover, FlatHigh, KeyMap, SPLIT_CHECK_INTERVAL_MS, SPLIT_QUEUE_SOFT_CAP, SegmentControl,
+    SplitProbeEnv, SplitProbePolicy, SplitRange, SplitReceiver, SplitSender, SplitSide, SplitWake,
     maybe_start_split_probes_for, prev_dir_resume_cursor, split_channel,
 };
 use super::{JoinFailure, classify_join_failure};
@@ -46,6 +46,9 @@ pub struct DiscoveryBatch {
     /// with zero root keys so list-mode children can scope `prefix = boundary`
     /// with zero boundary overshoot.
     pub exact_leaf_prefixes: bool,
+    /// Optional Gear-1 `max-keys` cap (`64..=900`) for Page 1 of bounded
+    /// open-interval discovery segments on sparse `> 1,000`-directory roots.
+    pub first_page_max_keys: Option<i32>,
 }
 
 impl DiscoveryBatch {
@@ -53,6 +56,7 @@ impl DiscoveryBatch {
         Self {
             boundaries,
             exact_leaf_prefixes: false,
+            first_page_max_keys: None,
         }
     }
 }
@@ -185,6 +189,16 @@ const DIFF_RANGES_AHEAD: usize = crate::window::AUTO_CEILING;
 #[derive(Default)]
 pub struct SideBoundState {
     inner: Mutex<SideBoundInner>,
+    seg0_page1_notify: tokio::sync::Notify,
+}
+
+pub(super) struct Seg0Page1Guard<'a>(&'a SideBoundState);
+
+impl Drop for Seg0Page1Guard<'_> {
+    fn drop(&mut self) {
+        self.0.inner.lock().unwrap().seg0_page1_inflight = false;
+        self.0.seg0_page1_notify.notify_waiters();
+    }
 }
 
 const MAX_SIDE_BOUND_GAPS: usize = 64;
@@ -201,11 +215,65 @@ struct SideBoundInner {
     /// `first_after` as the very first key strictly `> after`, proving zero
     /// keys exist in `(after, first_after)`.
     gaps: Vec<(String, String)>,
+    /// Optional sorted Page 1 fetched by Segment 0 (`start_after = ""`) before
+    /// an early disjoint cut moved all keys of this side into a child segment.
+    /// Handed off at most once to the child whose interval starts strictly
+    /// before `first_key` and covers `first_key`, avoiding a 1,000-key re-read.
+    first_page: Option<(core::ObjectPage, bool)>,
+    /// True while Segment 0's Page 1 (`start_after = ""`) is in flight and
+    /// about to populate `first_page`.
+    seg0_page1_inflight: bool,
 }
 
 impl SideBoundState {
     pub fn note_empty(&self) {
         self.inner.lock().unwrap().empty = true;
+    }
+
+    pub(super) fn begin_seg0_page1(&self) -> Seg0Page1Guard<'_> {
+        self.inner.lock().unwrap().seg0_page1_inflight = true;
+        Seg0Page1Guard(self)
+    }
+
+    pub fn stash_first_page(&self, page: core::ObjectPage, truncated: bool) {
+        if page.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.first_page.is_none() {
+            inner.first_page = Some((page, truncated));
+        }
+    }
+
+    pub async fn take_first_page_for(
+        &self,
+        start_after: &str,
+        upper: core::UpperBound<'_>,
+    ) -> Option<(core::ObjectPage, bool)> {
+        loop {
+            let notified = {
+                let mut inner = self.inner.lock().unwrap();
+                let fits = inner
+                    .first_page
+                    .as_ref()
+                    .and_then(|(p, _)| p.first_key())
+                    .is_some_and(|fk| fk > start_after && upper.accepts(fk));
+                if fits {
+                    return inner.first_page.take();
+                }
+                let wait = inner.seg0_page1_inflight
+                    && inner.first_page.is_none()
+                    && inner
+                        .first_key
+                        .as_deref()
+                        .is_some_and(|fk| fk > start_after && upper.accepts(fk));
+                if !wait {
+                    return None;
+                }
+                self.seg0_page1_notify.notified()
+            };
+            notified.await;
+        }
     }
 
     pub fn note_first_key(&self, key: &str) {
@@ -496,6 +564,52 @@ impl<'a> ReactorState<'a> {
     /// - Dense directory tree (e.g. 40 dirs × 2,500 objs): reuses root page 1
     ///   and (when root finished in 1 page) all 6 sampled subdir page 1s with
     ///   zero wasted requests and zero extra RTTs.
+    fn switch_express_to_flat(&mut self) {
+        self.express_dir_tree_active = false;
+        if let Some(wal) = &self.wal {
+            wal.disable_for_flat_express();
+        }
+    }
+
+    async fn deliver_or_seed_express_root(&mut self, page: super::chain::ExpressProbePage) {
+        let root_idx = self.hints.iter_remaining().next().map_or(0, |p| p.index);
+        match deliver_express_probe_batch(self.ctx, root_idx, page.batch, false).await {
+            Ok(sent) => {
+                if page.truncated && page.next_token.is_some() {
+                    self.express_seeds.insert(
+                        root_idx,
+                        ExpressSeed {
+                            token: page.next_token,
+                            pages_sent: usize::from(sent),
+                            subdirs: page.subdirs,
+                        },
+                    );
+                } else if let Some(root) = self.hints.next() {
+                    self.ctx.g_state.inc_segments_started();
+                    self.hints.finish(root.index);
+                }
+            }
+            Err(()) => self.ctx.g_state.quit(),
+        }
+    }
+
+    async fn start_and_deliver_express(
+        &self,
+        index: usize,
+        is_root: bool,
+        interval: core::KeyInterval,
+        batch: core::ObjectPage,
+        is_final: bool,
+    ) -> Result<bool, ()> {
+        if let Some(wal) = &self.wal {
+            wal.start_list_segment(index, is_root, interval);
+        }
+        self.ctx.g_state.inc_segments_started();
+        deliver_express_probe_batch(self.ctx, index, batch, is_final)
+            .await
+            .map_err(|()| self.ctx.g_state.quit())
+    }
+
     async fn run_express_density_gate(&mut self) {
         let root_page = tokio::select! {
             biased;
@@ -520,27 +634,12 @@ impl<'a> ReactorState<'a> {
                 root_page.batch.recycle();
                 return;
             };
-            if let Some(wal) = &self.wal {
-                wal.start_list_segment(
-                    root.index,
-                    true,
-                    core::KeyInterval::new(String::new(), None, root.range.prefix.clone(), false),
-                );
-            }
-            self.ctx.g_state.inc_segments_started();
-            let sent = match deliver_express_probe_batch(
-                self.ctx,
-                root.index,
-                root_page.batch,
-                true,
-            )
-            .await
-            {
-                Ok(sent) => sent,
-                Err(()) => {
-                    self.ctx.g_state.quit();
-                    return;
-                }
+            let iv = core::KeyInterval::new(String::new(), None, root.range.prefix.clone(), false);
+            let Ok(sent) = self
+                .start_and_deliver_express(root.index, true, iv, root_page.batch, true)
+                .await
+            else {
+                return;
             };
             self.register_express_subdirs(root.index, root_page.subdirs, usize::from(sent));
             self.hints.finish(root.index);
@@ -551,22 +650,7 @@ impl<'a> ReactorState<'a> {
         // root directory). Reuse page 1 directly and continue from `next_token`
         // without issuing any extra RTT-2 probes.
         if root_page.subdirs.is_empty() {
-            let root_idx = self.hints.iter_remaining().next().map_or(0, |p| p.index);
-            match deliver_express_probe_batch(self.ctx, root_idx, root_page.batch, false).await {
-                Ok(sent) => {
-                    self.express_seeds.insert(
-                        root_idx,
-                        ExpressSeed {
-                            token: root_page.next_token,
-                            pages_sent: usize::from(sent),
-                            subdirs: Vec::new(),
-                        },
-                    );
-                }
-                Err(()) => {
-                    self.ctx.g_state.quit();
-                }
-            }
+            self.deliver_or_seed_express_root(root_page).await;
             return;
         }
 
@@ -602,11 +686,14 @@ impl<'a> ReactorState<'a> {
             }
             both = async { tokio::join!(sample_futs, flat_fut) } => both,
         };
-        if self.ctx.is_quit() {
-            root_page.batch.recycle();
-            for p in sample_results.into_iter().flatten() {
+        let recycle_pages = |pages: Vec<super::chain::ExpressProbePage>| {
+            for p in pages {
                 p.batch.recycle();
             }
+        };
+        if self.ctx.is_quit() {
+            root_page.batch.recycle();
+            recycle_pages(sample_results.into_iter().flatten().collect());
             if let Some(Ok(p)) = spec_flat_res {
                 p.batch.recycle();
             }
@@ -623,9 +710,7 @@ impl<'a> ReactorState<'a> {
         }
         if probe_failed || samples.is_empty() {
             root_page.batch.recycle();
-            for (_, p) in samples {
-                p.batch.recycle();
-            }
+            recycle_pages(samples.into_iter().map(|(_, p)| p).collect());
             if let Some(Ok(p)) = spec_flat_res {
                 p.batch.recycle();
             }
@@ -633,247 +718,136 @@ impl<'a> ReactorState<'a> {
         }
 
         // Case 1: speculative flat page 1 already captured the entire bucket.
-        if spec_flat_res
+        let single_flat = spec_flat_res
             .as_ref()
-            .is_some_and(|r| r.as_ref().is_ok_and(|p| !p.truncated))
-        {
-            let Some(Ok(flat_p1)) = spec_flat_res else {
-                unreachable!()
-            };
-            root_page.batch.recycle();
-            for (_, p) in samples {
-                p.batch.recycle();
-            }
-            self.express_dir_tree_active = false;
-            if let Some(wal) = &self.wal {
-                wal.disable_for_flat_express();
-            }
-            let Some(root) = self.hints.next() else {
-                flat_p1.batch.recycle();
-                return;
-            };
-            self.ctx.g_state.inc_segments_started();
-            if deliver_express_probe_batch(self.ctx, root.index, flat_p1.batch, false)
-                .await
-                .is_err()
-            {
-                self.ctx.g_state.quit();
-                return;
-            }
-            self.hints.finish(root.index);
-            info!(
-                "S3 Express adaptive gate: entire listing fit in 1 flat page; completed without directory fanout"
-            );
-        } else {
-            let any_truncated = samples.iter().any(|(_, p)| p.truncated);
-            let total_sample_subdirs: usize = samples.iter().map(|(_, p)| p.subdirs.len()).sum();
-            let total_sample_objs: usize = samples.iter().map(|(_, p)| p.batch.len()).sum();
-            let sparse_forest = !any_truncated
-                && total_sample_subdirs == 0
-                && total_sample_objs
-                    < samples
-                        .len()
-                        .saturating_mul(EXPRESS_SPARSE_AVG_OBJS_THRESHOLD)
-                && (root_page.truncated || root_page.subdirs.len() >= EXPRESS_SPARSE_MIN_SUBDIRS);
+            .is_some_and(|r| r.as_ref().is_ok_and(|p| !p.truncated));
+        let any_truncated = samples.iter().any(|(_, p)| p.truncated);
+        let total_sample_subdirs: usize = samples.iter().map(|(_, p)| p.subdirs.len()).sum();
+        let total_sample_objs: usize = samples.iter().map(|(_, p)| p.batch.len()).sum();
+        let sparse_forest = !single_flat
+            && !any_truncated
+            && total_sample_subdirs == 0
+            && total_sample_objs
+                < samples
+                    .len()
+                    .saturating_mul(EXPRESS_SPARSE_AVG_OBJS_THRESHOLD)
+            && (root_page.truncated || root_page.subdirs.len() >= EXPRESS_SPARSE_MIN_SUBDIRS);
 
-            if sparse_forest {
-                let avg_objs = total_sample_objs as f64 / samples.len() as f64;
+        if single_flat || sparse_forest {
+            if single_flat {
+                info!(
+                    "S3 Express adaptive gate: entire listing fit in 1 flat page; completed without directory fanout"
+                );
+            } else {
                 info!(
                     "S3 Express adaptive gate: sparse directory forest detected (sample avg {:.1} objs/dir, {} root subdirs{}); switching to flat listing",
-                    avg_objs,
+                    total_sample_objs as f64 / samples.len() as f64,
                     root_page.subdirs.len(),
                     if root_page.truncated { "+" } else { "" }
                 );
-                root_page.batch.recycle();
-                for (_, p) in samples {
+            }
+            root_page.batch.recycle();
+            recycle_pages(samples.into_iter().map(|(_, p)| p).collect());
+            self.switch_express_to_flat();
+            if let Some(Ok(mut flat_p1)) = spec_flat_res {
+                flat_p1.subdirs.clear();
+                self.deliver_or_seed_express_root(flat_p1).await;
+            }
+            return;
+        }
+
+        // Case 3: dense or hierarchical directory tree — keep DirectoryTree!
+        if let Some(Ok(p)) = spec_flat_res {
+            p.batch.recycle();
+        }
+        if root_page.truncated {
+            // Root is truncated (thousands of dense subdirs): discard sample
+            // pages so WAL never registers children before root finishes, and
+            // seed root segment 0 with page 1's continuation token.
+            recycle_pages(samples.into_iter().map(|(_, p)| p).collect());
+            self.deliver_or_seed_express_root(root_page).await;
+            return;
+        }
+
+        // Root already finished in RTT 1: register all root subdirs and
+        // reuse all 6 sampled subdir page 1s with zero wasted requests.
+        let Some(root) = self.hints.next() else {
+            root_page.batch.recycle();
+            recycle_pages(samples.into_iter().map(|(_, p)| p).collect());
+            return;
+        };
+        let iv = core::KeyInterval::new(String::new(), None, root.range.prefix.clone(), false);
+        let Ok(root_sent) = self
+            .start_and_deliver_express(root.index, true, iv, root_page.batch, true)
+            .await
+        else {
+            recycle_pages(samples.into_iter().map(|(_, p)| p).collect());
+            return;
+        };
+        let mut sample_map: HashMap<usize, super::chain::ExpressProbePage> =
+            samples.into_iter().collect();
+        let mut wal_children = Vec::with_capacity(root_page.subdirs.len());
+        let mut ready_samples = Vec::with_capacity(sample_map.len());
+        for (pos, child_prefix) in root_page.subdirs.into_iter().enumerate() {
+            if !self.record_express_dir(&child_prefix) {
+                if let Some(p) = sample_map.remove(&pos) {
                     p.batch.recycle();
                 }
-                self.express_dir_tree_active = false;
-                if let Some(wal) = &self.wal {
-                    wal.disable_for_flat_express();
-                }
-                if let Some(Ok(flat_p1)) = spec_flat_res {
-                    let root_idx = self.hints.iter_remaining().next().map_or(0, |p| p.index);
-                    match deliver_express_probe_batch(self.ctx, root_idx, flat_p1.batch, false)
-                        .await
-                    {
-                        Ok(sent) => {
-                            if flat_p1.truncated && flat_p1.next_token.is_some() {
-                                self.express_seeds.insert(
-                                    root_idx,
-                                    ExpressSeed {
-                                        token: flat_p1.next_token,
-                                        pages_sent: usize::from(sent),
-                                        subdirs: Vec::new(),
-                                    },
-                                );
-                            } else if let Some(root) = self.hints.next() {
-                                self.ctx.g_state.inc_segments_started();
-                                self.hints.finish(root.index);
-                            }
-                        }
-                        Err(()) => {
-                            self.ctx.g_state.quit();
-                        }
-                    }
-                }
-                return;
+                continue;
             }
-
-            // Case 3: dense or hierarchical directory tree — keep DirectoryTree!
-            if let Some(Ok(p)) = spec_flat_res {
-                p.batch.recycle();
+            let child_idx = self.next_child_index;
+            self.next_child_index += 1;
+            if self.wal.is_some() {
+                wal_children.push((child_idx, child_prefix.clone()));
             }
+            if let Some(sample_page) = sample_map.remove(&pos) {
+                ready_samples.push((child_idx, child_prefix, sample_page));
+            } else {
+                self.pending_children
+                    .push((child_idx, SplitRange::express_dir(root.index, child_prefix)));
+            }
+        }
+        if let Some(wal) = &self.wal {
+            wal.register_express_subdirs_and_finish(
+                root.index,
+                &wal_children,
+                usize::from(root_sent),
+            );
+        }
+        self.hints.finish(root.index);
 
-            if !root_page.truncated {
-                // Root already finished in RTT 1: register all root subdirs and
-                // reuse all 6 sampled subdir page 1s with zero wasted requests.
-                let Some(root) = self.hints.next() else {
-                    root_page.batch.recycle();
-                    for (_, p) in samples {
-                        p.batch.recycle();
-                    }
+        for (child_idx, child_prefix, sample_page) in ready_samples {
+            let sent = if !sample_page.truncated {
+                let iv = core::KeyInterval::scoped_prefix(child_prefix.clone());
+                let Ok(s) = self
+                    .start_and_deliver_express(child_idx, false, iv, sample_page.batch, true)
+                    .await
+                else {
                     return;
                 };
-                if let Some(wal) = &self.wal {
-                    wal.start_list_segment(
-                        root.index,
-                        true,
-                        core::KeyInterval::new(
-                            String::new(),
-                            None,
-                            root.range.prefix.clone(),
-                            false,
-                        ),
-                    );
-                }
-                self.ctx.g_state.inc_segments_started();
-                let root_sent =
-                    match deliver_express_probe_batch(self.ctx, root.index, root_page.batch, true)
-                        .await
-                    {
-                        Ok(sent) => sent,
-                        Err(()) => {
-                            for (_, p) in samples {
-                                p.batch.recycle();
-                            }
-                            self.ctx.g_state.quit();
-                            return;
-                        }
-                    };
-                let mut sample_map: HashMap<usize, super::chain::ExpressProbePage> =
-                    samples.into_iter().collect();
-                let mut wal_children = Vec::with_capacity(root_page.subdirs.len());
-                let mut ready_samples = Vec::with_capacity(sample_map.len());
-                for (pos, child_prefix) in root_page.subdirs.into_iter().enumerate() {
-                    if !self.record_express_dir(&child_prefix) {
-                        if let Some(p) = sample_map.remove(&pos) {
-                            p.batch.recycle();
-                        }
-                        continue;
-                    }
-                    let child_idx = self.next_child_index;
-                    self.next_child_index += 1;
-                    if self.wal.is_some() {
-                        wal_children.push((child_idx, child_prefix.clone()));
-                    }
-                    if let Some(sample_page) = sample_map.remove(&pos) {
-                        ready_samples.push((child_idx, child_prefix, sample_page));
-                    } else {
-                        self.pending_children
-                            .push((child_idx, SplitRange::express_dir(root.index, child_prefix)));
-                    }
-                }
-                if let Some(wal) = &self.wal {
-                    wal.register_express_subdirs_and_finish(
-                        root.index,
-                        &wal_children,
-                        usize::from(root_sent),
-                    );
-                }
-                self.hints.finish(root.index);
-
-                for (child_idx, child_prefix, sample_page) in ready_samples {
-                    if !sample_page.truncated {
-                        if let Some(wal) = &self.wal {
-                            wal.start_list_segment(
-                                child_idx,
-                                false,
-                                core::KeyInterval::scoped_prefix(child_prefix.clone()),
-                            );
-                        }
-                        self.ctx.g_state.inc_segments_started();
-                        let sent = match deliver_express_probe_batch(
-                            self.ctx,
-                            child_idx,
-                            sample_page.batch,
-                            true,
-                        )
-                        .await
-                        {
-                            Ok(sent) => sent,
-                            Err(()) => {
-                                self.ctx.g_state.quit();
-                                return;
-                            }
-                        };
-                        self.register_express_subdirs(
-                            child_idx,
-                            sample_page.subdirs,
-                            usize::from(sent),
-                        );
-                    } else {
-                        let sent = match deliver_express_probe_batch(
-                            self.ctx,
-                            child_idx,
-                            sample_page.batch,
-                            false,
-                        )
-                        .await
-                        {
-                            Ok(sent) => sent,
-                            Err(()) => {
-                                self.ctx.g_state.quit();
-                                return;
-                            }
-                        };
-                        self.express_seeds.insert(
-                            child_idx,
-                            ExpressSeed {
-                                token: sample_page.next_token,
-                                pages_sent: usize::from(sent),
-                                subdirs: sample_page.subdirs,
-                            },
-                        );
-                        self.pending_children
-                            .push((child_idx, SplitRange::express_dir(root.index, child_prefix)));
-                    }
-                }
+                self.register_express_subdirs(child_idx, sample_page.subdirs, usize::from(s));
+                continue;
             } else {
-                // Root is truncated (thousands of dense subdirs): discard sample
-                // pages so WAL never registers children before root finishes, and
-                // seed root segment 0 with page 1's continuation token.
-                for (_, p) in samples {
-                    p.batch.recycle();
-                }
-                let root_idx = self.hints.iter_remaining().next().map_or(0, |p| p.index);
-                match deliver_express_probe_batch(self.ctx, root_idx, root_page.batch, false).await
+                match deliver_express_probe_batch(self.ctx, child_idx, sample_page.batch, false)
+                    .await
                 {
-                    Ok(sent) => {
-                        self.express_seeds.insert(
-                            root_idx,
-                            ExpressSeed {
-                                token: root_page.next_token,
-                                pages_sent: usize::from(sent),
-                                subdirs: root_page.subdirs,
-                            },
-                        );
-                    }
+                    Ok(s) => s,
                     Err(()) => {
                         self.ctx.g_state.quit();
+                        return;
                     }
                 }
-            }
+            };
+            self.express_seeds.insert(
+                child_idx,
+                ExpressSeed {
+                    token: sample_page.next_token,
+                    pages_sent: usize::from(sent),
+                    subdirs: sample_page.subdirs,
+                },
+            );
+            self.pending_children
+                .push((child_idx, SplitRange::express_dir(root.index, child_prefix)));
         }
     }
 
@@ -976,7 +950,7 @@ impl<'a> ReactorState<'a> {
                     linked.within_reach(idx, DIFF_RANGES_AHEAD)
                 }
             };
-            let (index, interval, progress_start, from_hints, from_discovery) =
+            let (index, interval, progress_start, from_hints, from_discovery, first_page_max_keys) =
                 if let Some((index, child)) =
                     next_child(&mut self.pending_children, self.in_key_order, child_admit)
                 {
@@ -987,6 +961,7 @@ impl<'a> ReactorState<'a> {
                         progress_start,
                         false,
                         child.from_discovery,
+                        child.first_page_max_keys,
                     )
                 } else if !hol_only
                     && let Some(pair) = self.held.take().or_else(|| self.hints.next())
@@ -996,7 +971,7 @@ impl<'a> ReactorState<'a> {
                         break;
                     }
                     let progress_start = pair.range.start_after.clone();
-                    (pair.index, pair.range, progress_start, true, false)
+                    (pair.index, pair.range, progress_start, true, false, None)
                 } else {
                     break;
                 };
@@ -1010,6 +985,7 @@ impl<'a> ReactorState<'a> {
                 SegmentControl::new_child(interval.end.clone())
             }
             .with_scoped_prefix(interval.prefix.clone())
+            .with_first_page_max_keys(first_page_max_keys)
             .with_split_wake(self.split_wake.clone(), index)
             .with_end_exclusive(interval.end_exclusive)
             .starting_at(&interval.start_after);
@@ -1037,6 +1013,7 @@ impl<'a> ReactorState<'a> {
                         SegmentControl::new_child(twin_end)
                     }
                     .with_scoped_prefix(right_scoped_prefix)
+                    .with_first_page_max_keys(first_page_max_keys)
                     .with_split_wake(self.split_wake.clone(), index)
                     .with_live_bound(Arc::clone(&right_bound))
                     .with_end_exclusive(interval.end_exclusive)
@@ -1163,14 +1140,29 @@ impl<'a> ReactorState<'a> {
                     budget
                 }
             };
-        let left_probe_budget =
-            compute_budget(self.probes_at_start, &window.stats(), in_flight_left);
+        let left_stats = window.stats();
+        let left_probe_budget = compute_budget(self.probes_at_start, &left_stats, in_flight_left);
         let right_probe_budget = self.pairs.as_ref().map_or(0, |p| {
-            compute_budget(
-                self.right_probes_at_start,
-                &p.right.window.stats(),
-                in_flight_right,
-            )
+            let right_stats = p.right.window.stats();
+            let raw = compute_budget(self.right_probes_at_start, &right_stats, in_flight_right);
+            if head_blocking {
+                raw
+            } else {
+                // Non-HOL diff sides share a single combined runtime probe budget so
+                // balanced overlapping multi-prefix diffs do not double-probe both sides.
+                let left_rt = left_stats
+                    .probes
+                    .saturating_sub(self.probes_at_start.unwrap_or(0));
+                let right_rt = right_stats
+                    .probes
+                    .saturating_sub(self.right_probes_at_start.unwrap_or(0));
+                let shared_cap = (cap as u64 / 2).clamp(10, 32)
+                    + (left_stats.list_requests + right_stats.list_requests) / 10;
+                let shared_rem = shared_cap
+                    .saturating_sub(left_rt.saturating_add(right_rt))
+                    .saturating_sub((in_flight_left + in_flight_right).saturating_mul(12) as u64);
+                raw.min(shared_rem as usize)
+            }
         });
         let effective_max_spawned = if head_blocking {
             self.hol_max_spawned
@@ -1334,8 +1326,8 @@ impl<'a> ReactorState<'a> {
         head_id: Option<usize>,
     ) -> bool {
         let mut finished_discovery = false;
-        let (bounds, exact_leaf_prefixes) = match event {
-            Discovered::Round(bounds) => (bounds, false),
+        let (bounds, handover) = match event {
+            Discovered::Round(bounds) => (bounds, CutHandover::default()),
             Discovered::Done(batch) => {
                 finished_discovery = true;
                 // Re-snapshot probe counters after discovery finishes so
@@ -1347,7 +1339,10 @@ impl<'a> ReactorState<'a> {
                 }
                 (
                     batch.boundaries,
-                    batch.exact_leaf_prefixes && self.split_count == 0,
+                    CutHandover {
+                        exact_leaf_prefixes: batch.exact_leaf_prefixes && self.split_count == 0,
+                        first_page_max_keys: batch.first_page_max_keys,
+                    },
                 )
             }
         };
@@ -1355,13 +1350,16 @@ impl<'a> ReactorState<'a> {
         // so discovery boundaries can cut both running segments and queued
         // children in a single FIFO order.
         self.drain_split_rx(split_rx);
-        let exact_leaf_prefixes = exact_leaf_prefixes && self.split_count == 0;
+        let handover = CutHandover {
+            exact_leaf_prefixes: handover.exact_leaf_prefixes && self.split_count == 0,
+            first_page_max_keys: handover.first_page_max_keys,
+        };
         // Send discovery cuts into the single FIFO `split_tx` channel under each
         // segment's `shaping` lock, then drain `split_rx` so discovery cuts
         // NEVER leapfrog earlier runtime splits in `SegmentOrder` or WAL.
         hand_over(
             &bounds,
-            exact_leaf_prefixes,
+            handover,
             &self.controls,
             &mut self.pending_children,
             self.allow_split,
@@ -1447,6 +1445,7 @@ impl<'a> ReactorState<'a> {
             resume_start: None,
             parent: pair.index,
             from_discovery: false,
+            first_page_max_keys: None,
         }));
         let non_resumable_express =
             self.ctx.s3_client.is_s3_express() && !self.express_dir_tree_active;
@@ -1827,58 +1826,49 @@ async fn run_range(
     let mut out =
         crate::data_map::RangeOut::new(ranges, index, out, waiting).with_fallback_key(fallback_key);
     let same_prefix = left_prefix == pairs.right_prefix;
-    let left = async {
-        let ctx = left_ctx;
-        let (end, end_excl) = control.current_end_spec();
+    let run_side = |ctx: S3TaskContext,
+                    prefix: String,
+                    start: String,
+                    ctrl: Arc<SegmentControl>,
+                    bounds: Arc<SideBoundState>| async move {
+        let (end, end_excl) = ctrl.current_end_spec();
         let interval = core::KeyInterval::new(
             start.clone(),
             end,
-            control.scoped_prefix().map(str::to_string),
+            ctrl.scoped_prefix().map(str::to_string),
             end_excl,
         );
-        if !ctx.s3_client.is_s3_express() && pairs.side_bounds.left.interval_is_empty(&interval) {
-            control.mark_finished();
+        if !ctx.s3_client.is_s3_express() && bounds.interval_is_empty(&interval) {
+            ctrl.mark_finished();
             return true;
         }
         flat_list_run_to_complete(SegmentRunSpec {
             ctx: &ctx,
             segment_index: index,
-            prefix: &left_prefix,
+            prefix: &prefix,
             start: &start,
-            control: &control,
+            control: &ctrl,
             express_dir_tree: false,
             express_seed: None,
-            side_bounds: Some(pairs.side_bounds.left.as_ref()),
+            side_bounds: Some(bounds.as_ref()),
         })
         .await
         .completed
     };
-    let right = async {
-        let ctx = right_ctx;
-        let (end, end_excl) = twin.current_end_spec();
-        let interval = core::KeyInterval::new(
-            right_start.clone(),
-            end,
-            twin.scoped_prefix().map(str::to_string),
-            end_excl,
-        );
-        if !ctx.s3_client.is_s3_express() && pairs.side_bounds.right.interval_is_empty(&interval) {
-            twin.mark_finished();
-            return true;
-        }
-        flat_list_run_to_complete(SegmentRunSpec {
-            ctx: &ctx,
-            segment_index: index,
-            prefix: &pairs.right_prefix,
-            start: &right_start,
-            control: &twin,
-            express_dir_tree: false,
-            express_seed: None,
-            side_bounds: Some(pairs.side_bounds.right.as_ref()),
-        })
-        .await
-        .completed
-    };
+    let left = run_side(
+        left_ctx,
+        left_prefix,
+        start,
+        control,
+        Arc::clone(&pairs.side_bounds.left),
+    );
+    let right = run_side(
+        right_ctx,
+        pairs.right_prefix.clone(),
+        right_start,
+        twin,
+        Arc::clone(&pairs.side_bounds.right),
+    );
     let aborted = {
         let g_state = g_state.clone();
         move || g_state.is_quit()
@@ -1986,7 +1976,7 @@ fn next_child(
 /// already cut, or outside every running or pending segment, changes nothing.
 fn hand_over(
     bounds: &[String],
-    exact_leaf_prefixes: bool,
+    handover: CutHandover,
     controls: &HashMap<usize, Arc<SegmentControl>>,
     pending_children: &mut [(usize, SplitRange)],
     allow_split: bool,
@@ -1995,9 +1985,14 @@ fn hand_over(
     let mut cut_running = 0usize;
     let mut cut_pending = 0usize;
     if allow_split && !bounds.is_empty() {
-        let leaf_scope = exact_leaf_prefixes && controls.len() == 1 && pending_children.is_empty();
+        let effective = CutHandover {
+            exact_leaf_prefixes: handover.exact_leaf_prefixes
+                && controls.len() == 1
+                && pending_children.is_empty(),
+            first_page_max_keys: handover.first_page_max_keys,
+        };
         for (index, control) in controls {
-            if control.apply_cuts_now_into(*index, bounds, leaf_scope, split_tx) > 0 {
+            if control.apply_cuts_now_into(*index, bounds, effective, split_tx) > 0 {
                 cut_running += 1;
             }
         }
@@ -2020,12 +2015,19 @@ fn hand_over(
             cuts.dedup();
             let old_end = child.range.end.replace(cuts[0].clone());
             let old_end_exclusive = std::mem::replace(&mut child.range.end_exclusive, false);
+            if handover.first_page_max_keys.is_some() && child.first_page_max_keys.is_none() {
+                child.first_page_max_keys = handover.first_page_max_keys;
+            }
             let last_idx = cuts.len() - 1;
             // Emit sub-children in descending start order so each
             // `linked.insert_after(child_id, new_id, &start)` leaves the
             // chain in exact key order, matching `apply_cuts_locked`.
             for i in (0..cuts.len()).rev() {
                 let end = cuts.get(i + 1).cloned().or_else(|| old_end.clone());
+                let gear1 = end
+                    .is_some()
+                    .then_some(handover.first_page_max_keys)
+                    .flatten();
                 let _ = split_tx.send(SplitRange {
                     range: core::KeyInterval::new(
                         cuts[i].clone(),
@@ -2036,6 +2038,7 @@ fn hand_over(
                     resume_start: None,
                     parent: *child_id,
                     from_discovery: true,
+                    first_page_max_keys: gear1,
                 });
             }
             cut_pending += 1;

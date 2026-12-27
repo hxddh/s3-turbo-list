@@ -314,36 +314,11 @@ impl SsoCredentialsProvider {
         client_secret: &str,
         refresh_token: &str,
     ) -> Result<OidcTokenResponse, CredsError> {
-        let explicit = self
-            .config
-            .oidc_endpoint_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let configured = if explicit.is_some()
-            || ini::resolve_ignore_configured_endpoint_urls().map_err(CredsError::Provider)?
-        {
-            None
-        } else {
-            std::env::var("AWS_ENDPOINT_URL_SSO_OIDC")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var("AWS_ENDPOINT_URL")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
-        };
-        let base = match explicit.or(configured) {
-            Some(ep) => ep,
-            None => {
-                let use_fips = ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;
-                default_oidc_endpoint(&self.config.sso_region, use_fips)
-            }
-        };
+        let base = super::resolve_service_endpoint(
+            self.config.oidc_endpoint_override.as_deref(),
+            "AWS_ENDPOINT_URL_SSO_OIDC",
+            |use_fips| default_oidc_endpoint(&self.config.sso_region, use_fips),
+        )?;
 
         let uri: Uri = format!("{}/token", base.trim_end_matches('/'))
             .parse()
@@ -378,10 +353,11 @@ impl SsoCredentialsProvider {
 
         if !(200..300).contains(&status) {
             let msg = format!("SSO OIDC token refresh returned HTTP {status}");
-            if status == 429 || status >= 500 {
-                return Err(CredsError::Transient(msg));
-            }
-            return Err(CredsError::Provider(msg));
+            return if status == 429 || status >= 500 {
+                Err(CredsError::Transient(msg))
+            } else {
+                Err(CredsError::Provider(msg))
+            };
         }
 
         serde_json::from_slice(&resp).map_err(|_| {
@@ -393,36 +369,11 @@ impl SsoCredentialsProvider {
         &self,
         access_token: &str,
     ) -> Result<Credentials, CredsError> {
-        let explicit = self
-            .config
-            .portal_endpoint_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let configured = if explicit.is_some()
-            || ini::resolve_ignore_configured_endpoint_urls().map_err(CredsError::Provider)?
-        {
-            None
-        } else {
-            std::env::var("AWS_ENDPOINT_URL_SSO")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var("AWS_ENDPOINT_URL")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
-        };
-        let base = match explicit.or(configured) {
-            Some(ep) => ep,
-            None => {
-                let use_fips = ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?;
-                default_portal_endpoint(&self.config.sso_region, use_fips)
-            }
-        };
+        let base = super::resolve_service_endpoint(
+            self.config.portal_endpoint_override.as_deref(),
+            "AWS_ENDPOINT_URL_SSO",
+            |use_fips| default_portal_endpoint(&self.config.sso_region, use_fips),
+        )?;
 
         let mut query = String::with_capacity(96);
         query.push_str("account_id=");

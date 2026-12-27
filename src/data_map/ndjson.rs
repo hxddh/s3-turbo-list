@@ -27,6 +27,9 @@ pub(super) trait NdjsonSink {
     fn label(&self) -> &'static str {
         "output"
     }
+    fn is_broken_pipe(&self) -> bool {
+        false
+    }
     async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()>;
     async fn finish(&mut self) -> Result<ListStreamingStats, (String, ListStreamingStats)>;
 }
@@ -39,6 +42,7 @@ struct BlockingWriteSink {
     tx: Option<tokio::sync::mpsc::Sender<(Vec<u8>, ListStreamingStats)>>,
     handle: Option<tokio::task::JoinHandle<(ListStreamingStats, Result<(), std::io::Error>)>>,
     confirmed: ListStreamingStats,
+    broken_pipe: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BlockingWriteSink {
@@ -56,6 +60,8 @@ impl BlockingWriteSink {
         F: FnOnce() -> W + Send + 'static,
     {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, ListStreamingStats)>(8);
+        let broken_pipe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bp_thread = Arc::clone(&broken_pipe);
         let handle = tokio::task::spawn_blocking(move || {
             let mut writer = make_writer();
             let mut written = ListStreamingStats::default();
@@ -74,6 +80,9 @@ impl BlockingWriteSink {
                         }
                     });
                     if let Err(e) = res {
+                        if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            bp_thread.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         sink_failed.store(true, std::sync::atomic::Ordering::Release);
                         g_state.quit();
                         recycle_ndjson_buf(&pool, buf, max_bufs);
@@ -87,6 +96,9 @@ impl BlockingWriteSink {
             match writer.flush() {
                 Ok(()) => (written, Ok(())),
                 Err(e) => {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        bp_thread.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     sink_failed.store(true, std::sync::atomic::Ordering::Release);
                     g_state.quit();
                     (written, Err(e))
@@ -98,6 +110,7 @@ impl BlockingWriteSink {
             tx: Some(tx),
             handle: Some(handle),
             confirmed: ListStreamingStats::default(),
+            broken_pipe,
         }
     }
 
@@ -126,20 +139,28 @@ impl NdjsonSink for BlockingWriteSink {
         self.label
     }
 
+    fn is_broken_pipe(&self) -> bool {
+        self.label == "stdout" && self.broken_pipe.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     async fn write_buf(&mut self, buf: Vec<u8>, stats: ListStreamingStats) -> Result<(), ()> {
         let Some(tx) = &self.tx else {
-            log::error!("NDJSON {} write error: writer closed", self.label);
+            if !self.is_broken_pipe() {
+                log::error!("NDJSON {} write error: writer closed", self.label);
+            }
             return Err(());
         };
         if tx.send((buf, stats)).await.is_err() {
             let err = self.finish_handle().await;
-            log::error!(
-                "NDJSON {} write error: {}",
-                self.label,
-                err.err()
-                    .map(|(m, _)| m)
-                    .unwrap_or_else(|| format!("{} closed", self.label))
-            );
+            let detail = err
+                .err()
+                .map(|(m, _)| m)
+                .unwrap_or_else(|| format!("{} closed", self.label));
+            if self.is_broken_pipe() {
+                log::debug!("NDJSON stdout stopped on closed downstream pipe: {detail}");
+            } else {
+                log::error!("NDJSON {} write error: {detail}", self.label);
+            }
             return Err(());
         }
         Ok(())
@@ -390,6 +411,7 @@ fn spawn_ndjson_dispatcher(
         let mut rr = 0usize;
         let mut seq = 0u64;
         let mut overflow: Option<ObjectPage> = None;
+        let mut draining = false;
 
         loop {
             if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
@@ -406,7 +428,7 @@ fn spawn_ndjson_dispatcher(
             // On stdout streaming (`-o -`), dispatch the first two pages without
             // coalescing 4,096 rows so downstream pipes (`| head -n 1`) wake up
             // and report `BrokenPipe` on the very first page.
-            let pages = if probe_pipe_early && seq < 2 {
+            let pages = if !draining && probe_pipe_early && seq < 2 {
                 vec![first]
             } else {
                 coalesce_ready_pages(first, &mut rx_in, &mut overflow)
@@ -414,28 +436,9 @@ fn spawn_ndjson_dispatcher(
             if !dispatch_ndjson_batch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages).await {
                 break;
             }
-            if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
-            if disp_g.is_quit() || !disp_g.all_list_tasks_is_running() {
+            if !draining && (disp_g.is_quit() || !disp_g.all_list_tasks_is_running()) {
                 close_and_drain_start(&mut rx_in);
-                loop {
-                    if sink_failed.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let first = match overflow.take() {
-                        Some(p) => Some(p),
-                        None => rx_in.recv().await,
-                    };
-                    let Some(first) = first else { break };
-                    let pages = coalesce_ready_pages(first, &mut rx_in, &mut overflow);
-                    if !dispatch_ndjson_batch(&worker_txs, &disp_budget, &mut rr, &mut seq, pages)
-                        .await
-                    {
-                        break;
-                    }
-                }
-                break;
+                draining = true;
             }
         }
         drop(worker_txs);
@@ -448,7 +451,11 @@ async fn abort_ndjson_sink<S: NdjsonSink>(g_state: &core::GlobalState, mut sink:
         Ok(s) | Err((_, s)) => s,
     };
     record_list_stdout_metrics(g_state, &PrefixStats::default(), &confirmed);
-    g_state.note_output_error(msg);
+    if sink.is_broken_pipe() {
+        g_state.note_output_error_quiet(msg);
+    } else {
+        g_state.note_output_error(msg);
+    }
     g_state.inc_output_error();
     g_state.data_map_task_complete();
 }
@@ -604,7 +611,12 @@ pub(super) async fn run_ndjson_pipeline_with_pool<S, F>(
             confirmed
         }
         Err((e, confirmed)) => {
-            g_state.note_output_error(format!("{sink_label} flush failed: {}", e));
+            let msg = format!("{sink_label} flush failed: {e}");
+            if sink.is_broken_pipe() {
+                g_state.note_output_error_quiet(msg);
+            } else {
+                g_state.note_output_error(msg);
+            }
             g_state.inc_output_error();
             record_list_stdout_metrics(&g_state, &PrefixStats::default(), &confirmed);
             confirmed
@@ -634,26 +646,7 @@ pub(super) async fn ingest_list_streaming_batch<W: crate::parquet_output::AsyncB
     let n = batch.len();
     stats.received_batches += 1;
     stats.received_objects += n;
-
-    let mut bytes = 0u64;
-    let mut non_folders = 0usize;
-    if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 {
-        non_folders = n;
-        for i in 0..n {
-            let size = batch.size(i);
-            bytes = bytes.saturating_add(size);
-            folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
-        }
-    } else {
-        for i in 0..n {
-            let size = batch.size(i);
-            bytes = bytes.saturating_add(size);
-            if !batch.is_common_prefix_at(i) {
-                non_folders += 1;
-                folder.add(prefix_stats, core::key_prefix(batch.key(i)), size);
-            }
-        }
-    }
+    let (non_folders, bytes) = super::accumulate_list_page_stats(prefix_stats, folder, &batch);
     let written = parquet.write_list_page(batch).await?;
     stats.non_folder_objects += non_folders;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);

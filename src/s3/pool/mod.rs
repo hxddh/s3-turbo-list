@@ -512,6 +512,7 @@ pub struct PoolTarget<'a> {
 }
 
 /// Request payload and headers for [`S3Transport::send_on_pool`].
+#[derive(Clone)]
 pub struct PoolRequest<'a> {
     pub method: Method,
     pub path_and_query: &'a PathAndQuery,
@@ -686,12 +687,11 @@ impl OriginPool {
             .store(until, Ordering::Release);
     }
 
-    fn take_h1(&self) -> Option<H1Conn> {
-        let now = Instant::now();
-        let multi_vip = self.is_multi_vip();
-        let mut deque = self.h1_idle.lock().unwrap_or_else(|e| e.into_inner());
-        // Evict stale/closed entries sitting at the cold front so dead sockets
-        // never clog the pool or waste FDs.
+    fn evict_stale_h1_front(
+        deque: &mut std::collections::VecDeque<H1Conn>,
+        now: Instant,
+        multi_vip: bool,
+    ) {
         while let Some(front) = deque.front() {
             if now.duration_since(front.last_used) > H1_IDLE_TTL
                 || front.sender.is_closed()
@@ -702,6 +702,13 @@ impl OriginPool {
                 break;
             }
         }
+    }
+
+    fn take_h1(&self) -> Option<H1Conn> {
+        let now = Instant::now();
+        let multi_vip = self.is_multi_vip();
+        let mut deque = self.h1_idle.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_stale_h1_front(&mut deque, now, multi_vip);
         while let Some(conn) = deque.pop_back() {
             if now.duration_since(conn.last_used) <= H1_IDLE_TTL
                 && !conn.sender.is_closed()
@@ -725,18 +732,7 @@ impl OriginPool {
             return;
         }
         let mut deque = self.h1_idle.lock().unwrap_or_else(|e| e.into_inner());
-        // Evict expired/closed front entries before checking the cap so healthy
-        // sockets are never dropped behind stale ones.
-        while let Some(front) = deque.front() {
-            if now.duration_since(front.last_used) > H1_IDLE_TTL
-                || front.sender.is_closed()
-                || (multi_vip && front.is_due_for_rotation(now))
-            {
-                deque.pop_front();
-            } else {
-                break;
-            }
-        }
+        Self::evict_stale_h1_front(&mut deque, now, multi_vip);
         if deque.len() >= H1_MAX_IDLE_PER_ORIGIN {
             // Drop the oldest idle connection to retain the freshest one.
             deque.pop_front();
@@ -1396,18 +1392,8 @@ impl S3Transport {
         //    StaleRetry recovery). Skips H1 idle mutex completely on H2 origins; only
         //    falls through to H1 if ALPN negotiates `http/1.1` (`PROTO_H1_ONLY`).
         if target.scheme == "https" && proto != PROTO_H1_ONLY {
-            match Box::pin(self.send_h2_with_recovery(
-                target,
-                PoolRequest {
-                    method: req.method.clone(),
-                    path_and_query: req.path_and_query,
-                    headers: req.headers,
-                    body: req.body.clone(),
-                },
-                None,
-                H2_MAX_ATTEMPTS,
-            ))
-            .await?
+            match Box::pin(self.send_h2_with_recovery(target, req.clone(), None, H2_MAX_ATTEMPTS))
+                .await?
             {
                 H2Outcome::Response(resp) => return Ok(resp),
                 H2Outcome::FallbackH1 => {}
@@ -1417,18 +1403,14 @@ impl S3Transport {
         // 2. Fast path: existing HTTP/1.1 idle connection (pre-send dead sockets
         // retry for all methods; post-send stale EOF/RST retries only for idempotent).
         if let Some(h1) = target.pool.take_h1() {
-            let target_uri = build_origin_uri(req.path_and_query)?;
-            match send_on_h1(
+            match send_h1_origin(
                 h1,
-                H1Request {
-                    method: &req.method,
-                    uri: &target_uri,
-                    host_header_value: target.host_header_value,
-                    extra_header: None,
-                    headers: req.headers,
-                    body: req.body.clone(),
-                },
-                Arc::clone(target.pool),
+                target.pool,
+                target.host_header_value,
+                &req.method,
+                req.path_and_query,
+                req.headers,
+                req.body.clone(),
             )
             .await
             {
@@ -1562,18 +1544,14 @@ impl S3Transport {
                                 EstablishedConn::H1(h1) => {
                                     pool.protocol.store(PROTO_H1_ONLY, Ordering::Release);
                                     cold_guard.take();
-                                    let target_uri = build_origin_uri(path_and_query)?;
-                                    let resp = send_on_h1(
+                                    let resp = send_h1_origin(
                                         h1,
-                                        H1Request {
-                                            method: &method,
-                                            uri: &target_uri,
-                                            host_header_value,
-                                            extra_header: None,
-                                            headers,
-                                            body,
-                                        },
-                                        Arc::clone(pool),
+                                        pool,
+                                        host_header_value,
+                                        &method,
+                                        path_and_query,
+                                        headers,
+                                        body,
                                     )
                                     .await
                                     .map_err(|(e, _)| e)?;
@@ -1635,18 +1613,7 @@ impl S3Transport {
         {
             EstablishedConn::H2(h2) => {
                 target.pool.add_h2(Arc::clone(&h2));
-                match Box::pin(self.send_h2_with_recovery(
-                    target,
-                    PoolRequest {
-                        method: req.method.clone(),
-                        path_and_query: req.path_and_query,
-                        headers: req.headers,
-                        body: req.body.clone(),
-                    },
-                    Some(h2),
-                    2,
-                ))
-                .await?
+                match Box::pin(self.send_h2_with_recovery(target, req.clone(), Some(h2), 2)).await?
                 {
                     H2Outcome::Response(resp) => Ok(resp),
                     H2Outcome::FallbackH1 => {
@@ -1661,23 +1628,17 @@ impl S3Transport {
                             )
                             .await?
                         {
-                            EstablishedConn::H1(h1) => {
-                                let target_uri = build_origin_uri(req.path_and_query)?;
-                                send_on_h1(
-                                    h1,
-                                    H1Request {
-                                        method: &req.method,
-                                        uri: &target_uri,
-                                        host_header_value: target.host_header_value,
-                                        extra_header: None,
-                                        headers: req.headers,
-                                        body: req.body,
-                                    },
-                                    Arc::clone(target.pool),
-                                )
-                                .await
-                                .map_err(|(e, _)| e)
-                            }
+                            EstablishedConn::H1(h1) => send_h1_origin(
+                                h1,
+                                target.pool,
+                                target.host_header_value,
+                                &req.method,
+                                req.path_and_query,
+                                req.headers,
+                                req.body,
+                            )
+                            .await
+                            .map_err(|(e, _)| e),
                             EstablishedConn::H2(h2_again) => {
                                 target.pool.add_h2(Arc::clone(&h2_again));
                                 let abs_uri = build_abs_uri(
@@ -1704,18 +1665,14 @@ impl S3Transport {
                 if target.scheme == "https" {
                     target.pool.protocol.store(PROTO_H1_ONLY, Ordering::Release);
                 }
-                let target_uri = build_origin_uri(req.path_and_query)?;
-                send_on_h1(
+                send_h1_origin(
                     h1,
-                    H1Request {
-                        method: &req.method,
-                        uri: &target_uri,
-                        host_header_value: target.host_header_value,
-                        extra_header: None,
-                        headers: req.headers,
-                        body: req.body,
-                    },
-                    Arc::clone(target.pool),
+                    target.pool,
+                    target.host_header_value,
+                    &req.method,
+                    req.path_and_query,
+                    req.headers,
+                    req.body,
                 )
                 .await
                 .map_err(|(e, _)| e)
@@ -1803,29 +1760,20 @@ impl S3Transport {
             && let Some(intercept) = proxy
         {
             let (proxy_scheme, proxy_host, proxy_port) = parse_proxy_target(intercept)?;
-            let (tcp, _) = self
+            let (mut tcp, _) = self
                 .connect_tcp(proxy_host, proxy_port, deadline, None, &[])
                 .await?;
-            if proxy_scheme == "https" {
+            let underlay = if proxy_scheme == "https" {
                 let mut proxy_tls = self
                     .handshake_tls_with(self.tls_h1(), proxy_host, proxy_port, tcp, deadline)
                     .await?;
                 perform_http_connect(&mut proxy_tls, intercept, host, port, deadline).await?;
-                let inner_tls = self
-                    .handshake_tls(
-                        host,
-                        port,
-                        TlsUnderlay::HttpsProxy(Box::new(proxy_tls)),
-                        deadline,
-                    )
-                    .await?;
-                return finish_https_alpn(inner_tls, None, pool.rotation).await;
-            }
-            let mut tcp = tcp;
-            perform_http_connect(&mut tcp, intercept, host, port, deadline).await?;
-            let tls_stream = self
-                .handshake_tls(host, port, TlsUnderlay::Tcp(tcp), deadline)
-                .await?;
+                TlsUnderlay::HttpsProxy(Box::new(proxy_tls))
+            } else {
+                perform_http_connect(&mut tcp, intercept, host, port, deadline).await?;
+                TlsUnderlay::Tcp(tcp)
+            };
+            let tls_stream = self.handshake_tls(host, port, underlay, deadline).await?;
             return finish_https_alpn(tls_stream, None, pool.rotation).await;
         }
 
@@ -1884,6 +1832,9 @@ impl S3Transport {
         vip_loads: &[(IpAddr, usize)],
     ) -> Result<(TcpStream, IpAddr), TransportError> {
         const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+        type ConnectFut = std::pin::Pin<
+            Box<dyn std::future::Future<Output = (IpAddr, std::io::Result<TcpStream>)> + Send>,
+        >;
 
         let (addrs, healthy) =
             tokio::time::timeout_at(deadline, self.inner.dns.resolve_balanced(host, vip_loads))
@@ -1902,7 +1853,6 @@ impl S3Transport {
         if let Some(pool) = sync_pool {
             pool.set_healthy_vips(healthy);
         }
-
         if addrs.is_empty() {
             return Err(TransportError::ConnectTimeout(format!(
                 "DNS lookup for {host} returned no addresses"
@@ -1944,39 +1894,31 @@ impl S3Transport {
         // 250 ms instead of burning the full connect timeout sequentially.
         let mut iter = addrs.into_iter();
         let mut pending_ips: Vec<IpAddr> = Vec::new();
-        let mut in_flight: futures_util::stream::FuturesUnordered<
-            std::pin::Pin<
-                Box<dyn std::future::Future<Output = (IpAddr, std::io::Result<TcpStream>)> + Send>,
-            >,
-        > = futures_util::stream::FuturesUnordered::new();
+        let mut in_flight: futures_util::stream::FuturesUnordered<ConnectFut> =
+            futures_util::stream::FuturesUnordered::new();
 
-        let push_next = |iter: &mut std::vec::IntoIter<IpAddr>,
-                         pending_ips: &mut Vec<IpAddr>,
-                         in_flight: &mut futures_util::stream::FuturesUnordered<
-            std::pin::Pin<
-                Box<dyn std::future::Future<Output = (IpAddr, std::io::Result<TcpStream>)> + Send>,
-            >,
-        >| {
-            if let Some(ip) = iter.next() {
-                pending_ips.push(ip);
-                let sock = SocketAddr::new(ip, port);
-                in_flight.push(Box::pin(
-                    async move { (ip, TcpStream::connect(sock).await) },
-                ));
-                true
-            } else {
-                false
-            }
-        };
+        let push_next =
+            |iter: &mut std::vec::IntoIter<IpAddr>,
+             pending_ips: &mut Vec<IpAddr>,
+             in_flight: &mut futures_util::stream::FuturesUnordered<ConnectFut>| {
+                if let Some(ip) = iter.next() {
+                    pending_ips.push(ip);
+                    let sock = SocketAddr::new(ip, port);
+                    in_flight.push(Box::pin(
+                        async move { (ip, TcpStream::connect(sock).await) },
+                    ));
+                    true
+                } else {
+                    false
+                }
+            };
 
         push_next(&mut iter, &mut pending_ips, &mut in_flight);
         let mut next_stagger = tokio::time::Instant::now() + HAPPY_EYEBALLS_STAGGER;
         let mut last_err: Option<TransportError> = None;
-        let mut timed_out = false;
 
         while !in_flight.is_empty() {
-            let has_more = iter.len() > 0;
-            let wait_until = if has_more {
+            let wait_until = if iter.len() > 0 {
                 next_stagger.min(deadline)
             } else {
                 deadline
@@ -2007,10 +1949,10 @@ impl S3Transport {
                 Ok(None) => break,
                 Err(_) => {
                     if tokio::time::Instant::now() >= deadline {
-                        timed_out = true;
                         for hung_ip in pending_ips.drain(..) {
                             note_fail(hung_ip);
                         }
+                        last_err = None;
                         break;
                     }
                     if push_next(&mut iter, &mut pending_ips, &mut in_flight) {
@@ -2018,11 +1960,6 @@ impl S3Transport {
                     }
                 }
             }
-        }
-        if timed_out {
-            return Err(TransportError::ConnectTimeout(format!(
-                "TCP connect to {host}:{port} timed out"
-            )));
         }
         Err(last_err.unwrap_or_else(|| {
             TransportError::ConnectTimeout(format!("TCP connect to {host}:{port} timed out"))

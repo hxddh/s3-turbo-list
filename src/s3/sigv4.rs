@@ -262,77 +262,17 @@ fn sign_with_daily(
         headers.sort_unstable_by(|a, b| a.0.cmp(b.0));
     }
 
-    // 1. Hash the canonical request directly into SHA-256 (zero intermediate String).
-    let mut req_hasher = Sha256Context::new(&SHA256);
-    req_hasher.update(req.method.as_bytes());
-    req_hasher.update(b"\n");
-    req_hasher.update(req.canonical_uri.as_bytes());
-    req_hasher.update(b"\n");
-    req_hasher.update(req.canonical_query.as_bytes());
-    req_hasher.update(b"\n");
-    for (k, v) in headers.iter() {
-        req_hasher.update(k.as_bytes());
-        req_hasher.update(b":");
-        req_hasher.update(v.as_bytes());
-        req_hasher.update(b"\n");
-    }
-    req_hasher.update(b"\n");
     let mut sh_buf = [0u8; 256];
-    let mut sh_len = 0usize;
-    for (i, (k, _)) in headers.iter().enumerate() {
-        if i > 0 {
-            sh_buf[sh_len] = b';';
-            sh_len += 1;
-        }
-        let kb = k.as_bytes();
-        sh_buf[sh_len..sh_len + kb.len()].copy_from_slice(kb);
-        sh_len += kb.len();
-    }
+    let (canonical_req_hash, sh_len) = hash_canonical_request(&req, headers, &mut sh_buf);
     let signed_headers = unsafe { std::str::from_utf8_unchecked(&sh_buf[..sh_len]) };
-    req_hasher.update(&sh_buf[..sh_len]);
-    req_hasher.update(b"\n");
-    req_hasher.update(req.payload_sha256.as_bytes());
-    let req_digest = req_hasher.finish();
-    let canonical_req_hash = hex_lower_32_bytes(req_digest.as_ref());
-
-    // 2. Compute Signature = HMAC-SHA256(kSigning, StringToSign) via one
-    // contiguous stack buffer (avoids 8 separate HMAC update calls).
-    let region_bytes = req.region.as_bytes();
-    let service_bytes = daily.service.as_bytes();
-    let sts_len = 17 + 16 + 1 + 8 + 1 + region_bytes.len() + 1 + service_bytes.len() + 14 + 64;
-    let sig_tag = if sts_len <= 256 {
-        let mut sts = [0u8; 256];
-        let mut p = 0usize;
-        let mut push = |s: &[u8]| {
-            sts[p..p + s.len()].copy_from_slice(s);
-            p += s.len();
-        };
-        push(b"AWS4-HMAC-SHA256\n");
-        push(&amz_date);
-        push(b"\n");
-        push(&date_stamp);
-        push(b"/");
-        push(region_bytes);
-        push(b"/");
-        push(service_bytes);
-        push(b"/aws4_request\n");
-        push(&canonical_req_hash);
-        hmac_sign(&daily.signing_key, &sts[..p])
-    } else {
-        let mut mac = HmacContext::with_key(&daily.signing_key);
-        mac.update(b"AWS4-HMAC-SHA256\n");
-        mac.update(&amz_date);
-        mac.update(b"\n");
-        mac.update(&date_stamp);
-        mac.update(b"/");
-        mac.update(region_bytes);
-        mac.update(b"/");
-        mac.update(service_bytes);
-        mac.update(b"/aws4_request\n");
-        mac.update(&canonical_req_hash);
-        mac.sign()
-    };
-    let signature = hex_lower_32_bytes(sig_tag.as_ref());
+    let signature = sign_string_to_sign(
+        &daily.signing_key,
+        &amz_date,
+        &date_stamp,
+        req.region,
+        daily.service,
+        &canonical_req_hash,
+    );
     let sig_str = unsafe { std::str::from_utf8_unchecked(&signature) };
 
     let mut authorization =
@@ -346,6 +286,89 @@ fn sign_with_daily(
         amz_date_header,
         authorization,
     }
+}
+
+#[inline]
+fn hash_canonical_request(
+    req: &SignRequest<'_>,
+    headers: &[(&str, &str)],
+    sh_buf: &mut [u8; 256],
+) -> ([u8; 64], usize) {
+    let mut req_hasher = Sha256Context::new(&SHA256);
+    req_hasher.update(req.method.as_bytes());
+    req_hasher.update(b"\n");
+    req_hasher.update(req.canonical_uri.as_bytes());
+    req_hasher.update(b"\n");
+    req_hasher.update(req.canonical_query.as_bytes());
+    req_hasher.update(b"\n");
+    for (k, v) in headers {
+        req_hasher.update(k.as_bytes());
+        req_hasher.update(b":");
+        req_hasher.update(v.as_bytes());
+        req_hasher.update(b"\n");
+    }
+    req_hasher.update(b"\n");
+    let mut sh_len = 0usize;
+    for (i, (k, _)) in headers.iter().enumerate() {
+        if i > 0 {
+            sh_buf[sh_len] = b';';
+            sh_len += 1;
+        }
+        let kb = k.as_bytes();
+        sh_buf[sh_len..sh_len + kb.len()].copy_from_slice(kb);
+        sh_len += kb.len();
+    }
+    req_hasher.update(&sh_buf[..sh_len]);
+    req_hasher.update(b"\n");
+    req_hasher.update(req.payload_sha256.as_bytes());
+    (hex_lower_32_bytes(req_hasher.finish().as_ref()), sh_len)
+}
+
+#[inline]
+fn sign_string_to_sign(
+    signing_key: &HmacKey,
+    amz_date: &[u8; 16],
+    date_stamp: &[u8; 8],
+    region: &str,
+    service: &str,
+    canonical_req_hash: &[u8; 64],
+) -> [u8; 64] {
+    let region_bytes = region.as_bytes();
+    let service_bytes = service.as_bytes();
+    let sts_len = 17 + 16 + 1 + 8 + 1 + region_bytes.len() + 1 + service_bytes.len() + 14 + 64;
+    let sig_tag = if sts_len <= 256 {
+        let mut sts = [0u8; 256];
+        let mut p = 0usize;
+        let mut push = |s: &[u8]| {
+            sts[p..p + s.len()].copy_from_slice(s);
+            p += s.len();
+        };
+        push(b"AWS4-HMAC-SHA256\n");
+        push(amz_date);
+        push(b"\n");
+        push(date_stamp);
+        push(b"/");
+        push(region_bytes);
+        push(b"/");
+        push(service_bytes);
+        push(b"/aws4_request\n");
+        push(canonical_req_hash);
+        hmac_sign(signing_key, &sts[..p])
+    } else {
+        let mut mac = HmacContext::with_key(signing_key);
+        mac.update(b"AWS4-HMAC-SHA256\n");
+        mac.update(amz_date);
+        mac.update(b"\n");
+        mac.update(date_stamp);
+        mac.update(b"/");
+        mac.update(region_bytes);
+        mac.update(b"/");
+        mac.update(service_bytes);
+        mac.update(b"/aws4_request\n");
+        mac.update(canonical_req_hash);
+        mac.sign()
+    };
+    hex_lower_32_bytes(sig_tag.as_ref())
 }
 
 /// Append a canonical SigV4 query string directly into `out`.
@@ -446,47 +469,20 @@ pub fn sign_for_service(
     }
     headers.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-    let mut req_hasher = Sha256Context::new(&SHA256);
-    req_hasher.update(req.method.as_bytes());
-    req_hasher.update(b"\n");
-    req_hasher.update(req.canonical_uri.as_bytes());
-    req_hasher.update(b"\n");
-    req_hasher.update(req.canonical_query.as_bytes());
-    req_hasher.update(b"\n");
-    for &(k, v) in &headers {
-        req_hasher.update(k.as_bytes());
-        req_hasher.update(b":");
-        req_hasher.update(v.as_bytes());
-        req_hasher.update(b"\n");
-    }
-    req_hasher.update(b"\n");
-    let signed_headers: String = headers
-        .iter()
-        .map(|(k, _)| *k)
-        .collect::<Vec<_>>()
-        .join(";");
-    req_hasher.update(signed_headers.as_bytes());
-    req_hasher.update(b"\n");
-    req_hasher.update(req.payload_sha256.as_bytes());
-    let req_digest = req_hasher.finish();
-    let canonical_req_hash = hex_lower_32_bytes(req_digest.as_ref());
-
+    let mut sh_buf = [0u8; 256];
+    let (canonical_req_hash, sh_len) = hash_canonical_request(&req, &headers, &mut sh_buf);
+    let signed_headers = std::str::from_utf8(&sh_buf[..sh_len]).expect("ASCII header names");
     let key =
         derive_signing_key_for_service(&date_stamp, req.region, service, creds.secret_access_key);
     let signing_key = HmacKey::new(HMAC_SHA256, &key);
-    let mut mac = HmacContext::with_key(&signing_key);
-    mac.update(b"AWS4-HMAC-SHA256\n");
-    mac.update(&amz_date);
-    mac.update(b"\n");
-    mac.update(&date_stamp);
-    mac.update(b"/");
-    mac.update(req.region.as_bytes());
-    mac.update(b"/");
-    mac.update(service.as_bytes());
-    mac.update(b"/aws4_request\n");
-    mac.update(&canonical_req_hash);
-    let sig_tag = mac.sign();
-    let signature = hex_lower_32_bytes(sig_tag.as_ref());
+    let signature = sign_string_to_sign(
+        &signing_key,
+        &amz_date,
+        &date_stamp,
+        req.region,
+        service,
+        &canonical_req_hash,
+    );
     let sig_str = std::str::from_utf8(&signature).expect("ASCII hex");
 
     let authorization = format!(

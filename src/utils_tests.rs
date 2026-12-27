@@ -162,3 +162,89 @@ fn simd_scan_xml_leaf_ascii_matches_scalar_for_all_specials() {
         }
     }
 }
+
+#[test]
+fn md5_digest_matches_rfc1321_golden_vectors() {
+    let vectors: [(&[u8], &str); 7] = [
+        (b"", "d41d8cd98f00b204e9800998ecf8427e"),
+        (b"a", "0cc175b9c0f1b6a831c399e269772661"),
+        (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
+        (b"message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        (
+            b"abcdefghijklmnopqrstuvwxyz",
+            "c3fcd3d76192e4007dfb496cca67e13b",
+        ),
+        (
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            "d174ab98d277d9f5a5611c2c9f419d9f",
+        ),
+        (
+            b"12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+            "57edf4a22be3c955ac49da2e2107b67a",
+        ),
+    ];
+    for (input, expected_hex) in vectors {
+        let digest = md5_digest(input);
+        let hex = encode_md5_hex_32(&digest);
+        assert_eq!(
+            std::str::from_utf8(&hex).unwrap(),
+            expected_hex,
+            "RFC 1321 MD5 mismatch for {:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+}
+
+#[test]
+fn s3_multipart_etag_computes_standard_md5_of_part_md5s_and_rejects_invalid() {
+    let p1 = md5_digest(b"part-one-payload");
+    let p2 = md5_digest(b"part-two-payload");
+    let p3 = md5_digest(b"part-three-payload");
+    let h1 = std::str::from_utf8(&encode_md5_hex_32(&p1))
+        .unwrap()
+        .to_string();
+    let h2 = std::str::from_utf8(&encode_md5_hex_32(&p2))
+        .unwrap()
+        .to_string();
+    let h3 = std::str::from_utf8(&encode_md5_hex_32(&p3))
+        .unwrap()
+        .to_string();
+
+    // 1-part multipart ETag
+    let single_raw = md5_digest(&p1);
+    let single_exp = format!(
+        "\"{}-1\"",
+        std::str::from_utf8(&encode_md5_hex_32(&single_raw)).unwrap()
+    );
+    assert_eq!(
+        s3_multipart_etag(&[&format!(" \"{}\" ", h1.to_ascii_uppercase())]),
+        Some(single_exp)
+    );
+
+    // 3-part multipart ETag
+    let mut concat = Vec::with_capacity(48);
+    concat.extend_from_slice(&p1);
+    concat.extend_from_slice(&p2);
+    concat.extend_from_slice(&p3);
+    let multi_raw = md5_digest(&concat);
+    let multi_exp = format!(
+        "\"{}-3\"",
+        std::str::from_utf8(&encode_md5_hex_32(&multi_raw)).unwrap()
+    );
+    let q1 = format!("\"{h1}\"");
+    let q3 = format!("\"{h3}\"");
+    assert_eq!(
+        s3_multipart_etag(&[q1.as_str(), h2.as_str(), q3.as_str()]),
+        Some(multi_exp)
+    );
+
+    // Invalid inputs return None.
+    assert_eq!(s3_multipart_etag(&[]), None);
+    assert_eq!(s3_multipart_etag(&["\"\""]), None);
+    assert_eq!(s3_multipart_etag(&["short"]), None);
+    assert_eq!(
+        s3_multipart_etag(&["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]),
+        None
+    );
+    assert_eq!(s3_multipart_etag(&[h1.as_str(), "opaque-kms-etag"]), None);
+}

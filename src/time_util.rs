@@ -48,17 +48,28 @@ fn split_system_time(t: SystemTime) -> (i64, u32) {
     }
 }
 
-/// Format `t` as SigV4 `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` ASCII byte arrays.
 #[inline]
-pub fn format_amz_timestamps(t: SystemTime) -> ([u8; 8], [u8; 16]) {
-    let (secs, _) = split_system_time(t);
+fn utc_components(t: SystemTime) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let (secs, nanos) = split_system_time(t);
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400) as u32;
     let (year, month, day) = civil_from_days(days);
+    (
+        year,
+        month,
+        day,
+        sod / 3_600,
+        (sod % 3_600) / 60,
+        sod % 60,
+        nanos,
+    )
+}
+
+/// Format `t` as SigV4 `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` ASCII byte arrays.
+#[inline]
+pub fn format_amz_timestamps(t: SystemTime) -> ([u8; 8], [u8; 16]) {
+    let (year, month, day, hour, minute, second, _) = utc_components(t);
     let year = year.clamp(0, 9999) as u32;
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
 
     let date = [
         b'0' + ((year / 1000) % 10) as u8,
@@ -93,14 +104,7 @@ pub fn format_amz_timestamps(t: SystemTime) -> ([u8; 8], [u8; 16]) {
 
 /// Format `t` as an RFC 3339 UTC timestamp string (e.g. `2026-05-17T01:02:03.456789Z`).
 pub fn format_rfc3339_utc(t: SystemTime) -> String {
-    let (secs, nanos) = split_system_time(t);
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400) as u32;
-    let (year, month, day) = civil_from_days(days);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
-
+    let (year, month, day, hour, minute, second, nanos) = utc_components(t);
     if nanos == 0 {
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
     } else {
@@ -120,19 +124,13 @@ pub fn format_rfc3339_now() -> String {
 /// Format the current wall-clock UTC time with fixed 3-digit milliseconds
 /// (`YYYY-MM-DDTHH:MM:SS.mmmZ`) for `env_logger` stderr lines.
 pub fn format_rfc3339_millis_now() -> String {
-    let (secs, nanos) = split_system_time(SystemTime::now());
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400) as u32;
-    let (year, month, day) = civil_from_days(days);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
+    let (year, month, day, hour, minute, second, nanos) = utc_components(SystemTime::now());
     let millis = nanos / 1_000_000;
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 #[inline]
-fn parse_2digits(hi: u8, lo: u8) -> Option<i64> {
+pub(crate) fn parse_2digits(hi: u8, lo: u8) -> Option<i64> {
     let d0 = hi.wrapping_sub(b'0');
     let d1 = lo.wrapping_sub(b'0');
     if d0 > 9 || d1 > 9 {
@@ -166,15 +164,9 @@ pub fn parse_rfc3339_millis(s: &str) -> Result<i64, String> {
     let minute = parse_2digits(b[14], b[15]).ok_or_else(|| format!("invalid minute in '{s}'"))?;
     let second = parse_2digits(b[17], b[18]).ok_or_else(|| format!("invalid second in '{s}'"))?;
 
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return Err(format!("invalid month in '{s}'")),
-    };
-    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 60 {
+    let days = checked_civil_days(year, month, day)
+        .ok_or_else(|| format!("out-of-range RFC 3339 timestamp '{s}'"))?;
+    if hour > 23 || minute > 59 || second > 60 {
         return Err(format!("out-of-range RFC 3339 timestamp '{s}'"));
     }
 
@@ -216,7 +208,6 @@ pub fn parse_rfc3339_millis(s: &str) -> Result<i64, String> {
     } else {
         (second, millis)
     };
-    let days = days_from_civil(year, month, day);
     let local_secs = days
         .checked_mul(86_400)
         .and_then(|d| d.checked_add(hour * 3_600 + minute * 60 + eff_sec))
@@ -228,6 +219,22 @@ pub fn parse_rfc3339_millis(s: &str) -> Result<i64, String> {
         .checked_mul(1_000)
         .and_then(|ms| ms.checked_add(eff_millis))
         .ok_or_else(|| format!("timestamp millisecond overflow in '{s}'"))
+}
+
+/// Validate Gregorian `(year, month, day)` and return signed days since `1970-01-01`.
+#[inline]
+pub(crate) fn checked_civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    (1..=days_in_month)
+        .contains(&day)
+        .then(|| days_from_civil(year, month, day))
 }
 
 /// Parse an RFC 3339 timestamp string into a [`SystemTime`].

@@ -72,35 +72,7 @@ impl ErrorKind {
     /// Permanent errors that mean the run's setup is wrong rather than a
     /// transient network or endpoint fault.
     pub const fn is_setup_error(self) -> bool {
-        match self {
-            Self::MissingRegion
-            | Self::MissingCredentials
-            | Self::NoSuchBucket
-            | Self::AccessDenied
-            | Self::CredentialsProvider
-            | Self::PermanentRedirect
-            | Self::SignatureDoesNotMatch
-            | Self::AuthHeaderMalformed
-            | Self::ExpiredToken
-            | Self::InvalidAccessKey
-            | Self::InconsistentListing
-            | Self::PaginationBroken
-            | Self::EndpointUnreachable
-            | Self::TlsError
-            | Self::NotImplemented
-            | Self::MalformedResponse
-            | Self::BadRequest
-            | Self::ClockSkew => true,
-            Self::StreamTimeout
-            | Self::ClientGeneric
-            | Self::ClientConnectionTimeout
-            | Self::SlowDown
-            | Self::TooManyRequests
-            | Self::InternalError
-            | Self::ServiceUnavailable
-            | Self::CredentialsTransient
-            | Self::Unknown => false,
-        }
+        !self.is_retryable() && !matches!(self, Self::Unknown)
     }
 
     /// Whether this error is the endpoint refusing load (back-pressure).

@@ -65,7 +65,9 @@ where
         last_key: last_prefix.to_string(),
         keys: page_prefixes,
     };
-    partition_wide_prefix_tail_with_scale_emitting(&tail_run, &scale, budget, probe, emit).await
+    partition_wide_prefix_tail_with_scale_emitting(&tail_run, &scale, budget, 1, probe, emit)
+        .await
+        .0
 }
 
 fn fake_tree(data: &[(&str, &[&str])]) -> std::collections::HashMap<String, Vec<String>> {
@@ -728,6 +730,7 @@ async fn test_single_page_decision_honors_max_keys() {
         tails: Vec::new(),
         exact_leaf_prefixes: false,
         exact_direct_keys: Vec::new(),
+        raw_root_prefixes: Vec::new(),
     };
     // The probe returned the whole listing in one page, and the run's page
     // size can too.
@@ -752,6 +755,7 @@ async fn test_single_page_decision_requires_untruncated_page() {
         tails: Vec::new(),
         exact_leaf_prefixes: false,
         exact_direct_keys: Vec::new(),
+        raw_root_prefixes: Vec::new(),
     };
     assert!(!truncated.is_single_page_listing(None));
     // Structure found: partitioned by boundaries, not by this shortcut.
@@ -765,6 +769,7 @@ async fn test_single_page_decision_requires_untruncated_page() {
         tails: Vec::new(),
         exact_leaf_prefixes: false,
         exact_direct_keys: Vec::new(),
+        raw_root_prefixes: Vec::new(),
     };
     assert!(!structured.is_single_page_listing(None));
 }
@@ -1605,10 +1610,11 @@ async fn wide_prefix_scale_sample_detects_hex_and_base36_from_full_page1_prefixe
         last_key: last.clone(),
         keys: count,
     };
-    let cuts = partition_wide_prefix_tail_with_scale_emitting(
+    let (cuts, _) = partition_wide_prefix_tail_with_scale_emitting(
         &tail_run,
         &scale,
         32,
+        1,
         |sa| async move {
             let Some(s) = sa else {
                 return Ok(Some("0000/obj".to_string()));

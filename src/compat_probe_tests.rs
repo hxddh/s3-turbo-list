@@ -362,3 +362,45 @@ fn overall_status_is_partial_when_start_after_is_broken() {
         "partial"
     );
 }
+
+#[test]
+fn max_keys_ignored_and_delimiter_broken_classify_as_setup_or_pagination_errors() {
+    use crate::error::ErrorKind;
+
+    let mut mk = result("error");
+    mk.diagnostic_code = Some("max_keys_ignored".into());
+    assert!(
+        mk.is_pagination_broken(),
+        "max_keys_ignored must be reported as pagination_broken"
+    );
+
+    let mut delim = result("error");
+    delim.diagnostic_code = Some("delimiter_broken".into());
+    assert_eq!(
+        delim.classified_error_kind(),
+        Some(ErrorKind::InconsistentListing),
+        "delimiter_broken must classify as InconsistentListing (setup error, exit 3)"
+    );
+    assert!(delim.classified_error_kind().unwrap().is_setup_error());
+
+    let skipped = super::CapabilityCheck {
+        status: "skipped".into(),
+        latency_ms: 0,
+        http_status: None,
+        s3_error_code: None,
+        detail: None,
+    };
+    let report = CompatProbeReport {
+        endpoint_url: "https://example.invalid".into(),
+        bucket: "b".into(),
+        region: "us-east-1".into(),
+        addressing_style: "path".into(),
+        overall_status: "incompatible".into(),
+        tests: vec![delim],
+        capabilities: super::ProbeCapabilities {
+            start_after: skipped.clone(),
+            versions: skipped,
+        },
+    };
+    assert!(report.failures_are_setup_errors());
+}
