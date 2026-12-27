@@ -318,7 +318,7 @@ pub(crate) fn filter_express_dir_page(
         }
     };
 
-    let mut needs_filter = false;
+    let mut keep_flags: Option<Vec<bool>> = None;
     for i in 0..n {
         let key = batch.key(i);
         if !key.starts_with(req_prefix) {
@@ -327,34 +327,48 @@ pub(crate) fn filter_express_dir_page(
                 key, req_prefix
             ));
         }
-        if is_child_owned(key, seen_subdirs).is_some() {
-            needs_filter = true;
-            break;
-        }
-    }
-    if !needs_filter {
-        return Ok(batch);
-    }
-
-    let mut keep_flags = vec![false; n];
-    for (i, flag) in keep_flags.iter_mut().enumerate() {
-        let key = batch.key(i);
-        if !key.starts_with(req_prefix) {
-            return Err(format!(
-                "key '{}' does not start with requested prefix '{}'",
-                key, req_prefix
-            ));
-        }
         if let Some(child_prefix) = is_child_owned(key, seen_subdirs) {
+            let _ = keep_flags.get_or_insert_with(|| {
+                let mut f = vec![false; n];
+                f[..i].fill(true);
+                f
+            });
             if seen_subdirs.insert(child_prefix.clone()) {
                 subdirs.push(child_prefix);
             }
-            continue;
+        } else if let Some(flags) = keep_flags.as_mut() {
+            flags[i] = true;
         }
-        *flag = true;
     }
-    batch.retain_indices(|i| keep_flags[i]);
+    if let Some(flags) = keep_flags {
+        batch.retain_indices(|i| flags[i]);
+    }
     Ok(batch)
+}
+
+fn emit_list_v2_trace(
+    ctx: &S3TaskContext,
+    traced: TracedRequest<'_>,
+    status: u16,
+    page: &crate::s3::xml::ListV2Page,
+    next_token: &Option<String>,
+    request_id: Option<String>,
+) {
+    write_trace(
+        ctx,
+        traced.event(ctx, status).map(|mut event| {
+            event.is_truncated = page.is_truncated;
+            event.next_continuation_token = next_token.clone();
+            event.next_continuation_token_present = Some(next_token.is_some());
+            event.key_count = page.key_count;
+            event.contents_count = Some(page.objects.len() as i32);
+            event.common_prefixes_count = Some(page.common_prefixes.len() as i32);
+            event.first_key = page.objects.first_key().map(str::to_string);
+            event.last_key = page.objects.last_key().map(str::to_string);
+            event.request_id = request_id;
+            event
+        }),
+    );
 }
 
 /// Fetch one un-emitted S3 Express page for the pre-emission adaptive density
@@ -392,27 +406,20 @@ pub(super) async fn fetch_express_probe_page(
     .await
     .map_err(|_| ())?;
 
-    let page = response.page;
-    let is_truncated = page.is_truncated;
+    let mut page = response.page;
     let is_truncated_reported = page.is_truncated_reported;
-    let next_token = page.next_continuation_token.filter(|t| !t.is_empty());
-    let key_count_opt = page.key_count;
-    let cp_count = page.common_prefixes.len() as i32;
+    let next_token = page
+        .next_continuation_token
+        .take()
+        .filter(|t| !t.is_empty());
 
-    write_trace(
+    emit_list_v2_trace(
         ctx,
-        traced.event(ctx, response.status).map(|mut event| {
-            event.is_truncated = is_truncated;
-            event.next_continuation_token = next_token.clone();
-            event.next_continuation_token_present = Some(next_token.is_some());
-            event.key_count = key_count_opt;
-            event.contents_count = Some(page.objects.len() as i32);
-            event.common_prefixes_count = Some(cp_count);
-            event.first_key = page.objects.first_key().map(str::to_string);
-            event.last_key = page.objects.last_key().map(str::to_string);
-            event.request_id = response.request_id;
-            event
-        }),
+        traced,
+        response.status,
+        &page,
+        &next_token,
+        response.request_id,
     );
 
     if is_truncated_reported == Some(true) && next_token.is_none() {
@@ -509,6 +516,8 @@ async fn flat_list(
         && !ctx.delimiter.as_deref().unwrap_or("").is_empty();
     let mut is_ended;
     let mut page_count: u32 = 0;
+    let mut small_gear_keys: usize = 0;
+    let mut seeded_start_after: Option<String> = None;
     let mut object_count: usize = 0;
     let mut common_prefixes_count: usize = 0;
     let segment_start = Instant::now();
@@ -534,77 +543,130 @@ async fn flat_list(
         }
 
         let token_ref = page_token.as_deref();
-        let req_max_keys = if !express_dir_tree
-            && delimiter_opt.is_none()
-            && start_after.is_empty()
-            && token_ref.is_none()
-            && control
-                .scoped_prefix()
-                .is_some_and(|p| !cur_excl && cur_until.as_deref() == Some(p))
-        {
-            Some(1)
+        let eff_start_after = if token_ref.is_none() {
+            seeded_start_after.as_deref().or(start_after_opt)
         } else {
-            ctx.max_keys
+            None
         };
-        let (response, traced) = fetch_hedged_page(
-            ctx,
-            PageFetchMeta {
-                req_prefix,
-                start_after,
-                continuation_token: token_ref,
-                retry_attempt,
-                next_start: &next_start,
-                op_name: "ListObjectsV2",
-            },
-            || {
-                let req = ListObjectsV2Request {
-                    prefix: req_prefix,
-                    start_after: if token_ref.is_none() {
-                        start_after_opt
-                    } else {
-                        None
-                    },
+        let mut req_max_keys = ctx.max_keys;
+        // [P3-2]: Reuse Segment 0's untrimmed Page 1 when an early disjoint cut
+        // moved all keys of this side into a child starting strictly below `first_key`.
+        let stashed = if can_record_bounds
+            && segment_index > 0
+            && page_count == 0
+            && token_ref.is_none()
+            && !start_after.is_empty()
+            && let Some(bounds) = side_bounds
+        {
+            bounds.take_first_page_for(start_after, cur_upper).await
+        } else {
+            None
+        };
+        let seg0_page1_guard = (can_record_bounds
+            && stashed.is_none()
+            && segment_index == 0
+            && page_count == 0
+            && start_after.is_empty()
+            && token_ref.is_none())
+        .then(|| side_bounds.map(|b| b.begin_seg0_page1()))
+        .flatten();
+        let (
+            page_objects,
+            page_prefixes,
+            is_truncated,
+            is_truncated_reported,
+            next_token,
+            traced_opt,
+            from_stashed,
+        ) = if let Some((stashed_page, stashed_trunc)) = stashed {
+            (
+                stashed_page,
+                Vec::new(),
+                stashed_trunc,
+                Some(stashed_trunc),
+                None,
+                None,
+                true,
+            )
+        } else {
+            req_max_keys = if !express_dir_tree
+                && delimiter_opt.is_none()
+                && start_after.is_empty()
+                && token_ref.is_none()
+                && control
+                    .scoped_prefix()
+                    .is_some_and(|p| !cur_excl && cur_until.as_deref() == Some(p))
+            {
+                Some(1)
+            } else if token_ref.is_none()
+                && page_count == 0
+                && !express_dir_tree
+                && delimiter_opt.is_none()
+                && cur_until.is_some()
+                && control.scoped_prefix().is_none()
+                && let Some(gear1) = control.first_page_max_keys()
+            {
+                Some(
+                    ctx.max_keys
+                        .filter(|&m| m > 0)
+                        .map_or(gear1, |m| m.min(gear1)),
+                )
+            } else {
+                ctx.max_keys
+            };
+            let (response, traced) = fetch_hedged_page(
+                ctx,
+                PageFetchMeta {
+                    req_prefix,
+                    start_after: eff_start_after.unwrap_or(""),
                     continuation_token: token_ref,
-                    delimiter: delimiter_opt,
-                    max_keys: req_max_keys,
-                    summary_only: ctx.summary_only,
-                    want_trace_headers: ctx.trace_writer.is_some(),
-                };
-                async move { ctx.s3_client.list_objects_v2(&req).await }
-            },
-        )
-        .await?;
-        let page = response.page;
-        let is_truncated = page.is_truncated;
-        let is_truncated_reported = page.is_truncated_reported;
-        let next_token = page.next_continuation_token;
-        let key_count_opt = page.key_count;
-        let cp_count = page.common_prefixes.len() as i32;
-        common_prefixes_count = common_prefixes_count.saturating_add(page.common_prefixes.len());
-
-        write_trace(
-            ctx,
-            traced.event(ctx, response.status).map(|mut event| {
-                event.is_truncated = is_truncated;
-                event.next_continuation_token = next_token.clone();
-                event.next_continuation_token_present = Some(next_token.is_some());
-                event.key_count = key_count_opt;
-                event.contents_count = Some(page.objects.len() as i32);
-                event.common_prefixes_count = Some(cp_count);
-                event.first_key = page.objects.first_key().map(str::to_string);
-                event.last_key = page.objects.last_key().map(str::to_string);
-                event.request_id = response.request_id;
-                event
-            }),
-        );
+                    retry_attempt,
+                    next_start: &next_start,
+                    op_name: "ListObjectsV2",
+                },
+                || {
+                    let req = ListObjectsV2Request {
+                        prefix: req_prefix,
+                        start_after: eff_start_after,
+                        continuation_token: token_ref,
+                        delimiter: delimiter_opt,
+                        max_keys: req_max_keys,
+                        summary_only: ctx.summary_only,
+                        want_trace_headers: ctx.trace_writer.is_some(),
+                    };
+                    async move { ctx.s3_client.list_objects_v2(&req).await }
+                },
+            )
+            .await?;
+            let page = response.page;
+            common_prefixes_count =
+                common_prefixes_count.saturating_add(page.common_prefixes.len());
+            emit_list_v2_trace(
+                ctx,
+                traced,
+                response.status,
+                &page,
+                &page.next_continuation_token,
+                response.request_id,
+            );
+            (
+                page.objects,
+                page.common_prefixes,
+                page.is_truncated,
+                page.is_truncated_reported,
+                page.next_continuation_token,
+                Some(traced),
+                false,
+            )
+        };
 
         let shaping = control.shaping();
         let (until, end_exclusive) = control.current_end_spec();
         let upper = core::UpperBound::from_parts(until.as_deref(), end_exclusive);
-        let (batch, prefixes) = if express_dir_tree {
+        let (mut batch, prefixes) = if express_dir_tree {
             let filtered = filter_express_dir_page(
-                page.objects,
-                page.common_prefixes,
+                page_objects,
+                page_prefixes,
                 req_prefix,
                 &mut express.subdirs,
                 &mut express.seen_subdirs,
@@ -622,9 +684,10 @@ async fn flat_list(
             })?;
             (filtered, Vec::new())
         } else {
-            (page.objects, page.common_prefixes)
+            (page_objects, page_prefixes)
         };
         if can_record_bounds
+            && !from_stashed
             && page_token.is_none()
             && let (Some(bounds), Some(fk)) = (side_bounds, batch.first_key())
         {
@@ -634,33 +697,64 @@ async fn flat_list(
                 bounds.note_empty_gap(start_after, fk);
             }
         }
+        let mut stashed_entire_page = false;
+        if can_record_bounds
+            && !from_stashed
+            && segment_index == 0
+            && page_count == 0
+            && start_after.is_empty()
+            && page_token.is_none()
+            && !batch.is_empty()
+            && order_violation(&batch, "").is_none()
+            && let Some(bounds) = side_bounds
+        {
+            batch.page_hints |= core::PAGE_HINT_SORTED;
+            if upper.key().is_some() && batch.first_key().is_some_and(|fk| !upper.accepts(fk)) {
+                bounds.stash_first_page(std::mem::take(&mut batch), is_truncated);
+                stashed_entire_page = true;
+            } else if upper.key().is_none() {
+                bounds.stash_first_page(batch.clone(), is_truncated);
+            }
+        }
+        drop(seg0_page1_guard);
         let allow_unordered = is_s3_express && until.is_none() && start_after.is_empty();
-        let shaped = shape_page(
-            batch,
-            prefixes,
-            &mut next_start,
-            ShapePageSpec {
-                start_after,
-                upper,
-                emit_common_prefixes,
-                allow_unordered,
-            },
-        )
-        .map_err(|violation| {
-            FlatRuntimeError::new(
-                ErrorKind::InconsistentListing,
-                format!(
-                    "ListObjectsV2 returned keys out of order ({}); the endpoint \
-                     breaks the S3 listing contract",
-                    violation
-                ),
-                next_start.clone(),
+        let shaped = if stashed_entire_page {
+            ShapedPage {
+                batch: ObjectPage::new(),
+                ended: true,
+                objects: 0,
+                discarded_oob: 0,
+            }
+        } else {
+            shape_page(
+                batch,
+                prefixes,
+                &mut next_start,
+                ShapePageSpec {
+                    start_after: eff_start_after.unwrap_or(""),
+                    upper,
+                    emit_common_prefixes,
+                    allow_unordered,
+                },
             )
-        })?;
+            .map_err(|violation| {
+                FlatRuntimeError::new(
+                    ErrorKind::InconsistentListing,
+                    format!(
+                        "ListObjectsV2 returned keys out of order ({}); the endpoint \
+                         breaks the S3 listing contract",
+                        violation
+                    ),
+                    next_start.clone(),
+                )
+            })?
+        };
         let mut batch = shaped.batch;
         is_ended = shaped.ended;
         object_count = object_count.saturating_add(shaped.objects);
-        let next_tok_res = if is_ended {
+        ctx.g_state
+            .add_read_amp_counts(shaped.objects, shaped.discarded_oob);
+        let next_tok_res = if is_ended || from_stashed {
             Ok(None)
         } else {
             advance_v2_token(
@@ -673,7 +767,13 @@ async fn flat_list(
                 &mut cycle_tokens,
             )
         };
+        let has_more = if from_stashed {
+            is_truncated && !is_ended
+        } else {
+            matches!(next_tok_res, Ok(Some(_)))
+        };
         if can_record_bounds
+            && !from_stashed
             && !is_ended
             && matches!(next_tok_res, Ok(None))
             && let Some(bounds) = side_bounds
@@ -684,12 +784,27 @@ async fn flat_list(
                 bounds.note_eof_after(&next_start);
             }
         }
-        if matches!(next_tok_res, Ok(Some(_))) {
+        if has_more {
             if page_count == 0 {
                 control.adapt_wan_min_pages(ctx.window.latency_ms());
             }
-            control.record_page(&next_start);
-            control.record_sample(&batch);
+            // Prevent Gear-1 sub-page-size fetches from inflating split page counts
+            // until cumulative accepted keys reach a full page, without blocking
+            // runtime splitting when an explicit small `--max-keys` was requested.
+            let full_page = ctx.max_keys.filter(|&c| c > 0).unwrap_or(1000);
+            let small_gear = !from_stashed && req_max_keys.is_some_and(|m| m > 0 && m < full_page);
+            if small_gear {
+                small_gear_keys = small_gear_keys.saturating_add(shaped.objects);
+            }
+            if !small_gear || small_gear_keys >= 1000 {
+                if small_gear {
+                    small_gear_keys = 0;
+                }
+                control.record_page(&next_start);
+                control.record_sample(&batch);
+            } else {
+                control.advance_cursor_only(&next_start);
+            }
         } else {
             control.advance_cursor_only(&next_start);
         }
@@ -714,6 +829,13 @@ async fn flat_list(
         if is_ended {
             break;
         }
+        if from_stashed {
+            if is_truncated {
+                seeded_start_after = Some(next_start.clone());
+                continue;
+            }
+            break;
+        }
 
         match next_tok_res? {
             Some(tok) => {
@@ -725,21 +847,23 @@ async fn flat_list(
             }
             None => {
                 // Pagination complete — emit final trace event.
-                write_trace(
-                    ctx,
-                    TracedRequest {
-                        latency_ms: 0,
-                        hedged: false,
-                        ..traced
-                    }
-                    .event(ctx, 200)
-                    .map(|mut event| {
-                        event.key_count = Some(0);
-                        event.contents_count = Some(0);
-                        event.common_prefixes_count = Some(0);
-                        event
-                    }),
-                );
+                if let Some(traced) = traced_opt {
+                    write_trace(
+                        ctx,
+                        TracedRequest {
+                            latency_ms: 0,
+                            hedged: false,
+                            ..traced
+                        }
+                        .event(ctx, 200)
+                        .map(|mut event| {
+                            event.key_count = Some(0);
+                            event.contents_count = Some(0);
+                            event.common_prefixes_count = Some(0);
+                            event
+                        }),
+                    );
+                }
                 break;
             }
         }
@@ -1420,6 +1544,8 @@ struct ShapedPage {
     ended: bool,
     /// Objects among the rows (folder rows excluded).
     objects: usize,
+    /// Object keys discarded past the segment's upper bound.
+    discarded_oob: usize,
 }
 
 /// First row index outside the segment's upper boundary (O(log N), zero alloc).
@@ -1470,10 +1596,12 @@ fn shape_page(
         batch.page_hints &= !crate::core::PAGE_HINT_SORTED;
     }
     let mut ended = false;
+    let mut discarded_oob = 0usize;
     if let Some(end) = spec.upper.key() {
         let cut = page_cut_at(&batch, spec.upper);
         if cut < batch.len() {
             debug!("Segment boundary reached at key: {}", batch.key(cut));
+            discarded_oob = batch.len() - cut;
             batch.truncate(cut);
             ended = true;
         } else if !spec.upper.is_exclusive()
@@ -1520,6 +1648,7 @@ fn shape_page(
         batch,
         ended,
         objects,
+        discarded_oob,
     })
 }
 

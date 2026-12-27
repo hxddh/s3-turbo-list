@@ -125,27 +125,17 @@ async fn resolve_check_credentials(
             }),
             None,
         ),
-        Ok(Err(crate::s3::credentials::CredsError::Missing(m))) => (
-            json!({"found": false, "error": m}),
-            Some(Failure::from_error_kind(
-                crate::error::ErrorKind::MissingCredentials,
-                crate::error::MISSING_CREDENTIALS_MESSAGE,
-            )),
-        ),
-        Ok(Err(crate::s3::credentials::CredsError::Transient(m))) => (
-            json!({"found": false, "error": m}),
-            Some(Failure::from_error_kind(
-                crate::error::ErrorKind::CredentialsTransient,
-                format!("credential provider failed transiently: {m}"),
-            )),
-        ),
-        Ok(Err(crate::s3::credentials::CredsError::Provider(m))) => (
-            json!({"found": false, "error": m}),
-            Some(Failure::from_error_kind(
-                crate::error::ErrorKind::CredentialsProvider,
-                format!("credential provider failed: {m}"),
-            )),
-        ),
+        Ok(Err(e)) => {
+            let err_text = match &e {
+                crate::s3::credentials::CredsError::Missing(m)
+                | crate::s3::credentials::CredsError::Transient(m)
+                | crate::s3::credentials::CredsError::Provider(m) => m.as_str(),
+            };
+            (
+                json!({"found": false, "error": err_text}),
+                Some(super::run::creds_error_to_failure(e)),
+            )
+        }
         Err(_) => (
             json!({"found": false, "error": "timed out resolving credentials"}),
             Some(Failure::from_error_kind(
@@ -236,14 +226,11 @@ fn classify_probe_failure(probe: &crate::compat_probe::CompatProbeReport) -> Opt
             failed,
         )
     } else if primary_are_setup {
-        let picked = primary_errors
+        let (chosen, kind) = primary_errors
             .iter()
             .copied()
-            .find_map(|t| t.classified_error_kind().map(|k| (t, k)));
-        let (chosen, kind) = match picked {
-            Some((t, k)) => (Some(t), k),
-            None => (failed, crate::error::ErrorKind::AccessDenied),
-        };
+            .find_map(|t| t.classified_error_kind().map(|k| (Some(t), k)))
+            .unwrap_or((failed, crate::error::ErrorKind::AccessDenied));
         let msg = chosen
             .and_then(|t| t.error_message.clone())
             .unwrap_or(message);
@@ -255,13 +242,13 @@ fn classify_probe_failure(probe: &crate::compat_probe::CompatProbeReport) -> Opt
         };
         (f, chosen)
     } else {
-        let picked = primary_errors
+        let (chosen, kind) = primary_errors
             .iter()
             .copied()
             .find_map(|t| {
                 t.classified_error_kind()
                     .filter(|k| !k.is_setup_error())
-                    .map(|k| (t, k))
+                    .map(|k| (Some(t), k))
             })
             .or_else(|| {
                 primary_errors
@@ -271,12 +258,9 @@ fn classify_probe_failure(probe: &crate::compat_probe::CompatProbeReport) -> Opt
                         !t.classified_error_kind()
                             .is_some_and(crate::error::ErrorKind::is_setup_error)
                     })
-                    .map(|t| (t, crate::error::ErrorKind::Unknown))
-            });
-        let (chosen, kind) = match picked {
-            Some((t, k)) => (Some(t), k),
-            None => (failed, crate::error::ErrorKind::Unknown),
-        };
+                    .map(|t| (Some(t), crate::error::ErrorKind::Unknown))
+            })
+            .unwrap_or((failed, crate::error::ErrorKind::Unknown));
         let msg = chosen
             .and_then(|t| t.error_message.clone())
             .unwrap_or(message);
@@ -330,32 +314,29 @@ pub fn run(cli: &Cli) -> Outcome {
             offline_dry_creds()
         }
     };
+    let attach_skeleton =
+        |res: &mut RunResult, s: &super::job::SideSpec, creds: serde_json::Value, region: &str| {
+            if url.is_some() {
+                res.source = Some(s.describe(Some(region)));
+            }
+            res.check = Some(build_report_skeleton(url.as_ref(), s, creds, region).1);
+        };
 
     // Validate `--trace` before network I/O and even on `--dry-run`, matching `list` and `diff`.
     if let Some(path) = cli.global.trace.as_deref()
         && let Err(failure) = super::job::check_trace_path(path)
     {
-        let region = env_region();
-        if url.is_some() {
-            result.source = Some(side.describe(Some(&region)));
-        }
         let early_creds = if dry_run || no_sign_request {
             dry_creds_json()
         } else {
             json!({"found": false})
         };
-        let (_, report) = build_report_skeleton(url.as_ref(), &side, early_creds, &region);
-        result.check = Some(report);
+        attach_skeleton(&mut result, &side, early_creds, &env_region());
         return fail(result, failure);
     }
 
     if dry_run {
-        let region = env_region();
-        let (_, report) = build_report_skeleton(url.as_ref(), &side, dry_creds_json(), &region);
-        if url.is_some() {
-            result.source = Some(side.describe(Some(&region)));
-        }
-        result.check = Some(report);
+        attach_skeleton(&mut result, &side, dry_creds_json(), &env_region());
         result.status = super::result::Status::Planned;
         return Outcome::plain(result);
     }
@@ -367,13 +348,7 @@ pub fn run(cli: &Cli) -> Outcome {
     {
         Ok(rt) => rt,
         Err(e) => {
-            let region = env_region();
-            if url.is_some() {
-                result.source = Some(side.describe(Some(&region)));
-            }
-            let (_, report) =
-                build_report_skeleton(url.as_ref(), &side, json!({"found": false}), &region);
-            result.check = Some(report);
+            attach_skeleton(&mut result, &side, json!({"found": false}), &env_region());
             return fail(result, Failure::internal(format!("tokio runtime: {}", e)));
         }
     };
@@ -385,11 +360,11 @@ pub fn run(cli: &Cli) -> Outcome {
     let last_region = std::sync::Mutex::new(env_region());
     let report = rt.block_on(async {
         let check_fut = async {
-            let sdk_region_hint = if side.endpoint.is_none() {
-                side.region.as_deref()
-            } else {
-                None
-            };
+            let sdk_region_hint = side
+                .endpoint
+                .is_none()
+                .then_some(side.region.as_deref())
+                .flatten();
             let shared = crate::tasks_s3::S3TaskContext::try_load_s3_shared(
                 &cfg.s3,
                 sdk_region_hint,
@@ -510,11 +485,7 @@ pub fn run(cli: &Cli) -> Outcome {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            if url.is_some() {
-                result.source = Some(side.describe(Some(&region)));
-            }
-            let (_, report) = build_report_skeleton(url.as_ref(), &side, creds, &region);
-            result.check = Some(report);
+            attach_skeleton(&mut result, &side, creds, &region);
             result.fail(failure);
         }
     }

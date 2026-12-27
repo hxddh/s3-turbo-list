@@ -72,6 +72,9 @@ pub struct StartupDiscovery {
     /// prefix-free root page), capped at `MAX_EXACT_DIRECT_KEYS` so exact leaf
     /// scoping never misses root/ancestor files like `_SUCCESS` or `README.md`.
     pub exact_direct_keys: Vec<String>,
+    /// Depth-0 `CommonPrefixes` observed when root returned `>= 500` truncated
+    /// or `> AUTO_CEILING` directories (used for 2-point key-density probing).
+    pub raw_root_prefixes: Vec<String>,
 }
 
 /// Maximum number of direct root/ancestor keys captured for exact leaf-prefix
@@ -161,6 +164,89 @@ pub struct DiscoveryRequest<'a> {
     pub head_progress: Option<&'a crate::core::HeadProgress>,
 }
 
+fn scaled_structural_target(
+    window: &crate::window::Window,
+    base: usize,
+    latency_sized: bool,
+) -> usize {
+    if latency_sized && let Some(cap) = window.latency_target() {
+        base.max(cap.saturating_mul(2).min(crate::window::AUTO_CEILING))
+    } else {
+        base
+    }
+}
+
+/// Accumulator shared by V2 and `--versions` paged structural probes.
+struct ProbePageAcc {
+    page: ProbePage,
+    pages: usize,
+}
+
+struct RawProbePage {
+    keys_len: usize,
+    first_key: Option<String>,
+    last_key: Option<String>,
+    direct_keys: Vec<String>,
+    prefixes: Vec<String>,
+    truncated: bool,
+    can_continue: bool,
+}
+
+impl ProbePageAcc {
+    fn new() -> Self {
+        Self {
+            page: ProbePage {
+                prefixes: Vec::new(),
+                truncated: false,
+                keys: 0,
+                first_key: None,
+                last_key: None,
+                direct_keys: Vec::new(),
+            },
+            pages: 0,
+        }
+    }
+
+    fn absorb(&mut self, parent: &str, max_pages: usize, raw: RawProbePage) -> bool {
+        self.pages += 1;
+        self.page.keys += raw.keys_len;
+        if self.page.keys <= MAX_EXACT_DIRECT_KEYS {
+            self.page.direct_keys.extend(raw.direct_keys);
+        } else if !self.page.direct_keys.is_empty() {
+            self.page.direct_keys.clear();
+        }
+        if self.page.first_key.is_none() {
+            self.page.first_key = raw.first_key;
+        }
+        if raw.last_key.is_some() {
+            self.page.last_key = raw.last_key;
+        }
+        self.page.truncated = raw.truncated;
+        let more = !raw.prefixes.is_empty();
+        let wide_scale_page1 = self.pages == 1
+            && raw.truncated
+            && self.page.keys <= 4
+            && wide_prefix_scale_sample(parent, &raw.prefixes).is_some();
+        let will_continue = raw.truncated
+            && more
+            && self.pages < max_pages
+            && raw.can_continue
+            && !wide_scale_page1;
+        self.page.prefixes.extend(raw.prefixes);
+        will_continue
+    }
+
+    fn finish(mut self, dedup_direct: bool) -> ProbePage {
+        if self.page.truncated {
+            self.page.direct_keys.clear();
+        } else if dedup_direct {
+            self.page.direct_keys.sort();
+            self.page.direct_keys.dedup();
+        }
+        self.page
+    }
+}
+
 /// Discover key-space boundaries by probing real CommonPrefixes, scaling the
 /// structural boundary cap dynamically with `window.latency_target()` when
 /// `latency_sized` is true (auto-concurrency mode on high-latency WAN endpoints)
@@ -183,13 +269,8 @@ pub async fn discover_startup_boundaries_sized(
     } = req;
     let root_start_after = start_after.filter(|s| !s.is_empty()).map(str::to_string);
     let target_window = std::sync::Arc::clone(window);
-    let dynamic_target = move || -> usize {
-        if latency_sized && let Some(cap) = target_window.latency_target() {
-            return target_boundaries.max(cap.saturating_mul(2).min(crate::window::AUTO_CEILING));
-        }
-        target_boundaries
-    };
-    let early_target_window = std::sync::Arc::clone(window);
+    let dynamic_target =
+        move || scaled_structural_target(&target_window, target_boundaries, latency_sized);
     let first_key_probe = {
         let client = client.clone();
         let window = std::sync::Arc::clone(window);
@@ -224,52 +305,61 @@ pub async fn discover_startup_boundaries_sized(
         |p, max_pages| {
             let client = client.clone();
             let window = std::sync::Arc::clone(window);
-            let early_window = std::sync::Arc::clone(&early_target_window);
             let bucket = bucket.to_string();
             let page_start_after = root_start_after
                 .as_ref()
                 .filter(|sa| sa.starts_with(&p))
                 .cloned();
             async move {
-                let compute_early_cap = || {
-                    if latency_sized {
-                        early_window
-                            .latency_target()
-                            .map_or(target_boundaries, |c| {
-                                target_boundaries
-                                    .max(c.saturating_mul(2).min(crate::window::AUTO_CEILING))
-                            })
-                    } else {
-                        target_boundaries
-                    }
-                };
+                let mut acc = ProbePageAcc::new();
                 if versions {
-                    return versions_probe_page(
-                        &VersionsProbeEnv {
-                            client: &client,
-                            bucket: &bucket,
-                            window: &window,
+                    let (mut key_marker, mut version_marker): (Option<String>, Option<String>) =
+                        (page_start_after.filter(|s| !s.is_empty()), None);
+                    loop {
+                        let got = crate::probe::versions_page(
+                            &window,
                             timeout_secs,
-                        },
-                        &p,
-                        page_start_after.as_deref(),
-                        max_pages,
-                        &|first_page_prefixes| {
-                            let mut early_bounds = first_page_prefixes.to_vec();
-                            early_bounds.sort();
-                            early_bounds.dedup();
-                            emit(&cap_boundaries(early_bounds, compute_early_cap()));
-                        },
-                    )
-                    .await;
+                            &client,
+                            &bucket,
+                            crate::probe::VersionsQuery {
+                                prefix: &p,
+                                delimiter: Some("/"),
+                                key_marker: key_marker.as_deref(),
+                                version_marker: version_marker.as_deref(),
+                                max_keys: None,
+                            },
+                        )
+                        .await?;
+                        let advanced = got.next_key_marker.is_some()
+                            && (got.next_key_marker != key_marker
+                                || got.next_version_marker != version_marker);
+                        let first_key = got.keys.first().cloned();
+                        let last_key = got.keys.last().cloned();
+                        let direct_keys = if acc.page.keys + got.rows <= MAX_EXACT_DIRECT_KEYS {
+                            got.keys
+                        } else {
+                            Vec::new()
+                        };
+                        if !acc.absorb(
+                            &p,
+                            max_pages,
+                            RawProbePage {
+                                keys_len: got.rows,
+                                first_key,
+                                last_key,
+                                direct_keys,
+                                prefixes: got.prefixes,
+                                truncated: got.truncated,
+                                can_continue: advanced,
+                            },
+                        ) {
+                            return Ok(acc.finish(true));
+                        }
+                        key_marker = got.next_key_marker;
+                        version_marker = got.next_version_marker;
+                    }
                 }
-                let mut prefixes: Vec<String> = Vec::new();
-                let mut total_keys = 0usize;
-                let mut direct_keys: Vec<String> = Vec::new();
-                let mut first: Option<String> = None;
-                let mut last: Option<String> = None;
                 let mut token: Option<String> = None;
-                let mut pages = 0usize;
                 loop {
                     let response = crate::probe::send(&window, timeout_secs, || {
                         let client = client.clone();
@@ -289,59 +379,32 @@ pub async fn discover_startup_boundaries_sized(
                         async move { client.list_objects_v2(&req).await }
                     })
                     .await?;
-                    pages += 1;
                     let page = response.page;
-                    let keys = page.objects.len();
-                    let first_key = page.objects.first_key().map(str::to_string);
-                    let last_key = page.objects.last_key().map(str::to_string);
-                    total_keys += keys;
-                    if total_keys <= MAX_EXACT_DIRECT_KEYS {
-                        for i in 0..keys {
-                            direct_keys.push(page.objects.key(i).to_string());
-                        }
-                    } else if !direct_keys.is_empty() {
-                        direct_keys.clear();
-                    }
-                    if first.is_none() {
-                        first = first_key;
-                    }
-                    if last_key.is_some() {
-                        last = last_key;
-                    }
-                    let page_prefixes = page.common_prefixes;
-                    let truncated = page.is_truncated;
-                    let more = !page_prefixes.is_empty();
+                    let objs = page.objects;
+                    let keys_len = objs.len();
+                    let first_key = objs.first_key().map(str::to_string);
+                    let last_key = objs.last_key().map(str::to_string);
+                    let direct_keys = if acc.page.keys + keys_len <= MAX_EXACT_DIRECT_KEYS {
+                        (0..keys_len).map(|i| objs.key(i).to_string()).collect()
+                    } else {
+                        Vec::new()
+                    };
                     token = page.next_continuation_token;
-                    let wide_scale_page1 = pages == 1
-                        && truncated
-                        && total_keys <= 4
-                        && wide_prefix_scale_sample(&p, &page_prefixes).is_some();
-                    let will_continue = truncated
-                        && more
-                        && pages < max_pages
-                        && token.is_some()
-                        && !wide_scale_page1;
-                    if will_continue && pages == 1 {
-                        let mut early_bounds = page_prefixes.clone();
-                        early_bounds.sort();
-                        early_bounds.dedup();
-                        emit(&cap_boundaries(early_bounds, compute_early_cap().min(8)));
+                    if !acc.absorb(
+                        &p,
+                        max_pages,
+                        RawProbePage {
+                            keys_len,
+                            first_key,
+                            last_key,
+                            direct_keys,
+                            prefixes: page.common_prefixes,
+                            truncated: page.is_truncated,
+                            can_continue: token.is_some(),
+                        },
+                    ) {
+                        return Ok(acc.finish(false));
                     }
-                    prefixes.extend(page_prefixes);
-                    if will_continue {
-                        continue;
-                    }
-                    if truncated {
-                        direct_keys.clear();
-                    }
-                    break Ok(ProbePage {
-                        prefixes,
-                        truncated,
-                        keys: total_keys,
-                        first_key: first,
-                        last_key: last,
-                        direct_keys,
-                    });
                 }
             }
         },
@@ -349,93 +412,6 @@ pub async fn discover_startup_boundaries_sized(
         head_progress,
     )
     .await
-}
-
-struct VersionsProbeEnv<'a> {
-    client: &'a crate::s3::S3Client,
-    bucket: &'a str,
-    window: &'a crate::window::Window,
-    timeout_secs: u64,
-}
-
-/// The structural probe of a `list --versions` run: the same pages over
-/// ListObjectVersions, whose keys include those with only a delete marker
-/// left (a namespace of deleted keys is empty to ListObjectsV2, and would
-/// list as one segment). Keys are counted in versions, as its listing pages
-/// are.
-async fn versions_probe_page(
-    env: &VersionsProbeEnv<'_>,
-    prefix: &str,
-    start_after: Option<&str>,
-    max_pages: usize,
-    early_emit: &(dyn Fn(&[String]) + Sync),
-) -> Result<ProbePage, String> {
-    let mut page = ProbePage {
-        prefixes: Vec::new(),
-        truncated: false,
-        keys: 0,
-        first_key: None,
-        last_key: None,
-        direct_keys: Vec::new(),
-    };
-    let (mut key_marker, mut version_marker): (Option<String>, Option<String>) = (
-        start_after.filter(|s| !s.is_empty()).map(str::to_string),
-        None,
-    );
-    for pages in 1.. {
-        let got = crate::probe::versions_page(
-            env.window,
-            env.timeout_secs,
-            env.client,
-            env.bucket,
-            crate::probe::VersionsQuery {
-                prefix,
-                delimiter: Some("/"),
-                key_marker: key_marker.as_deref(),
-                version_marker: version_marker.as_deref(),
-                max_keys: None,
-            },
-        )
-        .await?;
-        page.keys += got.rows;
-        if page.keys <= MAX_EXACT_DIRECT_KEYS {
-            page.direct_keys.extend(got.keys.iter().cloned());
-        } else if !page.direct_keys.is_empty() {
-            page.direct_keys.clear();
-        }
-        if page.first_key.is_none() {
-            page.first_key = got.keys.first().cloned();
-        }
-        if let Some(last) = got.keys.last() {
-            page.last_key = Some(last.clone());
-        }
-        page.truncated = got.truncated;
-        let more = !got.prefixes.is_empty();
-        let advanced = got.next_key_marker.is_some()
-            && (got.next_key_marker != key_marker || got.next_version_marker != version_marker);
-        let wide_scale_page1 = pages == 1
-            && got.truncated
-            && page.keys <= 4
-            && wide_prefix_scale_sample(prefix, &got.prefixes).is_some();
-        let will_continue =
-            got.truncated && more && pages < max_pages && advanced && !wide_scale_page1;
-        if will_continue && pages == 1 {
-            early_emit(&got.prefixes);
-        }
-        page.prefixes.extend(got.prefixes);
-        if !will_continue {
-            break;
-        }
-        key_marker = got.next_key_marker;
-        version_marker = got.next_version_marker;
-    }
-    if page.truncated {
-        page.direct_keys.clear();
-    } else {
-        page.direct_keys.sort();
-        page.direct_keys.dedup();
-    }
-    Ok(page)
 }
 
 /// One structural probe's page: the CommonPrefixes it found and whether more
@@ -486,6 +462,42 @@ fn flat_run(parent: &str, depth: usize, page: &ProbePage) -> Option<FlatRun> {
     })
 }
 
+/// Prune `frontier` against live Segment-0 progress, returning `Some(cap)` when
+/// Segment 0 has already covered enough of this level that deeper BFS should stop.
+fn prune_frontier_by_head_progress(
+    hp: &crate::core::HeadProgress,
+    min_frontier: usize,
+    frontier: &mut Vec<String>,
+    boundaries: &mut BTreeSet<String>,
+    tree_complete: &mut bool,
+) -> Option<usize> {
+    let (pages, cursor) = hp.snapshot();
+    if pages < 1 || cursor.is_empty() || frontier.len() < min_frontier {
+        return None;
+    }
+    let before = frontier.len();
+    frontier.retain(|p| p.as_str() >= cursor.as_str() || cursor.starts_with(p.as_str()));
+    let passed = before.saturating_sub(frontier.len());
+    if passed > 0 {
+        *tree_complete = false;
+    }
+    if frontier.is_empty() {
+        boundaries.retain(|b| b.as_str() > cursor.as_str());
+        return Some(2);
+    }
+    if passed >= 2 {
+        let est_rem = (pages as usize)
+            .saturating_mul(frontier.len())
+            .div_ceil(passed)
+            .max(1);
+        if est_rem <= 8 {
+            boundaries.retain(|b| b.as_str() > cursor.as_str());
+            return Some(est_rem.max(2));
+        }
+    }
+    None
+}
+
 /// BFS over CommonPrefixes with a page budget per probe: the root probe may
 /// follow up to `STARTUP_DISCOVERY_ROOT_MAX_PAGES` pages, deeper probes one.
 /// The boundaries found so far are handed to `emit` after each level, so the
@@ -508,6 +520,7 @@ where
     let mut expanded_ancestors: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut exact_direct_keys: BTreeSet<String> = BTreeSet::new();
+    let mut raw_root_prefixes: Vec<String> = Vec::new();
     let mut tree_complete = true;
     let mut frontier: Vec<String> = vec![prefix.to_string()];
     let mut probed: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -535,38 +548,18 @@ where
         if depth >= STARTUP_DISCOVERY_MAX_DEPTH && frontier.len() > STARTUP_DISCOVERY_NARROW_WIDTH {
             break;
         }
-        // Live Segment-0 progress feedback: prune prefixes already swept past by
-        // Segment 0, and stop deeper BFS early when Segment 0 has already covered
-        // a large fraction of this level in a handful of pages (small date trees).
         if depth >= 1
             && let Some(hp) = head_progress
+            && let Some(cap) = prune_frontier_by_head_progress(
+                hp,
+                1,
+                &mut frontier,
+                &mut boundaries,
+                &mut tree_complete,
+            )
         {
-            let (pages, cursor) = hp.snapshot();
-            if pages >= 1 && !cursor.is_empty() {
-                let before = frontier.len();
-                frontier
-                    .retain(|p| p.as_str() >= cursor.as_str() || cursor.starts_with(p.as_str()));
-                let passed = before.saturating_sub(frontier.len());
-                if passed > 0 {
-                    tree_complete = false;
-                }
-                if frontier.is_empty() {
-                    boundaries.retain(|b| b.as_str() > cursor.as_str());
-                    small_tree_cap = Some(2);
-                    break;
-                }
-                if passed >= 2 {
-                    let est_rem = (pages as usize)
-                        .saturating_mul(frontier.len())
-                        .div_ceil(passed)
-                        .max(1);
-                    if est_rem <= 8 {
-                        boundaries.retain(|b| b.as_str() > cursor.as_str());
-                        small_tree_cap = Some(est_rem.max(2));
-                        break;
-                    }
-                }
-            }
+            small_tree_cap = Some(cap);
+            break;
         }
         let max_probes_this_level =
             if depth >= 2 && !was_fast_forward_wave && prev_branching_factor >= 4 {
@@ -662,6 +655,12 @@ where
                         if page.prefixes.is_empty() {
                             root_first_key = page.first_key.clone();
                             root_last_key = page.last_key.clone();
+                        } else if (page.truncated && page.prefixes.len() >= 500)
+                            || page.prefixes.len() > crate::window::AUTO_CEILING
+                        {
+                            raw_root_prefixes = page.prefixes.clone();
+                            raw_root_prefixes.sort();
+                            raw_root_prefixes.dedup();
                         }
                     }
                     flat_runs.extend(flat_run(parent, depth, &page));
@@ -715,12 +714,6 @@ where
                         }
                     }
                     if wide_scale_root {
-                        // Wide numeric/hex top-level prefix series (e.g.
-                        // `0000/`..`ffff/`): emit a light spread of Page-1
-                        // prefixes so listing starts immediately on the head
-                        // while `bisect_tails` partitions the entire space via
-                        // `RunScale` in 1-2 RTTs instead of hogging all
-                        // boundary slots in the first 1.5% of the bucket.
                         for child in spread(page.prefixes, 16) {
                             boundaries.insert(child);
                         }
@@ -747,9 +740,6 @@ where
             }
         }
         if was_fast_forward_wave && boundaries.len() >= 16 {
-            // An ancestor in the fast-forwarded chain branched into >= 16
-            // directories; any flat_run found in the single speculatively-probed
-            // leaf directory below it is just one leaf among many siblings.
             flat_runs.retain(|r| !boundaries.contains(&r.prefix));
         }
         // Single-child deep-chain fast-forward: after two consecutive
@@ -792,41 +782,19 @@ where
             prev_branching_factor = bf;
         }
         let target_boundaries = target_fn();
-        // Live Segment-0 progress feedback BEFORE emitting this wave's boundaries
-        // or descending another depth: only when the root listing was NOT
-        // truncated (so `frontier` covers the entire remaining tree, unlike
-        // ultra-wide 52k-prefix Hive buckets where `tails` holds 85%+ of the
-        // key space).
         if !root_page_truncated
             && tails.is_empty()
             && let Some(hp) = head_progress
+            && let Some(cap) = prune_frontier_by_head_progress(
+                hp,
+                2,
+                &mut frontier,
+                &mut boundaries,
+                &mut tree_complete,
+            )
         {
-            let (pages, cursor) = hp.snapshot();
-            if pages >= 1 && !cursor.is_empty() && frontier.len() >= 2 {
-                let before = frontier.len();
-                frontier
-                    .retain(|p| p.as_str() >= cursor.as_str() || cursor.starts_with(p.as_str()));
-                let passed = before.saturating_sub(frontier.len());
-                if passed > 0 {
-                    tree_complete = false;
-                }
-                if frontier.is_empty() {
-                    boundaries.retain(|b| b.as_str() > cursor.as_str());
-                    small_tree_cap = Some(2);
-                    break;
-                }
-                if passed >= 2 {
-                    let est_rem = (pages as usize)
-                        .saturating_mul(frontier.len())
-                        .div_ceil(passed)
-                        .max(1);
-                    if est_rem <= 8 {
-                        boundaries.retain(|b| b.as_str() > cursor.as_str());
-                        small_tree_cap = Some(est_rem.max(2));
-                        break;
-                    }
-                }
-            }
+            small_tree_cap = Some(cap);
+            break;
         }
         let leaf_count = boundaries.len().saturating_sub(expanded_ancestors.len());
         let depth0_early_stop = 16.min(target_boundaries);
@@ -843,13 +811,6 @@ where
         if done_here && flat_runs.is_empty() && tails.is_empty() {
             break;
         }
-        // Never emit a single boundary while still descending (e.g. `["y=2026/"]`):
-        // 1 boundary gives zero parallelism while prematurely truncating Segment 0's
-        // first page and starving `head_progress`. Also hold emitting a medium
-        // complete intermediate frontier (4..=16 dirs, e.g. 10–12 months with
-        // 1 RTT left) so the final leaf wave arrives with `split_count == 0` and
-        // enables exact leaf scoping, without delaying 2–3 dir roots whose
-        // directories may each contain large flat runs.
         let hold_for_exact_leaves = !done_here
             && tree_complete
             && !root_page_truncated
@@ -859,16 +820,15 @@ where
             && frontier.len() >= 4
             && frontier.len() <= 16
             && leaf_count < target_boundaries;
-        if !hold_for_exact_leaves && boundaries.len() >= 2 && boundaries.len() > emitted {
+        if !hold_for_exact_leaves
+            && raw_root_prefixes.is_empty()
+            && boundaries.len() >= 2
+            && boundaries.len() > emitted
+        {
             emitted = boundaries.len();
-            let emit_cap = if root_page_truncated && !tails.is_empty() && boundaries.len() >= 1000 {
-                (target_boundaries / 4).clamp(8, 24).min(target_boundaries)
-            } else {
-                target_boundaries
-            };
             emit(&cap_boundaries(
                 boundaries.iter().cloned().collect(),
-                emit_cap,
+                target_boundaries,
             ));
         }
         if done_here {
@@ -911,13 +871,6 @@ where
         boundaries.into_iter().collect()
     };
     let total_found = all_boundaries.len();
-    // Keep all exact leaf prefixes when they fit within `exact_leaf_limit`
-    // (e.g. a single untruncated root page of 1,000 leaf directories in auto
-    // or high-concurrency mode): dropping a few to match a smaller structural
-    // target would forfeit exact prefix scoping and add hundreds of overshoot
-    // pages, while explicit small `-c` runs stay bounded by `final_target`.
-    // When the root listing stayed truncated with a large tail, reserve budget
-    // so the sampled head does not monopolize all segments at 10x+ density.
     let mut cap_limit = if all_exact_leaf {
         final_target.max(total_found)
     } else if root_page_truncated && !tails.is_empty() && total_found >= 1000 {
@@ -949,6 +902,11 @@ where
         tails,
         exact_leaf_prefixes,
         exact_direct_keys,
+        raw_root_prefixes: if exact_leaf_prefixes {
+            Vec::new()
+        } else {
+            raw_root_prefixes
+        },
     }
 }
 
@@ -1444,39 +1402,24 @@ async fn size_flat_runs(
             })
         };
         async move {
-            if use_dense {
-                match crate::flat_cut::size_run_pages_dense(
+            let res = if use_dense {
+                crate::flat_cut::size_run_pages_dense(
                     &run.first_key,
                     &run.last_key,
                     &run.prefix,
                     &scoped,
                 )
                 .await
-                {
-                    Ok(Some(d)) => Some(RunSpan::Dense(d)),
-                    Ok(None) => None,
-                    Err(e) => {
-                        log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
-                        None
-                    }
-                }
+                .map(|o| o.map(RunSpan::Dense))
             } else {
-                match crate::flat_cut::size_run_pages(
-                    &run.first_key,
-                    &run.last_key,
-                    &run.prefix,
-                    &scoped,
-                )
-                .await
-                {
-                    Ok(Some(c)) => Some(RunSpan::Coarse(c)),
-                    Ok(None) => None,
-                    Err(e) => {
-                        log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
-                        None
-                    }
-                }
-            }
+                crate::flat_cut::size_run_pages(&run.first_key, &run.last_key, &run.prefix, &scoped)
+                    .await
+                    .map(|o| o.map(RunSpan::Coarse))
+            };
+            res.unwrap_or_else(|e| {
+                log::debug!("Sizing flat run '{}' failed: {}", run.prefix, e);
+                None
+            })
         }
     }))
     .await;
@@ -2157,27 +2100,37 @@ pub(crate) async fn partition_wide_prefix_tail_with_scale_emitting<F, Fut, E>(
     tail_run: &FlatRun,
     scale: &crate::flat_cut::RunScale,
     budget: usize,
+    min_dirs_per_seg: usize,
     probe: F,
     emit: E,
-) -> Vec<String>
+) -> (Vec<String>, Option<usize>)
 where
     F: Fn(Option<String>) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Option<String>, String>> + Send,
     E: Fn(&[String]) + Send + Sync,
 {
     let probe_erased = |sa: Option<String>| -> OptKeyProbeFut<'_> { Box::pin(probe(sa)) };
-    partition_wide_prefix_tail_erased(tail_run, scale, budget, &probe_erased, &emit).await
+    partition_wide_prefix_tail_erased(
+        tail_run,
+        scale,
+        budget,
+        min_dirs_per_seg.max(1),
+        &probe_erased,
+        &emit,
+    )
+    .await
 }
 
 async fn partition_wide_prefix_tail_erased(
     tail_run: &FlatRun,
     scale: &crate::flat_cut::RunScale,
     budget: usize,
+    min_dirs_per_seg: usize,
     probe: OptKeyProbe<'_>,
     emit: CutEmit<'_>,
-) -> Vec<String> {
+) -> (Vec<String>, Option<usize>) {
     if budget == 0 {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let prefix = tail_run.prefix.as_str();
     let first_prefix = tail_run.first_key.as_str();
@@ -2189,12 +2142,12 @@ async fn partition_wide_prefix_tail_erased(
             .await
         {
             Ok(Some(d)) => d,
-            _ => return Vec::new(),
+            _ => return (Vec::new(), None),
         };
     let last_hit = match dense.last_hit_key {
         Some(k) => k,
         None if dense.reached == 1 => last_prefix.to_string(),
-        None => return Vec::new(),
+        None => return (Vec::new(), None),
     };
     // Accept both full-linearity (`dense.contiguous`, reached >= 4) and short
     // dense prefix series (1,001–4,000 prefixes, 1 <= reached < 4) whose last
@@ -2210,7 +2163,7 @@ async fn partition_wide_prefix_tail_erased(
         {
             pos.max(dense.reached as f64)
         }
-        _ => return Vec::new(),
+        _ => return (Vec::new(), None),
     };
 
     // Refine the upper edge of the scale AND check past the scale alphabet
@@ -2253,11 +2206,19 @@ async fn partition_wide_prefix_tail_erased(
     } else {
         0
     };
-    let scale_share = budget.saturating_sub(post_share).max(1);
-    let min_step = 1.0 / (page_prefixes.max(1) as f64);
+    let page_p = page_prefixes.max(1);
+    let tail_span = (end_pos - 1.0).max(0.0);
+    let est_tail_dirs = (tail_span * (page_p as f64)).round() as usize;
+    let est_total_dirs = post_key
+        .is_none()
+        .then_some((end_pos * (page_p as f64)).round().max(page_p as f64) as usize);
+    let mut scale_share = budget.saturating_sub(post_share).max(1);
+    if min_dirs_per_seg >= 2 && post_key.is_none() {
+        scale_share = scale_share.min(est_tail_dirs.div_ceil(min_dirs_per_seg).max(1));
+    }
+    let min_step = (min_dirs_per_seg as f64) / (page_p as f64);
     // Page 1 already produced boundaries covering `[0.0, 1.0]` (`first_prefix..=last_prefix`);
     // synthesize tail cuts strictly across `(1.0, end_pos]` so we never re-cut Page 1 into slivers.
-    let tail_span = (end_pos - 1.0).max(0.0);
     let step = (tail_span / (scale_share as f64)).max(min_step);
 
     let mut cuts = crate::flat_cut::synthesize_scale_cuts_step_with_scale(
@@ -2275,9 +2236,9 @@ async fn partition_wide_prefix_tail_erased(
     // Defense-in-depth: if a wide tail spans many prefixes past Page 1 yet the
     // modeled scale produced very few distinct cuts (e.g. coarse integer token
     // passed directly), return empty so startup falls back to open bisection.
-    let achievable = scale_share.min((tail_span * (page_prefixes.max(1) as f64)).floor() as usize);
+    let achievable = scale_share.min(est_tail_dirs);
     if post_key.is_none() && achievable >= 4 && cuts.len() < achievable / 4 {
-        return Vec::new();
+        return (Vec::new(), est_total_dirs);
     }
     let collector = CutCollector::new(budget, emit);
     collector.push_and_emit(&cuts);
@@ -2300,7 +2261,7 @@ async fn partition_wide_prefix_tail_erased(
         }
     }
 
-    collector.into_sorted_vec()
+    (collector.into_sorted_vec(), est_total_dirs)
 }
 
 /// Whole-page offsets strictly inside `(0, span_pages)` for `count` extra cuts,

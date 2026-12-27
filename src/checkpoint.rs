@@ -1291,7 +1291,7 @@ pub struct WalCommitter {
 }
 
 impl WalCommitter {
-    fn build(
+    pub(crate) fn build(
         dir: Option<PathBuf>,
         run_tag: String,
         identity: CheckpointIdentity,
@@ -1333,48 +1333,6 @@ impl WalCommitter {
                 final_express_part_tainted: false,
             }),
         }
-    }
-
-    /// Create a committer backed by local directory `dir` (`_checkpoint`).
-    pub fn new(
-        dir: PathBuf,
-        run_tag: String,
-        identity: CheckpointIdentity,
-        first_part: usize,
-        initial_seq: u64,
-        existing_chunks: Vec<CommittedChunk>,
-        rotate_rows: usize,
-    ) -> Self {
-        Self::build(
-            Some(dir),
-            run_tag,
-            identity,
-            first_part,
-            initial_seq,
-            existing_chunks,
-            rotate_rows,
-        )
-    }
-
-    /// Create an in-memory ledger committer for `-o s3://` runs (persistence is
-    /// handled asynchronously by `S3Output` via `_checkpoint`).
-    pub fn new_s3(
-        run_tag: String,
-        identity: CheckpointIdentity,
-        first_part: usize,
-        initial_seq: u64,
-        existing_chunks: Vec<CommittedChunk>,
-        rotate_rows: usize,
-    ) -> Self {
-        Self::build(
-            None,
-            run_tag,
-            identity,
-            first_part,
-            initial_seq,
-            existing_chunks,
-            rotate_rows,
-        )
     }
 
     pub fn with_express_dir_tree(self, enabled: bool) -> Self {

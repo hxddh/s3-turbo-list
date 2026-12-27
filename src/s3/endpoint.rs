@@ -192,8 +192,9 @@ impl BucketEndpoint {
         })
     }
 
-    /// Validate a custom `--endpoint-url` without fabricating a dummy bucket name.
-    pub fn validate_custom_endpoint(raw_ep: &str) -> Result<(), String> {
+    fn parse_custom_endpoint_uri(
+        raw_ep: &str,
+    ) -> Result<crate::redact::ValidatedHttpUri<'_>, String> {
         let safe_ep = || crate::redact::redact_url(raw_ep);
         let parsed = crate::redact::parse_validated_http_uri(raw_ep.trim())
             .map_err(|reason| format!("invalid endpoint URL '{}': {reason}", safe_ep()))?;
@@ -203,7 +204,12 @@ impl BucketEndpoint {
                 safe_ep()
             ));
         }
-        Ok(())
+        Ok(parsed)
+    }
+
+    /// Validate a custom `--endpoint-url` without fabricating a dummy bucket name.
+    pub fn validate_custom_endpoint(raw_ep: &str) -> Result<(), String> {
+        Self::parse_custom_endpoint_uri(raw_ep).map(|_| ())
     }
 
     fn resolve_custom(
@@ -213,14 +219,7 @@ impl BucketEndpoint {
         force_path_style: bool,
     ) -> Result<Self, String> {
         let safe_ep = || crate::redact::redact_url(raw_ep);
-        let parsed = crate::redact::parse_validated_http_uri(raw_ep.trim())
-            .map_err(|reason| format!("invalid endpoint URL '{}': {reason}", safe_ep()))?;
-        if parsed.has_query_or_fragment {
-            return Err(format!(
-                "endpoint URL '{}' must not contain a query string or fragment",
-                safe_ep()
-            ));
-        }
+        let parsed = Self::parse_custom_endpoint_uri(raw_ep)?;
         let (scheme, uri_scheme): (&'static str, http::uri::Scheme) = if parsed.is_https {
             ("https", http::uri::Scheme::HTTPS)
         } else {

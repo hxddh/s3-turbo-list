@@ -1022,6 +1022,7 @@ pub(super) async fn merge_diff_streams(
                 // Vectorized SIMD `memcmp` fast path when both aligned pages share
                 // identical prefixes (including `"" == ""` and `data/ == data/`)
                 // and carry identical key arenas: skips 100% of per-row key compares!
+                let mut aligned_res: Option<(usize, Option<usize>)> = None;
                 if same_prefix
                     && li == 0
                     && ri == 0
@@ -1034,50 +1035,25 @@ pub(super) async fn merge_diff_streams(
                         &right.buf.key_offsets,
                     )
                 {
-                    if compare == core::CompareMode::Size
+                    let whole_page_equal = (compare == core::CompareMode::Size
                         && crate::utils::u64_slice_eq_fast(
                             &left.buf.sizes[..l_len],
                             &right.buf.sizes[..l_len],
-                        )
-                    {
-                        sink.push_equal_n(l_len);
-                        equal_since_progress += l_len;
-                        let tail_k = if no_strip {
-                            left.buf.key(l_len - 1)
-                        } else {
-                            relative(left.buf.key(l_len - 1), strip.0)
-                        };
-                        left.cursor = l_len;
-                        right.cursor = r_len;
-                        if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
-                            sink.flush_progress(writer_tx, tail_k.to_string()).await?;
-                            equal_since_progress = 0;
-                            last_equal_rel = None;
-                        } else {
-                            match last_equal_rel.as_mut() {
-                                Some(buf) => {
-                                    buf.clear();
-                                    buf.push_str(tail_k);
-                                }
-                                None => last_equal_rel = Some(tail_k.to_string()),
-                            }
-                        }
-                        continue;
-                    }
-                    if fast_md5
-                        && crate::utils::u64_slice_eq_fast(
-                            &left.buf.sizes[..l_len],
-                            &right.buf.sizes[..l_len],
-                        )
-                        && crate::utils::u16_slice_eq_fast(
-                            &left.buf.etag_parts[..l_len],
-                            &right.buf.etag_parts[..l_len],
-                        )
-                        && crate::utils::bytes_eq_fast(
-                            &left.buf.etag_md5[..l_len * 16],
-                            &right.buf.etag_md5[..l_len * 16],
-                        )
-                    {
+                        ))
+                        || (fast_md5
+                            && crate::utils::u64_slice_eq_fast(
+                                &left.buf.sizes[..l_len],
+                                &right.buf.sizes[..l_len],
+                            )
+                            && crate::utils::u16_slice_eq_fast(
+                                &left.buf.etag_parts[..l_len],
+                                &right.buf.etag_parts[..l_len],
+                            )
+                            && crate::utils::bytes_eq_fast(
+                                &left.buf.etag_md5[..l_len * 16],
+                                &right.buf.etag_md5[..l_len * 16],
+                            ));
+                    if whole_page_equal {
                         sink.push_equal_n(l_len);
                         equal_since_progress += l_len;
                         let tail_k = if no_strip {
@@ -1145,65 +1121,44 @@ pub(super) async fn merge_diff_streams(
                         }
                         left.cursor = li;
                         right.cursor = li;
-                        equal_since_progress += iter_equal;
-                        if let Some(idx) = iter_last_eq_idx {
-                            let k = if no_strip {
-                                left.buf.key(idx)
-                            } else {
-                                relative(left.buf.key(idx), strip.0)
-                            };
-                            match last_equal_rel.as_mut() {
-                                Some(buf) => {
-                                    buf.clear();
-                                    buf.push_str(k);
-                                }
-                                None => last_equal_rel = Some(k.to_string()),
-                            }
-                        }
-                        if sink.maybe_flush(writer_tx).await? && !sink.has_trailing_equal() {
-                            equal_since_progress = 0;
-                            last_equal_rel = None;
-                        }
-                        if equal_since_progress >= EQUAL_PROGRESS_INTERVAL {
-                            if let Some(k) = last_equal_rel.take() {
-                                sink.flush_progress(writer_tx, k).await?;
-                            } else {
-                                sink.flush_all(writer_tx).await?;
-                            }
-                            equal_since_progress = 0;
-                        }
-                        continue;
+                        aligned_res = Some((iter_equal, iter_last_eq_idx));
                     }
                 }
 
-                let mut budget = sink.row_budget_for_page(
-                    (l_len - li).max(r_len - ri),
-                    left.buf.key_bytes_len().max(right.buf.key_bytes_len()),
-                );
-                let mut cur = MergePageCursor {
-                    li: &mut li,
-                    ri: &mut ri,
-                    budget: &mut budget,
-                    iter_equal: 0,
-                    iter_last_eq_idx: None,
+                let (iter_equal, iter_last_eq_idx) = match aligned_res {
+                    Some(res) => res,
+                    None => {
+                        let mut budget = sink.row_budget_for_page(
+                            (l_len - li).max(r_len - ri),
+                            left.buf.key_bytes_len().max(right.buf.key_bytes_len()),
+                        );
+                        let mut cur = MergePageCursor {
+                            li: &mut li,
+                            ri: &mut ri,
+                            budget: &mut budget,
+                            iter_equal: 0,
+                            iter_last_eq_idx: None,
+                        };
+                        merge_unaligned_page(
+                            &left.buf,
+                            &right.buf,
+                            (l_len, r_len),
+                            MergePageCfg {
+                                strip,
+                                same_prefix,
+                                no_strip,
+                                fast_md5,
+                                compare,
+                            },
+                            sink,
+                            &mut cur,
+                        );
+                        let res = (cur.iter_equal, cur.iter_last_eq_idx);
+                        left.cursor = li;
+                        right.cursor = ri;
+                        res
+                    }
                 };
-                merge_unaligned_page(
-                    &left.buf,
-                    &right.buf,
-                    (l_len, r_len),
-                    MergePageCfg {
-                        strip,
-                        same_prefix,
-                        no_strip,
-                        fast_md5,
-                        compare,
-                    },
-                    sink,
-                    &mut cur,
-                );
-                let (iter_equal, iter_last_eq_idx) = (cur.iter_equal, cur.iter_last_eq_idx);
-                left.cursor = li;
-                right.cursor = ri;
                 equal_since_progress += iter_equal;
                 if let Some(idx) = iter_last_eq_idx {
                     let k = if no_strip {
@@ -1284,7 +1239,7 @@ pub struct DiffOptions {
 /// side): each HeadObject also takes a slot of its side's request window,
 /// which is what bounds requests (`-c`, the endpoint's pushback); this
 /// bounds the tasks kept waiting for one.
-const CHECKSUM_VERIFY_CONCURRENCY: usize = crate::window::AUTO_CEILING;
+const CHECKSUM_VERIFY_CONCURRENCY: usize = crate::window::AUTO_CEILING / 2;
 
 /// Batches whose verifications may run ahead of the batch being written: a
 /// pair the endpoint answers late holds back the writing of its batch, not
@@ -1729,7 +1684,7 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
     let verify_limit = if options.verify_concurrency == 0 {
         CHECKSUM_VERIFY_CONCURRENCY
     } else {
-        options.verify_concurrency.clamp(16, 4096)
+        options.verify_concurrency.clamp(1, 4096)
     };
     let issuer = async move {
         let Some((mut writer_rx, verifier)) = issuer_rx else {
@@ -1771,18 +1726,9 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
 
     let mut write_error: Option<String> = None;
     let mut committed_prefix_stats = PrefixStats::default();
-    let mut part_prefix_stats = PrefixStats::default();
-    let mut prefix_run = PrefixRunFolder::default();
     let (mut rows, mut verified_equal, mut unverified) = (0usize, 0usize, 0usize);
     let mut written = DiffTally::default();
-    // Per-part delta tracking (reset on each durable rotation so every
-    // CommittedChunk carries ONLY its own immutable slice).
-    let mut part_written = DiffTally::default();
-    let mut part_verified_equal = 0usize;
-    let mut part_unverified = 0usize;
-    let mut committed_equal_base = 0usize;
-    let mut part_min_key: Option<String> = None;
-    let mut part_max_key: Option<String> = None;
+    let mut acc = DiffPartAcc::default();
     let verifying = options.verifier.is_some();
     let writer = async {
         let abort_fut = aborted_signal(&*writer_aborted, writer_notify.as_ref());
@@ -1833,70 +1779,50 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
             }
             verified_equal += proven;
             unverified += unsettled;
-            part_verified_equal += proven;
-            part_unverified += unsettled;
+            acc.verified_equal += proven;
+            acc.unverified += unsettled;
             let n = batch.len();
             if n == 0 {
                 if let Some(progress) = &progress {
                     progress.finished_batch();
                     let (after, covered_equal) = progress.resume_snapshot();
-                    if parquet.needs_sparse_wal_checkpoint(covered_equal) {
-                        prefix_run.flush(&mut part_prefix_stats);
-                        let delta_equal = covered_equal
-                            .saturating_sub(committed_equal_base)
-                            .saturating_add(part_verified_equal);
-                        let chunk = build_diff_chunk(
-                            &part_written,
-                            delta_equal,
-                            part_verified_equal,
-                            part_unverified,
-                            &part_prefix_stats,
-                            part_min_key.clone(),
-                            part_max_key.clone(),
-                        );
-                        match parquet
-                            .maybe_rotate(&after, covered_equal, chunk, true)
+                    if parquet.needs_sparse_wal_checkpoint(covered_equal)
+                        && let Err(e) = acc
+                            .rotate(
+                                &mut parquet,
+                                &mut committed_prefix_stats,
+                                &after,
+                                covered_equal,
+                                true,
+                            )
                             .await
-                        {
-                            Ok(true) => {
-                                committed_prefix_stats
-                                    .merge(std::mem::take(&mut part_prefix_stats));
-                                part_written = DiffTally::default();
-                                part_verified_equal = 0;
-                                part_unverified = 0;
-                                committed_equal_base = covered_equal;
-                                part_min_key = None;
-                                part_max_key = None;
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                write_error = Some(e);
-                                break;
-                            }
-                        }
+                    {
+                        write_error = Some(e);
+                        break;
                     }
                 }
                 continue;
             }
-            if part_min_key.is_none() {
-                part_min_key = Some(batch.key(0).to_string());
+            if acc.min_key.is_none() {
+                acc.min_key = Some(batch.key(0).to_string());
             }
-            part_max_key = Some(batch.key(n - 1).to_string());
+            acc.max_key = Some(batch.key(n - 1).to_string());
             for i in 0..n {
                 let size = batch.row_size_at(i);
-                prefix_run.add(&mut part_prefix_stats, core::key_prefix(batch.key(i)), size);
+                acc.prefix_run
+                    .add(&mut acc.prefix_stats, core::key_prefix(batch.key(i)), size);
                 match batch.status_at(i) {
                     DIFF_STATUS_LEFT_ONLY => {
                         written.plus += 1;
-                        part_written.plus += 1;
+                        acc.written.plus += 1;
                     }
                     DIFF_STATUS_RIGHT_ONLY => {
                         written.minus += 1;
-                        part_written.minus += 1;
+                        acc.written.minus += 1;
                     }
                     _ => {
                         written.astrisk += 1;
-                        part_written.astrisk += 1;
+                        acc.written.astrisk += 1;
                     }
                 }
             }
@@ -1928,88 +1854,65 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
                 .unwrap_or_default();
             let needs_rotate = parquet.needs_rotate();
             let needs_sparse = !needs_rotate && parquet.needs_sparse_wal_checkpoint(covered_equal);
-            if needs_rotate || needs_sparse {
-                prefix_run.flush(&mut part_prefix_stats);
-                let delta_equal = covered_equal
-                    .saturating_sub(committed_equal_base)
-                    .saturating_add(part_verified_equal);
-                let chunk = build_diff_chunk(
-                    &part_written,
-                    delta_equal,
-                    part_verified_equal,
-                    part_unverified,
-                    &part_prefix_stats,
-                    part_min_key.clone(),
-                    part_max_key.clone(),
-                );
-                match parquet
-                    .maybe_rotate(&after, covered_equal, chunk, needs_sparse)
+            if (needs_rotate || needs_sparse)
+                && let Err(e) = acc
+                    .rotate(
+                        &mut parquet,
+                        &mut committed_prefix_stats,
+                        &after,
+                        covered_equal,
+                        needs_sparse,
+                    )
                     .await
-                {
-                    Ok(true) => {
-                        committed_prefix_stats.merge(std::mem::take(&mut part_prefix_stats));
-                        part_written = DiffTally::default();
-                        part_verified_equal = 0;
-                        part_unverified = 0;
-                        committed_equal_base = covered_equal;
-                        part_min_key = None;
-                        part_max_key = None;
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        write_error = Some(e);
-                        break;
-                    }
-                }
+            {
+                write_error = Some(e);
+                break;
             }
         }
         drop(source);
     };
     tokio::join!(issuer, writer);
-    prefix_run.flush(&mut part_prefix_stats);
+    acc.prefix_run.flush(&mut acc.prefix_stats);
+
+    let finish_outcome = |acc: DiffPartAcc,
+                          mut committed_prefix_stats: PrefixStats,
+                          delta_equal: usize,
+                          counts: (usize, usize, usize, usize, usize)| {
+        let open_part = acc.into_open_part(delta_equal, &mut committed_prefix_stats);
+        let bytes_total = committed_prefix_stats.total_bytes;
+        DiffMergeOutcome {
+            rows,
+            plus: counts.0,
+            minus: counts.1,
+            astrisk: counts.2,
+            equal: counts.3,
+            verified_equal,
+            unverified,
+            received_objects: counts.4,
+            bytes_total,
+            prefix_stats: committed_prefix_stats,
+            open_part,
+        }
+    };
 
     if let Some(e) = write_error {
         if let Some(progress) = progress.as_ref().filter(|_| e == DIFF_ABORTED) {
             let (_, covered_equal) = progress.resume_snapshot();
             let delta_equal = covered_equal
-                .saturating_sub(committed_equal_base)
-                .saturating_add(part_verified_equal);
-            let open_part = core::OutputPart {
-                index: 0,
-                rows: part_written.plus + part_written.minus + part_written.astrisk,
-                objects: part_written.plus
-                    + part_written.minus
-                    + part_written.astrisk
-                    + delta_equal,
-                folders: 0,
-                data_bytes: part_prefix_stats.total_bytes,
-                min_key: part_min_key.take(),
-                max_key: part_max_key.take(),
-                diff: core::DiffCounts {
-                    left_only: part_written.plus,
-                    right_only: part_written.minus,
-                    changed: part_written.astrisk,
-                    equal: delta_equal,
-                    verified_equal: part_verified_equal,
-                    unverified: part_unverified,
-                },
-                prefix_sketch: part_prefix_stats.snapshot(),
-            };
-            committed_prefix_stats.merge(part_prefix_stats);
-            let bytes_total = committed_prefix_stats.total_bytes;
-            *progress.partial.lock().unwrap() = Some(DiffMergeOutcome {
-                rows,
-                plus: written.plus,
-                minus: written.minus,
-                astrisk: written.astrisk,
-                equal: covered_equal + verified_equal,
-                verified_equal,
-                unverified,
-                received_objects: 0,
-                bytes_total,
-                prefix_stats: committed_prefix_stats,
-                open_part,
-            });
+                .saturating_sub(acc.committed_equal_base)
+                .saturating_add(acc.verified_equal);
+            *progress.partial.lock().unwrap() = Some(finish_outcome(
+                acc,
+                committed_prefix_stats,
+                delta_equal,
+                (
+                    written.plus,
+                    written.minus,
+                    written.astrisk,
+                    covered_equal + verified_equal,
+                    0,
+                ),
+            ));
         }
         merge_task.abort();
         let _ = merge_task.await;
@@ -2021,41 +1924,98 @@ pub(super) async fn run_diff_pipeline<W: crate::parquet_output::AsyncByteSink>(
     let tally = merged?;
     let total_equal = tally.equal + verified_equal;
     let delta_equal = total_equal
-        .saturating_sub(committed_equal_base)
-        .saturating_sub(verified_equal.saturating_sub(part_verified_equal));
-    let open_part = core::OutputPart {
-        index: 0,
-        rows: part_written.plus + part_written.minus + part_written.astrisk,
-        objects: part_written.plus + part_written.minus + part_written.astrisk + delta_equal,
-        folders: 0,
-        data_bytes: part_prefix_stats.total_bytes,
-        min_key: part_min_key,
-        max_key: part_max_key,
-        diff: core::DiffCounts {
-            left_only: part_written.plus,
-            right_only: part_written.minus,
-            changed: part_written.astrisk,
-            equal: delta_equal,
-            verified_equal: part_verified_equal,
-            unverified: part_unverified,
-        },
-        prefix_sketch: part_prefix_stats.snapshot(),
-    };
-    committed_prefix_stats.merge(part_prefix_stats);
-    let bytes_total = committed_prefix_stats.total_bytes;
-    Ok(DiffMergeOutcome {
-        rows,
-        plus: tally.plus,
-        minus: tally.minus,
-        astrisk: tally.astrisk - verified_equal,
-        equal: total_equal,
-        verified_equal,
-        unverified,
-        received_objects: tally.received_objects,
-        bytes_total,
-        prefix_stats: committed_prefix_stats,
-        open_part,
-    })
+        .saturating_sub(acc.committed_equal_base)
+        .saturating_sub(verified_equal.saturating_sub(acc.verified_equal));
+    Ok(finish_outcome(
+        acc,
+        committed_prefix_stats,
+        delta_equal,
+        (
+            tally.plus,
+            tally.minus,
+            tally.astrisk - verified_equal,
+            total_equal,
+            tally.received_objects,
+        ),
+    ))
+}
+
+#[derive(Default)]
+struct DiffPartAcc {
+    prefix_stats: PrefixStats,
+    prefix_run: PrefixRunFolder,
+    written: DiffTally,
+    verified_equal: usize,
+    unverified: usize,
+    committed_equal_base: usize,
+    min_key: Option<String>,
+    max_key: Option<String>,
+}
+
+impl DiffPartAcc {
+    async fn rotate<W: crate::parquet_output::AsyncByteSink>(
+        &mut self,
+        parquet: &mut DiffParquetOut<'_, W>,
+        committed_prefix_stats: &mut PrefixStats,
+        after: &str,
+        covered_equal: usize,
+        sparse: bool,
+    ) -> Result<(), String> {
+        self.prefix_run.flush(&mut self.prefix_stats);
+        let delta_equal = covered_equal
+            .saturating_sub(self.committed_equal_base)
+            .saturating_add(self.verified_equal);
+        let chunk = build_diff_chunk(
+            &self.written,
+            delta_equal,
+            self.verified_equal,
+            self.unverified,
+            &self.prefix_stats,
+            self.min_key.clone(),
+            self.max_key.clone(),
+        );
+        if parquet
+            .maybe_rotate(after, covered_equal, chunk, sparse)
+            .await?
+        {
+            committed_prefix_stats.merge(std::mem::take(&mut self.prefix_stats));
+            self.written = DiffTally::default();
+            self.verified_equal = 0;
+            self.unverified = 0;
+            self.committed_equal_base = covered_equal;
+            self.min_key = None;
+            self.max_key = None;
+        }
+        Ok(())
+    }
+
+    fn into_open_part(
+        self,
+        delta_equal: usize,
+        committed_prefix_stats: &mut PrefixStats,
+    ) -> core::OutputPart {
+        let rows = self.written.plus + self.written.minus + self.written.astrisk;
+        let part = core::OutputPart {
+            index: 0,
+            rows,
+            objects: rows + delta_equal,
+            folders: 0,
+            data_bytes: self.prefix_stats.total_bytes,
+            min_key: self.min_key,
+            max_key: self.max_key,
+            diff: core::DiffCounts {
+                left_only: self.written.plus,
+                right_only: self.written.minus,
+                changed: self.written.astrisk,
+                equal: delta_equal,
+                verified_equal: self.verified_equal,
+                unverified: self.unverified,
+            },
+            prefix_sketch: self.prefix_stats.snapshot(),
+        };
+        committed_prefix_stats.merge(self.prefix_stats);
+        part
+    }
 }
 
 fn diff_data_summary(
@@ -2121,17 +2081,10 @@ async fn finalize_stopped_diff(
             if !kept && let Some(sink) = sink {
                 sink.discard(current_part).await;
             }
-            if kept {
+            if kept || partial.open_part.objects > 0 {
                 let mut part_meta = std::mem::take(&mut partial.open_part);
                 part_meta.index = current_part;
-                part_meta.rows = rows;
-                committed_parts.push(part_meta);
-            } else if partial.open_part.objects > 0 {
-                // Zero-row equal-only tail delta: preserve via zero-row OutputPart
-                // so the finalizer can persist a zero-row progress chunk in `_checkpoint`.
-                let mut part_meta = std::mem::take(&mut partial.open_part);
-                part_meta.index = current_part;
-                part_meta.rows = 0;
+                part_meta.rows = if kept { rows } else { 0 };
                 committed_parts.push(part_meta);
             }
             g_state.record_data(diff_data_summary(
@@ -2211,35 +2164,39 @@ pub async fn data_map_task_diff_streaming_with_wal(
     let (writer_tx, writer_rx) =
         tokio::sync::mpsc::channel::<DiffWriteBatch>(DIFF_WRITE_PIPELINE_CAP);
     let emitter = tokio::spawn(emit_ranges(ranges, writer_tx, Arc::clone(&aborted_arc)));
-    let out = if let (Some(wal_ref), Some(sink_ref), Some(prog_ref)) = (&wal, &sink, &progress) {
-        DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(DiffWalRotator {
-            writer: &mut parquet,
-            wal: Some(Arc::clone(wal_ref)),
-            rotate_rows: wal_ref.rotate_rows(),
-            sink: sink_ref.clone(),
-            output_config: output_config.clone(),
-            current_part: &mut current_part,
-            committed_parts: &mut committed_parts,
-            last_wal_after: prog_ref.started_after.clone(),
-            last_wal_equal: 0,
-        })
-    } else if is_s3_sink && let Some(sink_ref) = &sink {
-        DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(DiffWalRotator {
-            writer: &mut parquet,
-            wal: None,
-            rotate_rows: crate::s3_output::s3_part_rows_from_env(),
-            sink: sink_ref.clone(),
-            output_config: output_config.clone(),
-            current_part: &mut current_part,
-            committed_parts: &mut committed_parts,
-            last_wal_after: String::new(),
-            last_wal_equal: 0,
-        })
-    } else {
-        match parquet.as_mut() {
+    let rot_cfg = match (&wal, &sink, &progress) {
+        (Some(w), Some(s), Some(p)) => Some((
+            s,
+            Some(Arc::clone(w)),
+            w.rotate_rows(),
+            p.started_after.clone(),
+        )),
+        (_, Some(s), _) if is_s3_sink => Some((
+            s,
+            None,
+            crate::s3_output::s3_part_rows_from_env(),
+            String::new(),
+        )),
+        _ => None,
+    };
+    let out = match rot_cfg {
+        Some((sink_ref, wal_opt, rotate_rows, last_wal_after)) => {
+            DiffParquetOut::<crate::s3_output::PartWriter>::Rotating(DiffWalRotator {
+                writer: &mut parquet,
+                wal: wal_opt,
+                rotate_rows,
+                sink: sink_ref.clone(),
+                output_config: output_config.clone(),
+                current_part: &mut current_part,
+                committed_parts: &mut committed_parts,
+                last_wal_after,
+                last_wal_equal: 0,
+            })
+        }
+        None => match parquet.as_mut() {
             Some(p) => DiffParquetOut::Borrowed(p),
             None => DiffParquetOut::None,
-        }
+        },
     };
     let merged = run_diff_pipeline(
         writer_rx,

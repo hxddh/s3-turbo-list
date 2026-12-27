@@ -44,6 +44,37 @@ pub struct CapabilityCheck {
     pub detail: Option<String>,
 }
 
+impl CapabilityCheck {
+    fn simple(status: &str, detail: impl Into<String>) -> Self {
+        Self {
+            status: status.to_string(),
+            latency_ms: 0,
+            http_status: None,
+            s3_error_code: None,
+            detail: Some(detail.into()),
+        }
+    }
+
+    fn from_event(status: &str, evt: &S3CompatEvent, ok_200: bool, detail: Option<String>) -> Self {
+        let http_status = http_status_option(evt.http_status);
+        Self {
+            status: status.to_string(),
+            latency_ms: evt.latency_ms,
+            http_status: if ok_200 {
+                http_status.or(Some(200))
+            } else {
+                http_status
+            },
+            s3_error_code: if ok_200 {
+                None
+            } else {
+                evt.s3_error_code.clone()
+            },
+            detail,
+        }
+    }
+}
+
 impl CompatProbeReport {
     /// Whether every failed test failed on a setup problem — the bucket, the
     /// credentials, or the endpoint/region — rather than on transport or the
@@ -72,7 +103,7 @@ impl CompatProbeReport {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ProbeTestResult {
     pub test: String,
     pub status: String,
@@ -139,6 +170,7 @@ impl ProbeTestResult {
             Some("tls_error") => Some(ErrorKind::TlsError),
             Some("operation_not_supported") => Some(ErrorKind::NotImplemented),
             Some("bad_request") => Some(ErrorKind::BadRequest),
+            Some("delimiter_broken") => Some(ErrorKind::InconsistentListing),
             Some("timeout") => Some(ErrorKind::ClientConnectionTimeout),
             Some("throttled") => Some(ErrorKind::TooManyRequests),
             Some("server_error") => Some(ErrorKind::InternalError),
@@ -167,10 +199,26 @@ pub async fn run_compat_probe_with_timeout(
     trace_writer: &dyn S3TraceWriter,
 ) -> CompatProbeReport {
     let prefix = target.prefix;
-
-    // All five initial probes are independent: run them concurrently (1 RTT
-    // instead of 5), then follow pagination page 2 and start-after ordering
-    // concurrently in RTT 2 (2 RTTs total).
+    let list_call = |name: &'static str, delimiter: Option<&'static str>, max_keys: i32| {
+        timed_s3_call_annotated(
+            move || async move {
+                client
+                    .list_objects_v2(&ListObjectsV2Request {
+                        prefix,
+                        delimiter,
+                        max_keys: Some(max_keys),
+                        want_trace_headers: true,
+                        ..Default::default()
+                    })
+                    .await
+            },
+            name,
+            target,
+            trace_writer,
+            None,
+            annotate_list_event,
+        )
+    };
     let head_fut = timed_s3_call_annotated(
         || async { client.head_bucket().await },
         "HeadBucket",
@@ -179,58 +227,9 @@ pub async fn run_compat_probe_with_timeout(
         None,
         annotate_head_event,
     );
-    let max1_fut = timed_s3_call_annotated(
-        || async {
-            client
-                .list_objects_v2(&ListObjectsV2Request {
-                    prefix,
-                    max_keys: Some(1),
-                    want_trace_headers: true,
-                    ..Default::default()
-                })
-                .await
-        },
-        "ListObjectsV2 (max-keys=1)",
-        target,
-        trace_writer,
-        None,
-        annotate_list_event,
-    );
-    let delim_fut = timed_s3_call_annotated(
-        || async {
-            client
-                .list_objects_v2(&ListObjectsV2Request {
-                    prefix,
-                    delimiter: Some("/"),
-                    max_keys: Some(1),
-                    want_trace_headers: true,
-                    ..Default::default()
-                })
-                .await
-        },
-        "ListObjectsV2 with delimiter",
-        target,
-        trace_writer,
-        None,
-        annotate_list_event,
-    );
-    let page1_fut = timed_s3_call_annotated(
-        || async {
-            client
-                .list_objects_v2(&ListObjectsV2Request {
-                    prefix,
-                    max_keys: Some(3),
-                    want_trace_headers: true,
-                    ..Default::default()
-                })
-                .await
-        },
-        "ListObjectsV2 pagination check",
-        target,
-        trace_writer,
-        None,
-        annotate_list_event,
-    );
+    let max1_fut = list_call("ListObjectsV2 (max-keys=1)", None, 1);
+    let delim_fut = list_call("ListObjectsV2 with delimiter", Some("/"), 1);
+    let page1_fut = list_call("ListObjectsV2 pagination check", None, 3);
     let is_s3_express = client.is_s3_express();
     let versions_fut = async {
         if is_s3_express {
@@ -273,44 +272,51 @@ pub async fn run_compat_probe_with_timeout(
         .and_then(|resp| resp.page.objects.first_key())
         .map(str::to_string);
     let max1_ok = max1_res.is_ok();
+    let prefix_non_empty = max1_res.as_ref().is_ok_and(|r| !r.page.objects.is_empty())
+        || p1_res.as_ref().is_ok_and(|r| !r.page.objects.is_empty());
+    let has_more_after_first = max1_res
+        .as_ref()
+        .is_ok_and(|r| r.page.is_truncated || r.page.objects.len() > 1)
+        || p1_res
+            .as_ref()
+            .is_ok_and(|r| r.page.objects.len() > 1 || r.page.is_truncated);
 
     let (pagination, start_after) = tokio::join!(
         pagination_probe_result(client, target, trace_writer, p1_res, &p1_evt),
         async {
             if is_s3_express {
-                CapabilityCheck {
-                    status: "unsupported".to_string(),
-                    latency_ms: 0,
-                    http_status: None,
-                    s3_error_code: None,
-                    detail: Some(
-                        "S3 Express directory buckets do not support start-after range splitting"
-                            .to_string(),
-                    ),
-                }
+                CapabilityCheck::simple(
+                    "unsupported",
+                    "S3 Express directory buckets do not support start-after range splitting",
+                )
             } else {
-                start_after_capability(client, target, trace_writer, max1_ok, first_key.as_deref())
-                    .await
+                start_after_capability(
+                    client,
+                    target,
+                    trace_writer,
+                    max1_ok,
+                    first_key.as_deref(),
+                    has_more_after_first,
+                )
+                .await
             }
         }
     );
     let versions = match ver_opt {
-        Some((ver_res, ver_evt)) => versions_capability(ver_res, &ver_evt),
-        None => CapabilityCheck {
-            status: "unsupported".to_string(),
-            latency_ms: 0,
-            http_status: None,
-            s3_error_code: None,
-            detail: Some(
-                "S3 Express directory buckets do not support ListObjectVersions".to_string(),
-            ),
-        },
+        Some((Ok(_), ver_evt)) => CapabilityCheck::from_event("supported", &ver_evt, true, None),
+        Some((Err(e), ver_evt)) => {
+            CapabilityCheck::from_event("unsupported", &ver_evt, false, Some(e.concise()))
+        }
+        None => CapabilityCheck::simple(
+            "unsupported",
+            "S3 Express directory buckets do not support ListObjectVersions",
+        ),
     };
 
     let results = vec![
         probe_result_from("HeadBucket", head_res, head_evt),
-        probe_result_from("ListObjectsV2 (max-keys=1)", max1_res, max1_evt),
-        probe_result_from("ListObjectsV2 with delimiter", delim_res, delim_evt),
+        validate_max1_probe(max1_res, max1_evt),
+        validate_delim_probe(delim_res, delim_evt, prefix_non_empty),
         pagination,
     ];
 
@@ -329,56 +335,89 @@ pub async fn run_compat_probe_with_timeout(
     }
 }
 
+fn validate_max1_probe(
+    res: Result<ListObjectsV2Response, ProbeCallError>,
+    evt: S3CompatEvent,
+) -> ProbeTestResult {
+    if let Ok(ref resp) = res
+        && resp.page.objects.len() > 1
+    {
+        return semantic_list_error(
+            "ListObjectsV2 (max-keys=1)",
+            evt.latency_ms,
+            &evt,
+            PageStats::from_resp(resp),
+            SemanticErr {
+                message: format!(
+                    "Endpoint ignored max-keys=1 and returned {} objects",
+                    resp.page.objects.len()
+                ),
+                error_kind: "pagination",
+                diagnostic_code: "max_keys_ignored",
+                recommendation: "Endpoint did not honor max-keys=1; verify S3 ListObjectsV2 pagination compatibility",
+                classified_kind: None,
+            },
+        );
+    }
+    probe_result_from("ListObjectsV2 (max-keys=1)", res, evt)
+}
+
+fn validate_delim_probe(
+    res: Result<ListObjectsV2Response, ProbeCallError>,
+    evt: S3CompatEvent,
+    prefix_non_empty: bool,
+) -> ProbeTestResult {
+    if let Ok(ref resp) = res
+        && prefix_non_empty
+        && resp.page.objects.is_empty()
+        && resp.page.common_prefixes.is_empty()
+    {
+        return semantic_list_error(
+            "ListObjectsV2 with delimiter",
+            evt.latency_ms,
+            &evt,
+            PageStats::from_resp(resp),
+            SemanticErr {
+                message: "Endpoint returned 0 objects and 0 CommonPrefixes with delimiter='/' for a non-empty prefix"
+                    .to_string(),
+                error_kind: "response",
+                diagnostic_code: "delimiter_broken",
+                recommendation: "Endpoint returned an empty delimiter='/' listing for a non-empty prefix; verify S3 ListObjectsV2 delimiter compatibility",
+                classified_kind: Some(crate::error::ErrorKind::InconsistentListing),
+            },
+        );
+    }
+    probe_result_from("ListObjectsV2 with delimiter", res, evt)
+}
+
+fn annotate_common(
+    status: u16,
+    req_id: &Option<String>,
+    req_id_2: &Option<String>,
+    evt: &mut S3CompatEvent,
+) {
+    evt.http_status = status;
+    evt.request_id = req_id.clone();
+    evt.request_id_2 = req_id_2.clone();
+}
+
 fn annotate_head_event(resp: &HeadBucketResponse, evt: &mut S3CompatEvent) {
-    evt.http_status = resp.status;
-    evt.request_id = resp.request_id.clone();
-    evt.request_id_2 = resp.request_id_2.clone();
+    annotate_common(resp.status, &resp.request_id, &resp.request_id_2, evt);
 }
 
 fn annotate_list_event(resp: &ListObjectsV2Response, evt: &mut S3CompatEvent) {
-    let key_count = resp.page.key_count.unwrap_or(0);
-    let is_truncated = resp.page.is_truncated;
-    let content_count = resp.page.objects.len() as i32;
-    let next_token = resp.page.next_continuation_token.clone();
-    evt.http_status = resp.status;
-    evt.request_id = resp.request_id.clone();
-    evt.request_id_2 = resp.request_id_2.clone();
-    evt.key_count = Some(key_count);
-    evt.contents_count = Some(content_count);
-    evt.is_truncated = is_truncated;
-    evt.next_continuation_token = next_token.clone();
-    evt.next_continuation_token_present = Some(next_token.is_some());
+    annotate_common(resp.status, &resp.request_id, &resp.request_id_2, evt);
+    evt.key_count = Some(resp.page.key_count.unwrap_or(0));
+    evt.contents_count = Some(resp.page.objects.len() as i32);
+    evt.is_truncated = resp.page.is_truncated;
+    evt.next_continuation_token = resp.page.next_continuation_token.clone();
+    evt.next_continuation_token_present = Some(resp.page.next_continuation_token.is_some());
 }
 
 fn annotate_versions_event(resp: &ListVersionsResponse, evt: &mut S3CompatEvent) {
-    let total = (resp.page.versions.len() + resp.page.markers.len()) as i32;
-    evt.http_status = resp.status;
-    evt.request_id = resp.request_id.clone();
-    evt.request_id_2 = resp.request_id_2.clone();
-    evt.contents_count = Some(total);
+    annotate_common(resp.status, &resp.request_id, &resp.request_id_2, evt);
+    evt.contents_count = Some((resp.page.versions.len() + resp.page.markers.len()) as i32);
     evt.is_truncated = resp.page.is_truncated;
-}
-
-fn versions_capability(
-    res: Result<ListVersionsResponse, ProbeCallError>,
-    evt: &S3CompatEvent,
-) -> CapabilityCheck {
-    match res {
-        Ok(_) => CapabilityCheck {
-            status: "supported".to_string(),
-            latency_ms: evt.latency_ms,
-            http_status: http_status_option(evt.http_status).or(Some(200)),
-            s3_error_code: None,
-            detail: None,
-        },
-        Err(e) => CapabilityCheck {
-            status: "unsupported".to_string(),
-            latency_ms: evt.latency_ms,
-            http_status: http_status_option(evt.http_status),
-            s3_error_code: evt.s3_error_code.clone(),
-            detail: Some(e.concise()),
-        },
-    }
 }
 
 async fn start_after_capability(
@@ -387,25 +426,23 @@ async fn start_after_capability(
     trace_writer: &dyn S3TraceWriter,
     max1_ok: bool,
     first_key: Option<&str>,
+    has_more_after_first: bool,
 ) -> CapabilityCheck {
     if !max1_ok {
-        return CapabilityCheck {
-            status: "skipped".to_string(),
-            latency_ms: 0,
-            http_status: None,
-            s3_error_code: None,
-            detail: Some("initial ListObjectsV2 failed".to_string()),
-        };
+        return CapabilityCheck::simple("skipped", "initial ListObjectsV2 failed");
     }
     let Some(first_key) = first_key else {
-        return CapabilityCheck {
-            status: "skipped".to_string(),
-            latency_ms: 0,
-            http_status: None,
-            s3_error_code: None,
-            detail: Some("empty prefix; no key available to test start-after".to_string()),
-        };
+        return CapabilityCheck::simple(
+            "skipped",
+            "empty prefix; no key available to test start-after",
+        );
     };
+    if !has_more_after_first {
+        return CapabilityCheck::simple(
+            "skipped",
+            "single-object prefix; need > 1 key to test start-after",
+        );
+    }
 
     let (res, evt) = timed_s3_call_annotated(
         || async {
@@ -433,33 +470,28 @@ async fn start_after_capability(
                 .map(|i| resp.page.objects.key(i))
                 .find(|k| *k <= first_key)
             {
-                CapabilityCheck {
-                    status: "broken".to_string(),
-                    latency_ms: evt.latency_ms,
-                    http_status: http_status_option(evt.http_status).or(Some(200)),
-                    s3_error_code: None,
-                    detail: Some(format!(
-                        "returned key '{}' <= start-after '{}'; endpoint ignored or misordered start-after",
-                        bad, first_key
+                CapabilityCheck::from_event(
+                    "broken",
+                    &evt,
+                    true,
+                    Some(format!(
+                        "returned key '{bad}' <= start-after '{first_key}'; endpoint ignored or misordered start-after"
                     )),
-                }
+                )
+            } else if resp.page.objects.is_empty() {
+                CapabilityCheck::from_event(
+                    "broken",
+                    &evt,
+                    true,
+                    Some(format!(
+                        "start-after '{first_key}' returned 0 objects despite additional keys existing after it; endpoint silently truncated start-after"
+                    )),
+                )
             } else {
-                CapabilityCheck {
-                    status: "supported".to_string(),
-                    latency_ms: evt.latency_ms,
-                    http_status: http_status_option(evt.http_status).or(Some(200)),
-                    s3_error_code: None,
-                    detail: None,
-                }
+                CapabilityCheck::from_event("supported", &evt, true, None)
             }
         }
-        Err(e) => CapabilityCheck {
-            status: "unsupported".to_string(),
-            latency_ms: evt.latency_ms,
-            http_status: http_status_option(evt.http_status),
-            s3_error_code: evt.s3_error_code,
-            detail: Some(e.concise()),
-        },
+        Err(e) => CapabilityCheck::from_event("unsupported", &evt, false, Some(e.concise())),
     }
 }
 
@@ -567,44 +599,67 @@ struct PageStats {
     token_present: bool,
 }
 
-fn pagination_result(
+impl PageStats {
+    fn from_resp(resp: &ListObjectsV2Response) -> Self {
+        Self {
+            truncated: resp.page.is_truncated,
+            keys: resp.page.key_count.unwrap_or(0),
+            contents: resp.page.objects.len() as i32,
+            token_present: resp
+                .page
+                .next_continuation_token
+                .as_deref()
+                .is_some_and(|t| !t.is_empty()),
+        }
+    }
+}
+
+fn list_result(
+    test: &str,
     status: &str,
     latency_ms: u64,
     evt: &S3CompatEvent,
-    message: String,
+    message: Option<String>,
     stats: PageStats,
 ) -> ProbeTestResult {
     ProbeTestResult {
-        test: "ListObjectsV2 pagination check".to_string(),
+        test: test.to_string(),
         status: status.to_string(),
         latency_ms,
-        http_status: Some(200),
-        s3_error_code: None,
-        error_message: Some(message),
-        error_kind: None,
-        diagnostic_code: None,
-        recommendation: None,
+        http_status: http_status_option(evt.http_status).or(Some(200)),
+        error_message: message,
         request_id: evt.request_id.clone(),
         request_id_2: evt.request_id_2.clone(),
         is_truncated: Some(stats.truncated),
         key_count: Some(stats.keys),
         contents_count: Some(stats.contents),
         next_continuation_token_present: Some(stats.token_present),
-        classified_kind: None,
+        ..Default::default()
     }
 }
 
-fn pagination_error(
-    mut base: ProbeTestResult,
-    error_kind: &str,
-    diagnostic_code: &str,
-    recommendation: &str,
+struct SemanticErr<'a> {
+    message: String,
+    error_kind: &'a str,
+    diagnostic_code: &'a str,
+    recommendation: &'a str,
+    classified_kind: Option<crate::error::ErrorKind>,
+}
+
+fn semantic_list_error(
+    test: &str,
+    latency_ms: u64,
+    evt: &S3CompatEvent,
+    stats: PageStats,
+    err: SemanticErr<'_>,
 ) -> ProbeTestResult {
-    base.status = "error".to_string();
-    base.error_kind = Some(error_kind.to_string());
-    base.diagnostic_code = Some(diagnostic_code.to_string());
-    base.recommendation = Some(recommendation.to_string());
-    base
+    ProbeTestResult {
+        error_kind: Some(err.error_kind.to_string()),
+        diagnostic_code: Some(err.diagnostic_code.to_string()),
+        recommendation: Some(err.recommendation.to_string()),
+        classified_kind: err.classified_kind,
+        ..list_result(test, "error", latency_ms, evt, Some(err.message), stats)
+    }
 }
 
 async fn pagination_probe_result(
@@ -614,64 +669,63 @@ async fn pagination_probe_result(
     res: Result<ListObjectsV2Response, ProbeCallError>,
     evt: &S3CompatEvent,
 ) -> ProbeTestResult {
+    const TEST: &str = "ListObjectsV2 pagination check";
     match &res {
         Ok(resp) => {
-            let key_count = resp.page.key_count.unwrap_or(0);
-            let is_truncated = resp.page.is_truncated;
-            let content_count = resp.page.objects.len() as i32;
+            let stats = PageStats::from_resp(resp);
             let next_token = resp
                 .page
                 .next_continuation_token
                 .clone()
                 .filter(|t| !t.is_empty());
-            if !is_truncated && content_count <= 3 {
-                pagination_result(
+            if !stats.truncated && stats.contents <= 3 {
+                list_result(
+                    TEST,
                     "skipped",
                     evt.latency_ms,
                     evt,
-                    format!(
-                        "insufficient_objects: only {content_count} objects; need > max_keys (3) to test pagination"
-                    ),
+                    Some(format!(
+                        "insufficient_objects: only {} objects; need > max_keys (3) to test pagination",
+                        stats.contents
+                    )),
                     PageStats {
-                        truncated: is_truncated,
-                        keys: key_count,
-                        contents: content_count,
                         token_present: false,
+                        ..stats
                     },
                 )
-            } else if is_truncated {
+            } else if stats.truncated {
                 let p1 = Page1Summary {
                     evt,
-                    key_count,
-                    content_count,
+                    key_count: stats.keys,
+                    content_count: stats.contents,
                     objects: &resp.page.objects,
                     next_token,
                 };
                 pagination_second_page_result(client, target, trace_writer, &p1).await
             } else {
-                // `!is_truncated && content_count > 3`: the endpoint ignored `max-keys=3`.
-                pagination_error(
-                    pagination_result(
-                        "error",
-                        evt.latency_ms,
-                        evt,
-                        format!(
-                            "Endpoint ignored max-keys=3 and returned {content_count} objects with IsTruncated=false"
+                semantic_list_error(
+                    TEST,
+                    evt.latency_ms,
+                    evt,
+                    PageStats {
+                        truncated: false,
+                        token_present: false,
+                        ..stats
+                    },
+                    SemanticErr {
+                        message: format!(
+                            "Endpoint ignored max-keys=3 and returned {} objects with IsTruncated=false",
+                            stats.contents
                         ),
-                        PageStats {
-                            truncated: false,
-                            keys: key_count,
-                            contents: content_count,
-                            token_present: false,
-                        },
-                    ),
-                    "pagination",
-                    "max_keys_ignored",
-                    "Endpoint did not honor max-keys=3; verify S3 ListObjectsV2 pagination compatibility",
+                        error_kind: "pagination",
+                        diagnostic_code: "max_keys_ignored",
+                        recommendation: "Endpoint did not honor max-keys=3; verify S3 ListObjectsV2 pagination compatibility",
+                        classified_kind: None,
+                    },
                 )
             }
         }
-        Err(_) => probe_result_from("ListObjectsV2 pagination check", res, evt.clone()),
+        Err(_) => probe_result_from(TEST, res, evt.clone()),
     }
 }
 
@@ -681,25 +735,27 @@ async fn pagination_second_page_result(
     trace_writer: &dyn S3TraceWriter,
     p1: &Page1Summary<'_>,
 ) -> ProbeTestResult {
+    const TEST: &str = "ListObjectsV2 pagination check";
     let evt = p1.evt;
     let is_truncated = evt.is_truncated;
     let Some(token) = p1.next_token.as_ref() else {
-        return pagination_error(
-            pagination_result(
-                "error",
-                evt.latency_ms,
-                evt,
-                "is_truncated=true but next_continuation_token is absent".to_string(),
-                PageStats {
-                    truncated: is_truncated,
-                    keys: p1.key_count,
-                    contents: p1.content_count,
-                    token_present: false,
-                },
-            ),
-            "pagination",
-            "pagination_token_missing",
-            "Endpoint returned is_truncated=true without a continuation token; pagination is not safe for full listings",
+        return semantic_list_error(
+            TEST,
+            evt.latency_ms,
+            evt,
+            PageStats {
+                truncated: is_truncated,
+                keys: p1.key_count,
+                contents: p1.content_count,
+                token_present: false,
+            },
+            SemanticErr {
+                message: "is_truncated=true but next_continuation_token is absent".to_string(),
+                error_kind: "pagination",
+                diagnostic_code: "pagination_token_missing",
+                recommendation: "Endpoint returned is_truncated=true without a continuation token; pagination is not safe for full listings",
+                classified_kind: None,
+            },
         );
     };
     let (second_res, second_evt) = timed_s3_call_annotated(
@@ -728,10 +784,9 @@ async fn pagination_second_page_result(
     let total_latency = evt.latency_ms + second_evt.latency_ms;
     match second_res {
         Ok(second_resp) => {
-            let second_key_count = second_resp.page.key_count.unwrap_or(0);
-            let second_content_count = second_resp.page.objects.len() as i32;
-            let total_keys = p1.key_count + second_key_count;
-            let total_contents = p1.content_count + second_content_count;
+            let s2 = PageStats::from_resp(&second_resp);
+            let total_keys = p1.key_count + s2.keys;
+            let total_contents = p1.content_count + s2.contents;
             let second_token = second_resp
                 .page
                 .next_continuation_token
@@ -739,25 +794,26 @@ async fn pagination_second_page_result(
                 .filter(|t| !t.is_empty());
             let page2_err =
                 |msg: String, truncated: bool, token_present: bool, code: &str, rec: &str| {
-                    pagination_error(
-                        pagination_result(
-                            "error",
-                            total_latency,
-                            &second_evt,
-                            msg,
-                            PageStats {
-                                truncated,
-                                keys: total_keys,
-                                contents: total_contents,
-                                token_present,
-                            },
-                        ),
-                        "response",
-                        code,
-                        rec,
+                    semantic_list_error(
+                        TEST,
+                        total_latency,
+                        &second_evt,
+                        PageStats {
+                            truncated,
+                            keys: total_keys,
+                            contents: total_contents,
+                            token_present,
+                        },
+                        SemanticErr {
+                            message: msg,
+                            error_kind: "response",
+                            diagnostic_code: code,
+                            recommendation: rec,
+                            classified_kind: None,
+                        },
                     )
                 };
-            if second_resp.page.is_truncated && second_token.is_none() {
+            if s2.truncated && second_token.is_none() {
                 return page2_err(
                     "page 2 returned IsTruncated=true without NextContinuationToken".to_string(),
                     true,
@@ -766,7 +822,7 @@ async fn pagination_second_page_result(
                     "Endpoint truncated page 2 without returning NextContinuationToken; check S3 ListObjectsV2 pagination compatibility",
                 );
             }
-            if second_resp.page.is_truncated && second_token == Some(token.as_str()) {
+            if s2.truncated && second_token == Some(token.as_str()) {
                 return page2_err(
                     "page 2 returned the same NextContinuationToken as page 1: endpoint pagination is looping".to_string(),
                     true,
@@ -775,8 +831,8 @@ async fn pagination_second_page_result(
                     "Endpoint repeated the same NextContinuationToken across pages; check S3 ListObjectsV2 pagination compatibility",
                 );
             }
-            if second_content_count == 0 {
-                if second_resp.page.is_truncated {
+            if s2.contents == 0 {
+                if s2.truncated {
                     return page2_err(
                         "page 2 returned 0 objects with IsTruncated=true: endpoint pagination made no progress".to_string(),
                         true,
@@ -785,14 +841,15 @@ async fn pagination_second_page_result(
                         "Endpoint returned an empty truncated page 2; check S3 ListObjectsV2 pagination compatibility",
                     );
                 }
-                return pagination_result(
+                return list_result(
+                    TEST,
                     "inconclusive",
                     total_latency,
                     &second_evt,
-                    format!(
+                    Some(format!(
                         "page_1_keys={}, page_2_keys=0: page 2 returned 0 objects; pagination advancement could not be verified",
                         p1.content_count
-                    ),
+                    )),
                     PageStats {
                         truncated: is_truncated,
                         keys: total_keys,
@@ -801,10 +858,11 @@ async fn pagination_second_page_result(
                     },
                 );
             }
-            if !second_resp.page.is_truncated && second_content_count > 3 {
+            if !s2.truncated && s2.contents > 3 {
                 return page2_err(
                     format!(
-                        "page 2 ignored max-keys=3 and returned {second_content_count} objects"
+                        "page 2 ignored max-keys=3 and returned {} objects",
+                        s2.contents
                     ),
                     false,
                     false,
@@ -841,14 +899,15 @@ async fn pagination_second_page_result(
                     "Endpoint ignored continuation-token and repeated keys from page 1; check S3 ListObjectsV2 pagination compatibility",
                 );
             }
-            pagination_result(
+            list_result(
+                TEST,
                 "ok",
                 total_latency,
                 &second_evt,
-                format!(
+                Some(format!(
                     "page_1_keys={}, page_2_keys={}",
-                    p1.content_count, second_content_count
-                ),
+                    p1.content_count, s2.contents
+                )),
                 PageStats {
                     truncated: is_truncated,
                     keys: total_keys,
@@ -858,29 +917,16 @@ async fn pagination_second_page_result(
             )
         }
         Err(e) => {
-            let http_status = http_status_option(second_evt.http_status);
-            let error_kind = e.error_kind();
-            let classified_kind = e.classified_kind();
-            let (diagnostic_code, recommendation) =
-                diagnostic_for(error_kind, http_status, second_evt.s3_error_code.as_deref());
-            ProbeTestResult {
-                test: "ListObjectsV2 pagination check".to_string(),
-                status: "error".to_string(),
-                latency_ms: total_latency,
-                http_status,
-                s3_error_code: second_evt.s3_error_code,
-                error_message: Some(format!("page 2: {}", e.concise())),
-                error_kind: error_kind.map(str::to_string),
-                diagnostic_code: Some(diagnostic_code.to_string()),
-                recommendation: Some(recommendation.to_string()),
-                request_id: second_evt.request_id,
-                request_id_2: second_evt.request_id_2,
-                is_truncated: Some(is_truncated),
-                key_count: Some(p1.key_count),
-                contents_count: Some(p1.content_count),
-                next_continuation_token_present: Some(true),
-                classified_kind: Some(classified_kind),
+            let mut out = probe_result_from::<()>(TEST, Err(e), second_evt);
+            out.latency_ms = total_latency;
+            if let Some(msg) = out.error_message.as_mut() {
+                *msg = format!("page 2: {msg}");
             }
+            out.is_truncated = Some(is_truncated);
+            out.key_count = Some(p1.key_count);
+            out.contents_count = Some(p1.content_count);
+            out.next_continuation_token_present = Some(true);
+            out
         }
     }
 }
@@ -940,23 +986,12 @@ fn probe_result_from<T>(
             test: test_name.to_string(),
             status: "ok".to_string(),
             latency_ms: event.latency_ms,
-            http_status: if event.http_status != 0 {
-                Some(event.http_status)
-            } else {
-                Some(200)
-            },
+            http_status: http_status_option(event.http_status).or(Some(200)),
             s3_error_code: event.s3_error_code,
             error_message: event.s3_error_message,
-            error_kind: None,
-            diagnostic_code: None,
-            recommendation: None,
             request_id: event.request_id,
             request_id_2: event.request_id_2,
-            is_truncated: None,
-            key_count: None,
-            contents_count: None,
-            next_continuation_token_present: None,
-            classified_kind: None,
+            ..Default::default()
         },
         Err(e) => {
             let http_status = http_status_option(event.http_status);
@@ -988,18 +1023,15 @@ fn probe_result_from<T>(
                 recommendation: Some(recommendation),
                 request_id: event.request_id,
                 request_id_2: event.request_id_2,
-                is_truncated: None,
-                key_count: None,
-                contents_count: None,
-                next_continuation_token_present: None,
                 classified_kind: Some(classified_kind),
+                ..Default::default()
             }
         }
     }
 }
 
 fn http_status_option(status: u16) -> Option<u16> {
-    if status != 0 { Some(status) } else { None }
+    (status != 0).then_some(status)
 }
 
 fn diagnostic_for(
@@ -1007,93 +1039,70 @@ fn diagnostic_for(
     http_status: Option<u16>,
     s3_error_code: Option<&str>,
 ) -> (&'static str, &'static str) {
-    match s3_error_code {
-        Some("SignatureDoesNotMatch") => {
-            return (
-                "signature_mismatch",
-                "Check credentials, region, endpoint URL, clock skew, and addressing style",
-            );
-        }
-        Some("ExpiredToken")
-        | Some("ExpiredTokenException")
-        | Some("InvalidToken")
-        | Some("TokenRefreshRequired") => {
-            return (
-                "expired_token",
-                "Session credentials expired or invalid; refresh credentials (e.g. `aws sso login`)",
-            );
-        }
-        Some("RequestTimeTooSkewed") => {
-            return (
-                "clock_skew",
-                "Local system clock is too far from the endpoint clock; synchronize with NTP",
-            );
-        }
-        Some(code) if crate::error::THROTTLE_CODES.contains(&code) => {
-            return (
-                "throttled",
-                "Endpoint rate-limited the probe request; retry later or reduce concurrency",
-            );
-        }
-        Some("RequestTimeout") => {
+    use crate::error::ErrorKind;
+    if let Some(code) = s3_error_code {
+        if code == "RequestTimeout" {
             return (
                 "timeout",
                 "Endpoint timed out processing the probe request; retry or check endpoint health",
             );
         }
-        Some("ServiceUnavailable") => {
-            return (
+        return match ErrorKind::from_service_response(Some(code), 0) {
+            ErrorKind::SignatureDoesNotMatch => (
+                "signature_mismatch",
+                "Check credentials, region, endpoint URL, clock skew, and addressing style",
+            ),
+            ErrorKind::ExpiredToken => (
+                "expired_token",
+                "Session credentials expired or invalid; refresh credentials (e.g. `aws sso login`)",
+            ),
+            ErrorKind::ClockSkew => (
+                "clock_skew",
+                "Local system clock is too far from the endpoint clock; synchronize with NTP",
+            ),
+            ErrorKind::SlowDown | ErrorKind::TooManyRequests => (
+                "throttled",
+                "Endpoint rate-limited the probe request; retry later or reduce concurrency",
+            ),
+            ErrorKind::StreamTimeout | ErrorKind::ClientConnectionTimeout => (
+                "timeout",
+                "Endpoint timed out processing the probe request; retry or check endpoint health",
+            ),
+            ErrorKind::ServiceUnavailable | ErrorKind::InternalError => (
                 "server_error",
-                "Endpoint is temporarily unavailable; retry later or check provider status",
-            );
-        }
-        Some("InternalError") | Some("InternalFailure") => {
-            return (
-                "server_error",
-                "Endpoint returned an internal server error; retry later or check provider status",
-            );
-        }
-        Some("InvalidAccessKeyId")
-        | Some("AccessDenied")
-        | Some("AllAccessDisabled")
-        | Some("AccountProblem") => {
-            return ("access_denied", "Check credentials, bucket permissions");
-        }
-        Some("NoSuchBucket") | Some("InvalidBucketName") => {
-            return (
+                "Endpoint returned a server-side error; retry later or check provider status",
+            ),
+            ErrorKind::AccessDenied | ErrorKind::InvalidAccessKey => {
+                ("access_denied", "Check credentials, bucket permissions")
+            }
+            ErrorKind::NoSuchBucket => (
                 "bucket_not_found",
                 "Check bucket name, account/project scope, region, and addressing style",
-            );
-        }
-        Some("InvalidArgument")
-        | Some("InvalidRequest")
-        | Some("BadRequest")
-        | Some("MalformedXML")
-        | Some("AuthorizationQueryParametersError") => {
-            return (
+            ),
+            ErrorKind::BadRequest => (
                 "bad_request",
                 "Check endpoint URL, region, bucket name, and addressing style",
-            );
-        }
-        Some("NotImplemented") | Some("NotSupported") | Some("MethodNotAllowed") => {
-            return (
+            ),
+            ErrorKind::NotImplemented => (
                 "operation_not_supported",
                 "Endpoint does not implement this S3 operation or option; inspect which probe test failed before full listing",
-            );
-        }
-        Some("PermanentRedirect")
-        | Some("TemporaryRedirect")
-        | Some("AuthorizationHeaderMalformed") => {
-            return (
+            ),
+            ErrorKind::PermanentRedirect | ErrorKind::AuthHeaderMalformed => (
                 "region_or_endpoint_mismatch",
                 "Check region, endpoint URL, and provider-specific region requirements",
-            );
-        }
-        _ => {}
+            ),
+            _ => diagnostic_for_status_or_kind(error_kind, http_status),
+        };
     }
+    diagnostic_for_status_or_kind(error_kind, http_status)
+}
 
+fn diagnostic_for_status_or_kind(
+    error_kind: Option<&str>,
+    http_status: Option<u16>,
+) -> (&'static str, &'static str) {
     match http_status {
-        Some(301) | Some(307) | Some(308) => (
+        Some(301 | 307 | 308) => (
             "redirect",
             "Check endpoint URL, region, and whether the provider requires a different host",
         ),
@@ -1101,7 +1110,7 @@ fn diagnostic_for(
             "bad_request",
             "Check endpoint URL, region, bucket name, and addressing style",
         ),
-        Some(401) | Some(403) => (
+        Some(401 | 403) => (
             "access_denied",
             "Check credentials (AWS_PROFILE / keys), permissions and bucket policy",
         ),
@@ -1109,7 +1118,7 @@ fn diagnostic_for(
             "not_found",
             "Check bucket name, endpoint URL, region, and addressing style",
         ),
-        Some(405) | Some(501) | Some(505) => (
+        Some(405 | 501 | 505) => (
             "operation_not_supported",
             "Endpoint responded but does not support this S3 operation or option",
         ),
@@ -1117,11 +1126,11 @@ fn diagnostic_for(
             "timeout",
             "Endpoint timed out while handling the probe request (HTTP 408); retry or check endpoint health",
         ),
-        Some(429) | Some(503) => (
+        Some(429 | 503) => (
             "throttled",
             "Endpoint rate-limited or temporarily refused load on the probe request (HTTP 429/503); retry later or reduce concurrency",
         ),
-        Some(status) if status >= 500 => (
+        Some(s) if s >= 500 => (
             "server_error",
             "Endpoint returned a server-side error; retry later or check provider status/logs",
         ),
@@ -1166,7 +1175,7 @@ fn diagnostic_for(
                 "transport_failure",
                 "Transient HTTP/TLS transport failure: retry or check DNS, TLS certificates, proxy stability, and endpoint health",
             ),
-            Some("response") => (
+            Some("response" | "malformed_response") => (
                 "invalid_response",
                 "Endpoint responded with data the S3 client could not parse; check S3 compatibility and error body format",
             ),

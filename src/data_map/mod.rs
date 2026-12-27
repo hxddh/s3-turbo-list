@@ -327,28 +327,38 @@ impl ListStreamState {
         true
     }
 
-    async fn process_batch(&mut self, batch: ObjectPage, g_state: &core::GlobalState) -> bool {
-        if self.is_express_wal() {
-            let seg_id = batch.segment_id;
-            let is_final = (batch.page_hints & core::PAGE_HINT_SEG_FINAL) != 0;
-            if is_final {
-                let mut pages_written = 0usize;
-                if let Some(buffered) = self.express_dir_buffers.remove(&seg_id) {
-                    for p in buffered {
-                        self.express_buffered_bytes = self
-                            .express_buffered_bytes
-                            .saturating_sub(p.approx_heap_bytes());
-                        if !self.write_one_page(p, g_state).await {
-                            return false;
-                        }
-                        pages_written += 1;
-                    }
-                }
-                if !self.write_one_page(batch, g_state).await {
+    async fn flush_express_seg(
+        &mut self,
+        seg_id: u32,
+        batch: ObjectPage,
+        g_state: &core::GlobalState,
+    ) -> bool {
+        let mut pages_written = 0usize;
+        if let Some(buffered) = self.express_dir_buffers.remove(&seg_id) {
+            for p in buffered {
+                self.express_buffered_bytes = self
+                    .express_buffered_bytes
+                    .saturating_sub(p.approx_heap_bytes());
+                if !self.write_one_page(p, g_state).await {
                     return false;
                 }
                 pages_written += 1;
-                *self.seg_pages.entry(seg_id).or_insert(0) += pages_written;
+            }
+        }
+        if !self.write_one_page(batch, g_state).await {
+            return false;
+        }
+        *self.seg_pages.entry(seg_id).or_insert(0) += pages_written + 1;
+        true
+    }
+
+    async fn process_batch(&mut self, batch: ObjectPage, g_state: &core::GlobalState) -> bool {
+        if self.is_express_wal() {
+            let seg_id = batch.segment_id;
+            if (batch.page_hints & core::PAGE_HINT_SEG_FINAL) != 0 {
+                if !self.flush_express_seg(seg_id, batch, g_state).await {
+                    return false;
+                }
                 self.express_partial_segs.remove(&seg_id);
                 return self.rotate_wal_part(g_state).await;
             }
@@ -369,24 +379,7 @@ impl ListStreamState {
                 return true;
             }
             self.express_partial_segs.insert(seg_id);
-            let mut pages_written = 0usize;
-            if let Some(buffered) = self.express_dir_buffers.remove(&seg_id) {
-                for p in buffered {
-                    self.express_buffered_bytes = self
-                        .express_buffered_bytes
-                        .saturating_sub(p.approx_heap_bytes());
-                    if !self.write_one_page(p, g_state).await {
-                        return false;
-                    }
-                    pages_written += 1;
-                }
-            }
-            if !self.write_one_page(batch, g_state).await {
-                return false;
-            }
-            pages_written += 1;
-            *self.seg_pages.entry(seg_id).or_insert(0) += pages_written;
-            return true;
+            return self.flush_express_seg(seg_id, batch, g_state).await;
         }
 
         if batch.is_empty() {
@@ -541,8 +534,11 @@ pub async fn data_map_task_list_streaming_with_wal(
     };
     let mut output_ok = true;
 
+    let should_discard_s3 = |state: &ListStreamState, ctx: &DataMapContext| {
+        is_s3_sink && ctx.is_quit() && !state.wal_enabled()
+    };
     loop {
-        if is_s3_sink && ctx.is_quit() && !state.wal_enabled() {
+        if should_discard_s3(&state, &ctx) {
             close_and_drain_start(&mut ctx.data_map_channel);
             output_ok = false;
             info!(
@@ -552,7 +548,7 @@ pub async fn data_map_task_list_streaming_with_wal(
         }
         match ctx.data_map_channel.recv().await {
             Some(batch) => {
-                if is_s3_sink && ctx.is_quit() && !state.wal_enabled() {
+                if should_discard_s3(&state, &ctx) {
                     close_and_drain_start(&mut ctx.data_map_channel);
                     output_ok = false;
                     info!(
@@ -573,21 +569,18 @@ pub async fn data_map_task_list_streaming_with_wal(
         }
 
         if ctx.is_quit() || !ctx.all_list_tasks_is_running() {
-            if is_s3_sink && ctx.is_quit() && !state.wal_enabled() {
-                close_and_drain_start(&mut ctx.data_map_channel);
+            close_and_drain_start(&mut ctx.data_map_channel);
+            if should_discard_s3(&state, &ctx) {
                 output_ok = false;
                 info!(
                     "Data Map Task — list streaming S3 output force quit, discarding buffered batches"
                 );
                 break;
             }
-            close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
-                if is_s3_sink && ctx.is_quit() && !state.wal_enabled() {
-                    output_ok = false;
-                    break;
-                }
-                if !state.process_batch(batch, &ctx.g_state).await {
+                if should_discard_s3(&state, &ctx)
+                    || !state.process_batch(batch, &ctx.g_state).await
+                {
                     output_ok = false;
                     break;
                 }
@@ -649,54 +642,32 @@ pub async fn data_map_task_list_streaming_with_wal(
 
 pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
     ctx.start();
-
     info!("Data Map Task — list summary-only started");
 
     let mut prefix_stats = PrefixStats::default();
     let started_at = Instant::now();
     let mut last_heartbeat = Instant::now();
     let mut stats = ListStreamingStats::default();
-
     let mut prefix_folder = PrefixRunFolder::default();
 
-    loop {
-        let recv_result = ctx.data_map_channel.recv().await;
+    let reason = loop {
+        let Some(batch) = ctx.data_map_channel.recv().await else {
+            break "channel disconnected";
+        };
+        ingest_list_summary_batch(&mut prefix_stats, &mut prefix_folder, &mut stats, batch);
 
-        match recv_result {
-            Some(batch) => {
-                ingest_list_summary_batch(&mut prefix_stats, &mut prefix_folder, &mut stats, batch);
-            }
-            None => {
-                prefix_folder.flush(&mut prefix_stats);
-                info!("Data Map Task — list summary-only channel disconnected, finalizing");
-                finalize_list_summary_only(&ctx.g_state, &prefix_stats, stats, started_at);
-                ctx.complete();
-                return;
-            }
-        }
-
-        if ctx.is_quit() {
+        if ctx.is_quit() || !ctx.all_list_tasks_is_running() {
             // Count batches the channel already buffered so interrupt metrics
             // (and any checkpointed-completed segments) match received data.
             close_and_drain_start(&mut ctx.data_map_channel);
             while let Some(batch) = ctx.data_map_channel.recv().await {
                 ingest_list_summary_batch(&mut prefix_stats, &mut prefix_folder, &mut stats, batch);
             }
-            prefix_folder.flush(&mut prefix_stats);
-            info!("Data Map Task — list summary-only force quit, finalizing");
-            finalize_list_summary_only(&ctx.g_state, &prefix_stats, stats, started_at);
-            ctx.complete();
-            return;
-        } else if !ctx.all_list_tasks_is_running() {
-            close_and_drain_start(&mut ctx.data_map_channel);
-            while let Some(batch) = ctx.data_map_channel.recv().await {
-                ingest_list_summary_batch(&mut prefix_stats, &mut prefix_folder, &mut stats, batch);
-            }
-            prefix_folder.flush(&mut prefix_stats);
-            info!("Data Map Task — list summary-only all list tasks done, finalizing");
-            finalize_list_summary_only(&ctx.g_state, &prefix_stats, stats, started_at);
-            ctx.complete();
-            return;
+            break if ctx.is_quit() {
+                "force quit"
+            } else {
+                "all list tasks done"
+            };
         }
 
         if last_heartbeat.elapsed().as_secs() > core::DEFAULT_TASK_HEARTBEAT_INTERVAL_SECS {
@@ -712,19 +683,20 @@ pub async fn data_map_task_list_summary_only(mut ctx: DataMapContext) {
             );
             last_heartbeat = Instant::now();
         }
-    }
+    };
+    prefix_folder.flush(&mut prefix_stats);
+    info!("Data Map Task — list summary-only {reason}, finalizing");
+    finalize_list_summary_only(&ctx.g_state, &prefix_stats, stats, started_at);
+    ctx.complete();
 }
 
-fn ingest_list_summary_batch(
+#[inline]
+pub(super) fn accumulate_list_page_stats(
     prefix_stats: &mut PrefixStats,
     folder: &mut PrefixRunFolder,
-    stats: &mut ListStreamingStats,
-    batch: ObjectPage,
-) {
+    batch: &ObjectPage,
+) -> (usize, u64) {
     let n = batch.len();
-    stats.received_batches += 1;
-    stats.received_objects += n;
-
     let mut bytes = 0u64;
     let mut non_folders = 0usize;
     if batch.page_hints & core::PAGE_HINT_NULL_ETAG == 0 {
@@ -744,6 +716,19 @@ fn ingest_list_summary_batch(
             bytes = bytes.saturating_add(size);
         }
     }
+    (non_folders, bytes)
+}
+
+fn ingest_list_summary_batch(
+    prefix_stats: &mut PrefixStats,
+    folder: &mut PrefixRunFolder,
+    stats: &mut ListStreamingStats,
+    batch: ObjectPage,
+) {
+    let n = batch.len();
+    stats.received_batches += 1;
+    stats.received_objects += n;
+    let (non_folders, bytes) = accumulate_list_page_stats(prefix_stats, folder, &batch);
     stats.non_folder_objects += non_folders;
     stats.streamed_rows += n;
     stats.bytes_total = stats.bytes_total.saturating_add(bytes);

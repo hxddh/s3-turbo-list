@@ -836,6 +836,16 @@ fn finalize_column_chunk(
     // etag_md5) zero-copy via `Bytes::from(values_raw)`.
     let mut values_opt = Some(values_raw);
     let mut data_hdr = Vec::with_capacity(40);
+    let base_hdr = DataPageV2Header {
+        uncompressed_size: uncomp_size_i32,
+        compressed_size: uncomp_size_i32,
+        num_values: num_rows_i32,
+        num_nulls: num_nulls_i32,
+        num_rows: num_rows_i32,
+        encoding,
+        def_levels_byte_len: def_len_i32,
+        is_compressed: false,
+    };
     let mut compressed_out: Option<(Vec<u8>, usize)> = None;
 
     if let Some(lvl) = compression.zstd_level
@@ -855,15 +865,10 @@ fn finalize_column_chunk(
                     write_data_page_v2_header(
                         &mut data_hdr,
                         &DataPageV2Header {
-                            uncompressed_size: uncomp_size_i32,
                             compressed_size: i32::try_from(def_len + val_len)
                                 .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                            num_values: num_rows_i32,
-                            num_nulls: num_nulls_i32,
-                            num_rows: num_rows_i32,
-                            encoding,
-                            def_levels_byte_len: def_len_i32,
                             is_compressed: true,
+                            ..base_hdr
                         },
                     );
                     let dict_len = dict_encoded
@@ -882,10 +887,7 @@ fn finalize_column_chunk(
                 } else {
                     None
                 };
-                if scratch.capacity() > MAX_LOCAL_COMPRESS_SCRATCH_CAP {
-                    scratch.clear();
-                    scratch.shrink_to(4 * 1024 * 1024);
-                }
+                shrink_compress_scratch(&mut scratch);
                 Ok(out)
             })?;
     }
@@ -896,19 +898,7 @@ fn finalize_column_chunk(
         None => {
             let raw = values_opt.expect("values_raw retained when uncompressed");
             let val_len = raw.len();
-            write_data_page_v2_header(
-                &mut data_hdr,
-                &DataPageV2Header {
-                    uncompressed_size: uncomp_size_i32,
-                    compressed_size: uncomp_size_i32,
-                    num_values: num_rows_i32,
-                    num_nulls: num_nulls_i32,
-                    num_rows: num_rows_i32,
-                    encoding,
-                    def_levels_byte_len: def_len_i32,
-                    is_compressed: false,
-                },
-            );
+            write_data_page_v2_header(&mut data_hdr, &base_hdr);
             let dict_len = dict_encoded
                 .as_ref()
                 .map_or(0, |(dh, dp)| dh.len() + dp.len());
@@ -981,6 +971,14 @@ fn finalize_column_chunk(
     })
 }
 
+#[inline]
+fn shrink_compress_scratch(scratch: &mut Vec<u8>) {
+    if scratch.capacity() > MAX_LOCAL_COMPRESS_SCRATCH_CAP {
+        scratch.clear();
+        scratch.shrink_to(4 * 1024 * 1024);
+    }
+}
+
 /// Accumulates multiple `DataPageV2` pages into one contiguous column chunk
 /// while recording exact per-page `ColumnIndex` and `OffsetIndex` metadata.
 struct MultiPageBuilder {
@@ -1035,12 +1033,20 @@ impl MultiPageBuilder {
         let uncomp_size = def_len + val_raw_len;
         let uncomp_size_i32 =
             i32::try_from(uncomp_size).map_err(|_| "Parquet data page exceeds i32::MAX")?;
-        let num_rows_i32 =
-            i32::try_from(num_rows).map_err(|_| "Parquet data page exceeds i32::MAX rows")?;
-        let num_nulls_i32 =
-            i32::try_from(num_nulls).map_err(|_| "Parquet null count exceeds i32::MAX")?;
-        let def_len_i32 =
-            i32::try_from(def_len).map_err(|_| "Parquet def_levels exceeds i32::MAX")?;
+        let base_hdr = DataPageV2Header {
+            uncompressed_size: uncomp_size_i32,
+            compressed_size: uncomp_size_i32,
+            num_values: i32::try_from(num_rows)
+                .map_err(|_| "Parquet data page exceeds i32::MAX rows")?,
+            num_nulls: i32::try_from(num_nulls)
+                .map_err(|_| "Parquet null count exceeds i32::MAX")?,
+            num_rows: i32::try_from(num_rows)
+                .map_err(|_| "Parquet data page exceeds i32::MAX rows")?,
+            encoding: self.encoding,
+            def_levels_byte_len: i32::try_from(def_len)
+                .map_err(|_| "Parquet def_levels exceeds i32::MAX")?,
+            is_compressed: false,
+        };
 
         let rel_offset = self.out.len() as i64;
         let first_row_index = self.total_rows as i64;
@@ -1057,15 +1063,10 @@ impl MultiPageBuilder {
                     write_data_page_v2_header(
                         &mut self.data_hdr,
                         &DataPageV2Header {
-                            uncompressed_size: uncomp_size_i32,
                             compressed_size: i32::try_from(def_len + scratch.len())
                                 .map_err(|_| "Parquet compressed data page exceeds i32::MAX")?,
-                            num_values: num_rows_i32,
-                            num_nulls: num_nulls_i32,
-                            num_rows: num_rows_i32,
-                            encoding: self.encoding,
-                            def_levels_byte_len: def_len_i32,
                             is_compressed: true,
+                            ..base_hdr
                         },
                     );
                     self.out.extend_from_slice(&self.data_hdr);
@@ -1075,10 +1076,7 @@ impl MultiPageBuilder {
                 } else {
                     false
                 };
-                if scratch.capacity() > MAX_LOCAL_COMPRESS_SCRATCH_CAP {
-                    scratch.clear();
-                    scratch.shrink_to(4 * 1024 * 1024);
-                }
+                shrink_compress_scratch(&mut scratch);
                 Ok(used)
             })?;
         }
@@ -1086,19 +1084,7 @@ impl MultiPageBuilder {
         if wrote_compressed {
             self.any_compressed = true;
         } else {
-            write_data_page_v2_header(
-                &mut self.data_hdr,
-                &DataPageV2Header {
-                    uncompressed_size: uncomp_size_i32,
-                    compressed_size: uncomp_size_i32,
-                    num_values: num_rows_i32,
-                    num_nulls: num_nulls_i32,
-                    num_rows: num_rows_i32,
-                    encoding: self.encoding,
-                    def_levels_byte_len: def_len_i32,
-                    is_compressed: false,
-                },
-            );
+            write_data_page_v2_header(&mut self.data_hdr, &base_hdr);
             self.out.extend_from_slice(&self.data_hdr);
             self.out.extend_from_slice(def_levels);
             for s in value_slices {
@@ -2691,16 +2677,18 @@ fn encode_storage_class_column_overflow(
         return encode_all_null_column(col, total_rows);
     }
 
-    if !use_plain {
-        let dict_bytes = encode_dict_names(&dict_names);
-        let bw = bit_width_u64((dict_names.len().saturating_sub(1)) as u64).max(1);
-        let mut rle = RleU8Encoder::new(bw, 64);
-        let def_levels = if num_nulls == 0 {
+    fn emit_storage_class_rows(
+        pages: &[ObjectPage],
+        extra: &[std::sync::Arc<str>],
+        known_len: usize,
+        total_rows: usize,
+        num_nulls: usize,
+        mut emit: impl FnMut(&str),
+    ) -> Vec<u8> {
+        if num_nulls == 0 {
             for p in pages {
                 for (idx, &c) in p.storage_class.iter().enumerate() {
-                    let name =
-                        resolve_storage_class_row(p, idx, c, extra, known_len).expect("non-null");
-                    rle.put(dict_map[name]);
+                    emit(resolve_storage_class_row(p, idx, c, extra, known_len).expect("non-null"));
                 }
             }
             encode_constant_def_levels(total_rows, 1)
@@ -2710,14 +2698,24 @@ fn encode_storage_class_column_overflow(
                 for (idx, &c) in p.storage_class.iter().enumerate() {
                     if let Some(name) = resolve_storage_class_row(p, idx, c, extra, known_len) {
                         def.put(1);
-                        rle.put(dict_map[name]);
+                        emit(name);
                     } else {
                         def.put(0);
                     }
                 }
             }
             def.finish()
-        };
+        }
+    }
+
+    if !use_plain {
+        let dict_bytes = encode_dict_names(&dict_names);
+        let bw = bit_width_u64((dict_names.len().saturating_sub(1)) as u64).max(1);
+        let mut rle = RleU8Encoder::new(bw, 64);
+        let def_levels =
+            emit_storage_class_rows(pages, extra, known_len, total_rows, num_nulls, |name| {
+                rle.put(dict_map[name])
+            });
         let stats = ColumnStats::bytes(
             min_name,
             max_name,
@@ -2740,33 +2738,12 @@ fn encode_storage_class_column_overflow(
 
     // >256 distinct custom storage classes in one Row Group: lossless PLAIN BYTE_ARRAY.
     let mut val_buf = Vec::with_capacity(unencoded_bytes + non_null * 4);
-    let def_levels = if num_nulls == 0 {
-        for p in pages {
-            for (idx, &c) in p.storage_class.iter().enumerate() {
-                let nb = resolve_storage_class_row(p, idx, c, extra, known_len)
-                    .expect("non-null")
-                    .as_bytes();
-                val_buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
-                val_buf.extend_from_slice(nb);
-            }
-        }
-        encode_constant_def_levels(total_rows, 1)
-    } else {
-        let mut def = RleU8Encoder::new(1, 64);
-        for p in pages {
-            for (idx, &c) in p.storage_class.iter().enumerate() {
-                if let Some(name) = resolve_storage_class_row(p, idx, c, extra, known_len) {
-                    def.put(1);
-                    let nb = name.as_bytes();
-                    val_buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
-                    val_buf.extend_from_slice(nb);
-                } else {
-                    def.put(0);
-                }
-            }
-        }
-        def.finish()
-    };
+    let def_levels =
+        emit_storage_class_rows(pages, extra, known_len, total_rows, num_nulls, |name| {
+            let nb = name.as_bytes();
+            val_buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+            val_buf.extend_from_slice(nb);
+        });
 
     let stats = ColumnStats::bytes(min_name, max_name, None, num_nulls as i64);
     finalize_column_chunk(
@@ -2878,6 +2855,15 @@ fn encode_diff_status_column(
 
 // ── Diff Optional Side Column Encoders ─────────────────────
 
+#[inline]
+const fn diff_side_absent(is_left: bool) -> (u8, u8) {
+    if is_left {
+        (DIFF_STATUS_RIGHT_ONLY, DIFF_HINT_LEFT_ABSENT)
+    } else {
+        (DIFF_STATUS_LEFT_ONLY, DIFF_HINT_RIGHT_ABSENT)
+    }
+}
+
 fn encode_diff_side_u64(
     col: &'static ColumnSpec,
     compression: CompressionConfig,
@@ -2888,16 +2874,7 @@ fn encode_diff_side_u64(
     if total_rows == 0 {
         return encode_all_null_column(col, 0);
     }
-    let absent_status = if is_left {
-        DIFF_STATUS_RIGHT_ONLY
-    } else {
-        DIFF_STATUS_LEFT_ONLY
-    };
-    let absent_hint = if is_left {
-        DIFF_HINT_LEFT_ABSENT
-    } else {
-        DIFF_HINT_RIGHT_ABSENT
-    };
+    let (absent_status, absent_hint) = diff_side_absent(is_left);
     let any_absent = batches.iter().any(|b| b.hints & absent_hint != 0);
     if any_absent
         && !batches
@@ -2930,16 +2907,13 @@ fn encode_diff_side_lm(
     if total_rows == 0 {
         return encode_all_null_column(col, 0);
     }
-    let absent_status = if is_left {
-        DIFF_STATUS_RIGHT_ONLY
-    } else {
-        DIFF_STATUS_LEFT_ONLY
-    };
-    let null_hint = if is_left {
-        DIFF_HINT_LEFT_ABSENT | DIFF_HINT_LEFT_ZERO_LM
-    } else {
-        DIFF_HINT_RIGHT_ABSENT | DIFF_HINT_RIGHT_ZERO_LM
-    };
+    let (absent_status, absent_hint) = diff_side_absent(is_left);
+    let null_hint = absent_hint
+        | if is_left {
+            DIFF_HINT_LEFT_ZERO_LM
+        } else {
+            DIFF_HINT_RIGHT_ZERO_LM
+        };
     let any_null = batches.iter().any(|b| b.hints & null_hint != 0);
     if any_null
         && !batches.iter().any(|b| {
@@ -2981,16 +2955,13 @@ fn encode_diff_side_md5(
     is_left: bool,
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
-    let absent_status = if is_left {
-        DIFF_STATUS_RIGHT_ONLY
-    } else {
-        DIFF_STATUS_LEFT_ONLY
-    };
-    let null_hint = if is_left {
-        DIFF_HINT_LEFT_ABSENT | DIFF_HINT_LEFT_NULL_ETAG
-    } else {
-        DIFF_HINT_RIGHT_ABSENT | DIFF_HINT_RIGHT_NULL_ETAG
-    };
+    let (absent_status, absent_hint) = diff_side_absent(is_left);
+    let null_hint = absent_hint
+        | if is_left {
+            DIFF_HINT_LEFT_NULL_ETAG
+        } else {
+            DIFF_HINT_RIGHT_NULL_ETAG
+        };
     let take_owned = |batches: &mut [DiffColumnBatch]| -> Vec<Vec<u8>> {
         batches
             .iter_mut()
@@ -3077,11 +3048,7 @@ fn encode_diff_side_parts(
     is_left: bool,
     total_rows: usize,
 ) -> Result<EncodedColumnChunk, String> {
-    let (absent_status, absent_hint) = if is_left {
-        (DIFF_STATUS_RIGHT_ONLY, DIFF_HINT_LEFT_ABSENT)
-    } else {
-        (DIFF_STATUS_LEFT_ONLY, DIFF_HINT_RIGHT_ABSENT)
-    };
+    let (absent_status, absent_hint) = diff_side_absent(is_left);
     fn side_parts(b: &DiffColumnBatch, is_left: bool) -> &[u16] {
         if is_left {
             &b.left_etag_parts
@@ -3357,6 +3324,15 @@ pub(crate) fn encode_diff_row_group(
     )?);
 
     // 2..6 left_*, 7..11 right_* — encode and immediately free each side buffer.
+    fn clear_side(
+        batches: &mut [DiffColumnBatch],
+        is_left: bool,
+        f: fn(&mut DiffColumnBatch, bool),
+    ) {
+        for b in batches {
+            f(b, is_left);
+        }
+    }
     for (is_left, base) in [(true, 2usize), (false, 7usize)] {
         check_cancelled(cancelled)?;
         chunks.push(encode_diff_side_u64(
@@ -3366,13 +3342,13 @@ pub(crate) fn encode_diff_row_group(
             is_left,
             total_rows,
         )?);
-        for b in &mut batches {
-            if is_left {
-                b.left_size = Vec::new();
+        clear_side(&mut batches, is_left, |b, l| {
+            *(if l {
+                &mut b.left_size
             } else {
-                b.right_size = Vec::new();
-            }
-        }
+                &mut b.right_size
+            }) = Vec::new()
+        });
 
         check_cancelled(cancelled)?;
         chunks.push(encode_diff_side_lm(
@@ -3382,13 +3358,13 @@ pub(crate) fn encode_diff_row_group(
             is_left,
             total_rows,
         )?);
-        for b in &mut batches {
-            if is_left {
-                b.left_last_modified = Vec::new();
+        clear_side(&mut batches, is_left, |b, l| {
+            *(if l {
+                &mut b.left_last_modified
             } else {
-                b.right_last_modified = Vec::new();
-            }
-        }
+                &mut b.right_last_modified
+            }) = Vec::new()
+        });
 
         check_cancelled(cancelled)?;
         chunks.push(encode_diff_side_md5(
@@ -3398,15 +3374,15 @@ pub(crate) fn encode_diff_row_group(
             is_left,
             total_rows,
         )?);
-        for b in &mut batches {
-            if is_left {
-                b.left_etag_md5 = Vec::new();
-                b.left_zero_md5_rows = None;
+        clear_side(&mut batches, is_left, |b, l| {
+            let (md5, z) = if l {
+                (&mut b.left_etag_md5, &mut b.left_zero_md5_rows)
             } else {
-                b.right_etag_md5 = Vec::new();
-                b.right_zero_md5_rows = None;
-            }
-        }
+                (&mut b.right_etag_md5, &mut b.right_zero_md5_rows)
+            };
+            *md5 = Vec::new();
+            *z = None;
+        });
 
         check_cancelled(cancelled)?;
         chunks.push(encode_diff_side_parts(
@@ -3416,13 +3392,13 @@ pub(crate) fn encode_diff_row_group(
             is_left,
             total_rows,
         )?);
-        for b in &mut batches {
-            if is_left {
-                b.left_etag_parts = Vec::new();
+        clear_side(&mut batches, is_left, |b, l| {
+            *(if l {
+                &mut b.left_etag_parts
             } else {
-                b.right_etag_parts = Vec::new();
-            }
-        }
+                &mut b.right_etag_parts
+            }) = Vec::new()
+        });
 
         check_cancelled(cancelled)?;
         chunks.push(encode_sparse_string_column(
@@ -3440,13 +3416,13 @@ pub(crate) fn encode_diff_row_group(
             }),
             total_rows,
         )?);
-        for b in &mut batches {
-            if is_left {
-                b.left_etag_other = None;
+        clear_side(&mut batches, is_left, |b, l| {
+            *(if l {
+                &mut b.left_etag_other
             } else {
-                b.right_etag_other = None;
-            }
-        }
+                &mut b.right_etag_other
+            }) = None
+        });
     }
 
     Ok(EncodedRowGroup {

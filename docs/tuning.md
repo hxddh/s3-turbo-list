@@ -47,7 +47,12 @@ concurrently and hands cuts to running and queued segments as they arrive.
    - Wide non-scale prefix buckets (`> 8,000` prefixes such as multi-year
      hourly Hive partitions) rebalance head vs tail budgets with cost-aware
      delimiter continuation (up to 2 cheap delimiter pages before bounded
-     tail bisection).
+     tail bisection). On truncated `>= 1,000`-directory roots where exact leaf
+     scoping is unavailable, bounded open-interval segments use density-aware
+     dual-gear `max-keys` (smaller Gear-1 on Page 1, shifting to full
+     `max-keys=1000` on Page 2+ with 1,000-key cumulative gating) to cap XML
+     read amplification on sparse directories without slowing dense hot
+     directories.
 3. **Runtime work-stealing & splitting (`src/tasks_s3/split.rs`, `reactor.rs`)**:
    - Triggered immediately on segment completion, discovery completion, and
      event-driven `SplitWake` threshold crossing (plus periodic fallback).
@@ -90,8 +95,10 @@ concurrently and hands cuts to running and queued segments as they arrive.
   batches with write-side coalescing capped at 2 MiB key bytes) with bounded
   parallel Parquet writers (`available_parallelism().clamp(2, 16)`).
 - `--compare checksum` issues `HeadObject` checksum checks only on same-size
-  ETag mismatches, up to 1,024 concurrent pairs (or explicit `-c`, clamped
-  `16..=4096`) with independent hedging and refusal verification.
+  ETag mismatches, bounded in auto mode to `AUTO_CEILING / 2` (`512`)
+  concurrent pairs (keeping total global concurrent `HEAD` requests across both
+  sides `<= 1,024`; explicit `-c` overrides, clamped `1..=4096`) with
+  independent hedging and refusal verification.
 
 ## 3. Direct S3 Transport, Congestion Window & Hedging
 

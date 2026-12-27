@@ -448,3 +448,28 @@ pub(super) async fn send_on_h1(
         }
     }
 }
+
+pub(super) async fn send_h1_origin(
+    h1: H1Conn,
+    pool: &Arc<OriginPool>,
+    host_header_value: &HeaderValue,
+    method: &Method,
+    path_and_query: &PathAndQuery,
+    headers: &[(HeaderName, HeaderValue)],
+    body: Bytes,
+) -> Result<RawResponse, (TransportError, StaleRetry)> {
+    let target_uri = build_origin_uri(path_and_query).map_err(|e| (e, StaleRetry::None))?;
+    send_on_h1(
+        h1,
+        H1Request {
+            method,
+            uri: &target_uri,
+            host_header_value,
+            extra_header: None,
+            headers,
+            body,
+        },
+        Arc::clone(pool),
+    )
+    .await
+}

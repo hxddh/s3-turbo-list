@@ -240,22 +240,24 @@ fn format_progress_json_line(
     )
 }
 
-impl S3TraceWriter for JsonlTraceWriter {
-    fn write_event(&self, event: S3CompatEvent) {
-        let event = sanitize_event_for_trace(event);
-        let Ok(mut buf) = serde_json::to_vec(&event) else {
-            return;
-        };
+impl JsonlTraceWriter {
+    fn send_line(&self, mut buf: Vec<u8>) {
         buf.push(b'\n');
-        let tx = {
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
+        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(tx) = tx
             && tx.try_send(buf).is_err()
         {
             self.dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl S3TraceWriter for JsonlTraceWriter {
+    fn write_event(&self, event: S3CompatEvent) {
+        let event = sanitize_event_for_trace(event);
+        if let Ok(buf) = serde_json::to_vec(&event) {
+            self.send_line(buf);
         }
     }
 
@@ -267,20 +269,10 @@ impl S3TraceWriter for JsonlTraceWriter {
         peak_concurrency: usize,
         segments: usize,
     ) {
-        let mut buf =
+        let buf =
             format_progress_json_line(elapsed_ms, requests, probes, peak_concurrency, segments)
                 .into_bytes();
-        buf.push(b'\n');
-        let tx = {
-            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        if let Some(tx) = tx
-            && tx.try_send(buf).is_err()
-        {
-            self.dropped
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.send_line(buf);
     }
 }
 

@@ -3310,7 +3310,7 @@ fn local_mock_check_probe_covers_head_list_and_pagination() {
                 MockResponse::ok_xml(list_bucket_xml("", 3, &["probe/d.txt"], &[], false, None))
             }
             _ if query(&request, "start-after").is_some() => {
-                MockResponse::ok_xml(list_bucket_xml("", 1, &[], &[], false, None))
+                MockResponse::ok_xml(list_bucket_xml("", 1, &["probe/b.txt"], &[], false, None))
             }
             _ if query(&request, "max-keys") == Some("3") => MockResponse::ok_xml(list_bucket_xml(
                 "",
@@ -6609,13 +6609,22 @@ fn local_mock_result_reports_requests_probes_segments_and_concurrency() {
     let (code, stdout, stderr) = run_cli(&args, dir.path());
     let result = ok_result(code, &stdout, &stderr);
     let stats = &result["stats"];
-    let listed = server
-        .requests()
+    let all_reqs = server.requests();
+    let is_density_probe = |r: &RecordedRequest| {
+        !r.query.contains_key("delimiter")
+            && query(r, "max-keys") == Some("256")
+            && query(r, "start-after").is_some_and(|s| s.ends_with('/'))
+    };
+    let listed = all_reqs
         .iter()
-        .filter(|r| !r.query.contains_key("delimiter") && !is_single_key_probe(r))
+        .filter(|r| {
+            !r.query.contains_key("delimiter") && !is_single_key_probe(r) && !is_density_probe(r)
+        })
         .count() as u64;
-    // Every listing request is counted; the pages hold 100 keys.
+    let probes_wire = all_reqs.len() as u64 - listed;
+    // Every listing request and probe is conserved 1:1 against wire HTTP traffic.
     assert_eq!(stats["requests"].as_u64().unwrap(), listed, "{stats}");
+    assert_eq!(stats["probes"].as_u64().unwrap(), probes_wire, "{stats}");
     assert!(listed >= (keys.len() / 100) as u64, "{stats}");
     assert!(stats["probes"].as_u64().unwrap() >= 1, "{stats}");
     assert!(stats["segments"].as_u64().unwrap() >= 2, "{stats}");
@@ -12176,6 +12185,15 @@ fn local_mock_s3_express_directory_bucket_session_unordered_list_parquet_and_gua
                 false,
                 None,
             ))
+        } else if request.query.get("max-keys").map(String::as_str) == Some("1") {
+            MockResponse::ok_xml(list_bucket_xml(
+                "",
+                1,
+                &["z/last.dat"],
+                &[],
+                true,
+                Some("tok-p2"),
+            ))
         } else {
             MockResponse::ok_xml(list_bucket_xml(
                 "",
@@ -15692,6 +15710,11 @@ fn local_mock_nested_hive_exact_leaves_and_accurate_probe_telemetry() {
     let server2 = MockS3Server::start(move |request, _| {
         if request.query.contains_key("delimiter")
             || request.query.get("max-keys").map(String::as_str) == Some("1")
+            || (request.query.get("max-keys").map(String::as_str) == Some("256")
+                && request
+                    .query
+                    .get("start-after")
+                    .is_some_and(|s| s.ends_with('/')))
         {
             wp_srv.fetch_add(1, Ordering::Relaxed);
         }
@@ -15712,6 +15735,7 @@ fn local_mock_nested_hive_exact_leaves_and_accurate_probe_telemetry() {
         ],
     );
     let (c2, o2, e2) = run_cli(&args2, dir.path());
+    drop(server2);
     let res2 = ok_result(c2, &o2, &e2);
     assert_eq!(res2["diff"]["equal"], 2_400);
     let reported2 = res2["stats"]["probes"].as_u64().unwrap() as usize;
@@ -15793,5 +15817,510 @@ fn local_mock_region_redirect_307_fails_fast_and_surfaces_bucket_region() {
     assert!(
         chk_msg.contains("ap-southeast-1") && chk_hint.contains("ap-southeast-1"),
         "check must surface 'ap-southeast-1' in message ({chk_msg}) and hint ({chk_hint})"
+    );
+}
+
+#[test]
+fn local_mock_2500_daily_dirs_and_heavy_tail_dual_gear_read_amp() {
+    // [P1-2] Blind Spot 3:
+    // Part A: 2,500 daily dirs x 3 files (7,500 objects) must list & diff with
+    // exact counts, Parquet integrity, low XML read amplification (<= 1.35x),
+    // and zero false read-amp warnings.
+    let mut daily_keys = Vec::with_capacity(7_500);
+    for d in 0..2_500 {
+        for f in 0..3 {
+            daily_keys.push(format!("dt=2025-{d:04}/part-{f:02}.parquet"));
+        }
+    }
+    daily_keys.sort();
+    let mut daily_right = daily_keys.clone();
+    // Mutate a handful of keys so diff exercises left_only / right_only / changed / equal.
+    daily_right.remove(10);
+    daily_right.remove(3_000);
+    daily_right.push("dt=2025-1234/part-99.parquet".to_string());
+    daily_right.sort();
+
+    let xml_objs_served = Arc::new(AtomicUsize::new(0));
+    let xml_cnt = Arc::clone(&xml_objs_served);
+    let left_a = daily_keys.clone();
+    let right_a = daily_right.clone();
+    let server_a = MockS3Server::start(move |request, _| {
+        let bucket = request
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let keys = if bucket == "right" { &right_a } else { &left_a };
+        let xml = emulated_list_stable(keys, &request.query);
+        if !request.query.contains_key("delimiter")
+            && request.query.get("max-keys").map(String::as_str) != Some("1")
+        {
+            xml_cnt.fetch_add(xml.matches("<Contents>").count(), Ordering::Relaxed);
+        }
+        MockResponse::ok_xml(xml)
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let list_out = dir.path().join("list-2500x3");
+    let args_list = cli(
+        &server_a,
+        "list",
+        &["s3://left/", "-o", list_out.to_str().unwrap()],
+    );
+    let (cl, ol, el) = run_cli(&args_list, dir.path());
+    let res_l = ok_result(cl, &ol, &el);
+    assert_eq!(res_l["stats"]["objects"], 7_500);
+    let served_list = xml_objs_served.swap(0, Ordering::SeqCst);
+    let read_amp_list = served_list as f64 / 7_500.0;
+    assert!(
+        read_amp_list <= 1.35,
+        "[P1-2] 2,500x3 list XML read_amp too high: {read_amp_list:.3}x ({served_list}/7500)"
+    );
+    let warnings_l = res_l["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !warnings_l.iter().any(|w| {
+            let s = w.as_str().unwrap_or("");
+            s.contains("amplification") || s.contains("re-read") || s.contains("overshoot")
+        }),
+        "[P1-2] unexpected read-amp warning on healthy 2,500x3 list: {warnings_l:?}"
+    );
+    let mut pq_list_rows = 0usize;
+    for f in res_l["output"]["files"].as_array().unwrap() {
+        let bytes = std::fs::read(f["path"].as_str().unwrap()).unwrap();
+        pq_list_rows += parquet_keys(&bytes).len();
+    }
+    assert_eq!(pq_list_rows, 7_500);
+
+    let diff_out = dir.path().join("diff-2500x3");
+    let args_diff = cli(
+        &server_a,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "-o",
+            diff_out.to_str().unwrap(),
+        ],
+    );
+    let (cd, od, ed) = run_cli(&args_diff, dir.path());
+    let res_d = ok_result(cd, &od, &ed);
+    assert_eq!(res_d["diff"]["left_only"], 2);
+    assert_eq!(res_d["diff"]["right_only"], 1);
+    assert_eq!(res_d["diff"]["changed"], 0);
+    assert_eq!(res_d["diff"]["equal"], 7_498);
+    let served_diff = xml_objs_served.swap(0, Ordering::SeqCst);
+    let read_amp_diff = served_diff as f64 / (7_500.0 + 7_499.0);
+    assert!(
+        read_amp_diff <= 1.35,
+        "[P1-2] 2,500x3 diff XML read_amp too high: {read_amp_diff:.3}x ({served_diff}/14999)"
+    );
+
+    // Part B: Heavy-tail mixed (2,498 dirs x 2 files + 2 hot dirs x 25,000 files = 54,996 objects).
+    let mut heavy_keys = Vec::with_capacity(54_996);
+    for d in 0..2_500 {
+        let n = if d == 100 || d == 2_400 { 25_000 } else { 2 };
+        for f in 0..n {
+            heavy_keys.push(format!("dt=2025-{d:04}/f-{f:05}.dat"));
+        }
+    }
+    heavy_keys.sort();
+    let mut heavy_right = heavy_keys.clone();
+    heavy_right.remove(200);
+    heavy_right.push("dt=2025-2400/f-99999.dat".to_string());
+    heavy_right.sort();
+
+    let hl = heavy_keys.clone();
+    let hr = heavy_right.clone();
+    let server_b = MockS3Server::start(move |request, _| {
+        let bucket = request
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let keys = if bucket == "right" { &hr } else { &hl };
+        MockResponse::ok_xml(emulated_list_stable(keys, &request.query))
+    });
+
+    let heavy_list_out = dir.path().join("list-heavy-tail");
+    let args_hl = cli(
+        &server_b,
+        "list",
+        &["s3://left/", "-o", heavy_list_out.to_str().unwrap()],
+    );
+    let (chl, ohl, ehl) = run_cli(&args_hl, dir.path());
+    let res_hl = ok_result(chl, &ohl, &ehl);
+    assert_eq!(res_hl["stats"]["objects"], 54_996);
+    let mut pq_hl_rows = 0usize;
+    for f in res_hl["output"]["files"].as_array().unwrap() {
+        let bytes = std::fs::read(f["path"].as_str().unwrap()).unwrap();
+        pq_hl_rows += parquet_keys(&bytes).len();
+    }
+    assert_eq!(pq_hl_rows, 54_996);
+
+    let heavy_diff_out = dir.path().join("diff-heavy-tail");
+    let args_hd = cli(
+        &server_b,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "-o",
+            heavy_diff_out.to_str().unwrap(),
+        ],
+    );
+    let (chd, ohd, ehd) = run_cli(&args_hd, dir.path());
+    let res_hd = ok_result(chd, &ohd, &ehd);
+    assert_eq!(res_hd["diff"]["left_only"], 1);
+    assert_eq!(res_hd["diff"]["right_only"], 1);
+    assert_eq!(res_hd["diff"]["changed"], 0);
+    assert_eq!(res_hd["diff"]["equal"], 54_995);
+}
+
+#[test]
+fn local_mock_diff_checksum_2000_global_head_concurrency_capped() {
+    // [P2-3]: `diff --compare checksum` without `-c` over 2,000 same-size
+    // ETag-mismatched objects must keep global concurrent HEAD requests <= AUTO_CEILING (1,024).
+    let keys: Vec<String> = (0..2_000).map(|i| format!("obj-{i:05}.bin")).collect();
+    let head_in_flight = Arc::new(AtomicUsize::new(0));
+    let head_peak = Arc::new(AtomicUsize::new(0));
+    let hif = Arc::clone(&head_in_flight);
+    let hp = Arc::clone(&head_peak);
+    let keys_srv = keys.clone();
+
+    let server = MockS3Server::start(move |request, _| {
+        let (bucket, key) = request
+            .path
+            .trim_start_matches('/')
+            .split_once('/')
+            .map_or((request.path.trim_start_matches('/'), ""), |(b, k)| (b, k));
+        if request.method == "HEAD" {
+            let cur = hif.fetch_add(1, Ordering::SeqCst) + 1;
+            hp.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(2));
+            let idx: usize = key
+                .strip_prefix("obj-")
+                .and_then(|s| s.strip_suffix(".bin"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let cs = if idx.is_multiple_of(2) || bucket == "left" {
+                "AAAAAA=="
+            } else {
+                "BBBBBB=="
+            };
+            hif.fetch_sub(1, Ordering::SeqCst);
+            return MockResponse::empty_ok()
+                .with_header("x-amz-checksum-crc32", cs)
+                .with_header("x-amz-checksum-type", "FULL_OBJECT");
+        }
+        let etag = if bucket == "left" {
+            "a".repeat(32)
+        } else {
+            "b".repeat(32)
+        };
+        let sa = request.query.get("start-after").map(String::as_str);
+        let tok = request.query.get("continuation-token").map(String::as_str);
+        let max_k: usize = request
+            .query
+            .get("max-keys")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1000);
+        let after = tok.or(sa);
+        let start_idx = match after {
+            Some(a) => keys_srv.partition_point(|k| k.as_str() <= a),
+            None => 0,
+        };
+        let end_idx = (start_idx + max_k).min(keys_srv.len());
+        let truncated = end_idx < keys_srv.len();
+        let next = truncated.then(|| keys_srv[end_idx - 1].as_str());
+        MockResponse::ok_xml(
+            PageXml {
+                prefix: "",
+                max_keys: max_k as i32,
+                objects: keys_srv[start_idx..end_idx]
+                    .iter()
+                    .map(|k| ObjectXml {
+                        key: k,
+                        size: 128,
+                        etag: etag.clone(),
+                        last_modified: "2026-12-26T00:00:00.000Z".to_string(),
+                    })
+                    .collect(),
+                common_prefixes: &[],
+                truncated,
+                next_token: next,
+                key_count: true,
+                url_encoded: false,
+            }
+            .render(),
+        )
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "diff",
+        &[
+            "s3://left/",
+            "s3://right/",
+            "--compare",
+            "checksum",
+            "--no-auto-hints",
+        ],
+    );
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["diff"]["verified_equal"], 1_000);
+    assert_eq!(res["diff"]["equal"], 1_000);
+    assert_eq!(res["diff"]["changed"], 1_000);
+    assert_eq!(res["diff"]["unverified"], 0);
+    let observed_peak = head_peak.load(Ordering::SeqCst);
+    assert!(
+        observed_peak <= 1_024,
+        "[P2-3] global HEAD concurrency exceeded AUTO_CEILING (1,024): peak={observed_peak}"
+    );
+    let reported_peak = res["stats"]["peak_concurrency"].as_u64().unwrap_or(0);
+    assert!(
+        reported_peak <= 1_024,
+        "[P2-3] reported stats.peak_concurrency exceeded 1,024: {reported_peak}"
+    );
+}
+
+#[test]
+fn local_mock_diff_overlapping_16_prefix_80k_probe_budget() {
+    // [P2-4]: Overlapping 16-prefix 80k diff must avoid duplicate micro-probes
+    // across mirrored prefixes (keeping total probes <= 45).
+    let mut keys = Vec::with_capacity(80_000);
+    for p in 0..16 {
+        for i in 0..5_000 {
+            keys.push(format!("p{p:02}/obj-{i:05}.dat"));
+        }
+    }
+    keys.sort();
+    let mut right_keys = keys.clone();
+    right_keys.remove(123);
+    right_keys.push("p15/obj-99999.dat".to_string());
+    right_keys.sort();
+
+    let ls = keys.clone();
+    let rs = right_keys.clone();
+    let server = MockS3Server::start(move |request, _| {
+        let bucket = request
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let ks = if bucket == "right" { &rs } else { &ls };
+        MockResponse::ok_xml(emulated_list_stable(ks, &request.query))
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&server, "diff", &["s3://left/", "s3://right/", "-c", "64"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["diff"]["left_only"], 1);
+    assert_eq!(res["diff"]["right_only"], 1);
+    assert_eq!(res["diff"]["changed"], 0);
+    assert_eq!(res["diff"]["equal"], 79_999);
+    let probes = res["stats"]["probes"].as_u64().unwrap_or(0);
+    assert!(
+        probes <= 45,
+        "[P2-4] overlapping 16-prefix 80k diff issued too many probes: {probes} (expected <= 45)"
+    );
+}
+
+#[test]
+fn local_mock_diff_disjoint_80k_no_right_page1_reread() {
+    // [P3-2]: Disjoint two-bucket 80k diff (`a_*` vs `b_*`) must NOT re-read
+    // right-bucket Page 1 (`b_000000..b_000999`) a second time.
+    let left_keys: Vec<String> = (0..80_000).map(|i| format!("a_{i:06}")).collect();
+    let right_keys: Vec<String> = (0..80_000).map(|i| format!("b_{i:06}")).collect();
+    let right_b0_hits = Arc::new(AtomicUsize::new(0));
+    let right_data_reqs = Arc::new(AtomicUsize::new(0));
+    let rb0 = Arc::clone(&right_b0_hits);
+    let rdata = Arc::clone(&right_data_reqs);
+    let ls = left_keys.clone();
+    let rs = right_keys.clone();
+
+    let server = MockS3Server::start(move |request, _| {
+        let bucket = request
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let ks = if bucket == "right" { &rs } else { &ls };
+        let xml = emulated_list_stable(ks, &request.query);
+        let is_data = request.query.get("max-keys").map(String::as_str) != Some("1")
+            && !request.query.contains_key("delimiter");
+        if bucket == "right" && is_data {
+            rdata.fetch_add(1, Ordering::Relaxed);
+            if xml.contains("<Key>b_000000</Key>") {
+                rb0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        MockResponse::ok_xml(xml)
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(&server, "diff", &["s3://left/", "s3://right/", "-c", "64"]);
+    let (code, stdout, stderr) = run_cli(&args, dir.path());
+    let res = ok_result(code, &stdout, &stderr);
+    assert_eq!(res["diff"]["left_only"], 80_000);
+    assert_eq!(res["diff"]["right_only"], 80_000);
+    let b0_reads = right_b0_hits.load(Ordering::Relaxed);
+    let r_reqs = right_data_reqs.load(Ordering::Relaxed);
+    assert_eq!(
+        b0_reads, 1,
+        "[P3-2] right-bucket Page 1 (b_000000) was re-read {b0_reads} times (r_data={r_reqs})"
+    );
+    assert!(
+        r_reqs <= 84,
+        "[P3-2] disjoint 80k diff right data requests should be ~80-82, got {r_reqs}"
+    );
+}
+
+#[test]
+fn local_mock_stdout_broken_pipe_clean_stderr_no_error_log_spam() {
+    // [P3-3]: Closing stdout on `list -o -` must exit 5 with valid `s3tl.result/2`
+    // JSON on stderr and ZERO `ERROR` log spam on stderr.
+    use std::io::{BufRead, BufReader};
+
+    let keys = sorted((0..20_000).map(|i| format!("k/{i:06}")).collect());
+    let server = MockS3Server::start(move |request, _| {
+        MockResponse::ok_xml(emulated_list(&keys, &request.query))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let args = cli(
+        &server,
+        "list",
+        &["s3://mock-bucket/", "-o", "-", "--no-auto-hints", "-c", "1"],
+    );
+    let mut child = mock_command(dir.path(), &[])
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn s3tl list -o -");
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut first_line = String::new();
+    assert!(reader.read_line(&mut first_line).unwrap() > 0);
+    drop(reader);
+
+    let output = child.wait_with_output().expect("wait s3tl");
+    let code = output.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code, 5, "expected exit 5 on BrokenPipe, stderr={stderr}");
+    assert!(
+        !stderr.contains(" ERROR ") && !stderr.starts_with("ERROR "),
+        "[P3-3] BrokenPipe must not emit ERROR log spam on stderr: {stderr}"
+    );
+    let last_line = stderr.lines().last().unwrap_or("").trim();
+    let doc: Value = serde_json::from_str(last_line).unwrap_or_else(|e| {
+        panic!("expected valid s3tl.result/2 JSON on stderr tail: {e}\n{stderr}")
+    });
+    assert_eq!(doc["schema"], "s3tl.result/2");
+    assert_eq!(doc["exit_code"], 5);
+    assert_eq!(doc["error"]["code"], "output.write_failed");
+}
+
+#[test]
+fn local_mock_check_broken_start_after_max_keys_and_delimiter() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case A [P1-3]: `start-after` silently returns 0 objects on a 2-key prefix -> exit 3, compat.start_after_broken.
+    let keys_two = vec!["a.txt".to_string(), "b.txt".to_string()];
+    let srv_silent = MockS3Server::start(move |request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        if request.query.contains_key("start-after") {
+            return MockResponse::ok_xml(list_bucket_xml("", 1, &[], &[], false, None));
+        }
+        MockResponse::ok_xml(emulated_list_stable(&keys_two, &request.query))
+    });
+    let (ca, oa, ea) = run_cli(&cli(&srv_silent, "check", &["s3://bkt/"]), dir.path());
+    let doc_a = failed_result(ca, &oa, &ea, 3, "compat.start_after_broken");
+    assert_eq!(doc_a["check"]["probe"]["overall_status"], "partial");
+    assert_eq!(
+        doc_a["check"]["probe"]["capabilities"]["start_after"]["status"],
+        "broken"
+    );
+
+    // Case B [P1-3]: empty prefix and single-object prefix skip start-after -> exit 0, status = "skipped".
+    for (label, ks) in [("empty", vec![]), ("single", vec!["only.txt".to_string()])] {
+        let srv = MockS3Server::start(move |request, _| {
+            if request.method == "HEAD" {
+                return MockResponse::empty_ok();
+            }
+            MockResponse::ok_xml(emulated_list_stable(&ks, &request.query))
+        });
+        let (c, o, e) = run_cli(&cli(&srv, "check", &["s3://bkt/"]), dir.path());
+        let doc = ok_result(c, &o, &e);
+        assert_eq!(
+            doc["check"]["probe"]["capabilities"]["start_after"]["status"], "skipped",
+            "expected start_after=skipped for {label} prefix"
+        );
+    }
+
+    // Case C [P2-2]: `max-keys=1` returning > 1 objects -> exit 3, compat.pagination_broken (`max_keys_ignored`).
+    let srv_maxk = MockS3Server::start(move |request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        if request.query.get("max-keys").map(String::as_str) == Some("1")
+            && !request.query.contains_key("delimiter")
+        {
+            return MockResponse::ok_xml(list_bucket_xml(
+                "",
+                1,
+                &["a.txt", "b.txt"],
+                &[],
+                false,
+                None,
+            ));
+        }
+        MockResponse::ok_xml(list_bucket_xml(
+            "",
+            1000,
+            &["a.txt", "b.txt"],
+            &[],
+            false,
+            None,
+        ))
+    });
+    let (cc, oc, ec) = run_cli(&cli(&srv_maxk, "check", &["s3://bkt/"]), dir.path());
+    let doc_c = failed_result(cc, &oc, &ec, 3, "compat.pagination_broken");
+    let tests_c = doc_c["check"]["probe"]["tests"].as_array().unwrap();
+    assert!(
+        tests_c
+            .iter()
+            .any(|t| t["diagnostic_code"] == "max_keys_ignored"),
+        "expected max_keys_ignored diagnostic in check tests: {tests_c:?}"
+    );
+
+    // Case D [P2-2]: `delimiter=/` returning 0 objects & 0 common prefixes on a non-empty prefix -> exit 3 (`delimiter_broken`).
+    let keys_dir = vec!["sub/a.txt".to_string(), "sub/b.txt".to_string()];
+    let srv_delim = MockS3Server::start(move |request, _| {
+        if request.method == "HEAD" {
+            return MockResponse::empty_ok();
+        }
+        if request.query.contains_key("delimiter") {
+            return MockResponse::ok_xml(list_bucket_xml("", 1000, &[], &[], false, None));
+        }
+        MockResponse::ok_xml(emulated_list_stable(&keys_dir, &request.query))
+    });
+    let (cd, od, ed) = run_cli(&cli(&srv_delim, "check", &["s3://bkt/"]), dir.path());
+    let doc_d = failed_result(cd, &od, &ed, 3, "endpoint.inconsistent_listing");
+    let tests_d = doc_d["check"]["probe"]["tests"].as_array().unwrap();
+    assert!(
+        tests_d
+            .iter()
+            .any(|t| t["diagnostic_code"] == "delimiter_broken"),
+        "expected delimiter_broken diagnostic in check tests: {tests_d:?}"
     );
 }

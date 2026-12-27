@@ -46,6 +46,67 @@ pub struct DiffDiscoverySide {
     pub window: Arc<Window>,
 }
 
+impl DiffDiscoverySide {
+    fn build_client(&self, shared: &crate::s3::S3Shared) -> crate::s3::S3Client {
+        crate::tasks_s3::build_s3_client(
+            shared,
+            &self.bucket,
+            Some(&self.region),
+            self.endpoint.as_deref(),
+            self.force_path_style,
+        )
+    }
+
+    fn as_probe_side<'a>(
+        &'a self,
+        client: &'a crate::s3::S3Client,
+        timeout_secs: u64,
+        side_bound: &'a Arc<crate::tasks_s3::SideBoundState>,
+    ) -> ProbeSide<'a> {
+        ProbeSide {
+            client,
+            bucket: &self.bucket,
+            window: &self.window,
+            prefix: &self.prefix,
+            start_after: self.start_after.as_deref().filter(|s| !s.is_empty()),
+            timeout_secs,
+            versions: false,
+            side_bound: Some(side_bound),
+        }
+    }
+}
+
+/// Measured directory key density on a wide (`> 1,000`-dir) open-interval root.
+#[derive(Clone, Copy, Debug)]
+struct WideRootDensity {
+    dirs_per_page: usize,
+    total_dirs_est: usize,
+}
+
+/// Compute Gear-1 `first_page_max_keys` (`64..=900`) when open-interval segments
+/// over a sparse wide-directory root have estimated key width `W_hat < 780`.
+fn gear1_max_keys_for(
+    density: Option<WideRootDensity>,
+    cuts_len: usize,
+    user_max_keys: Option<i32>,
+) -> Option<i32> {
+    let d = density?;
+    if d.dirs_per_page < 4 || cuts_len == 0 {
+        return None;
+    }
+    let w_hat = (d.total_dirs_est as f64 / (cuts_len + 1) as f64)
+        * (1000.0 / d.dirs_per_page.max(1) as f64);
+    if w_hat >= 780.0 {
+        return None;
+    }
+    let gear1 = ((w_hat * 1.25).ceil() as i32 + 16).clamp(64, 900);
+    Some(
+        user_max_keys
+            .filter(|&m| m > 0)
+            .map_or(gear1, |m| m.min(gear1)),
+    )
+}
+
 /// Parameters for paired diff startup discovery.
 pub struct DiffDiscoverySpec {
     pub left: DiffDiscoverySide,
@@ -194,42 +255,158 @@ impl<'a> ProbeSide<'a> {
         })
     }
 
+    /// Two-point concurrent density probe (`1/4` and `3/4` of `raw_prefixes`,
+    /// `max-keys=256`) estimating how many directories fit in one 1,000-key page.
+    async fn probe_root_dir_density(&self, raw_prefixes: &[String]) -> Option<usize> {
+        let n = raw_prefixes.len();
+        if n < 16 || self.versions {
+            return None;
+        }
+        let sample_at = |idx: usize| async move {
+            let anchor = raw_prefixes[idx].as_str();
+            let resp = crate::probe::send(self.window, self.timeout_secs, || async {
+                let req = crate::s3::ListObjectsV2Request {
+                    prefix: self.prefix,
+                    start_after: Some(anchor),
+                    max_keys: Some(256),
+                    summary_only: true,
+                    ..Default::default()
+                };
+                self.client.list_objects_v2(&req).await
+            })
+            .await
+            .ok()?;
+            let returned = resp.page.objects.len();
+            if returned == 0 {
+                return None;
+            }
+            let last_key = resp.page.objects.last_key()?;
+            if last_key.starts_with(anchor) && resp.page.is_truncated {
+                return Some(1usize);
+            }
+            let covered = if !resp.page.is_truncated {
+                (n - idx).max(1)
+            } else {
+                raw_prefixes[idx..]
+                    .partition_point(|p| p.as_str() <= last_key)
+                    .max(1)
+            };
+            Some(
+                covered
+                    .saturating_mul(1000)
+                    .div_ceil(returned)
+                    .clamp(1, 1000),
+            )
+        };
+        let (m1, m2) = tokio::join!(sample_at(n / 4), sample_at((n * 3) / 4));
+        match (m1, m2) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    async fn partition_runs(
+        &self,
+        runs: &[auto_hints::FlatRun],
+        budget: usize,
+        record_eof: bool,
+        emit: &(dyn Fn(&[String]) + Sync),
+    ) -> (Vec<String>, Option<String>) {
+        let side = *self;
+        let tail_probe = (!self.versions).then_some(move |p: String, sa: String| async move {
+            side.probe_tail_run(&p, &sa).await
+        });
+        auto_hints::partition_flat_runs_emitting_with_tail_probe(
+            runs,
+            budget,
+            |p, sa| self.first_key(p, sa, record_eof),
+            tail_probe,
+            emit,
+        )
+        .await
+    }
+
     async fn finish_discovery(
         &self,
-        discovery: auto_hints::StartupDiscovery,
+        mut discovery: auto_hints::StartupDiscovery,
         max_keys: Option<i32>,
-        effective_structural: usize,
         effective_flat: usize,
         emit: &(dyn Fn(&[String]) + Sync),
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Option<WideRootDensity>) {
         if !discovery.boundaries.is_empty() {
-            let tails = discovery.tails.clone();
-            let refine_target = effective_structural
-                .max(effective_flat)
-                .max(discovery.boundaries.len() + discovery.flat_runs.len());
-            if tails.is_empty() {
-                self.refine_flat_leaves(discovery, refine_target, emit)
-                    .await
+            let raw_root = std::mem::take(&mut discovery.raw_root_prefixes);
+            let m_page = if !raw_root.is_empty() && !self.versions {
+                self.probe_root_dir_density(&raw_root).await.unwrap_or(1)
             } else {
-                let (mut boundaries, tail_cuts) = tokio::join!(
+                1
+            };
+            if m_page >= 4 && !raw_root.is_empty() {
+                let d_seen = raw_root.len();
+                let head_cap = if discovery.tails.is_empty() {
+                    d_seen
+                        .div_ceil(m_page)
+                        .saturating_sub(1)
+                        .clamp(1, effective_flat)
+                } else {
+                    d_seen
+                        .div_ceil(m_page)
+                        .saturating_sub(1)
+                        .clamp(1, (effective_flat / 2).max(1))
+                };
+                discovery.boundaries = auto_hints::cap_boundaries(raw_root.clone(), head_cap);
+                emit(&discovery.boundaries);
+            }
+            let tails = discovery.tails.clone();
+            let refine_target =
+                effective_flat.max(discovery.boundaries.len() + discovery.flat_runs.len());
+            if tails.is_empty() {
+                let bounds = self
+                    .refine_flat_leaves(discovery, refine_target, emit)
+                    .await;
+                let density = (!raw_root.is_empty() && m_page >= 4).then_some(WideRootDensity {
+                    dirs_per_page: m_page,
+                    total_dirs_est: raw_root.len(),
+                });
+                (bounds, density)
+            } else {
+                let tail_budget = if m_page >= 4 && !raw_root.is_empty() {
+                    effective_flat
+                        .saturating_sub(discovery.boundaries.len())
+                        .max(1)
+                } else {
+                    effective_flat
+                };
+                let (mut boundaries, (tail_cuts, tail_dirs_est)) = tokio::join!(
                     self.refine_flat_leaves(discovery, refine_target, emit),
-                    self.bisect_tails(&tails, effective_flat, emit),
+                    self.bisect_tails(&tails, tail_budget, m_page, emit),
                 );
-                if tail_cuts.len() >= 16 && boundaries.len() > 24 {
+                if m_page < 4 && tail_cuts.len() >= 16 && boundaries.len() > 24 {
                     let head_cap = (effective_flat / 3).clamp(8, 24);
                     boundaries = auto_hints::cap_boundaries(boundaries, head_cap);
                 }
                 boundaries.extend(tail_cuts);
                 boundaries.sort();
                 boundaries.dedup();
-                boundaries
+                let density =
+                    (m_page >= 4)
+                        .then_some(tail_dirs_est)
+                        .flatten()
+                        .map(|total_dirs_est| WideRootDensity {
+                            dirs_per_page: m_page,
+                            total_dirs_est,
+                        });
+                (boundaries, density)
             }
         } else if discovery.is_single_page_listing(max_keys) {
             info!("Startup discovery found a single-page listing — using single-segment listing");
-            Vec::new()
+            (Vec::new(), None)
         } else {
             info!("Startup discovery found no prefix structure — bisecting flat key space");
-            self.finish_flat(discovery, effective_flat, emit).await.0
+            (
+                self.finish_flat(discovery, effective_flat, emit).await.0,
+                None,
+            )
         }
     }
 
@@ -247,19 +424,7 @@ impl<'a> ProbeSide<'a> {
                     last_key,
                     keys: discovery.root_page_keys,
                 };
-                let side = *self;
-                let tail_probe =
-                    (!self.versions).then_some(move |p: String, sa: String| async move {
-                        side.probe_tail_run(&p, &sa).await
-                    });
-                auto_hints::partition_flat_runs_emitting_with_tail_probe(
-                    &[run],
-                    flat_target,
-                    |p, sa| self.first_key(p, sa, true),
-                    tail_probe,
-                    emit,
-                )
-                .await
+                self.partition_runs(&[run], flat_target, true, emit).await
             }
             (first, _) => (
                 auto_hints::discover_flat_boundaries_emitting(
@@ -294,21 +459,7 @@ impl<'a> ProbeSide<'a> {
             runs.len()
         );
         let budget = flat_target - boundaries.len();
-        let side = *self;
-        let tail_probe = (!self.versions).then_some(move |p: String, sa: String| async move {
-            side.probe_tail_run(&p, &sa).await
-        });
-        boundaries.extend(
-            auto_hints::partition_flat_runs_emitting_with_tail_probe(
-                &runs,
-                budget,
-                |prefix, start_after| self.first_key(prefix, start_after, false),
-                tail_probe,
-                emit,
-            )
-            .await
-            .0,
-        );
+        boundaries.extend(self.partition_runs(&runs, budget, false, emit).await.0);
         boundaries.sort();
         boundaries.dedup();
         boundaries
@@ -319,10 +470,11 @@ impl<'a> ProbeSide<'a> {
         &self,
         tails: &[auto_hints::TailRun],
         flat_target: usize,
+        min_dirs_per_seg: usize,
         emit: &(dyn Fn(&[String]) + Sync),
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Option<usize>) {
         if tails.is_empty() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let step = tails.len().div_ceil(MAX_TAIL_RUNS);
         let tails: Vec<&auto_hints::TailRun> = tails.iter().step_by(step).collect();
@@ -344,24 +496,21 @@ impl<'a> ProbeSide<'a> {
                         last_key: last_key.clone(),
                         keys: *keys,
                     };
-                    let cuts = auto_hints::partition_wide_prefix_tail_with_scale_emitting(
-                        &tail_run,
-                        &scale,
-                        share,
-                        |start_after| self.first_key(tail.prefix.clone(), start_after, false),
-                        emit,
-                    )
-                    .await;
-                    if !cuts.is_empty() {
-                        return cuts;
+                    let (cuts, est_total) =
+                        auto_hints::partition_wide_prefix_tail_with_scale_emitting(
+                            &tail_run,
+                            &scale,
+                            share,
+                            min_dirs_per_seg,
+                            |start_after| self.first_key(tail.prefix.clone(), start_after, false),
+                            emit,
+                        )
+                        .await;
+                    if !cuts.is_empty() || est_total.is_some() {
+                        return (cuts, est_total);
                     }
                 }
             }
-            // Cost-aware delimiter continuation for wide non-scale prefix tails
-            // (e.g. 8,760-prefix hourly Hive buckets after 8 root pages = 8,000
-            // prefixes): up to 2 cheap delimiter pages finish 8k..10k prefix
-            // buckets with zero blind probes; if still truncated past 10k,
-            // grant full `share` to the bounded bisector.
             const TAIL_DELIM_MAX_PAGES: usize = 2;
             let mut after = tail.after.clone();
             let mut delim_cuts: Vec<String> = Vec::new();
@@ -412,6 +561,12 @@ impl<'a> ProbeSide<'a> {
                             .clamp(2, 6)
                             .min(extra_prefixes.len())
                             .min(share)
+                    } else if min_dirs_per_seg >= 4 {
+                        extra_prefixes
+                            .len()
+                            .div_ceil(min_dirs_per_seg)
+                            .max(1)
+                            .min(share)
                     } else {
                         ((flat_target * extra_prefixes.len()) / total_seen.max(1))
                             .max(1)
@@ -423,7 +578,7 @@ impl<'a> ProbeSide<'a> {
                         emit(&delim_cuts);
                     }
                     if !still_truncated {
-                        return delim_cuts;
+                        return (delim_cuts, Some(total_seen));
                     }
                 }
             }
@@ -440,13 +595,20 @@ impl<'a> ProbeSide<'a> {
                 cuts.sort();
                 cuts.dedup();
             }
-            cuts
+            (cuts, None)
         }))
         .await;
-        let mut boundaries: Vec<String> = found.into_iter().flatten().collect();
+        let mut boundaries: Vec<String> = Vec::new();
+        let mut total_dirs_est: Option<usize> = None;
+        for (cuts, est) in found {
+            boundaries.extend(cuts);
+            if let Some(d) = est {
+                total_dirs_est = Some(total_dirs_est.map_or(d, |cur| cur.saturating_add(d)));
+            }
+        }
         boundaries.sort();
         boundaries.dedup();
-        boundaries
+        (boundaries, total_dirs_est)
     }
 }
 
@@ -538,22 +700,25 @@ impl<'a> DiffBoundaryAccumulator<'a> {
         }
     }
 
-    fn emit_left(&self, bounds: &[String]) {
-        let filtered: Vec<String> = match self.left_sa {
-            Some(sa) => bounds.iter().filter(|b| b.as_str() > sa).cloned().collect(),
-            None => bounds.to_vec(),
-        };
-        self.emit(true, filtered);
+    fn map_side(&self, from_left: bool, bounds: &[String]) -> Vec<String> {
+        if from_left {
+            bounds
+                .iter()
+                .filter(|b| self.left_sa.is_none_or(|sa| b.as_str() > sa))
+                .cloned()
+                .collect()
+        } else {
+            bounds
+                .iter()
+                .filter(|k| self.keys.holds_right(k))
+                .map(|k| self.keys.to_left(k))
+                .filter(|k| self.left_sa.is_none_or(|sa| k.as_str() > sa))
+                .collect()
+        }
     }
 
-    fn emit_right(&self, bounds: &[String]) {
-        let mapped: Vec<String> = bounds
-            .iter()
-            .filter(|k| self.keys.holds_right(k))
-            .map(|k| self.keys.to_left(k))
-            .filter(|k| self.left_sa.is_none_or(|sa| k.as_str() > sa))
-            .collect();
-        self.emit(false, mapped);
+    fn emit_side(&self, from_left: bool, bounds: &[String]) {
+        self.emit(from_left, self.map_side(from_left, bounds));
     }
 
     fn is_empty(&self) -> bool {
@@ -567,6 +732,45 @@ impl<'a> DiffBoundaryAccumulator<'a> {
     fn into_boundaries(self) -> Vec<String> {
         self.state.into_inner().unwrap_or_else(|e| e.into_inner()).2
     }
+}
+
+/// Filter out right-side entries whose mapped prefix already exists on the left.
+fn retain_unique_right<T>(
+    left: &[T],
+    right: &mut Vec<T>,
+    keys: &crate::tasks_s3::KeyMap,
+    prefix_of: impl Fn(&T) -> &str,
+) {
+    if left.is_empty() || right.is_empty() {
+        return;
+    }
+    let left_set: std::collections::HashSet<&str> = left.iter().map(&prefix_of).collect();
+    right.retain(|item| {
+        let p = prefix_of(item);
+        !keys.holds_right(p) || !left_set.contains(keys.to_left(p).as_str())
+    });
+}
+
+/// Debounce out-of-phase merged boundaries over a sparse wide-directory root so
+/// consecutive cuts stay at least `min_gap_dirs` directories apart.
+fn debounce_wide_dir_boundaries(
+    bounds: Vec<String>,
+    ref_dirs: &[String],
+    min_gap_dirs: usize,
+) -> Vec<String> {
+    if min_gap_dirs <= 1 || ref_dirs.is_empty() || bounds.len() <= 1 {
+        return bounds;
+    }
+    let mut out = Vec::with_capacity(bounds.len());
+    let mut last_idx: Option<usize> = None;
+    for b in bounds {
+        let idx = ref_dirs.partition_point(|d| d.as_str() < b.as_str());
+        if last_idx.is_none_or(|prev| idx.saturating_sub(prev) >= min_gap_dirs) {
+            last_idx = Some(idx);
+            out.push(b);
+        }
+    }
+    out
 }
 
 struct DiffPairCtx<'a> {
@@ -618,30 +822,19 @@ impl<'a> DiffPairCtx<'a> {
         primary_disc: auto_hints::StartupDiscovery,
         max_flat: usize,
     ) -> Vec<String> {
-        let emit_left = |b: &[String]| self.acc.emit_left(b);
-        let emit_right = |b: &[String]| self.acc.emit_right(b);
-        let (mut bounds, primary_miss_key) = if use_right {
-            let (right_bounds, right_miss) = self
-                .right
-                .finish_flat(primary_disc, max_flat, &emit_right)
-                .await;
-            let mapped = right_bounds
-                .iter()
+        let primary = if use_right { self.right } else { self.left };
+        let emit_primary = |b: &[String]| self.acc.emit_side(!use_right, b);
+        let (raw_bounds, raw_miss) = primary
+            .finish_flat(primary_disc, max_flat, &emit_primary)
+            .await;
+        let mut bounds = self.acc.map_side(!use_right, &raw_bounds);
+        let primary_miss_key = if use_right {
+            raw_miss
                 .filter(|k| self.keys.holds_right(k))
-                .map(|k| self.keys.to_left(k))
-                .collect::<Vec<_>>();
-            let mapped_miss = right_miss
-                .filter(|k| self.keys.holds_right(k))
-                .map(|k| self.keys.to_left(&k));
-            (mapped, mapped_miss)
+                .map(|k| self.keys.to_left(&k))
         } else {
-            self.left
-                .finish_flat(primary_disc, max_flat, &emit_left)
-                .await
+            raw_miss
         };
-        if let Some(sa) = self.left.start_after {
-            bounds.retain(|b| b.as_str() > sa);
-        }
         bounds.sort();
         bounds.dedup();
         if !bounds.is_empty() {
@@ -653,32 +846,20 @@ impl<'a> DiffPairCtx<'a> {
                 .probe_secondary_tail(use_right, last_left, primary_miss_key)
                 .await
         {
-            let tail_mapped: Vec<String> = if use_right {
-                auto_hints::partition_flat_runs_emitting(
-                    &[sec_run],
-                    max_flat,
-                    |p, sa| self.left.first_key(p, sa, true),
-                    &emit_left,
-                )
-                .await
-            } else {
-                auto_hints::partition_flat_runs_emitting(
-                    &[sec_run],
-                    max_flat,
-                    |p, sa| self.right.first_key(p, sa, true),
-                    &emit_right,
-                )
-                .await
-                .iter()
-                .filter(|k| self.keys.holds_right(k))
-                .map(|k| self.keys.to_left(k))
-                .collect()
-            };
-            let added = crate::tasks_s3::filter_non_redundant_boundaries(&bounds, &tail_mapped);
-            bounds.extend(added);
-            if let Some(sa) = self.left.start_after {
-                bounds.retain(|b| b.as_str() > sa);
-            }
+            let sec = if use_right { self.left } else { self.right };
+            let emit_sec = |b: &[String]| self.acc.emit_side(use_right, b);
+            let raw_tail = auto_hints::partition_flat_runs_emitting(
+                &[sec_run],
+                max_flat,
+                |p, sa| sec.first_key(p, sa, true),
+                &emit_sec,
+            )
+            .await;
+            let tail_mapped = self.acc.map_side(use_right, &raw_tail);
+            bounds.extend(crate::tasks_s3::filter_non_redundant_boundaries(
+                &bounds,
+                &tail_mapped,
+            ));
             bounds.sort();
             bounds.dedup();
         }
@@ -702,46 +883,16 @@ async fn diff_boundaries_pair_inner(
     } = spec;
     let timeout_secs = cfg.s3.operation_timeout_secs;
     let (structural_target, flat_target) = startup_targets(cfg.runtime.max_concurrency);
-    let left_client = crate::tasks_s3::build_s3_client(
-        &shared,
-        &left.bucket,
-        Some(&left.region),
-        left.endpoint.as_deref(),
-        left.force_path_style,
-    );
-    let right_client = crate::tasks_s3::build_s3_client(
-        &shared,
-        &right.bucket,
-        Some(&right.region),
-        right.endpoint.as_deref(),
-        right.force_path_style,
-    );
-    let left_sa = left.start_after.as_deref().filter(|s| !s.is_empty());
-    let right_sa = right.start_after.as_deref().filter(|s| !s.is_empty());
-    let left_side = ProbeSide {
-        client: &left_client,
-        bucket: &left.bucket,
-        window: &left.window,
-        prefix: &left.prefix,
-        start_after: left_sa,
-        timeout_secs,
-        versions: false,
-        side_bound: Some(&side_bounds.left),
-    };
-    let right_side = ProbeSide {
-        client: &right_client,
-        bucket: &right.bucket,
-        window: &right.window,
-        prefix: &right.prefix,
-        start_after: right_sa,
-        timeout_secs,
-        versions: false,
-        side_bound: Some(&side_bounds.right),
-    };
+    let left_client = left.build_client(&shared);
+    let right_client = right.build_client(&shared);
+    let left_side = left.as_probe_side(&left_client, timeout_secs, &side_bounds.left);
+    let right_side = right.as_probe_side(&right_client, timeout_secs, &side_bounds.right);
+    let left_sa = left_side.start_after;
+    let right_sa = right_side.start_after;
 
     let acc = DiffBoundaryAccumulator::new(early, &keys, left_sa);
-    let emit_left = |b: &[String]| acc.emit_left(b);
-    let emit_right = |b: &[String]| acc.emit_right(b);
+    let emit_left = |b: &[String]| acc.emit_side(true, b);
+    let emit_right = |b: &[String]| acc.emit_side(false, b);
 
     let (left_disc, right_disc) = tokio::join!(
         left_side.discover_root(structural_target, true, &emit_left, None),
@@ -751,11 +902,6 @@ async fn diff_boundaries_pair_inner(
     let side_is_empty = |d: &auto_hints::StartupDiscovery| {
         !d.root_page_truncated && d.root_page_keys == 0 && d.boundaries.is_empty()
     };
-    // Pre-seed per-side key-space bounds from non-empty flat root discovery
-    // immediately so disjoint flat diffs short-circuit empty opposite-side
-    // ranges on the very first wave. Never call `note_empty()` from an advisory
-    // `delimiter="/"` probe: only positive keys observed on a flat root page
-    // prove `first_key` (and `eof_after` when untruncated).
     let preseed_side = |side: &ProbeSide<'_>, disc: &auto_hints::StartupDiscovery| {
         let Some(bound) = side.side_bound else {
             return;
@@ -777,8 +923,6 @@ async fn diff_boundaries_pair_inner(
     preseed_side(&left_side, &left_disc);
     preseed_side(&right_side, &right_disc);
 
-    // Exact leaf prefix union for multi-directory diffs (both depth-0 and
-    // complete nested trees, with optional bounded root/ancestor direct files).
     let side_exact_covered = |d: &auto_hints::StartupDiscovery| {
         d.exact_leaf_prefixes
             || side_is_empty(d)
@@ -813,13 +957,13 @@ async fn diff_boundaries_pair_inner(
             return crate::tasks_s3::DiscoveryBatch {
                 boundaries: merged,
                 exact_leaf_prefixes: true,
+                first_page_max_keys: None,
             };
         }
     }
 
-    let (l_struct, l_flat) = left_side.effective_targets(structural_target, flat_target, true);
-    let (r_struct, r_flat) = right_side.effective_targets(structural_target, flat_target, true);
-    let max_struct = l_struct.max(r_struct);
+    let (_, l_flat) = left_side.effective_targets(structural_target, flat_target, true);
+    let (_, r_flat) = right_side.effective_targets(structural_target, flat_target, true);
     let max_flat = l_flat.max(r_flat);
 
     if left_disc.boundaries.is_empty() && right_disc.boundaries.is_empty() {
@@ -838,12 +982,6 @@ async fn diff_boundaries_pair_inner(
         let left_has_run = side_has_run(&left_disc);
         let right_has_run = side_has_run(&right_disc);
         let strict_sep = |lo: &str, hi: &str| -> String {
-            // Pick a valid UTF-8 separator `lo <= sep < hi` as close to `hi` as
-            // possible (trimming `hi`'s last scalar when still `>= lo`). Because
-            // flat cuts are inclusive on the left `(.., sep]` and exclusive on
-            // the right `(sep, ..]`, `sep < hi = upper_side.first_key` guarantees
-            // `SideBoundState::interval_is_empty` proves every segment ending at
-            // `<= sep` empty on `upper_side` with 0 cross-side requests.
             if let Some((last_idx, _)) = hi.char_indices().next_back() {
                 let trimmed = &hi[..last_idx];
                 if trimmed >= lo {
@@ -912,46 +1050,62 @@ async fn diff_boundaries_pair_inner(
 
     // Deduplicate identical structured flat leaves & tails across left/right.
     let mut right_disc = right_disc;
-    if !left_disc.flat_runs.is_empty() && !right_disc.flat_runs.is_empty() {
-        let left_run_prefixes: std::collections::HashSet<&str> = left_disc
-            .flat_runs
-            .iter()
-            .map(|r| r.prefix.as_str())
-            .collect();
-        right_disc.flat_runs.retain(|r| {
-            !keys.holds_right(&r.prefix)
-                || !left_run_prefixes.contains(keys.to_left(&r.prefix).as_str())
-        });
-    }
-    if !left_disc.tails.is_empty() && !right_disc.tails.is_empty() {
-        let left_tail_prefixes: std::collections::HashSet<&str> =
-            left_disc.tails.iter().map(|t| t.prefix.as_str()).collect();
-        right_disc.tails.retain(|t| {
-            !keys.holds_right(&t.prefix)
-                || !left_tail_prefixes.contains(keys.to_left(&t.prefix).as_str())
-        });
-    }
-
-    let (left_bounds_raw, right_bounds_raw) = tokio::join!(
-        left_side.finish_discovery(left_disc, max_keys, max_struct, max_flat, &emit_left),
-        right_side.finish_discovery(right_disc, max_keys, max_struct, max_flat, &emit_right),
+    retain_unique_right(
+        &left_disc.flat_runs,
+        &mut right_disc.flat_runs,
+        &keys,
+        |r| r.prefix.as_str(),
     );
-    let left_filtered: Vec<String> = match left_sa {
-        Some(sa) => left_bounds_raw
-            .into_iter()
-            .filter(|b| b.as_str() > sa)
-            .collect(),
-        None => left_bounds_raw,
+    retain_unique_right(&left_disc.tails, &mut right_disc.tails, &keys, |t| {
+        t.prefix.as_str()
+    });
+    let wide_ref_dirs: Vec<String> = if !left_disc.raw_root_prefixes.is_empty() {
+        left_disc.raw_root_prefixes.clone()
+    } else if !right_disc.raw_root_prefixes.is_empty() {
+        acc.map_side(false, &right_disc.raw_root_prefixes)
+    } else {
+        Vec::new()
     };
-    let right_mapped: Vec<String> = right_bounds_raw
-        .iter()
-        .filter(|k| keys.holds_right(k))
-        .map(|k| keys.to_left(k))
-        .filter(|k| left_sa.is_none_or(|sa| k.as_str() > sa))
-        .collect();
-    let _ = acc.absorb(true, left_filtered);
-    let _ = acc.absorb(false, right_mapped);
-    crate::tasks_s3::DiscoveryBatch::boundaries(acc.into_boundaries())
+    let noop_emit = |_: &[String]| {};
+    let use_deferred_emit = !wide_ref_dirs.is_empty();
+    let emit_l: &(dyn Fn(&[String]) + Sync) = if use_deferred_emit {
+        &noop_emit
+    } else {
+        &emit_left
+    };
+    let emit_r: &(dyn Fn(&[String]) + Sync) = if use_deferred_emit {
+        &noop_emit
+    } else {
+        &emit_right
+    };
+
+    let ((left_bounds_raw, left_density), (right_bounds_raw, right_density)) = tokio::join!(
+        left_side.finish_discovery(left_disc, max_keys, max_flat, emit_l),
+        right_side.finish_discovery(right_disc, max_keys, max_flat, emit_r),
+    );
+    let _ = acc.absorb(true, acc.map_side(true, &left_bounds_raw));
+    let _ = acc.absorb(false, acc.map_side(false, &right_bounds_raw));
+    let combined_density = match (left_density, right_density) {
+        (Some(l), Some(r)) => Some(WideRootDensity {
+            dirs_per_page: l.dirs_per_page.min(r.dirs_per_page),
+            total_dirs_est: l.total_dirs_est.max(r.total_dirs_est),
+        }),
+        (Some(d), None) | (None, Some(d)) => Some(d),
+        (None, None) => None,
+    };
+    let mut bounds = acc.into_boundaries();
+    if let Some(d) = combined_density
+        && d.dirs_per_page >= 4
+        && !wide_ref_dirs.is_empty()
+    {
+        bounds = debounce_wide_dir_boundaries(bounds, &wide_ref_dirs, (d.dirs_per_page / 2).max(1));
+    }
+    let first_page_max_keys = gear1_max_keys_for(combined_density, bounds.len(), max_keys);
+    crate::tasks_s3::DiscoveryBatch {
+        boundaries: bounds,
+        exact_leaf_prefixes: false,
+        first_page_max_keys,
+    }
 }
 
 /// Startup partitioning of one listing: structural discovery (up to
@@ -997,25 +1151,22 @@ pub async fn startup_boundaries(
                 return crate::tasks_s3::DiscoveryBatch {
                     boundaries: cuts,
                     exact_leaf_prefixes: true,
+                    first_page_max_keys: None,
                 };
             }
-            let (effective_structural, effective_flat) = side.effective_targets(
+            let (_, effective_flat) = side.effective_targets(
                 spec.structural_target,
                 spec.flat_target,
                 spec.latency_sized,
             );
-            let boundaries = side
-                .finish_discovery(
-                    discovery,
-                    spec.max_keys,
-                    effective_structural,
-                    effective_flat,
-                    &emit,
-                )
+            let (boundaries, density) = side
+                .finish_discovery(discovery, spec.max_keys, effective_flat, &emit)
                 .await;
+            let first_page_max_keys = gear1_max_keys_for(density, boundaries.len(), spec.max_keys);
             crate::tasks_s3::DiscoveryBatch {
                 boundaries,
                 exact_leaf_prefixes: false,
+                first_page_max_keys,
             }
         } => Some(batch),
         _ = quit_requested(spec.g_state) => None,

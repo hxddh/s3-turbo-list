@@ -1755,6 +1755,37 @@ where
     size_run_pages_erased(first, last, floor, &erased).await
 }
 
+async fn probe_scale_grid(
+    scale: &RunScale,
+    grid: &[u64],
+    probe_ceiling: bool,
+    probe: KeyProbe<'_>,
+) -> (
+    Vec<(u64, String)>,
+    Vec<Result<Option<String>, String>>,
+    Option<Result<Option<String>, String>>,
+    bool,
+) {
+    let pts: Vec<(u64, String)> = grid
+        .iter()
+        .map_while(|&m| scale.at(m).map(|c| (m, c)))
+        .collect();
+    let hit_ceiling = pts.len() < grid.len();
+    let past_ceiling = (probe_ceiling && hit_ceiling)
+        .then(|| scale.past_ceiling_key())
+        .flatten();
+    let (found, ceiling_res) = tokio::join!(
+        futures_util::future::join_all(pts.iter().map(|(_, c)| probe(c.clone()))),
+        async {
+            match past_ceiling {
+                Some(c) => Some(probe(c).await),
+                None => None,
+            }
+        }
+    );
+    (pts, found, ceiling_res, hit_ceiling)
+}
+
 pub(crate) async fn size_run_pages_erased(
     first: &str,
     last: &str,
@@ -1765,69 +1796,39 @@ pub(crate) async fn size_run_pages_erased(
         return Ok(None);
     };
     let mut post_scope_key: Option<String> = None;
-    let note_post_scope = |slot: &mut Option<String>, k: String| {
+    let note_post = |slot: &mut Option<String>, k: String| {
         if slot.as_deref().is_none_or(|prev| k.as_str() < prev) {
             *slot = Some(k);
         }
     };
-    // Probe a slice of scale points concurrently, optionally probing
-    // `past_ceiling_key()` in the same RTT when the near grid hits the
-    // representable space ceiling (e.g. UUIDv7 Group 2 overflowing `ffff`).
-    let farthest = |points: &'static [u64], probe_ceiling_if_short: bool| {
-        let scale = &scale;
-        async move {
-            let pts: Vec<(u64, String)> = points
-                .iter()
-                .map_while(|&m| scale.at(m).map(|c| (m, c)))
-                .collect();
-            let past_ceiling = (probe_ceiling_if_short && pts.len() < points.len())
-                .then(|| scale.past_ceiling_key())
-                .flatten();
-            let (found, ceiling_res) = tokio::join!(
-                futures_util::future::join_all(pts.iter().map(|(_, c)| probe(c.clone()))),
-                async {
-                    match past_ceiling {
-                        Some(c) => Some(probe(c).await),
-                        None => None,
-                    }
-                }
-            );
-            let mut reached = 1u64;
-            let mut round_post: Option<String> = None;
-            for ((m, _), key) in pts.iter().zip(found) {
-                // A probe that failed or gave up says nothing: the run is
-                // sized by the points that answered (a failed probe must not
-                // hold back or void the round).
-                if let Some(k) = key.ok().flatten()
-                    && k.as_str() > first
-                {
-                    if k.starts_with(&scale.scope) {
-                        reached = reached.max(*m);
-                    } else if round_post.as_deref().is_none_or(|prev| k.as_str() < prev) {
-                        round_post = Some(k);
-                    }
-                }
-            }
-            if let Some(Ok(Some(k))) = ceiling_res
-                && k.as_str() > first
-                && !k.starts_with(&scale.scope)
-                && round_post.as_deref().is_none_or(|prev| k.as_str() < prev)
-            {
-                round_post = Some(k);
-            }
-            (reached, round_post)
-        }
-    };
-    let (mut reached, near_post) = farthest(&SIZE_POINTS, true).await;
-    if let Some(k) = near_post {
-        note_post_scope(&mut post_scope_key, k);
-    }
+    let mut reached = 1u64;
     let last_pt = SIZE_POINTS[SIZE_POINTS.len() - 1];
-    if reached == last_pt {
-        let (far_reached, far_post) = farthest(&SIZE_FAR_POINTS, true).await;
-        reached = reached.max(far_reached);
-        if let Some(k) = far_post {
-            note_post_scope(&mut post_scope_key, k);
+    for (idx, grid) in [SIZE_POINTS.as_slice(), SIZE_FAR_POINTS.as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        if idx == 1 && reached != last_pt {
+            break;
+        }
+        let (pts, found, ceiling_res, _) = probe_scale_grid(&scale, grid, true, probe).await;
+        for ((m, _), key) in pts.iter().zip(found) {
+            // A probe that failed or gave up says nothing: the run is
+            // sized by the points that answered.
+            if let Some(k) = key.ok().flatten()
+                && k.as_str() > first
+            {
+                if k.starts_with(&scale.scope) {
+                    reached = reached.max(*m);
+                } else {
+                    note_post(&mut post_scope_key, k);
+                }
+            }
+        }
+        if let Some(Ok(Some(k))) = ceiling_res
+            && k.as_str() > first
+            && !k.starts_with(&scale.scope)
+        {
+            note_post(&mut post_scope_key, k);
         }
     }
     let next = SIZE_POINTS
@@ -1908,20 +1909,19 @@ pub(crate) async fn size_run_pages_dense_with_scale_erased(
     let mut post_scope_key: Option<String> = None;
     let mut points: Vec<(u64, String)> = Vec::with_capacity(SIZE_DENSE_TIER1.len());
     let mut outcomes: Vec<(u64, DenseProbeOutcome)> = Vec::with_capacity(SIZE_DENSE_TIER1.len());
-    let mut hit_space_ceiling = false;
 
     let mut absorb_tier = |tier_pts: Vec<(u64, String)>,
                            found: Vec<Result<Option<String>, String>>,
                            ceiling_res: Option<Result<Option<String>, String>>|
      -> u64 {
         for ((m, c), res) in tier_pts.into_iter().zip(found) {
-            match res {
+            let outcome = match res {
                 Ok(Some(k)) if k.as_str() > first && k.starts_with(&scale.scope) => {
                     if m >= reached {
                         reached = m;
                         last_hit_key = Some(k.clone());
                     }
-                    outcomes.push((m, DenseProbeOutcome::InScope(k)));
+                    DenseProbeOutcome::InScope(k)
                 }
                 Ok(Some(k)) if k.as_str() > first => {
                     if post_scope_key
@@ -1930,15 +1930,12 @@ pub(crate) async fn size_run_pages_dense_with_scale_erased(
                     {
                         post_scope_key = Some(k);
                     }
-                    outcomes.push((m, DenseProbeOutcome::OutOfScope));
+                    DenseProbeOutcome::OutOfScope
                 }
-                Ok(_) => {
-                    outcomes.push((m, DenseProbeOutcome::Empty));
-                }
-                Err(_) => {
-                    outcomes.push((m, DenseProbeOutcome::Err));
-                }
-            }
+                Ok(_) => DenseProbeOutcome::Empty,
+                Err(_) => DenseProbeOutcome::Err,
+            };
+            outcomes.push((m, outcome));
             points.push((m, c));
         }
         if let Some(Ok(Some(k))) = ceiling_res
@@ -1954,24 +1951,9 @@ pub(crate) async fn size_run_pages_dense_with_scale_erased(
     };
 
     // Tier 1: compact 5-point gate `[2, 4, 16, 256, 4096]`.
-    let near_pts: Vec<(u64, String)> = SIZE_DENSE_TIER1
-        .iter()
-        .map_while(|&m| scale.at(m).map(|c| (m, c)))
-        .collect();
-    let near_hit_ceiling = near_pts.len() < SIZE_DENSE_TIER1.len();
-    if near_hit_ceiling {
-        hit_space_ceiling = true;
-    }
-    let near_past_ceiling = near_hit_ceiling.then(|| scale.past_ceiling_key()).flatten();
-    let (near_found, near_ceiling_res) = tokio::join!(
-        futures_util::future::join_all(near_pts.iter().map(|(_, c)| probe(c.clone()))),
-        async {
-            match near_past_ceiling {
-                Some(c) => Some(probe(c).await),
-                None => None,
-            }
-        }
-    );
+    let (near_pts, near_found, near_ceiling_res, near_hit_ceiling) =
+        probe_scale_grid(scale, &SIZE_DENSE_TIER1, true, probe).await;
+    let mut hit_space_ceiling = near_hit_ceiling;
     let near_reached = absorb_tier(near_pts, near_found, near_ceiling_res);
 
     // Tier 2: refine ONLY the bracket containing the true end (`near_reached >= 4`).
@@ -1985,39 +1967,21 @@ pub(crate) async fn size_run_pages_dense_with_scale_erased(
     };
     let mut prefetched_tail: Option<(f64, String)> = None;
     if !tier2_grid.is_empty() {
-        let far_pts: Vec<(u64, String)> = tier2_grid
-            .iter()
-            .map_while(|&m| scale.at(m).map(|c| (m, c)))
-            .collect();
-        let far_hit_ceiling = far_pts.len() < tier2_grid.len();
-        if far_hit_ceiling {
-            hit_space_ceiling = true;
-        }
-        let far_past_ceiling = (far_hit_ceiling && !near_hit_ceiling)
-            .then(|| scale.past_ceiling_key())
-            .flatten();
-        let prefetch_4096_tail = near_reached == 4096 && !far_pts.is_empty();
-        if !far_pts.is_empty() || far_past_ceiling.is_some() {
-            let (far_found, far_ceiling_res, tail_opt) = tokio::join!(
-                futures_util::future::join_all(far_pts.iter().map(|(_, c)| probe(c.clone()))),
-                async {
-                    match far_past_ceiling {
-                        Some(c) => Some(probe(c).await),
-                        None => None,
-                    }
-                },
-                async {
-                    if prefetch_4096_tail {
-                        refine_contiguous_tail_inner(scale, first, 4096, 6144, false, probe).await
-                    } else {
-                        None
-                    }
+        let prefetch_4096_tail = near_reached == 4096 && scale.at(tier2_grid[0]).is_some();
+        let ((far_pts, far_found, far_ceiling_res, far_hit_ceiling), tail_opt) = tokio::join!(
+            probe_scale_grid(scale, tier2_grid, !near_hit_ceiling, probe),
+            async {
+                if prefetch_4096_tail {
+                    refine_contiguous_tail_inner(scale, first, 4096, 6144, false, probe).await
+                } else {
+                    None
                 }
-            );
-            let final_reached = absorb_tier(far_pts, far_found, far_ceiling_res);
-            if final_reached == 4096 {
-                prefetched_tail = tail_opt;
             }
+        );
+        hit_space_ceiling |= far_hit_ceiling;
+        let final_reached = absorb_tier(far_pts, far_found, far_ceiling_res);
+        if final_reached == 4096 {
+            prefetched_tail = tail_opt;
         }
     }
 

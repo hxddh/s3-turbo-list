@@ -63,17 +63,30 @@ pub struct Credentials {
     pub expiry: Option<SystemTime>,
 }
 
+fn debug_redacted_creds(
+    f: &mut std::fmt::Formatter<'_>,
+    name: &str,
+    ak: &str,
+    has_token: bool,
+    expiry: &Option<SystemTime>,
+) -> std::fmt::Result {
+    f.debug_struct(name)
+        .field("access_key_id", &ak)
+        .field("secret_access_key", &"<redacted>")
+        .field("session_token", &has_token.then_some("<redacted>"))
+        .field("expiry", expiry)
+        .finish()
+}
+
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credentials")
-            .field("access_key_id", &self.access_key_id)
-            .field("secret_access_key", &"<redacted>")
-            .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("expiry", &self.expiry)
-            .finish()
+        debug_redacted_creds(
+            f,
+            "Credentials",
+            &self.access_key_id,
+            self.session_token.is_some(),
+            &self.expiry,
+        )
     }
 }
 
@@ -159,15 +172,13 @@ pub struct CachedCredentials {
 
 impl std::fmt::Debug for CachedCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CachedCredentials")
-            .field("access_key_id", &self.access_key_id)
-            .field("secret_access_key", &"<redacted>")
-            .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("expiry", &self.expiry)
-            .finish()
+        debug_redacted_creds(
+            f,
+            "CachedCredentials",
+            &self.access_key_id,
+            self.session_token.is_some(),
+            &self.expiry,
+        )
     }
 }
 
@@ -331,58 +342,41 @@ impl CredentialsCache {
     }
 
     #[inline]
+    fn in_timer(&self, slot: &AtomicU64) -> bool {
+        self.now_ms() < slot.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn arm_timer(&self, slot: &AtomicU64) {
+        let until = self
+            .now_ms()
+            .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
+        slot.store(until, Ordering::Release);
+    }
+
+    #[inline]
     fn in_cooldown(&self) -> bool {
-        self.now_ms() < self.cooldown_until_ms.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn arm_cooldown(&self) {
-        let until = self
-            .now_ms()
-            .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
-        self.cooldown_until_ms.store(until, Ordering::Release);
-    }
-
-    #[inline]
-    fn in_expired_cred_cooldown(&self) -> bool {
-        self.now_ms() < self.expired_cred_cooldown_until_ms.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn arm_expired_cred_cooldown(&self) {
-        let until = self
-            .now_ms()
-            .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
-        self.expired_cred_cooldown_until_ms
-            .store(until, Ordering::Release);
+        self.in_timer(&self.cooldown_until_ms)
     }
 
     #[inline]
     fn in_expiry_cooldown(&self) -> bool {
-        self.now_ms() < self.expiry_cooldown_until_ms.load(Ordering::Acquire)
+        self.in_timer(&self.expiry_cooldown_until_ms)
     }
 
     #[inline]
     fn arm_expiry_cooldown(&self) {
-        let until = self
-            .now_ms()
-            .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
-        self.expiry_cooldown_until_ms
-            .store(until, Ordering::Release);
+        self.arm_timer(&self.expiry_cooldown_until_ms);
     }
 
     #[inline]
     fn in_head_expiry_cooldown(&self) -> bool {
-        self.now_ms() < self.head_expiry_cooldown_until_ms.load(Ordering::Acquire)
+        self.in_timer(&self.head_expiry_cooldown_until_ms)
     }
 
     #[inline]
     fn arm_head_expiry_cooldown(&self) {
-        let until = self
-            .now_ms()
-            .saturating_add(REFRESH_COOLDOWN.as_millis() as u64);
-        self.head_expiry_cooldown_until_ms
-            .store(until, Ordering::Release);
+        self.arm_timer(&self.head_expiry_cooldown_until_ms);
     }
 
     /// Return fresh credentials at the current wall-clock time.
@@ -401,7 +395,9 @@ impl CredentialsCache {
                 return Ok(c);
             }
             if c.is_valid(now) {
-                if !self.in_cooldown() && !self.bg_refreshing.swap(true, Ordering::AcqRel) {
+                if !self.in_timer(&self.cooldown_until_ms)
+                    && !self.bg_refreshing.swap(true, Ordering::AcqRel)
+                {
                     let guard = BgRefreshGuard(Arc::clone(self));
                     tokio::spawn(async move {
                         let _guard = guard;
@@ -410,7 +406,7 @@ impl CredentialsCache {
                 }
                 return Ok(c);
             }
-            if self.in_expired_cred_cooldown() {
+            if self.in_timer(&self.expired_cred_cooldown_until_ms) {
                 return Ok(c);
             }
         }
@@ -427,10 +423,10 @@ impl CredentialsCache {
     fn apply_fresh_creds(&self, fresh: &Arc<CachedCredentials>) {
         let after = SystemTime::now();
         if !fresh.is_valid(after) {
-            self.arm_expired_cred_cooldown();
+            self.arm_timer(&self.expired_cred_cooldown_until_ms);
             self.cooldown_until_ms.store(0, Ordering::Release);
         } else if !fresh.is_fresh(after) {
-            self.arm_cooldown();
+            self.arm_timer(&self.cooldown_until_ms);
             self.expired_cred_cooldown_until_ms
                 .store(0, Ordering::Release);
         } else {
@@ -504,7 +500,8 @@ impl CredentialsCache {
                 if let Some(c) = self.cached.load_full()
                     && (c.is_fresh(now)
                         || (c.is_valid(now) && self.in_cooldown())
-                        || (!c.is_valid(now) && self.in_expired_cred_cooldown()))
+                        || (!c.is_valid(now)
+                            && self.in_timer(&self.expired_cred_cooldown_until_ms)))
                 {
                     Action::Cached(c)
                 } else if let Some(slot) = &state.in_flight {
@@ -539,7 +536,7 @@ impl CredentialsCache {
                     if let Some(existing) = self.cached.load_full()
                         && existing.is_valid(after)
                     {
-                        self.arm_cooldown();
+                        self.arm_timer(&self.cooldown_until_ms);
                         return Ok(existing);
                     }
                     self.cooldown_until_ms.store(0, Ordering::Release);
@@ -1053,6 +1050,38 @@ fn static_creds_from_profile(
 }
 
 // ── Shared bounded HTTP & JSON helpers for native credential providers ──
+
+/// Resolve an AWS auth service endpoint (`explicit_override` > `service_env` >
+/// `AWS_ENDPOINT_URL` > FIPS-aware default builder).
+pub(super) fn resolve_service_endpoint(
+    explicit_override: Option<&str>,
+    service_env: &str,
+    default_fn: impl FnOnce(bool) -> String,
+) -> Result<String, CredsError> {
+    let explicit = explicit_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let configured = if explicit.is_some()
+        || ini::resolve_ignore_configured_endpoint_urls().map_err(CredsError::Provider)?
+    {
+        None
+    } else {
+        let env_nonempty = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        env_nonempty(service_env).or_else(|| env_nonempty("AWS_ENDPOINT_URL"))
+    };
+    match explicit.or(configured) {
+        Some(ep) => Ok(ep),
+        None => Ok(default_fn(
+            ini::resolve_use_fips_endpoint().map_err(CredsError::Provider)?,
+        )),
+    }
+}
 
 pub(super) struct AuthHttpRequest<'a> {
     pub method: Method,
